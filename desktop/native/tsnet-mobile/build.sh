@@ -2,8 +2,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-IOS_OUT="${IOS_OUT:-/Users/bytedance/dev/side-lantern-ios/Frameworks/TsnetMobile.xcframework}"
-ANDROID_OUT="${ANDROID_OUT:-/Users/bytedance/dev/sidelantern-android/app/libs/tsnet-mobile.aar}"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+IOS_OUT="${IOS_OUT:-${REPO_ROOT}/clients/ios/Frameworks/TsnetMobile.xcframework}"
+ANDROID_OUT="${ANDROID_OUT:-${REPO_ROOT}/clients/android/app/libs/tsnet-mobile.aar}"
 
 export PATH="$(go env GOPATH)/bin:${PATH}"
 export ANDROID_HOME="${ANDROID_HOME:-/Users/bytedance/Library/Android/sdk}"

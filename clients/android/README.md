@@ -24,11 +24,12 @@ This client lives inside the unified [Xu-Perry/SideLantern](https://github.com/X
 - Android SDK (compileSdk 37) and Android NDK `29.0.14206865`
 
 ### Steps
-1. Clone with submodules:
+1. Clone the monorepo with submodules and enter `clients/android`:
    ```bash
-   git clone --recursive https://github.com/Xu-Perry/sidelantern-android.git
-   cd sidelantern-android
+   git clone --recursive https://github.com/Xu-Perry/SideLantern.git
+   cd SideLantern/clients/android
    ```
+   (If you cloned without `--recursive`, run `git submodule update --init --recursive clients/android` from the repository root.)
 2. Build APK (Gradle automatically downloads and verifies `tsnet-mobile.aar` from [SideLantern Releases](https://github.com/Xu-Perry/SideLantern/releases)):
    ```bash
    ./gradlew assembleNonRootDebug

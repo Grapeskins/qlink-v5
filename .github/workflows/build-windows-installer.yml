@@ -93,8 +93,8 @@ jobs:
             -DSUNSHINE_BUILD_WIX_PACKAGE=OFF \
             -DSUNSHINE_ASSETS_DIR=assets \
             -DSUNSHINE_PUBLISHER_NAME="SideLantern" \
-            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Xu-Perry/side-lantern" \
-            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Xu-Perry/side-lantern/issues"
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Xu-Perry/SideLantern" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Xu-Perry/SideLantern/issues"
 
           ninja -C build
           cmake --install build --prefix build/sunshine-stage

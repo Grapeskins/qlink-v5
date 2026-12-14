@@ -100,8 +100,8 @@ jobs:
             -DOPENSSL_ROOT_DIR="${openssl_root}" \
             -DOpus_ROOT_DIR="${opus_root}" \
             -DSUNSHINE_PUBLISHER_NAME="SideLantern" \
-            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Xu-Perry/side-lantern" \
-            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Xu-Perry/side-lantern/issues"
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Xu-Perry/SideLantern" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Xu-Perry/SideLantern/issues"
 
           cmake --build cmake-build-sidelantern --target sunshine -j "$(sysctl -n hw.ncpu)"
 

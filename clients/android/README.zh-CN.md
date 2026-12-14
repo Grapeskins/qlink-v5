@@ -24,11 +24,12 @@
 - Android SDK（compileSdk 37）与 Android NDK `29.0.14206865`
 
 ### 步骤
-1. 拉取代码与子模块：
+1. 克隆仓库（含子模块）并进入 `clients/android` 目录：
    ```bash
-   git clone --recursive https://github.com/Xu-Perry/sidelantern-android.git
-   cd sidelantern-android
+   git clone --recursive https://github.com/Xu-Perry/SideLantern.git
+   cd SideLantern/clients/android
    ```
+   （若克隆时未加 `--recursive`，可在仓库根目录执行 `git submodule update --init --recursive clients/android`。）
 2. 构建 APK（Gradle 会自动从 [SideLantern Releases](https://github.com/Xu-Perry/SideLantern/releases) 下载并校验 `tsnet-mobile.aar`）：
    ```bash
    ./gradlew assembleNonRootDebug

@@ -237,7 +237,7 @@ def fetchTsnetMobileAar = tasks.register('fetchTsnetMobileAar') {
 
         def baseUrl = (project.findProperty('TSNET_DOWNLOAD_BASE_URL')
                 ?: System.getenv('TSNET_DOWNLOAD_BASE_URL')
-                ?: "https://github.com/Xu-Perry/side-lantern/releases/download/${tsnetMobileVersion}").toString().replaceAll('/+$', '')
+                ?: "https://github.com/Xu-Perry/SideLantern/releases/download/${tsnetMobileVersion}").toString().replaceAll('/+$', '')
         def downloadUrl = "${baseUrl}/tsnet-mobile.aar"
 
         tsnetMobileAar.parentFile.mkdirs()

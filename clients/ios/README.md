@@ -23,11 +23,12 @@ This client lives inside the unified [Xu-Perry/SideLantern](https://github.com/X
 - Xcode 15+ (iOS 15.0+ deployment target)
 
 ### Steps
-1. Clone with submodules:
+1. Clone the monorepo with submodules and enter `clients/ios`:
    ```bash
-   git clone --recursive https://github.com/Xu-Perry/side-lantern-ios.git
-   cd side-lantern-ios
+   git clone --recursive https://github.com/Xu-Perry/SideLantern.git
+   cd SideLantern/clients/ios
    ```
+   (If you cloned without `--recursive`, run `git submodule update --init --recursive clients/ios` from the repository root.)
 2. Open `Moonlight.xcodeproj` in Xcode and select the `Moonlight` scheme (product name: `SideLantern`).
    - The build phase automatically downloads and verifies `TsnetMobile.xcframework` from [SideLantern Releases](https://github.com/Xu-Perry/SideLantern/releases) via `scripts/fetch-tsnet-mobile.sh` (set `SKIP_TSNET_FETCH=1` when using a locally built framework).
 3. For a physical device, update **Team** and **Bundle Identifier** under **Signing & Capabilities**, then build and run.

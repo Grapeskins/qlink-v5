@@ -23,11 +23,12 @@
 - Xcode 15+（iOS 15.0+）
 
 ### 步骤
-1. 拉取代码与子模块：
+1. 克隆仓库（含子模块）并进入 `clients/ios` 目录：
    ```bash
-   git clone --recursive https://github.com/Xu-Perry/side-lantern-ios.git
-   cd side-lantern-ios
+   git clone --recursive https://github.com/Xu-Perry/SideLantern.git
+   cd SideLantern/clients/ios
    ```
+   （若克隆时未加 `--recursive`，可在仓库根目录执行 `git submodule update --init --recursive clients/ios`。）
 2. 用 Xcode 打开 `Moonlight.xcodeproj`，选择 `Moonlight` scheme（产物名称为 `SideLantern`）。
    - 构建脚本会通过 `scripts/fetch-tsnet-mobile.sh` 自动从 [SideLantern Releases](https://github.com/Xu-Perry/SideLantern/releases) 下载并校验 `TsnetMobile.xcframework`（使用本地编译产物时可设置 `SKIP_TSNET_FETCH=1`）。
 3. 真机运行前在 **Signing & Capabilities** 中修改自己的 **Team** 和 **Bundle Identifier**，再编译运行。
