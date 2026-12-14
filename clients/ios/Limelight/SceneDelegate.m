@@ -65,12 +65,18 @@
     BOOL previewLandscape = [NSProcessInfo.processInfo.arguments containsObject:@"--sidelantern-preview-landscape"];
     if (previewPortrait || previewLandscape) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            UIWindowSceneGeometryPreferencesIOS *geometry = [[UIWindowSceneGeometryPreferencesIOS alloc]
-                initWithInterfaceOrientations:previewPortrait ? UIInterfaceOrientationMaskPortrait : UIInterfaceOrientationMaskLandscape];
-            [self.window.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
-            [self.window.windowScene requestGeometryUpdateWithPreferences:geometry errorHandler:^(NSError *error) {
-                NSLog(@"SideLantern preview orientation: %@", error);
-            }];
+            if (@available(iOS 16.0, *)) {
+                UIWindowSceneGeometryPreferencesIOS *geometry = [[UIWindowSceneGeometryPreferencesIOS alloc]
+                    initWithInterfaceOrientations:previewPortrait ? UIInterfaceOrientationMaskPortrait : UIInterfaceOrientationMaskLandscape];
+                [self.window.rootViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+                [self.window.windowScene requestGeometryUpdateWithPreferences:geometry errorHandler:^(NSError *error) {
+                    NSLog(@"SideLantern preview orientation: %@", error);
+                }];
+            } else {
+                UIInterfaceOrientation target = previewPortrait ? UIInterfaceOrientationPortrait : UIInterfaceOrientationLandscapeRight;
+                [UIDevice.currentDevice setValue:@(target) forKey:@"orientation"];
+                [UIViewController attemptRotationToDeviceOrientation];
+            }
         });
     }
 #endif
