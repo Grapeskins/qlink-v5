@@ -2,11 +2,11 @@
 
 [English](README.md) | 简体中文
 
-基于 [Moonlight iOS](https://github.com/moonlight-stream/moonlight-ios) 定制的 iOS / iPadOS 串流客户端，专为 [SideLantern](https://github.com/Xu-Perry/side-lantern) 主机优化，同时兼容标准 [Sunshine](https://github.com/LizardByte/Sunshine) 与 GameStream 主机。
+基于 [Moonlight iOS](https://github.com/moonlight-stream/moonlight-ios) 定制的 iOS / iPadOS 串流客户端，专为 [SideLantern](https://github.com/Xu-Perry/SideLantern) 主机优化，同时兼容标准 [Sunshine](https://github.com/LizardByte/Sunshine) 与 GameStream 主机。
 
 ## 仓库说明
 
-本客户端现已统一整合至 [Xu-Perry/side-lantern](https://github.com/Xu-Perry/side-lantern) 单一仓库（`clients/ios/`）。桌面双角色应用、Android 客户端与公网 Tailscale P2P 说明请见[根目录 README](../../README.zh-CN.md)。
+本客户端现已统一整合至 [Xu-Perry/SideLantern](https://github.com/Xu-Perry/SideLantern) 单一仓库（`clients/ios/`）。桌面双角色应用、Android 客户端与公网 Tailscale P2P 说明请见[根目录 README](../../README.zh-CN.md)。
 
 ## 核心特性
 
@@ -29,7 +29,7 @@
    cd side-lantern-ios
    ```
 2. 用 Xcode 打开 `Moonlight.xcodeproj`，选择 `Moonlight` scheme（产物名称为 `SideLantern`）。
-   - 构建脚本会通过 `scripts/fetch-tsnet-mobile.sh` 自动从 [SideLantern Releases](https://github.com/Xu-Perry/side-lantern/releases) 下载并校验 `TsnetMobile.xcframework`（使用本地编译产物时可设置 `SKIP_TSNET_FETCH=1`）。
+   - 构建脚本会通过 `scripts/fetch-tsnet-mobile.sh` 自动从 [SideLantern Releases](https://github.com/Xu-Perry/SideLantern/releases) 下载并校验 `TsnetMobile.xcframework`（使用本地编译产物时可设置 `SKIP_TSNET_FETCH=1`）。
 3. 真机运行前在 **Signing & Capabilities** 中修改自己的 **Team** 和 **Bundle Identifier**，再编译运行。
 
 ## 上游与协议

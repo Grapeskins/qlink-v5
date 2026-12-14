@@ -2,11 +2,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An Android streaming client derived from [Moonlight Android](https://github.com/moonlight-stream/moonlight-android), designed for [SideLantern](https://github.com/Xu-Perry/side-lantern) hosts and compatible with standard [Sunshine](https://github.com/LizardByte/Sunshine) and GameStream hosts.
+An Android streaming client derived from [Moonlight Android](https://github.com/moonlight-stream/moonlight-android), designed for [SideLantern](https://github.com/Xu-Perry/SideLantern) hosts and compatible with standard [Sunshine](https://github.com/LizardByte/Sunshine) and GameStream hosts.
 
 ## Monorepo
 
-This client lives inside the unified [Xu-Perry/side-lantern](https://github.com/Xu-Perry/side-lantern) monorepo (`clients/android/`). See the [root README](../../README.md) for the desktop host/client, iOS client, and public-network Tailscale P2P guide.
+This client lives inside the unified [Xu-Perry/SideLantern](https://github.com/Xu-Perry/SideLantern) monorepo (`clients/android/`). See the [root README](../../README.md) for the desktop host/client, iOS client, and public-network Tailscale P2P guide.
 
 ## Features
 
@@ -29,7 +29,7 @@ This client lives inside the unified [Xu-Perry/side-lantern](https://github.com/
    git clone --recursive https://github.com/Xu-Perry/sidelantern-android.git
    cd sidelantern-android
    ```
-2. Build APK (Gradle automatically downloads and verifies `tsnet-mobile.aar` from [SideLantern Releases](https://github.com/Xu-Perry/side-lantern/releases)):
+2. Build APK (Gradle automatically downloads and verifies `tsnet-mobile.aar` from [SideLantern Releases](https://github.com/Xu-Perry/SideLantern/releases)):
    ```bash
    ./gradlew assembleNonRootDebug
    # or release:

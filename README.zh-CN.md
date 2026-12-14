@@ -78,7 +78,7 @@
 请带子模块完整克隆仓库（主机引擎、播放器、iOS 与 Android 均依赖对应子模块）：
 
 ```bash
-git clone --recursive https://github.com/Xu-Perry/side-lantern.git
+git clone --recursive https://github.com/Xu-Perry/SideLantern.git
 ```
 
 - **桌面端与播放器开发**：见 [desktop/README.md](desktop/README.md)
@@ -86,7 +86,7 @@ git clone --recursive https://github.com/Xu-Perry/side-lantern.git
 - **macOS 应用与 DMG 构建**：见 [desktop/installer/macos/README.md](desktop/installer/macos/README.md)
 - **iOS / iPadOS 客户端**：用 Xcode 打开 `clients/ios/Moonlight.xcodeproj`（详见 [clients/ios/README.md](clients/ios/README.md)，首次编译会自动拉取 `TsnetMobile.xcframework`）
 - **Android 客户端**：用 Android Studio 打开 `clients/android/` 或运行 `cd clients/android && ./gradlew assembleNonRootDebug`（详见 [clients/android/README.md](clients/android/README.md)）
-- **移动端 `tsnet` 库**：位于 `desktop/native/tsnet-mobile/`，执行 `./build.sh [ios|android|all]` 构建；预编译产物发布在 [GitHub Releases](https://github.com/Xu-Perry/side-lantern/releases)
+- **移动端 `tsnet` 库**：位于 `desktop/native/tsnet-mobile/`，执行 `./build.sh [ios|android|all]` 构建；预编译产物发布在 [GitHub Releases](https://github.com/Xu-Perry/SideLantern/releases)
 
 > 安装版默认使用与原版 Sunshine 相同的串流端口（`47984–48010`）；连接 SideLantern 前请先停止已运行的原版 Sunshine 服务。
 

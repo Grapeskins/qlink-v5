@@ -2,11 +2,11 @@
 
 [English](README.md) | 简体中文
 
-基于 [Moonlight Android](https://github.com/moonlight-stream/moonlight-android) 定制的 Android 串流客户端，专为 [SideLantern](https://github.com/Xu-Perry/side-lantern) 主机优化，同时兼容标准 [Sunshine](https://github.com/LizardByte/Sunshine) 与 GameStream 主机。
+基于 [Moonlight Android](https://github.com/moonlight-stream/moonlight-android) 定制的 Android 串流客户端，专为 [SideLantern](https://github.com/Xu-Perry/SideLantern) 主机优化，同时兼容标准 [Sunshine](https://github.com/LizardByte/Sunshine) 与 GameStream 主机。
 
 ## 仓库说明
 
-本客户端现已统一整合至 [Xu-Perry/side-lantern](https://github.com/Xu-Perry/side-lantern) 单一仓库（`clients/android/`）。桌面双角色应用、iOS 客户端与公网 Tailscale P2P 说明请见[根目录 README](../../README.zh-CN.md)。
+本客户端现已统一整合至 [Xu-Perry/SideLantern](https://github.com/Xu-Perry/SideLantern) 单一仓库（`clients/android/`）。桌面双角色应用、iOS 客户端与公网 Tailscale P2P 说明请见[根目录 README](../../README.zh-CN.md)。
 
 ## 核心特性
 
@@ -29,7 +29,7 @@
    git clone --recursive https://github.com/Xu-Perry/sidelantern-android.git
    cd sidelantern-android
    ```
-2. 构建 APK（Gradle 会自动从 [SideLantern Releases](https://github.com/Xu-Perry/side-lantern/releases) 下载并校验 `tsnet-mobile.aar`）：
+2. 构建 APK（Gradle 会自动从 [SideLantern Releases](https://github.com/Xu-Perry/SideLantern/releases) 下载并校验 `tsnet-mobile.aar`）：
    ```bash
    ./gradlew assembleNonRootDebug
    # 或构建 Release：

@@ -2,11 +2,11 @@
 
 English | [简体中文](README.zh-CN.md)
 
-An iOS and iPadOS streaming client derived from [Moonlight iOS](https://github.com/moonlight-stream/moonlight-ios), designed for [SideLantern](https://github.com/Xu-Perry/side-lantern) hosts and compatible with standard [Sunshine](https://github.com/LizardByte/Sunshine) and GameStream hosts.
+An iOS and iPadOS streaming client derived from [Moonlight iOS](https://github.com/moonlight-stream/moonlight-ios), designed for [SideLantern](https://github.com/Xu-Perry/SideLantern) hosts and compatible with standard [Sunshine](https://github.com/LizardByte/Sunshine) and GameStream hosts.
 
 ## Monorepo
 
-This client lives inside the unified [Xu-Perry/side-lantern](https://github.com/Xu-Perry/side-lantern) monorepo (`clients/ios/`). See the [root README](../../README.md) for the desktop host/client, Android client, and public-network Tailscale P2P guide.
+This client lives inside the unified [Xu-Perry/SideLantern](https://github.com/Xu-Perry/SideLantern) monorepo (`clients/ios/`). See the [root README](../../README.md) for the desktop host/client, Android client, and public-network Tailscale P2P guide.
 
 ## Features
 
@@ -29,7 +29,7 @@ This client lives inside the unified [Xu-Perry/side-lantern](https://github.com/
    cd side-lantern-ios
    ```
 2. Open `Moonlight.xcodeproj` in Xcode and select the `Moonlight` scheme (product name: `SideLantern`).
-   - The build phase automatically downloads and verifies `TsnetMobile.xcframework` from [SideLantern Releases](https://github.com/Xu-Perry/side-lantern/releases) via `scripts/fetch-tsnet-mobile.sh` (set `SKIP_TSNET_FETCH=1` when using a locally built framework).
+   - The build phase automatically downloads and verifies `TsnetMobile.xcframework` from [SideLantern Releases](https://github.com/Xu-Perry/SideLantern/releases) via `scripts/fetch-tsnet-mobile.sh` (set `SKIP_TSNET_FETCH=1` when using a locally built framework).
 3. For a physical device, update **Team** and **Bundle Identifier** under **Signing & Capabilities**, then build and run.
 
 ## Upstream & License

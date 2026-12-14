@@ -77,7 +77,7 @@ Embedded Tailscale allows remote streaming across the public Internet without ex
 Clone with submodules (required for host, player, iOS, and Android builds):
 
 ```bash
-git clone --recursive https://github.com/Xu-Perry/side-lantern.git
+git clone --recursive https://github.com/Xu-Perry/SideLantern.git
 ```
 
 - **Desktop app & player development**: See [desktop/README.md](desktop/README.md).
@@ -85,7 +85,7 @@ git clone --recursive https://github.com/Xu-Perry/side-lantern.git
 - **macOS app & DMG**: See [desktop/installer/macos/README.md](desktop/installer/macos/README.md).
 - **iOS / iPadOS client**: Open `clients/ios/Moonlight.xcodeproj` in Xcode (see [clients/ios/README.md](clients/ios/README.md); `TsnetMobile.xcframework` is fetched automatically on build).
 - **Android client**: Open `clients/android/` in Android Studio or run `cd clients/android && ./gradlew assembleNonRootDebug` (see [clients/android/README.md](clients/android/README.md)).
-- **Mobile `tsnet` library**: Built from `desktop/native/tsnet-mobile/` via `./build.sh [ios|android|all]`; prebuilt archives are published under [GitHub Releases](https://github.com/Xu-Perry/side-lantern/releases).
+- **Mobile `tsnet` library**: Built from `desktop/native/tsnet-mobile/` via `./build.sh [ios|android|all]`; prebuilt archives are published under [GitHub Releases](https://github.com/Xu-Perry/SideLantern/releases).
 
 > SideLantern uses the same default streaming ports as upstream Sunshine (`47984–48010`). Stop any existing Sunshine instance before connecting to an installed SideLantern host.
 
