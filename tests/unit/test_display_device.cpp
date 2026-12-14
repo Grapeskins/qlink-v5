@@ -1078,3 +1078,313 @@ TEST(DisplayStreamMode, MacosExtendCreatesAndReleasesVirtualDisplayClaim) {
   EXPECT_TRUE(display_device::map_output_name(selected.device_id).empty());
 }
 #endif
+
+TEST(VirtualDisplayControl, VirtualDisplayStateNameCoversAllStates) {
+  using enum display_device::virtual_display_state_e;
+  EXPECT_EQ(display_device::virtual_display_state_name(unavailable), "unavailable");
+  EXPECT_EQ(display_device::virtual_display_state_name(ready), "ready");
+  EXPECT_EQ(display_device::virtual_display_state_name(active), "active");
+  EXPECT_EQ(display_device::virtual_display_state_name(multiple_targets), "multiple_targets");
+  EXPECT_EQ(display_device::virtual_display_state_name(primary_or_sole), "primary_or_sole");
+  EXPECT_EQ(display_device::virtual_display_state_name(mirrored), "mirrored");
+}
+
+TEST(VirtualDisplayControl, NormalizeVirtualDisplayModesFiltersDeduplicatesAndSorts) {
+  using mode_t = display_device::virtual_display_mode_t;
+  const std::vector<mode_t> raw {
+    {2560, 1440, 120},
+    {1920, 1080, 60},
+    {0, 1080, 60},
+    {1920, 0, 60},
+    {1920, 1080, 1},
+    {1920, 1080, 120},
+    {2560, 1440, 120},
+    {1920, 1200, 60},
+    {1920, 1080, 60},
+  };
+  const std::vector<mode_t> expected {
+    {1920, 1080, 60},
+    {1920, 1080, 120},
+    {1920, 1200, 60},
+    {2560, 1440, 120},
+  };
+  EXPECT_EQ(display_device::normalize_virtual_display_modes(raw), expected);
+}
+
+TEST(VirtualDisplayControl, SelectVirtualDisplayModeMatchesExactOrHighestRefreshRate) {
+  using mode_t = display_device::virtual_display_mode_t;
+  const std::vector<mode_t> supported {
+    {1920, 1080, 60},
+    {1920, 1080, 120},
+    {1920, 1080, 144},
+    {2560, 1600, 90},
+  };
+
+  EXPECT_EQ(display_device::select_virtual_display_mode(supported, 1920, 1080, 120), (mode_t {1920, 1080, 120}));
+  EXPECT_EQ(display_device::select_virtual_display_mode(supported, 1920, 1080, std::nullopt), (mode_t {1920, 1080, 144}));
+  EXPECT_EQ(display_device::select_virtual_display_mode(supported, 2560, 1600, std::nullopt), (mode_t {2560, 1600, 90}));
+  EXPECT_FALSE(display_device::select_virtual_display_mode(supported, 1920, 1080, 165).has_value());
+  EXPECT_FALSE(display_device::select_virtual_display_mode(supported, 3840, 2160, std::nullopt).has_value());
+  EXPECT_FALSE(display_device::select_virtual_display_mode(supported, 0, 1080, 60).has_value());
+  EXPECT_FALSE(display_device::select_virtual_display_mode(supported, 1920, 1080, 1).has_value());
+}
+
+TEST(VirtualDisplayControl, EvaluateVirtualDisplayStatusHandlesDriverAndTopologyStates) {
+  using enum display_device::virtual_display_state_e;
+  using mode_t = display_device::virtual_display_mode_t;
+
+  const auto no_driver = display_device::evaluate_virtual_display_status({}, {}, {}, {}, std::nullopt, false);
+  EXPECT_FALSE(no_driver.available);
+  EXPECT_FALSE(no_driver.detected);
+  EXPECT_FALSE(no_driver.controllable);
+  EXPECT_FALSE(no_driver.enabled);
+  EXPECT_EQ(no_driver.state, unavailable);
+
+  const auto driver_only = display_device::evaluate_virtual_display_status({}, {}, {}, {}, std::nullopt, true);
+  EXPECT_FALSE(driver_only.available);
+  EXPECT_TRUE(driver_only.detected);
+  EXPECT_FALSE(driver_only.controllable);
+  EXPECT_EQ(driver_only.state, unavailable);
+
+  const display_device::EnumeratedDeviceList detached_devices {
+    active_display("main", true, 0),
+    {.m_device_id = "{vdd-1}", .m_display_name = {}, .m_friendly_name = "Virtual Display"},
+  };
+  const auto ready_status = display_device::evaluate_virtual_display_status(detached_devices, {"{vdd-1}"}, {}, {}, std::nullopt, true);
+  EXPECT_TRUE(ready_status.available);
+  EXPECT_TRUE(ready_status.detected);
+  EXPECT_TRUE(ready_status.controllable);
+  EXPECT_FALSE(ready_status.enabled);
+  EXPECT_EQ(ready_status.state, ready);
+  EXPECT_EQ(ready_status.output_id, "{vdd-1}");
+  EXPECT_TRUE(ready_status.modes.empty());
+
+  const display_device::EnumeratedDeviceList no_active_devices {
+    {.m_device_id = "{vdd-1}", .m_display_name = {}, .m_friendly_name = "Virtual Display"},
+  };
+  const auto no_active_status = display_device::evaluate_virtual_display_status(no_active_devices, {"{vdd-1}"}, {}, {}, std::nullopt, true);
+  EXPECT_TRUE(no_active_status.available);
+  EXPECT_FALSE(no_active_status.controllable);
+  EXPECT_EQ(no_active_status.state, unavailable);
+
+  auto extended_vdd = active_display("{vdd-1}", false, 1920);
+  extended_vdd.m_display_name = R"(\\.\DISPLAY2)";
+  extended_vdd.m_info->m_resolution = {2560, 1440};
+  extended_vdd.m_info->m_refresh_rate = display_device::Rational {120000, 1000};
+  const display_device::EnumeratedDeviceList active_devices {
+    active_display("main", true, 0),
+    extended_vdd,
+  };
+  const auto active_status = display_device::evaluate_virtual_display_status(
+    active_devices,
+    {"{vdd-1}"},
+    {},
+    {{2560, 1440, 120}, {1920, 1080, 60}, {2560, 1440, 120}},
+    std::nullopt,
+    true
+  );
+  EXPECT_TRUE(active_status.available);
+  EXPECT_TRUE(active_status.controllable);
+  EXPECT_TRUE(active_status.enabled);
+  EXPECT_EQ(active_status.state, active);
+  EXPECT_EQ(active_status.output_id, "{vdd-1}");
+  EXPECT_EQ(active_status.display_name, R"(\\.\DISPLAY2)");
+  EXPECT_EQ(active_status.current_mode, (mode_t {2560, 1440, 120}));
+  ASSERT_EQ(active_status.modes.size(), 2U);
+  EXPECT_EQ(active_status.modes[0], (mode_t {1920, 1080, 60}));
+  EXPECT_EQ(active_status.modes[1], (mode_t {2560, 1440, 120}));
+
+  auto primary_vdd = active_display("{vdd-1}", true, 0);
+  const auto primary_status = display_device::evaluate_virtual_display_status(
+    {primary_vdd, active_display("secondary", false, 1920)},
+    {"{vdd-1}"},
+    {},
+    {},
+    mode_t {1920, 1080, 60},
+    true
+  );
+  EXPECT_TRUE(primary_status.available);
+  EXPECT_FALSE(primary_status.controllable);
+  EXPECT_TRUE(primary_status.enabled);
+  EXPECT_EQ(primary_status.state, primary_or_sole);
+  EXPECT_EQ(primary_status.current_mode, (mode_t {1920, 1080, 60}));
+
+  auto sole_vdd = active_display("{vdd-1}", false, 0);
+  const auto sole_status = display_device::evaluate_virtual_display_status({sole_vdd}, {"{vdd-1}"}, {}, {}, std::nullopt, true);
+  EXPECT_FALSE(sole_status.controllable);
+  EXPECT_EQ(sole_status.state, primary_or_sole);
+
+  auto mirrored_vdd = active_display("{vdd-1}", false, 0);
+  const auto mirrored_status = display_device::evaluate_virtual_display_status(
+    {active_display("main", true, 0), mirrored_vdd},
+    {"{vdd-1}"},
+    {},
+    {},
+    std::nullopt,
+    true
+  );
+  EXPECT_FALSE(mirrored_status.controllable);
+  EXPECT_TRUE(mirrored_status.enabled);
+  EXPECT_EQ(mirrored_status.state, mirrored);
+
+  const display_device::EnumeratedDeviceList distinct_multi {
+    active_display("main", true, 0),
+    {.m_device_id = "{vdd-1}"},
+    active_display("{vdd-2}", false, 1920),
+  };
+  const auto ambiguous = display_device::evaluate_virtual_display_status(distinct_multi, {"{vdd-1}", "{vdd-2}"}, {}, {}, std::nullopt, true);
+  EXPECT_TRUE(ambiguous.available);
+  EXPECT_FALSE(ambiguous.controllable);
+  EXPECT_TRUE(ambiguous.enabled);
+  EXPECT_EQ(ambiguous.state, multiple_targets);
+  EXPECT_TRUE(ambiguous.output_id.empty());
+
+  const auto disambiguated = display_device::evaluate_virtual_display_status(distinct_multi, {"{vdd-1}", "{vdd-2}"}, "{VDD-2}", {{1920, 1080, 60}}, mode_t {1920, 1080, 60}, true);
+  EXPECT_TRUE(disambiguated.available);
+  EXPECT_TRUE(disambiguated.controllable);
+  EXPECT_TRUE(disambiguated.enabled);
+  EXPECT_EQ(disambiguated.state, active);
+  EXPECT_EQ(disambiguated.output_id, "{vdd-2}");
+}
+
+TEST(VirtualDisplayControl, CheckVirtualDisplayMutationGuardBlocksStreamAndPendingRevertRaces) {
+  display_device::virtual_display_status_t active_status;
+  active_status.available = true;
+  active_status.controllable = true;
+  active_status.detected = true;
+  active_status.enabled = true;
+  active_status.state = display_device::virtual_display_state_e::active;
+  active_status.output_id = "{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}";
+  active_status.display_name = R"(\\.\DISPLAY2)";
+
+  display_device::virtual_display_status_t ready_status = active_status;
+  ready_status.enabled = false;
+  ready_status.state = display_device::virtual_display_state_e::ready;
+  ready_status.display_name.clear();
+
+  const auto claimed = display_device::check_virtual_display_mutation_guard(
+    {.enabled = true},
+    ready_status,
+    {},
+    false,
+    {},
+    true,
+    false
+  );
+  ASSERT_TRUE(claimed.has_value());
+  EXPECT_EQ(claimed->http_status, 409);
+  EXPECT_EQ(claimed->error, "stream_active");
+
+  // Plain Moonlight stream with active display-device persistence must block topology changes.
+  const auto mid_stream_enable = display_device::check_virtual_display_mutation_guard(
+    {.enabled = true},
+    ready_status,
+    {},
+    true,
+    R"(\\.\DISPLAY1)",
+    false,
+    true
+  );
+  ASSERT_TRUE(mid_stream_enable.has_value());
+  EXPECT_EQ(mid_stream_enable->http_status, 409);
+  EXPECT_EQ(mid_stream_enable->error, "stream_active");
+
+  const auto mid_stream_disable = display_device::check_virtual_display_mutation_guard(
+    {.enabled = false},
+    active_status,
+    {},
+    true,
+    R"(\\.\DISPLAY1)",
+    false,
+    true
+  );
+  ASSERT_TRUE(mid_stream_disable.has_value());
+  EXPECT_EQ(mid_stream_disable->http_status, 409);
+  EXPECT_EQ(mid_stream_disable->error, "stream_active");
+
+  // Disabling while streaming on the virtual display is blocked whether matched by capture output, output_id, or display_name.
+  const auto matched_capture = display_device::check_virtual_display_mutation_guard(
+    {.enabled = false},
+    active_status,
+    {},
+    true,
+    R"(\\.\display2)",
+    false,
+    false
+  );
+  ASSERT_TRUE(matched_capture.has_value());
+  EXPECT_EQ(matched_capture->http_status, 409);
+  EXPECT_EQ(matched_capture->error, "stream_active");
+
+  const auto matched_output_id = display_device::check_virtual_display_mutation_guard(
+    {.enabled = false},
+    active_status,
+    "{5EB52002-659F-5729-BDD8-9CDC4EFD1BF5}",
+    true,
+    {},
+    false,
+    false
+  );
+  ASSERT_TRUE(matched_output_id.has_value());
+  EXPECT_EQ(matched_output_id->http_status, 409);
+  EXPECT_EQ(matched_output_id->error, "stream_active");
+
+  const auto matched_configured_display_name = display_device::check_virtual_display_mutation_guard(
+    {.enabled = false},
+    active_status,
+    R"(\\.\display2)",
+    true,
+    {},
+    false,
+    false
+  );
+  ASSERT_TRUE(matched_configured_display_name.has_value());
+  EXPECT_EQ(matched_configured_display_name->http_status, 409);
+  EXPECT_EQ(matched_configured_display_name->error, "stream_active");
+
+  // Streaming a different display with no pending restores does not block disabling the unused virtual display.
+  EXPECT_FALSE(display_device::check_virtual_display_mutation_guard({.enabled = false}, active_status, {}, true, R"(\\.\DISPLAY1)", false, false).has_value());
+
+  // Idle host with an unresolved pending revert must abort rather than race with the scheduled revert.
+  const auto pending_revert = display_device::check_virtual_display_mutation_guard(
+    {.enabled = true},
+    ready_status,
+    {},
+    false,
+    {},
+    false,
+    true
+  );
+  ASSERT_TRUE(pending_revert.has_value());
+  EXPECT_EQ(pending_revert->http_status, 400);
+  EXPECT_EQ(pending_revert->error, "display_revert_pending");
+
+  EXPECT_FALSE(display_device::check_virtual_display_mutation_guard({.enabled = true}, ready_status, {}, false, {}, false, false).has_value());
+}
+
+TEST(VirtualDisplayControl, WindowsRuntimeApiRespectsPlatformAndStreamClaim) {
+#ifdef _WIN32
+  const auto invalid = display_device::set_windows_virtual_display({.enabled = true, .width = 1920});
+  EXPECT_FALSE(invalid.ok);
+  EXPECT_EQ(invalid.http_status, 400);
+  EXPECT_EQ(invalid.error, "invalid_mode");
+
+  auto claim = display_device::prepare_stream_display(
+    display_device::stream_mode_e::primary,
+    {.device_id = "main", .display_name = "main"}
+  );
+  ASSERT_TRUE(claim);
+  const auto blocked = display_device::set_windows_virtual_display({.enabled = false});
+  EXPECT_FALSE(blocked.ok);
+  EXPECT_EQ(blocked.http_status, 409);
+  EXPECT_EQ(blocked.error, "stream_active");
+#else
+  const auto status = display_device::windows_virtual_display_status();
+  EXPECT_FALSE(status.available);
+  EXPECT_FALSE(status.controllable);
+  const auto result = display_device::set_windows_virtual_display({.enabled = true});
+  EXPECT_FALSE(result.ok);
+  EXPECT_EQ(result.http_status, 400);
+  EXPECT_EQ(result.error, "unsupported");
+#endif
+}

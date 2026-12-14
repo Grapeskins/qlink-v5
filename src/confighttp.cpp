@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdint>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <new>
 #include <optional>
 #include <string_view>
@@ -1500,6 +1502,36 @@ namespace confighttp {
         {"mode", std::move(active_mode)},
         {"modes", std::move(modes)},
       };
+#elif defined(_WIN32)
+      const auto current = display_device::windows_virtual_display_status(config::video.output_name);
+      auto modes = nlohmann::json::array();
+      for (const auto &mode : current.modes) {
+        modes.push_back({
+          {"width", mode.width},
+          {"height", mode.height},
+          {"refreshRate", mode.refresh_rate},
+        });
+      }
+      nlohmann::json active_mode = nullptr;
+      if (current.current_mode) {
+        active_mode = {
+          {"width", current.current_mode->width},
+          {"height", current.current_mode->height},
+          {"refreshRate", current.current_mode->refresh_rate},
+        };
+      }
+      return {
+        {"status", true},
+        {"available", current.available},
+        {"controllable", current.controllable},
+        {"detected", current.detected},
+        {"enabled", current.enabled},
+        {"state", std::string {display_device::virtual_display_state_name(current.state)}},
+        {"output_id", current.output_id},
+        {"display_name", current.display_name},
+        {"mode", std::move(active_mode)},
+        {"modes", std::move(modes)},
+      };
 #else
       return {
         {"status", true},
@@ -1591,6 +1623,60 @@ namespace confighttp {
 
       if (!platf::macos::virtual_display::enable(requested_mode)) {
         bad_request(response, "Failed to apply virtual display configuration");
+        return;
+      }
+      send_response(response, virtual_display_status_json());
+    } catch (const nlohmann::json::exception &) {
+      bad_request(response, "Invalid virtual display request");
+    }
+#elif defined(_WIN32)
+    try {
+      const auto input = nlohmann::json::parse(request->content.string());
+      if (!input.is_object() || !input.contains("enabled") || !input["enabled"].is_boolean()) {
+        bad_request(response, "Boolean enabled field is required");
+        return;
+      }
+
+      display_device::virtual_display_request_t req;
+      req.enabled = input["enabled"].get<bool>();
+
+      if (req.enabled && (input.contains("width") || input.contains("height") || input.contains("refreshRate"))) {
+        const auto valid_uint = [](const nlohmann::json &value) {
+          return value.is_number_unsigned() && value.get<std::uint64_t>() <= std::numeric_limits<unsigned int>::max();
+        };
+        if (!input.contains("width") || !input.contains("height") || !valid_uint(input["width"]) || !valid_uint(input["height"]) || (input.contains("refreshRate") && !valid_uint(input["refreshRate"]))) {
+          bad_request(response, "Invalid virtual display mode");
+          return;
+        }
+        req.width = input["width"].get<unsigned int>();
+        req.height = input["height"].get<unsigned int>();
+        if (input.contains("refreshRate")) {
+          req.refresh_rate = input["refreshRate"].get<unsigned int>();
+        }
+      }
+
+      const bool stream_active = !rtsp_stream::active_sessions().empty();
+      const auto capture_output = video::active_capture_output();
+      const auto result = display_device::set_windows_virtual_display(
+        req,
+        config::video.output_name,
+        stream_active,
+        capture_output
+      );
+      if (!result.ok) {
+        if (result.http_status == 409) {
+          SimpleWeb::CaseInsensitiveMultimap headers;
+          headers.emplace("Content-Type", "application/json");
+          headers.emplace("X-Frame-Options", "DENY");
+          headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+          response->write(
+            SimpleWeb::StatusCode::client_error_conflict,
+            nlohmann::json {{"status", false}, {"error", result.error.empty() ? "stream_active" : result.error}}.dump(),
+            headers
+          );
+          return;
+        }
+        bad_request(response, result.error.empty() ? "Failed to apply virtual display configuration" : result.error);
         return;
       }
       send_response(response, virtual_display_status_json());

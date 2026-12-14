@@ -687,7 +687,7 @@ function requestQuit() {
 
 function registerIpc() {
   const actions = {
-    getState: async () => {await host.refresh(); return state();},
+    getState: async () => {await host.refresh(); await refreshDisplay(true); return state();},
     start: async () => {
       logDesktop('host start requested');
       await clientStore.setAllowRemoteControl(true);

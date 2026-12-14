@@ -178,6 +178,7 @@ function normalizeVirtualDisplay(result) {
     controllable: result.controllable === true,
     detected: result.detected === true,
     enabled: result.enabled === true,
+    state: typeof result.state === 'string' ? result.state : '',
     outputId: typeof result.output_id === 'string' ? result.output_id : '',
     displayName: typeof result.display_name === 'string' ? result.display_name : '',
     mode,
@@ -454,7 +455,9 @@ function createSunshineClient({ port, username, password, certificate }) {
         result = await write('/api/virtual-display', 'POST', body);
       } catch (error) {
         if (error instanceof SunshineResponseError && error.statusCode === 409) {
-          throw new Error('请先结束使用虚拟副屏的串流，再关闭虚拟显示器。');
+          throw new Error(payload.enabled
+            ? '请先结束使用虚拟副屏的串流，再更改虚拟显示器设置。'
+            : '请先结束使用虚拟副屏的串流，再关闭虚拟显示器。');
         }
         throw error;
       }

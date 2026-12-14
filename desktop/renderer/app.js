@@ -48,7 +48,12 @@ const displayReasons = new Map([
   'macVirtualDisplayStartService',
   'macVirtualDisplayUnsupported',
   'macVirtualDisplayEnabled',
-  'macVirtualDisplayReady'
+  'macVirtualDisplayReady',
+  'winVirtualDisplayReady',
+  'winVirtualDisplayStartService',
+  'winVirtualDisplayMultiple',
+  'winVirtualDisplayPrimaryOrSole',
+  'winVirtualDisplayMirrored'
 ].map((key) => [translate('zh-CN', key), key]));
 
 const CORE_PERMISSION_IDS = ['screen_recording', 'input'];

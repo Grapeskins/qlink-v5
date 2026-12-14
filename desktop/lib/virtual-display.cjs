@@ -118,11 +118,84 @@ function createVirtualDisplay({
     };
   }
 
+  function windowsManagedReason(managed, enabled, controllable) {
+    if (enabled && controllable) {
+      return 'SideLantern 虚拟副屏已启用，可在串流设置或支持无线副屏的客户端中选择。';
+    }
+    if (!enabled && controllable) {
+      return 'Windows 虚拟显示器已就绪，可在此手动启用，或由支持无线副屏的客户端按需自动启用。';
+    }
+    if (managed.state === 'multiple_targets') {
+      return '检测到多个 MttVDD 虚拟显示器，请在 Windows 显示设置或驱动控制面板中管理。';
+    }
+    if (managed.state === 'primary_or_sole') {
+      return '虚拟显示器当前为主显示器或唯一活动屏幕，无法在此直接关闭。';
+    }
+    if (managed.state === 'mirrored') {
+      return '虚拟显示器当前处于复制/镜像模式，请在 Windows 显示设置中切换为扩展模式后再管理。';
+    }
+    return '已检测到共享虚拟显示器。请在 Windows 或驱动控制面板中启停和修改模式。';
+  }
+
+  function formatManagedWindows(managed, base) {
+    if (!managed.available) {
+      if (managed.detected) {
+        return {
+          ...base,
+          detected: true,
+          reason: '驱动已安装。支持无线副屏的客户端连接时会尝试自动启用虚拟屏。如果驱动尚未提供虚拟屏，请在驱动控制面板中启用一个。'
+        };
+      }
+      return {...base, reason: '未检测到 MttVDD 虚拟显示驱动。'};
+    }
+    const modes = supportedModes(managed.modes);
+    const mode = validMode(managed.mode) ? managed.mode : undefined;
+    const enabled = managed.enabled === true;
+    const controllable = managed.controllable === true;
+    const displayNameText = typeof managed.displayName === 'string' ? managed.displayName : '';
+    const outputId = typeof managed.outputId === 'string' && deviceId.test(managed.outputId)
+      ? managed.outputId.toLowerCase()
+      : '';
+    const hasIdentifiedOutput = enabled && managed.state !== 'multiple_targets' &&
+      Boolean(displayNameText || outputId || mode);
+    return {
+      available: true,
+      controllable,
+      detected: true,
+      enabled,
+      modes,
+      outputs: hasIdentifiedOutput ? [{
+        windowsName: displayNameText,
+        displayName: displayNameText,
+        modes,
+        ...(mode ? {mode} : {}),
+        ...(outputId ? {outputId} : {})
+      }] : [],
+      ...(hasIdentifiedOutput && outputId ? {outputId} : {}),
+      reason: windowsManagedReason(managed, enabled, controllable)
+    };
+  }
+
   async function inspect() {
     const base = {available: false, controllable: false, detected: false, enabled: false, modes: [], outputs: []};
     if (!probe && platform === 'darwin') {
       return inspectMac();
     }
+
+    let engineStopped = false;
+    if (platform === 'win32' && typeof getManagedDisplay === 'function') {
+      let managed;
+      try {
+        managed = await getManagedDisplay();
+      } catch {
+        managed = null;
+      }
+      if (managed && typeof managed === 'object') {
+        return formatManagedWindows(managed, base);
+      }
+      engineStopped = managed === undefined;
+    }
+
     let observed;
     try {
       observed = await (probe ? probe() : nativeProbe.run());
@@ -153,9 +226,11 @@ function createVirtualDisplay({
       ...base, detected: true, enabled: outputs.length > 0, outputs,
       modes: singleOutput?.modes ?? [],
       ...(singleOutput?.outputId ? {outputId: singleOutput.outputId} : {}),
-      reason: outputs.length
-        ? '已检测到共享虚拟显示器。请在 Windows 或驱动控制面板中启停和修改模式。'
-        : '驱动已安装。支持无线副屏的客户端连接时会尝试自动启用虚拟屏。如果驱动尚未提供虚拟屏，请在驱动控制面板中启用一个。'
+      reason: engineStopped
+        ? '已检测到 MttVDD 虚拟显示驱动，启动服务后可在此启停和调整分辨率。'
+        : outputs.length
+          ? '已检测到共享虚拟显示器。请在 Windows 或驱动控制面板中启停和修改模式。'
+          : '驱动已安装。支持无线副屏的客户端连接时会尝试自动启用虚拟屏。如果驱动尚未提供虚拟屏，请在驱动控制面板中启用一个。'
     };
   }
 
@@ -165,7 +240,7 @@ function createVirtualDisplay({
       return pending;
     },
     async apply(payload) {
-      if (!probe && platform === 'darwin' && typeof setManagedDisplay === 'function') {
+      if (typeof setManagedDisplay === 'function' && (platform === 'win32' || (!probe && platform === 'darwin'))) {
         return setManagedDisplay(payload);
       }
       const error = new Error('SideLantern 无法更改由系统或其他应用管理的虚拟显示器。');

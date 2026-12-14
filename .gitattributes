@@ -3,3 +3,4 @@ Dockerfile text eol=lf
 *.dockerfile text eol=lf
 *flatpak-lint-*.json text eol=lf
 *.sh text eol=lf
+desktop/installer/vdd_settings.xml text eol=lf

@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -38,8 +39,10 @@
 
 // platform-specific includes
 #ifdef _WIN32
+// clang-format off
   // windows.h must precede cfgmgr32.h and setupapi.h for base Win32 types.
   #include <windows.h>
+// clang-format on
 
   #include "platform/windows/utf_utils.h"
 
@@ -923,6 +926,208 @@ namespace display_device {
       std::mutex hint_mutex {};
       std::optional<std::pair<std::string, Resolution>> pending_single_display_mode {};
     };
+
+    /**
+     * @brief Check whether a Windows device node has the MttVDD hardware ID.
+     * @param node Device instance handle to inspect.
+     * @return True when the node's hardware IDs include `Root\MttVDD` or `MttVDD`.
+     */
+    bool is_mttvdd_devnode(DEVINST node) {
+      ULONG type {};
+      std::array<wchar_t, 1024> hardware_ids {};
+      ULONG bytes = sizeof(hardware_ids);
+      if (CM_Get_DevNode_Registry_PropertyW(node, CM_DRP_HARDWAREID, &type, hardware_ids.data(), &bytes, 0) != CR_SUCCESS || type != REG_MULTI_SZ || bytes < 2 * sizeof(wchar_t) || bytes > sizeof(hardware_ids) || bytes % sizeof(wchar_t) != 0 || hardware_ids[bytes / sizeof(wchar_t) - 1] != L'\0') {
+        return false;
+      }
+      for (std::wstring_view ids {hardware_ids.data(), bytes / sizeof(wchar_t)}; !ids.empty() && ids.front() != L'\0';) {
+        const auto length = ids.find(L'\0');
+        const auto same_id = [&](const wchar_t *expected) {
+          return CompareStringOrdinal(ids.data(), static_cast<int>(length), expected, -1, TRUE) == CSTR_EQUAL;
+        };
+        if (same_id(L"Root\\MttVDD") || same_id(L"MttVDD")) {
+          return true;
+        }
+        ids.remove_prefix(length + 1);
+      }
+      return false;
+    }
+
+    /**
+     * @brief Report whether a present MttVDD display adapter exists in Windows SetupAPI.
+     * @return True when an MttVDD display adapter device node is currently present.
+     */
+    bool mttvdd_driver_present() {
+      GUID display_class {0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+      const HDEVINFO devices = SetupDiGetClassDevsW(&display_class, nullptr, nullptr, DIGCF_PRESENT);
+      if (devices == INVALID_HANDLE_VALUE) {
+        return false;
+      }
+      const std::unique_ptr<void, decltype(&SetupDiDestroyDeviceInfoList)> cleanup {devices, SetupDiDestroyDeviceInfoList};
+      for (DWORD index = 0;; ++index) {
+        SP_DEVINFO_DATA device {.cbSize = sizeof(SP_DEVINFO_DATA)};
+        if (!SetupDiEnumDeviceInfo(devices, index, &device)) {
+          return false;
+        }
+        if (is_mttvdd_devnode(device.DevInst)) {
+          return true;
+        }
+      }
+    }
+
+    /**
+     * @brief Enumerate supported and current display modes for an active Windows display name.
+     * @param display_name Windows GDI display name (for example `\\.\DISPLAY2`).
+     * @param current_mode Receives the active mode when available.
+     * @return Deduplicated sorted list of supported modes.
+     */
+    std::vector<virtual_display_mode_t> enumerate_windows_display_modes(
+      const std::string &display_name,
+      std::optional<virtual_display_mode_t> &current_mode
+    ) {
+      current_mode.reset();
+      if (display_name.empty()) {
+        return {};
+      }
+      const auto wide_name = utf_utils::from_utf8(display_name);
+      if (wide_name.empty()) {
+        return {};
+      }
+
+      DEVMODEW dev_mode {};
+      dev_mode.dmSize = sizeof(DEVMODEW);
+      if (EnumDisplaySettingsExW(wide_name.c_str(), ENUM_CURRENT_SETTINGS, &dev_mode, 0) && dev_mode.dmPelsWidth > 0 && dev_mode.dmPelsHeight > 0 && dev_mode.dmDisplayFrequency > 1) {
+        current_mode = virtual_display_mode_t {
+          static_cast<unsigned int>(dev_mode.dmPelsWidth),
+          static_cast<unsigned int>(dev_mode.dmPelsHeight),
+          static_cast<unsigned int>(dev_mode.dmDisplayFrequency),
+        };
+      }
+
+      std::vector<virtual_display_mode_t> raw_modes;
+      for (DWORD mode_index = 0;; ++mode_index) {
+        DEVMODEW candidate {};
+        candidate.dmSize = sizeof(DEVMODEW);
+        if (!EnumDisplaySettingsExW(wide_name.c_str(), mode_index, &candidate, 0)) {
+          break;
+        }
+        if (candidate.dmPelsWidth == 0 || candidate.dmPelsHeight == 0 || candidate.dmDisplayFrequency <= 1) {
+          continue;
+        }
+        if (candidate.dmBitsPerPel != 0 && candidate.dmBitsPerPel < 32) {
+          continue;
+        }
+        raw_modes.push_back(virtual_display_mode_t {
+          static_cast<unsigned int>(candidate.dmPelsWidth),
+          static_cast<unsigned int>(candidate.dmPelsHeight),
+          static_cast<unsigned int>(candidate.dmDisplayFrequency),
+        });
+      }
+      return normalize_virtual_display_modes(raw_modes);
+    }
+
+    /**
+     * @brief Detach one active Windows display path directly while preserving all other active displays.
+     * @param api Windows DisplayConfig API layer.
+     * @param device_id Stable device ID of the display to detach.
+     * @return True when Windows accepted the updated configuration and at least one other display remained active.
+     */
+    bool detach_windows_display_path(WinApiLayer &api, const std::string &device_id) {
+      auto active_data = api.queryDisplayConfig(QueryType::Active);
+      if (!active_data) {
+        return false;
+      }
+      bool found_target = false;
+      std::size_t remaining_active = 0;
+      for (auto &path : active_data->m_paths) {
+        if ((path.flags & DISPLAYCONFIG_PATH_ACTIVE) == 0) {
+          continue;
+        }
+        if (api.getDeviceId(path) == device_id) {
+          path.flags &= ~DISPLAYCONFIG_PATH_ACTIVE;
+          found_target = true;
+        } else {
+          ++remaining_active;
+        }
+      }
+      if (!found_target || remaining_active == 0) {
+        return false;
+      }
+      constexpr UINT32 flags {
+        SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_SAVE_TO_DATABASE | SDC_ALLOW_CHANGES | SDC_VIRTUAL_MODE_AWARE
+      };
+      const LONG result = api.setDisplayConfig(std::move(active_data->m_paths), std::move(active_data->m_modes), flags);
+      if (result != ERROR_SUCCESS) {
+        BOOST_LOG(warning) << "Direct SetDisplayConfig detach for virtual display failed: " << api.getErrorString(result);
+        return false;
+      }
+      return true;
+    }
+
+    /**
+     * @brief Query the Windows MttVDD virtual display status using an initialized WinDisplayDevice.
+     * @param win_dd Windows display device wrapper.
+     * @param configured_output Configured `output_name` used to disambiguate multiple targets.
+     * @return Evaluated virtual display status including active modes when enabled.
+     */
+    virtual_display_status_t query_windows_virtual_display_status(
+      const WinDisplayDevice &win_dd,
+      std::string_view configured_output
+    ) {
+      const auto devices = win_dd.enumAvailableDevices();
+      const auto targets = enumerate_mttvdd_targets();
+      const bool driver_detected = !targets.empty() || mttvdd_driver_present();
+      auto status = evaluate_virtual_display_status(devices, targets, configured_output, {}, std::nullopt, driver_detected);
+      if (status.enabled && status.controllable && !status.display_name.empty()) {
+        std::optional<virtual_display_mode_t> current_mode;
+        auto modes = enumerate_windows_display_modes(status.display_name, current_mode);
+        status = evaluate_virtual_display_status(devices, targets, configured_output, modes, current_mode, driver_detected);
+      }
+      return status;
+    }
+
+    /**
+     * @brief Check whether a device ID is present anywhere in a Windows active topology.
+     * @param topology Active topology groups.
+     * @param device_id Stable display device ID.
+     * @return True when `device_id` is active in `topology`.
+     */
+    bool topology_contains_device(const ActiveTopology &topology, const std::string &device_id) {
+      return std::ranges::any_of(topology, [&](const auto &group) {
+        return std::ranges::find(group, device_id) != group.end();
+      });
+    }
+
+    /**
+     * @brief Detach a single virtual display from the active Windows desktop.
+     * @param api Windows DisplayConfig API layer.
+     * @param win_dd Windows display device configured to persist manual user changes.
+     * @param device_id Stable display device ID to detach.
+     * @return True when the virtual display is no longer in the active topology.
+     */
+    bool detach_windows_virtual_display(WinApiLayer &api, WinDisplayDevice &win_dd, const std::string &device_id) {
+      const auto current_topology = win_dd.getCurrentTopology();
+      if (!win_dd.isTopologyValid(current_topology)) {
+        return false;
+      }
+      ActiveTopology next_topology;
+      next_topology.reserve(current_topology.size());
+      for (const auto &group : current_topology) {
+        if (std::ranges::find(group, device_id) == group.end()) {
+          next_topology.push_back(group);
+        }
+      }
+      if (next_topology.empty()) {
+        return false;
+      }
+      if (win_dd.setTopology(next_topology)) {
+        return true;
+      }
+      if (!detach_windows_display_path(api, device_id)) {
+        return false;
+      }
+      const auto updated = win_dd.getCurrentTopology();
+      return win_dd.isTopologyValid(updated) && !topology_contains_device(updated, device_id);
+    }
 #endif
 
     /**
@@ -1426,24 +1631,10 @@ namespace display_device {
         continue;
       }
 
-      ULONG type {};
-      std::array<wchar_t, 1024> hardware_ids {};
-      ULONG bytes = sizeof(hardware_ids);
-      if (CM_Get_DevNode_Registry_PropertyW(parent, CM_DRP_HARDWAREID, &type, hardware_ids.data(), &bytes, 0) != CR_SUCCESS || type != REG_MULTI_SZ || bytes < 2 * sizeof(wchar_t) || bytes > sizeof(hardware_ids) || bytes % sizeof(wchar_t) != 0 || hardware_ids[bytes / sizeof(wchar_t) - 1] != L'\0') {
-        continue;
-      }
-      for (std::wstring_view ids {hardware_ids.data(), bytes / sizeof(wchar_t)}; !ids.empty() && ids.front() != L'\0';) {
-        const auto length = ids.find(L'\0');
-        const auto same_id = [&](const wchar_t *expected) {
-          return CompareStringOrdinal(ids.data(), static_cast<int>(length), expected, -1, TRUE) == CSTR_EQUAL;
-        };
-        if (same_id(L"Root\\MttVDD") || same_id(L"MttVDD")) {
-          if (auto id = api.getDeviceId(path); !id.empty()) {
-            targets.insert(std::move(id));
-          }
-          break;
+      if (is_mttvdd_devnode(parent)) {
+        if (auto id = api.getDeviceId(path); !id.empty()) {
+          targets.insert(std::move(id));
         }
-        ids.remove_prefix(length + 1);
       }
     }
 #elif defined(__APPLE__)
@@ -1549,6 +1740,413 @@ namespace display_device {
 
   bool stream_display_claimed() {
     return explicit_capture_claimed.load();
+  }
+
+  namespace {
+    /**
+     * @brief Extract a rounded integer refresh rate in Hz from a libdisplaydevice floating point value.
+     * @param rate Refresh rate stored as double or Rational.
+     * @return Rounded integer Hz, or 0 when unavailable/invalid.
+     */
+    unsigned int rounded_refresh_rate(const FloatingPoint &rate) {
+      return std::visit([](const auto &value) -> unsigned int {
+        using value_t = std::decay_t<decltype(value)>;
+        if constexpr (std::is_same_v<value_t, double>) {
+          return value > 1.0 ? static_cast<unsigned int>(std::llround(value)) : 0U;
+        } else {
+          if (value.m_denominator == 0) {
+            return 0U;
+          }
+          const double hz = static_cast<double>(value.m_numerator) / static_cast<double>(value.m_denominator);
+          return hz > 1.0 ? static_cast<unsigned int>(std::llround(hz)) : 0U;
+        }
+      },
+                        rate);
+    }
+
+    /**
+     * @brief Validate that a virtual display mode has positive dimensions and a valid refresh rate.
+     * @param mode Display mode candidate.
+     * @return True when width > 0, height > 0, and refresh_rate > 1.
+     */
+    bool is_valid_virtual_display_mode(const virtual_display_mode_t &mode) {
+      return mode.width > 0 && mode.height > 0 && mode.refresh_rate > 1;
+    }
+  }  // namespace
+
+  std::string_view virtual_display_state_name(const virtual_display_state_e state) {
+    using enum virtual_display_state_e;
+
+    switch (state) {
+      case unavailable:
+        return "unavailable";
+      case ready:
+        return "ready";
+      case active:
+        return "active";
+      case multiple_targets:
+        return "multiple_targets";
+      case primary_or_sole:
+        return "primary_or_sole";
+      case mirrored:
+        return "mirrored";
+    }
+
+    return "unavailable";
+  }
+
+  std::vector<virtual_display_mode_t> normalize_virtual_display_modes(const std::vector<virtual_display_mode_t> &raw_modes) {
+    std::vector<virtual_display_mode_t> result;
+    result.reserve(raw_modes.size());
+    for (const auto &mode : raw_modes) {
+      if (is_valid_virtual_display_mode(mode)) {
+        result.push_back(mode);
+      }
+    }
+    std::ranges::sort(result, [](const auto &lhs, const auto &rhs) {
+      if (lhs.width != rhs.width) {
+        return lhs.width < rhs.width;
+      }
+      if (lhs.height != rhs.height) {
+        return lhs.height < rhs.height;
+      }
+      return lhs.refresh_rate < rhs.refresh_rate;
+    });
+    const auto duplicates = std::ranges::unique(result);
+    result.erase(duplicates.begin(), duplicates.end());
+    return result;
+  }
+
+  std::optional<virtual_display_mode_t> select_virtual_display_mode(
+    const std::vector<virtual_display_mode_t> &supported_modes,
+    const unsigned int width,
+    const unsigned int height,
+    const std::optional<unsigned int> refresh_rate
+  ) {
+    if (width == 0 || height == 0 || (refresh_rate && *refresh_rate <= 1)) {
+      return std::nullopt;
+    }
+
+    const auto normalized = normalize_virtual_display_modes(supported_modes);
+    std::optional<virtual_display_mode_t> best;
+    for (const auto &mode : normalized) {
+      if (mode.width != width || mode.height != height) {
+        continue;
+      }
+      if (refresh_rate) {
+        if (mode.refresh_rate == *refresh_rate) {
+          return mode;
+        }
+      } else {
+        best = mode;
+      }
+    }
+    return best;
+  }
+
+  virtual_display_status_t evaluate_virtual_display_status(
+    const EnumeratedDeviceList &devices,
+    const StringSet &virtual_targets,
+    std::string_view configured_output,
+    const std::vector<virtual_display_mode_t> &supported_modes,
+    std::optional<virtual_display_mode_t> current_mode,
+    const bool driver_detected
+  ) {
+    virtual_display_status_t status;
+    status.detected = driver_detected || !virtual_targets.empty();
+
+    std::vector<const EnumeratedDevice *> matching;
+    for (const auto &device : devices) {
+      if (!device.m_device_id.empty() && virtual_targets.contains(device.m_device_id)) {
+        matching.push_back(&device);
+      }
+    }
+
+    if (matching.empty()) {
+      status.state = virtual_display_state_e::unavailable;
+      return status;
+    }
+
+    status.available = true;
+    status.detected = true;
+
+    const EnumeratedDevice *selected = nullptr;
+    if (matching.size() == 1) {
+      selected = matching.front();
+    } else if (!configured_output.empty()) {
+      const auto it = std::ranges::find_if(matching, [&](const EnumeratedDevice *device) {
+        return boost::iequals(device->m_device_id, configured_output);
+      });
+      if (it != matching.end()) {
+        selected = *it;
+      }
+    }
+
+    if (!selected) {
+      status.controllable = false;
+      status.enabled = std::ranges::any_of(matching, [](const EnumeratedDevice *device) {
+        return device->m_info.has_value();
+      });
+      status.state = virtual_display_state_e::multiple_targets;
+      return status;
+    }
+
+    status.output_id = selected->m_device_id;
+
+    const auto active_count = static_cast<std::size_t>(std::ranges::count_if(devices, [](const EnumeratedDevice &device) {
+      return device.m_info.has_value();
+    }));
+
+    if (!selected->m_info) {
+      status.enabled = false;
+      if (active_count > 0) {
+        status.controllable = true;
+        status.state = virtual_display_state_e::ready;
+      } else {
+        status.controllable = false;
+        status.state = virtual_display_state_e::unavailable;
+      }
+      return status;
+    }
+
+    status.enabled = true;
+    status.display_name = selected->m_display_name;
+
+    if (current_mode && is_valid_virtual_display_mode(*current_mode)) {
+      status.current_mode = current_mode;
+    } else {
+      const auto derived_hz = rounded_refresh_rate(selected->m_info->m_refresh_rate);
+      const virtual_display_mode_t derived {
+        selected->m_info->m_resolution.m_width,
+        selected->m_info->m_resolution.m_height,
+        derived_hz,
+      };
+      if (is_valid_virtual_display_mode(derived)) {
+        status.current_mode = derived;
+      }
+    }
+
+    const bool mirrored = std::ranges::any_of(devices, [&](const EnumeratedDevice &device) {
+      return &device != selected && device.m_info && device.m_info->m_origin_point == selected->m_info->m_origin_point;
+    });
+    if (mirrored) {
+      status.controllable = false;
+      status.state = virtual_display_state_e::mirrored;
+      return status;
+    }
+
+    if (selected->m_info->m_primary || active_count <= 1) {
+      status.controllable = false;
+      status.state = virtual_display_state_e::primary_or_sole;
+      return status;
+    }
+
+    status.controllable = true;
+    status.state = virtual_display_state_e::active;
+    status.modes = normalize_virtual_display_modes(supported_modes);
+    return status;
+  }
+
+  virtual_display_status_t windows_virtual_display_status([[maybe_unused]] std::string_view configured_output) {
+#ifdef _WIN32
+    std::lock_guard lock {DD_DATA.mutex};
+    const auto api = std::make_shared<WinApiLayer>();
+    const WinDisplayDevice win_dd {api, false};
+    return query_windows_virtual_display_status(win_dd, configured_output);
+#else
+    return {};
+#endif
+  }
+
+  std::optional<virtual_display_apply_result_t> check_virtual_display_mutation_guard(
+    const virtual_display_request_t &request,
+    const virtual_display_status_t &status,
+    std::string_view configured_output,
+    const bool stream_active,
+    std::string_view active_capture_output,
+    const bool display_claimed,
+    const bool has_pending_restores
+  ) {
+    if (display_claimed) {
+      return virtual_display_apply_result_t {.ok = false, .http_status = 409, .error = "stream_active"};
+    }
+
+    if (stream_active) {
+      if (has_pending_restores && (!status.enabled || !request.enabled)) {
+        return virtual_display_apply_result_t {.ok = false, .http_status = 409, .error = "stream_active"};
+      }
+      if (!request.enabled) {
+        const bool using_virtual = (!status.display_name.empty() &&
+                                    (boost::iequals(active_capture_output, status.display_name) ||
+                                     boost::iequals(configured_output, status.display_name))) ||
+                                   (!status.output_id.empty() && boost::iequals(configured_output, status.output_id));
+        if (using_virtual) {
+          return virtual_display_apply_result_t {.ok = false, .http_status = 409, .error = "stream_active"};
+        }
+      }
+      return std::nullopt;
+    }
+
+    if (has_pending_restores) {
+      return virtual_display_apply_result_t {.ok = false, .http_status = 400, .error = "display_revert_pending"};
+    }
+
+    return std::nullopt;
+  }
+
+  virtual_display_apply_result_t set_windows_virtual_display(
+    [[maybe_unused]] const virtual_display_request_t &request,
+    [[maybe_unused]] std::string_view configured_output,
+    [[maybe_unused]] const bool stream_active,
+    [[maybe_unused]] std::string_view active_capture_output
+  ) {
+#ifdef _WIN32
+    if (stream_display_claimed()) {
+      return {.ok = false, .http_status = 409, .error = "stream_active"};
+    }
+
+    const bool mode_requested = request.width.has_value() || request.height.has_value() || request.refresh_rate.has_value();
+    if (request.enabled && mode_requested) {
+      if (!request.width || !request.height || *request.width == 0 || *request.height == 0 || (request.refresh_rate && *request.refresh_rate <= 1)) {
+        return {.ok = false, .http_status = 400, .error = "invalid_mode"};
+      }
+    }
+
+    std::lock_guard lock {DD_DATA.mutex};
+    if (stream_display_claimed()) {
+      return {.ok = false, .http_status = 409, .error = "stream_active"};
+    }
+
+    // Complete any delayed stream revert before applying a manual desktop UI change so it cannot
+    // run later and undo the user's explicit toggle.
+    if (!stream_active && DD_DATA.sm_instance && DD_DATA.persistence_watch && DD_DATA.persistence_watch->has_pending_restores()) {
+      const auto persistence_watch = DD_DATA.persistence_watch;
+      DD_DATA.sm_instance->execute([&persistence_watch](auto &settings_iface, auto &stop_token) {
+        if (settings_iface.revertSettings() == SettingsManagerInterface::RevertResult::Ok && !persistence_watch->has_pending_restores()) {
+          stop_token.requestStop();
+        }
+      });
+    }
+
+    const bool pending_restores = DD_DATA.persistence_watch && DD_DATA.persistence_watch->has_pending_restores();
+    if (!stream_active && pending_restores) {
+      return {.ok = false, .http_status = 400, .error = "display_revert_pending"};
+    }
+
+    const auto api = std::make_shared<WinApiLayer>();
+    WinDisplayDevice win_dd {api, true};
+    auto status = query_windows_virtual_display_status(win_dd, configured_output);
+
+    if (const auto blocked = check_virtual_display_mutation_guard(request, status, configured_output, stream_active, active_capture_output, stream_display_claimed(), pending_restores)) {
+      return *blocked;
+    }
+
+    if (!status.available) {
+      return {.ok = false, .http_status = 400, .error = "virtual_display_unavailable"};
+    }
+    if (status.state == virtual_display_state_e::multiple_targets) {
+      return {.ok = false, .http_status = 400, .error = "multiple_virtual_displays"};
+    }
+    if (status.state == virtual_display_state_e::mirrored) {
+      return {.ok = false, .http_status = 400, .error = "mirrored_display"};
+    }
+    if (status.state == virtual_display_state_e::primary_or_sole) {
+      return {.ok = false, .http_status = 400, .error = "primary_or_sole_display"};
+    }
+    if (!status.controllable || status.output_id.empty()) {
+      return {.ok = false, .http_status = 400, .error = "virtual_display_unavailable"};
+    }
+
+    const std::string target_id = status.output_id;
+
+    if (!request.enabled) {
+      if (!status.enabled) {
+        return {.ok = true, .http_status = 200, .error = {}};
+      }
+      if (!DD_DATA.virtual_resolution_file.empty()) {
+        if (const auto resolution = active_resolution(win_dd.enumAvailableDevices(), target_id)) {
+          store_virtual_resolution(DD_DATA.virtual_resolution_file, target_id, *resolution);
+        }
+      }
+      if (!detach_windows_virtual_display(*api, win_dd, target_id)) {
+        return {.ok = false, .http_status = 400, .error = "disable_failed"};
+      }
+      return {.ok = true, .http_status = 200, .error = {}};
+    }
+
+    bool newly_enabled = false;
+    if (!status.enabled) {
+      auto topology = win_dd.getCurrentTopology();
+      if (!win_dd.isTopologyValid(topology)) {
+        return {.ok = false, .http_status = 400, .error = "enable_failed"};
+      }
+      if (!topology_contains_device(topology, target_id)) {
+        topology.push_back({target_id});
+        if (!win_dd.setTopology(topology)) {
+          return {.ok = false, .http_status = 400, .error = "enable_failed"};
+        }
+        newly_enabled = true;
+      }
+      status = query_windows_virtual_display_status(win_dd, configured_output);
+      if (!status.enabled || !status.controllable || status.display_name.empty()) {
+        if (newly_enabled) {
+          static_cast<void>(detach_windows_virtual_display(*api, win_dd, target_id));
+        }
+        return {.ok = false, .http_status = 400, .error = "enable_failed"};
+      }
+    }
+
+    const auto &supported_modes = status.modes;
+    const auto &current_mode = status.current_mode;
+
+    if (mode_requested) {
+      const auto chosen = select_virtual_display_mode(supported_modes, *request.width, *request.height, request.refresh_rate);
+      if (!chosen) {
+        if (newly_enabled) {
+          static_cast<void>(detach_windows_virtual_display(*api, win_dd, target_id));
+        }
+        return {.ok = false, .http_status = 400, .error = "unsupported_mode"};
+      }
+      const DeviceDisplayModeMap desired {{
+        target_id,
+        DisplayMode {
+          Resolution {chosen->width, chosen->height},
+          Rational {chosen->refresh_rate, 1},
+        },
+      }};
+      if (!win_dd.setDisplayModes(desired)) {
+        if (newly_enabled) {
+          static_cast<void>(detach_windows_virtual_display(*api, win_dd, target_id));
+        }
+        return {.ok = false, .http_status = 400, .error = "mode_apply_failed"};
+      }
+      if (!DD_DATA.virtual_resolution_file.empty()) {
+        store_virtual_resolution(DD_DATA.virtual_resolution_file, target_id, Resolution {chosen->width, chosen->height});
+      }
+    } else if (newly_enabled && !DD_DATA.virtual_resolution_file.empty()) {
+      if (const auto preferred = load_virtual_resolution(DD_DATA.virtual_resolution_file, target_id)) {
+        if (const auto chosen = select_virtual_display_mode(supported_modes, preferred->m_width, preferred->m_height, std::nullopt)) {
+          if (!current_mode || *chosen != *current_mode) {
+            const DeviceDisplayModeMap desired {{
+              target_id,
+              DisplayMode {
+                Resolution {chosen->width, chosen->height},
+                Rational {chosen->refresh_rate, 1},
+              },
+            }};
+            if (!win_dd.setDisplayModes(desired)) {
+              BOOST_LOG(warning) << "Saved virtual display resolution " << chosen->width << "x" << chosen->height
+                                 << " could not be applied; keeping the Windows default mode.";
+            }
+          }
+        }
+      }
+    }
+
+    return {.ok = true, .http_status = 200, .error = {}};
+#else
+    return {.ok = false, .http_status = 400, .error = "unsupported"};
+#endif
   }
 
   std::shared_ptr<platf::deinit_t> prepare_stream_display(stream_mode_e mode, const stream_display_t &target) {

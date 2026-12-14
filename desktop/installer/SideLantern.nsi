@@ -180,11 +180,12 @@ SectionEnd
 !endif
 
 !ifdef VDD_PACKAGE
-Section /o "Virtual display driver" VddComponent
+Section "Virtual display driver" VddComponent
   SetOutPath "$INSTDIR\resources\vdd-driver"
   File "${VDD_PACKAGE}\MttVDD.inf"
   File "${VDD_PACKAGE}\MttVDD.dll"
   File /oname=MttVDD.cat "${VDD_PACKAGE}\mttvdd.cat"
+  File "${VDD_PACKAGE}\vdd_settings.xml"
   File "${VDD_PACKAGE}\LICENSE.txt"
   nsExec::ExecToLog '"$INSTDIR\resources\SetupSupport.exe" vdd'
   Pop $0
@@ -296,6 +297,7 @@ Section "Uninstall"
   Delete "$INSTDIR\resources\vdd-driver\MttVDD.inf"
   Delete "$INSTDIR\resources\vdd-driver\MttVDD.dll"
   Delete "$INSTDIR\resources\vdd-driver\MttVDD.cat"
+  Delete "$INSTDIR\resources\vdd-driver\vdd_settings.xml"
   Delete "$INSTDIR\resources\vdd-driver\LICENSE.txt"
   RMDir "$INSTDIR\resources\vdd-driver"
   Delete "$INSTDIR\Uninstall.exe"

@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 // lib includes
 #include <display_device/display_power_interface.h>
@@ -199,6 +200,138 @@ namespace display_device {
    * @return True while its launch ticket or stream is alive.
    */
   [[nodiscard]] bool stream_display_claimed();
+
+  /** @brief Discrete resolution and refresh-rate mode for a virtual display. */
+  struct virtual_display_mode_t {
+    unsigned int width {0};  ///< Pixel width of the display mode.
+    unsigned int height {0};  ///< Pixel height of the display mode.
+    unsigned int refresh_rate {0};  ///< Refresh rate in Hz.
+
+    /** @brief Compare two modes by dimensions and refresh rate. */
+    bool operator==(const virtual_display_mode_t &) const = default;
+  };
+
+  /** @brief Classification of the host's controllable virtual display state. */
+  enum class virtual_display_state_e {
+    unavailable,  ///< No virtual display target is available.
+    ready,  ///< Single controllable virtual display is available and currently detached.
+    active,  ///< Single controllable virtual display is active as an independent extended display.
+    multiple_targets,  ///< Multiple virtual display targets exist and none is uniquely configured.
+    primary_or_sole,  ///< Virtual display is currently the primary or sole active display.
+    mirrored,  ///< Virtual display is currently mirrored or duplicated with another display.
+  };
+
+  /** @brief Convert a virtual display state enum value to its stable API identifier.
+   * @param state Virtual display state classification.
+   * @return Lowercase snake_case string identifier.
+   */
+  [[nodiscard]] std::string_view virtual_display_state_name(virtual_display_state_e state);
+
+  /** @brief Snapshot of a host virtual display's availability, control state, and supported modes. */
+  struct virtual_display_status_t {
+    bool available {false};  ///< True when at least one virtual display target is present.
+    bool controllable {false};  ///< True when SideLantern can safely enable, disable, and change modes.
+    bool detected {false};  ///< True when the virtual display driver or target is detected.
+    bool enabled {false};  ///< True when the virtual display is currently active on the desktop.
+    virtual_display_state_e state {virtual_display_state_e::unavailable};  ///< Detailed control state.
+    std::string output_id;  ///< Stable display device ID when a single target is selected.
+    std::string display_name;  ///< Current platform display name when active.
+    std::optional<virtual_display_mode_t> current_mode;  ///< Active mode when enabled.
+    std::vector<virtual_display_mode_t> modes;  ///< Deduplicated sorted supported modes.
+  };
+
+  /** @brief Request payload to enable, disable, or change mode of a virtual display. */
+  struct virtual_display_request_t {
+    bool enabled {false};  ///< Desired attachment state of the virtual display.
+    std::optional<unsigned int> width;  ///< Optional target pixel width when enabling or updating mode.
+    std::optional<unsigned int> height;  ///< Optional target pixel height when enabling or updating mode.
+    std::optional<unsigned int> refresh_rate;  ///< Optional target refresh rate in Hz.
+  };
+
+  /** @brief Outcome of applying a virtual display configuration request. */
+  struct virtual_display_apply_result_t {
+    bool ok {false};  ///< True when the requested state or mode was applied.
+    int http_status {200};  ///< Suggested HTTP status code (200, 400, or 409).
+    std::string error;  ///< Machine-readable error code when `ok` is false.
+  };
+
+  /** @brief Filter, deduplicate, and sort raw virtual display modes.
+   * @param raw_modes Unsorted modes that may contain duplicates or invalid values.
+   * @return Sorted deduplicated list of valid modes (`width > 0`, `height > 0`, `refresh_rate > 1`).
+   */
+  [[nodiscard]] std::vector<virtual_display_mode_t> normalize_virtual_display_modes(const std::vector<virtual_display_mode_t> &raw_modes);
+
+  /** @brief Select a supported virtual display mode matching a requested resolution and optional refresh rate.
+   * @param supported_modes Supported modes for the virtual display.
+   * @param width Requested pixel width.
+   * @param height Requested pixel height.
+   * @param refresh_rate Optional exact refresh rate in Hz; if omitted, chooses the highest supported refresh rate for `width` x `height`.
+   * @return Matching mode, or `std::nullopt` if unsupported.
+   */
+  [[nodiscard]] std::optional<virtual_display_mode_t> select_virtual_display_mode(
+    const std::vector<virtual_display_mode_t> &supported_modes,
+    unsigned int width,
+    unsigned int height,
+    std::optional<unsigned int> refresh_rate = std::nullopt
+  );
+
+  /** @brief Compute virtual display control status from a display topology snapshot.
+   * @param devices Enumerated display devices.
+   * @param virtual_targets Verified virtual display device IDs.
+   * @param configured_output Optional configured `output_name` used to disambiguate multiple virtual targets.
+   * @param supported_modes Supported modes reported for the active virtual display.
+   * @param current_mode Active mode reported for the virtual display, if already queried.
+   * @param driver_detected Whether the virtual display driver is present even if no target is currently exposed.
+   * @return Evaluated virtual display status snapshot.
+   */
+  [[nodiscard]] virtual_display_status_t evaluate_virtual_display_status(
+    const EnumeratedDeviceList &devices,
+    const StringSet &virtual_targets,
+    std::string_view configured_output,
+    const std::vector<virtual_display_mode_t> &supported_modes = {},
+    std::optional<virtual_display_mode_t> current_mode = std::nullopt,
+    bool driver_detected = false
+  );
+
+  /** @brief Query the current Windows MttVDD virtual display status and supported modes.
+   * @param configured_output Configured `output_name` used to disambiguate multiple MttVDD targets.
+   * @return Virtual display status snapshot (unavailable on non-Windows platforms).
+   */
+  [[nodiscard]] virtual_display_status_t windows_virtual_display_status(std::string_view configured_output = {});
+
+  /** @brief Evaluate whether a virtual display mutation must be blocked by active streams or pending layout reverts.
+   * @param request Requested virtual display state and optional display mode.
+   * @param status Current virtual display status snapshot.
+   * @param configured_output Configured `output_name` from Sunshine settings.
+   * @param stream_active True when at least one streaming session is currently active.
+   * @param active_capture_output Platform display name currently being captured by an active stream.
+   * @param display_claimed True when an explicit SideLantern stream display mode holds the capture claim.
+   * @param has_pending_restores True when display-device persistence still has unrestored layout state.
+   * @return Error result when the mutation must be rejected, or `std::nullopt` when safe to proceed.
+   */
+  [[nodiscard]] std::optional<virtual_display_apply_result_t> check_virtual_display_mutation_guard(
+    const virtual_display_request_t &request,
+    const virtual_display_status_t &status,
+    std::string_view configured_output,
+    bool stream_active,
+    std::string_view active_capture_output,
+    bool display_claimed,
+    bool has_pending_restores
+  );
+
+  /** @brief Enable, disable, or change the mode of the Windows MttVDD virtual display.
+   * @param request Requested state and optional display mode.
+   * @param configured_output Configured `output_name` used to disambiguate multiple targets and check stream usage.
+   * @param stream_active True when at least one streaming session is currently active.
+   * @param active_capture_output Platform display name currently being captured by an active stream.
+   * @return Result indicating success or a structured HTTP error code and reason.
+   */
+  [[nodiscard]] virtual_display_apply_result_t set_windows_virtual_display(
+    const virtual_display_request_t &request,
+    std::string_view configured_output = {},
+    bool stream_active = false,
+    std::string_view active_capture_output = {}
+  );
 
   /**
    * @brief A tag structure indicating that configuration parsing has failed.

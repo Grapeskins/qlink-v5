@@ -497,6 +497,98 @@ test('controls a controllable macOS virtual display and applies mode changes', a
   ]);
 });
 
+test('controls a controllable Windows virtual display, handles empty modes when disabled, and translates Windows reasons', async () => {
+  const calls = [];
+  const winId = '{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}';
+  const modes = [
+    { width: 1920, height: 1080, refreshRate: 60 },
+    { width: 2560, height: 1600, refreshRate: 120 },
+  ];
+  const readyState = getState({
+    platform: 'win32',
+    preferences: { theme: 'system', launchAtLogin: false, language: 'en' },
+    display: {
+      available: true,
+      controllable: true,
+      detected: true,
+      enabled: false,
+      modes: [],
+      outputs: [],
+      reason: 'Windows 虚拟显示器已就绪，可在此手动启用，或由支持无线副屏的客户端按需自动启用。',
+    },
+  });
+  let currentState = readyState;
+  const renderer = mount(readyState, undefined, undefined, {
+    async applyVirtualDisplay(payload) {
+      calls.push(payload);
+      return currentState;
+    }
+  });
+  await nextTurn();
+  assert.equal(renderer.element('display-controls').hidden, false);
+  assert.equal(renderer.element('display-mode-row').hidden, true);
+  assert.equal(renderer.element('display-toggle').textContent, 'Enable virtual display');
+  assert.match(renderer.element('display-reason').textContent, /Windows virtual display is ready/);
+
+  renderer.element('display-toggle').handlers.get('click')();
+  await nextTurn();
+
+  currentState = getState({
+    platform: 'win32',
+    preferences: { theme: 'system', launchAtLogin: false, language: 'en' },
+    display: {
+      available: true,
+      controllable: true,
+      detected: true,
+      enabled: true,
+      outputId: winId,
+      modes,
+      outputs: [{ windowsName: String.raw`\\.\DISPLAY2`, mode: modes[0], modes, outputId: winId }],
+      reason: 'SideLantern 虚拟副屏已启用，可在串流设置或支持无线副屏的客户端中选择。',
+    },
+  });
+  renderer.publish(currentState);
+  assert.equal(renderer.element('display-controls').hidden, false);
+  assert.equal(renderer.element('display-mode-row').hidden, false);
+  assert.equal(renderer.element('display-toggle').textContent, 'Disable virtual display');
+  assert.equal(renderer.element('display-mode-select').value, '1920x1080@60');
+
+  renderer.element('display-mode-select').value = '2560x1600@120';
+  renderer.element('display-mode-apply').handlers.get('click')();
+  await nextTurn();
+  renderer.element('display-toggle').handlers.get('click')();
+  await nextTurn();
+
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    { enabled: true },
+    { enabled: true, width: 2560, height: 1600, refreshRate: 120 },
+    { enabled: false },
+  ]);
+
+  for (const [zhReason, enPattern] of [
+    ['已检测到 MttVDD 虚拟显示驱动，启动服务后可在此启停和调整分辨率。', /Start the service/],
+    ['检测到多个 MttVDD 虚拟显示器，请在 Windows 显示设置或驱动控制面板中管理。', /Multiple MttVDD/],
+    ['虚拟显示器当前为主显示器或唯一活动屏幕，无法在此直接关闭。', /primary or only active display/],
+    ['虚拟显示器当前处于复制/镜像模式，请在 Windows 显示设置中切换为扩展模式后再管理。', /mirrored with another display/],
+  ]) {
+    renderer.publish(getState({
+      platform: 'win32',
+      preferences: { theme: 'system', launchAtLogin: false, language: 'en' },
+      display: {
+        available: true,
+        controllable: false,
+        detected: true,
+        enabled: false,
+        modes: [],
+        outputs: [],
+        reason: zhReason,
+      },
+    }));
+    assert.equal(renderer.element('display-controls').hidden, true);
+    assert.match(renderer.element('display-reason').textContent, enPattern);
+  }
+});
+
 test('renders macOS and Windows remote access cards and Tailscale summary controls', async () => {
   const calls = [];
   const base = getState({

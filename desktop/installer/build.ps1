@@ -122,6 +122,7 @@ try {
         $driverPackage = Join-Path $driverStage 'VirtualDisplayDriver'
         $catalog = Join-Path $driverPackage 'MttVDD.cat'
         if ((Get-AuthenticodeSignature -LiteralPath $catalog).Status -ne 'Valid') { throw 'The MttVDD catalog signature is not trusted.' }
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'vdd_settings.xml') -Destination (Join-Path $driverPackage 'vdd_settings.xml')
         Copy-Item -LiteralPath $VirtualDisplayLicense -Destination (Join-Path $driverPackage 'LICENSE.txt')
     }
     foreach ($item in Get-ChildItem -LiteralPath $ElectronDirectory -Force) {

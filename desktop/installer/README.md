@@ -41,9 +41,17 @@ existing driver of unknown or incompatible version is left in place.
 [Published hash and installer switches](https://github.com/microsoft/winget-pkgs/blob/master/manifests/v/ViGEm/ViGEmBus/1.22.0/ViGEm.ViGEmBus.installer.yaml)
 
 Pass the official `VirtualDisplayDriver-x86.Driver.Only.zip` archive and the
-license from **25.7.23** to include the optional AMD64 MttVDD component. The
-builder verifies both digests and the catalog signature. The component is
-unchecked by default. Setup reuses the existing display adapter when found.
+license from **25.7.23** to include the AMD64 MttVDD virtual display component.
+The builder verifies both digests and the catalog signature, and stages the
+preset `vdd_settings.xml` (common desktop, laptop, tablet, ultrawide
+resolutions, 60–165 Hz refresh rates, and 10-bit HDR10 support). On fresh
+systems without MttVDD, the component is checked by default and writes
+`C:\VirtualDisplayDriver\vdd_settings.xml` before driver installation only if
+no existing `vdd_settings.xml` or `option.txt` is present at either
+`HKLM\SOFTWARE\MikeTheTech\VirtualDisplayDriver\VDDPATH` or
+`C:\VirtualDisplayDriver`. When an existing MttVDD adapter is already present,
+Setup marks it for reuse and leaves both the driver and any existing
+configuration untouched.
 [MttVDD release](https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/tag/25.7.23) ·
 [Driver license](https://github.com/VirtualDrivers/Virtual-Display-Driver/blob/25.7.23/LICENSE)
 
@@ -72,11 +80,14 @@ unchecked by default. Setup reuses the existing display adapter when found.
   shared drivers intact. Uninstall checks the service and firewall ownership,
   removes only staged program paths and keeps the per-user profile and shared
   drivers.
-- The virtual display component registers a Windows virtual monitor adapter.
-  The probe identifies it once Windows provides an independent extended screen.
-  A mirrored screen shares the primary desktop. An installed driver with no
-  monitor available may require enabling a screen in the driver control panel.
-  Windows owns this layout and preserves the driver after SideLantern uninstall.
+- The virtual display component registers a Windows virtual monitor adapter and
+  provisions a default `C:\VirtualDisplayDriver\vdd_settings.xml` only on fresh
+  systems without an existing MttVDD driver or config. Once installed,
+  SideLantern can enable, disable, and change the virtual display's resolution
+  and refresh rate from the Virtual display tab while keeping the primary
+  display as the default Moonlight streaming source. Uninstall removes only
+  staged copies under `$INSTDIR\resources\vdd-driver` and preserves both the
+  shared MttVDD driver and `C:\VirtualDisplayDriver\vdd_settings.xml`.
 - Inspect a different MttVDD candidate without bundling it by passing
   `-VirtualDisplayDirectory` and `-SignTool`.
 - Build the candidate and inspect the staged programs and media assets.

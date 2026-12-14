@@ -331,11 +331,29 @@ test('accepts macOS virtual display ID and manages virtual display endpoint', as
   assert.equal(enabled.displayName, '2');
 
   conflict = true;
-  await assert.rejects(client.setVirtualDisplay({enabled: false}), /请先结束使用虚拟副屏的串流/);
+  await assert.rejects(client.setVirtualDisplay({enabled: false}), /请先结束使用虚拟副屏的串流，再关闭虚拟显示器/);
+  await assert.rejects(client.setVirtualDisplay({enabled: true, ...mode}), /请先结束使用虚拟副屏的串流，再更改虚拟显示器设置/);
   await assert.rejects(client.setVirtualDisplay({enabled: true, width: -1, height: 1080}), /模式参数无效/);
 
   const legacy = await fixture(t, () => [404, {}]);
   assert.equal(await legacy.client.getVirtualDisplay(), null);
+
+  const winId = '{5eb52002-659f-5729-bdd8-9cdc4efd1bf5}';
+  const winFixture = await fixture(t, ({method, url, body}) => {
+    if (url === '/api/virtual-display' && method === 'GET') {
+      return [200, {status: true, available: true, controllable: true, detected: true, enabled: false, state: 'ready', output_id: winId, display_name: '', mode: null, modes: []}];
+    }
+    if (url === '/api/virtual-display' && method === 'POST') {
+      return [200, {status: true, available: true, controllable: true, detected: true, enabled: body.enabled, state: body.enabled ? 'active' : 'ready', output_id: winId, display_name: body.enabled ? String.raw`\\.\DISPLAY2` : '', mode: body.enabled ? mode : null, modes: body.enabled ? [mode] : []}];
+    }
+    return [200, {status: true}];
+  });
+  const winInitial = await winFixture.client.getVirtualDisplay();
+  assert.equal(winInitial.state, 'ready');
+  assert.equal(winInitial.outputId, winId);
+  const winEnabled = await winFixture.client.setVirtualDisplay({enabled: true});
+  assert.equal(winEnabled.state, 'active');
+  assert.equal(winEnabled.displayName, String.raw`\\.\DISPLAY2`);
 });
 
 test('updates and tolerates missing remote access endpoint', async (t) => {
