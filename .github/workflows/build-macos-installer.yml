@@ -47,7 +47,7 @@ jobs:
             miniupnpc \
             ninja \
             nlohmann-json \
-            openssl@3 \
+            openssl@4 \
             opus \
             pkgconf \
             sdl3
@@ -76,7 +76,7 @@ jobs:
           set -euo pipefail
           icu4c_formula="$(brew deps boost | awk '!found && /^icu4c/ { f = $0; found = 1 } END { print (found ? f : "icu4c") }')"
           icu4c_root="$(brew --prefix "${icu4c_formula}")"
-          openssl_root="$(brew --prefix openssl@3)"
+          openssl_root="$(brew --prefix openssl@4)"
           opus_root="$(brew --prefix opus)"
 
           export CPPFLAGS="${CPPFLAGS:+${CPPFLAGS} }-I${icu4c_root}/include"
@@ -115,7 +115,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@4)"
 
           cmake --build cmake-build-player -j "$(sysctl -n hw.ncpu)"
           ctest --test-dir cmake-build-player --output-on-failure

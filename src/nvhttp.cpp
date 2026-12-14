@@ -1820,22 +1820,6 @@ namespace nvhttp {
     }
 
     /**
-     * @brief Write a JSON response with no-store caching and close-after-response semantics.
-     *
-     * @param response HTTPS response object to populate.
-     * @param status HTTP status code.
-     * @param payload JSON object to serialize.
-     */
-    void write_json_response(const resp_https_t &response, SimpleWeb::StatusCode status, const nlohmann::json &payload) {
-      response->write(
-        status,
-        payload.dump(),
-        {{"Content-Type", "application/json"}, {"Cache-Control", "no-store"}}
-      );
-      response->close_connection_after_response = true;
-    }
-
-    /**
      * @brief Wake the macOS display and wait briefly for it to power on before configuring capture.
      */
     void wake_display_for_stream() {

@@ -346,7 +346,7 @@ class Sunshine < Formula
     ]
     if OS.mac?
       boost_test_fixtures += %w[
-        .github/workflows/ci-macos.yml
+        .github/workflows/ci.yml
         scripts/macos_build.sh
       ]
     end

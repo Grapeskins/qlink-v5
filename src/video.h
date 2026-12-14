@@ -142,7 +142,7 @@ namespace video {
     int chromaSamplingType;  ///< Chroma sampling type: 0 = 4:2:0, 1 = 4:4:4.
     int enableIntraRefresh;  ///< Intra refresh setting: 0 = disabled, 1 = enabled.
     std::string required_display_id {};  ///< An explicit capture target that must never fall back to another display.
-    std::shared_ptr<manual_video_settings_t> manual_settings;  ///< Optional client-controlled settings for this session.
+    std::shared_ptr<manual_video_settings_t> manual_settings {};  ///< Optional client-controlled settings for this session.
     std::shared_ptr<stream::congestion_controller_t> congestion {};  ///< Optional per-session adaptive FEC and ABR controller.
   };
 

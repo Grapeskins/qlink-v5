@@ -131,7 +131,7 @@ TEST(BoostVersionConsistencyTest, SupportedBuildsInstallStaticSystemPackages) {
 #endif
 #ifdef __APPLE__
   const auto macos_script = read_project_file("scripts/macos_build.sh");
-  const auto macos_workflow = read_project_file(".github/workflows/ci-macos.yml");
+  const auto macos_workflow = read_project_file(".github/workflows/ci.yml");
   EXPECT_NE(macos_script.find("\"boost\""), std::string::npos);
   EXPECT_NE(macos_script.find("LIBRARY_PATH"), std::string::npos);
   EXPECT_NE(macos_workflow.find("boost \\"), std::string::npos);

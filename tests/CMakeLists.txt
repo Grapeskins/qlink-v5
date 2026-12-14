@@ -222,7 +222,7 @@ endif()
 
 if(APPLE)
     list(APPEND INTEGRATION_TEST_FILES
-        ".github/workflows/ci-macos.yml"
+        ".github/workflows/ci.yml"
         "scripts/macos_build.sh"
     )
 endif()
