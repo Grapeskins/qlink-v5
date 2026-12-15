@@ -293,3 +293,138 @@ test('player controller enforces route-aware packetSize (1392B LAN vs 1024B Tail
   assert.equal(controller.getState().relayMode, false);
   assert.equal(controller.getState().relayBitrateCapped, false);
 });
+
+test('player controller formats overlay loopback connection errors without leaking 127.0.0.1:<port> while keeping raw logs', async () => {
+  let spawnedProc = null;
+  const logged = [];
+  const controller = createPlayerController({
+    binaryPath: '/opt/sidelantern/sidelantern-player',
+    existsSync: () => true,
+    getLanguage: () => 'en',
+    spawn(_bin, args) {
+      spawnedProc = new FakePlayerProcess(args);
+      return spawnedProc;
+    },
+    onLog(data) {
+      logged.push(Buffer.isBuffer(data) ? data.toString('utf8') : String(data));
+    }
+  });
+
+  await controller.start({
+    hostId: 'ts:100.64.0.21:47989',
+    hostName: 'Mac-Studio',
+    hostAddress: '127.0.0.1',
+    targetHostAddress: '100.64.0.21',
+    rtspSessionUrl: 'rtsp://127.0.0.1:50003',
+    riKeyHex: '0123456789ABCDEF0123456789ABCDEF',
+    route: 'tailscale'
+  });
+
+  spawnedProc.emitEvent({
+    type: 'error',
+    code: 'STAGE_FAILED',
+    message: 'RTSP connect failed to 127.0.0.1:50003: ECONNREFUSED'
+  });
+  await new Promise(r => setImmediate(r));
+
+  const state = controller.getState();
+  assert.equal(state.phase, 'error');
+  assert.match(state.error, /Mac-Studio/);
+  assert.match(state.error, /offline|exited/i);
+  assert.equal(state.error.includes('127.0.0.1'), false);
+  assert.equal(state.error.includes('50003'), false);
+
+  const combinedLogs = logged.join('\n');
+  assert.match(combinedLogs, /127\.0\.0\.1:50003/);
+  assert.match(combinedLogs, /ECONNREFUSED/);
+
+  const stopPromise = controller.stop();
+  await new Promise(r => setImmediate(r));
+  spawnedProc.emit('exit', 0, null);
+  await stopPromise;
+});
+
+test('player controller preserves structured formatted error when process immediately exits with code 1', async () => {
+  let spawnedProc = null;
+  const controller = createPlayerController({
+    binaryPath: '/opt/sidelantern/sidelantern-player',
+    existsSync: () => true,
+    getLanguage: () => 'zh-CN',
+    spawn(_bin, args) {
+      spawnedProc = new FakePlayerProcess(args);
+      return spawnedProc;
+    }
+  });
+
+  await controller.start({
+    hostId: 'ts:100.64.0.21:47989',
+    hostName: 'Mac-Studio',
+    appTitle: 'Desktop',
+    hostAddress: '127.0.0.1',
+    targetHostAddress: '100.64.0.21',
+    rtspSessionUrl: 'rtsp://127.0.0.1:54321',
+    riKeyHex: '0123456789ABCDEF0123456789ABCDEF',
+    route: 'tailscale',
+    relayMode: true,
+    relayBitrateCapped: true
+  });
+
+  spawnedProc.emitEvent({
+    type: 'error',
+    code: 'STAGE_FAILED',
+    message: 'connect ECONNREFUSED 127.0.0.1:54321'
+  });
+  await new Promise(r => setImmediate(r));
+  spawnedProc.emit('exit', 1, null);
+  await new Promise(r => setImmediate(r));
+
+  const afterErrorExit = controller.getState();
+  assert.equal(afterErrorExit.phase, 'error');
+  assert.match(afterErrorExit.error, /Mac-Studio/);
+  assert.match(afterErrorExit.error, /离线|退出/);
+  assert.equal(afterErrorExit.error.includes('播放器异常退出'), false);
+  assert.equal(afterErrorExit.error.includes('127.0.0.1'), false);
+  assert.equal(afterErrorExit.error.includes('54321'), false);
+  assert.equal(afterErrorExit.hostId, null);
+  assert.equal(afterErrorExit.hostName, '');
+  assert.equal(afterErrorExit.appTitle, '');
+  assert.equal(afterErrorExit.stats, null);
+  assert.equal(afterErrorExit.relayMode, false);
+  assert.equal(afterErrorExit.relayBitrateCapped, false);
+
+  // Non-zero exit without a prior structured error still falls back to generic abnormal-exit text
+  await controller.start({
+    hostId: 'host-2',
+    hostName: 'Office-PC',
+    hostAddress: '192.168.1.28',
+    rtspSessionUrl: 'rtsp://192.168.1.28:48010',
+    riKeyHex: '0123456789ABCDEF0123456789ABCDEF',
+    route: 'lan'
+  });
+  spawnedProc.emit('exit', 1, null);
+  await new Promise(r => setImmediate(r));
+
+  const afterCrashExit = controller.getState();
+  assert.equal(afterCrashExit.phase, 'error');
+  assert.equal(afterCrashExit.error, '播放器异常退出（1）。');
+
+  // Signal termination reports the signal even if an error event occurred earlier
+  await controller.start({
+    hostId: 'host-3',
+    hostName: 'Office-PC',
+    hostAddress: '192.168.1.28',
+    rtspSessionUrl: 'rtsp://192.168.1.28:48010',
+    riKeyHex: '0123456789ABCDEF0123456789ABCDEF',
+    route: 'lan'
+  });
+  spawnedProc.emitEvent({
+    type: 'error',
+    code: 'STAGE_FAILED',
+    message: 'connect ECONNREFUSED 127.0.0.1:54321'
+  });
+  await new Promise(r => setImmediate(r));
+  spawnedProc.emit('exit', null, 'SIGSEGV');
+  await new Promise(r => setImmediate(r));
+  assert.equal(controller.getState().error, '播放器异常退出（SIGSEGV）。');
+});
+

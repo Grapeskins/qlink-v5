@@ -470,7 +470,20 @@
     trayPairingItem: ['Pair: {device} ({source})', '配对请求：{device}（{source}）'],
     pairingPopupSettingTitle: ['Pairing request prompt', '配对请求弹窗'],
     pairingPopupSettingHelp: ['Show a compact always-on-top window on incoming pairing requests.', '作为主机收到配对请求时弹出置顶小窗。'],
-    pairingPopupSettingTip: ['When enabled, a compact always-on-top PIN window appears even when SideLantern is minimized to the tray. When off, only system notifications and tray alerts are used.', '开启后，即使 SideLantern 最小化到托盘也会弹出紧凑置顶配对小窗；关闭后仅通过系统通知与托盘提醒。']
+    pairingPopupSettingTip: ['When enabled, a compact always-on-top PIN window appears even when SideLantern is minimized to the tray. When off, only system notifications and tray alerts are used.', '开启后，即使 SideLantern 最小化到托盘也会弹出紧凑置顶配对小窗；关闭后仅通过系统通知与托盘提醒。'],
+    quitActiveStreamTitle: ['Quit SideLantern?', '退出 SideLantern？'],
+    quitActiveStreamMessageOne: ['1 remote viewer is currently streaming from this computer.', '当前有 1 台远程设备正在串流此电脑。'],
+    quitActiveStreamMessageMany: ['{count} remote viewers are currently streaming from this computer.', '当前有 {count} 台远程设备正在串流此电脑。'],
+    quitActiveStreamDetail: ['Quitting will immediately disconnect active remote viewers and stop host discovery until SideLantern is launched again.', '现在退出将立即断开远程连接，并停止主机发现，直到重新打开 SideLantern。'],
+    quitKeepRunning: ['Keep Running', '保持运行'],
+    quitAnyway: ['Quit Anyway', '仍然退出'],
+    remoteErrorConnectionFailed: ['Could not connect to “{host}”. The remote host may be offline or SideLantern may have exited.', '无法连接到「{host}」，对方可能已离线或 SideLantern 已退出。'],
+    remoteErrorConnectionFailedGeneric: ['Could not connect to the remote host. It may be offline or SideLantern may have exited.', '无法连接到远程主机，对方可能已离线或 SideLantern 已退出。'],
+    remoteErrorTimeout: ['Connection to “{host}” timed out. Check that the remote host is online and reachable.', '连接「{host}」超时，请确认远端主机在线且网络可达。'],
+    remoteErrorTimeoutGeneric: ['Connection to the remote host timed out. Check that it is online and reachable.', '连接远程主机超时，请确认远端主机在线且网络可达。'],
+    remoteErrorUnreachable: ['Cannot reach “{host}” on the current network. Check your network or Tailscale connection.', '当前网络无法访问「{host}」，请检查网络连接或 Tailscale 状态。'],
+    remoteErrorUnreachableGeneric: ['Cannot reach the remote host on the current network. Check your network or Tailscale connection.', '当前网络无法访问远程主机，请检查网络连接或 Tailscale 状态。'],
+    remoteErrorFallbackHost: ['remote host', '远程主机']
   };
 
   function normalizeLanguage(language) {
