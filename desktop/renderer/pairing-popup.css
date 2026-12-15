@@ -53,6 +53,7 @@ button:focus-visible, input:focus-visible {
   gap: 12px;
   height: 100%;
   padding: 16px 18px 14px;
+  overflow-y: auto;
 }
 
 .popup-header {
@@ -255,6 +256,7 @@ button:focus-visible, input:focus-visible {
 
 .popup-actions {
   margin-top: auto;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;

@@ -60,6 +60,8 @@
     let pairings = [];
     let selectedId = null;
     let lastShownPairing = null;
+    let lastFocusNonce = null;
+    let hasInitialFocus = false;
     let expiredState = false;
     let busy = false;
     let feedback = { text: '', tone: '' };
@@ -162,16 +164,23 @@
       applyTheme(next.theme);
       syncedAt = Date.now();
       const nextPairings = Array.isArray(next.pairings) ? next.pairings : [];
+      const prevSelectedId = selectedId;
       const hadSelected = selectedId !== null;
       const wasExpired = expiredState;
       const selectedStillPresent = hadSelected && nextPairings.some(p => p.id === selectedId);
+      const explicitFocus = Number.isFinite(next.focusNonce) && next.focusNonce !== lastFocusNonce;
+      if (Number.isFinite(next.focusNonce)) lastFocusNonce = next.focusNonce;
 
       pairings = nextPairings;
 
-      if (next.focusPairingId && nextPairings.some(p => p.id === next.focusPairingId) && (!hadSelected || !selectedStillPresent || wasExpired)) {
+      if (next.focusPairingId && nextPairings.some(p => p.id === next.focusPairingId) &&
+          (explicitFocus || !hadSelected || !selectedStillPresent || wasExpired)) {
         selectedId = next.focusPairingId;
         expiredState = false;
-        if (wasExpired && !busy) setFeedback('', '');
+        if (!busy && (wasExpired || (explicitFocus && prevSelectedId !== selectedId))) {
+          if (pinInput && prevSelectedId !== selectedId) pinInput.value = '';
+          setFeedback('', '');
+        }
       } else if (selectedStillPresent) {
         expiredState = false;
         if (wasExpired && !busy) setFeedback('', '');
@@ -195,7 +204,9 @@
       }
 
       render();
-      if (active && !busy && !expiredState && pinInput && doc.activeElement !== pinInput) {
+      const selectionChanged = Boolean(active && active.id !== prevSelectedId);
+      if (active && !busy && !expiredState && pinInput && (!hasInitialFocus || selectionChanged || explicitFocus)) {
+        hasInitialFocus = true;
         pinInput.focus();
       }
     }

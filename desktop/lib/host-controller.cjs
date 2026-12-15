@@ -65,10 +65,15 @@ function createHostController({open, onChange = () => {}, resolvePermissions = p
     const promise = (async () => {
       try {
         const requests = await session.client.getPairings();
+        let nextSessions;
+        if (Array.isArray(requests) && requests.length > 0 && typeof session.client.getSessions === 'function') {
+          nextSessions = await session.client.getSessions().catch(() => state.sessions);
+        }
         if (current === session && state.phase === 'running') {
           update({
             pairings: requests ?? [],
-            legacyPairing: requests === null
+            legacyPairing: requests === null,
+            ...(nextSessions !== undefined ? {sessions: nextSessions ?? null} : {})
           });
         }
       } catch {

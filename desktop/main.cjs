@@ -61,10 +61,14 @@ let window;
 let windowLoading;
 let pairingPopupWindow;
 let pairingPopupLoading;
+let pairingPopupReady = false;
+let pairingPopupStealFocus = true;
 let pairingPopupFocusId = null;
+let pairingPopupFocusNonce = 0;
+let pairingPopupApproving = 0;
 let pairingPopupHoldUntil = 0;
 let pairingPopupCloseTimer = null;
-let activePairingNotification = null;
+const activePairingNotifications = new Set();
 let tray;
 let quitJob;
 let quitAllowed = false;
@@ -724,7 +728,7 @@ function requestQuit() {
       await diagnosticsLog.flush().catch(() => {});
       quitAllowed = true;
       pairingPrompt.dispose();
-      activePairingNotification = null;
+      activePairingNotifications.clear();
       clearInterval(timer);
       tray?.destroy();
       app.quit();
@@ -1183,12 +1187,22 @@ function registerIpc() {
   const pairingPopupActions = {
     getState: async () => pairingPopupState(),
     approvePairing: async value => {
+      pairingPopupApproving += 1;
       try {
         await host.approvePairing(value);
+        if (!host.getState().pairings?.length) {
+          pairingPopupHoldUntil = Math.max(pairingPopupHoldUntil, Date.now() + 900);
+        }
         return pairingPopupState();
       } catch (error) {
-        pairingPopupHoldUntil = Date.now() + 4000;
+        pairingPopupHoldUntil = Math.max(pairingPopupHoldUntil, Date.now() + 4000);
         throw error;
+      } finally {
+        pairingPopupApproving = Math.max(0, pairingPopupApproving - 1);
+        if (pairingPopupApproving === 0 && !host.getState().pairings?.length &&
+            pairingPopupWindow && !pairingPopupWindow.isDestroyed()) {
+          closePairingPopup(false);
+        }
       }
     },
     cancelPairing: async id => {
@@ -1229,6 +1243,7 @@ function pairingPopupState() {
     phase: hostState.phase,
     pairings: hostState.phase === 'running' ? (hostState.pairings ?? []) : [],
     focusPairingId: pairingPopupFocusId,
+    focusNonce: pairingPopupFocusNonce,
     language: preferences.language || 'zh-CN',
     theme: preferences.theme || 'system',
     platform: process.platform
@@ -1248,11 +1263,12 @@ function closePairingPopup(force = false) {
     pairingPopupCloseTimer = null;
   }
   if (!pairingPopupWindow || pairingPopupWindow.isDestroyed()) return;
+  if (!force && !quitAllowed && pairingPopupApproving > 0) return;
   const remainingHold = force ? 0 : pairingPopupHoldUntil - Date.now();
   if (remainingHold > 0 && !quitAllowed) {
     pairingPopupCloseTimer = setTimeout(() => {
       pairingPopupCloseTimer = null;
-      if (!host.getState().pairings?.length) closePairingPopup(true);
+      if (pairingPopupApproving === 0 && !host.getState().pairings?.length) closePairingPopup(true);
     }, remainingHold);
     pairingPopupCloseTimer.unref?.();
     return;
@@ -1264,17 +1280,21 @@ function closePairingPopup(force = false) {
 async function openPairingPopup({ focusPairingId = null, stealFocus = true } = {}) {
   if (quitAllowed || smoke) return;
   pairingPopupFocusId = focusPairingId;
+  pairingPopupFocusNonce += 1;
+  pairingPopupStealFocus = stealFocus;
   if (pairingPopupWindow && !pairingPopupWindow.isDestroyed()) {
-    publishPairingPopup();
-    if (stealFocus) {
-      pairingPopupWindow.show();
-      pairingPopupWindow.focus();
+    if (pairingPopupReady) {
+      publishPairingPopup();
+      if (stealFocus) {
+        pairingPopupWindow.show();
+        pairingPopupWindow.focus();
+      }
     }
     return;
   }
 
   const popupWidth = 400;
-  const popupHeight = 320;
+  const popupHeight = 368;
   let x;
   let y;
   try {
@@ -1285,9 +1305,11 @@ async function openPairingPopup({ focusPairingId = null, stealFocus = true } = {
       : Math.round(workArea.y + workArea.height - popupHeight - 16);
   } catch {}
 
+  pairingPopupReady = false;
   const popup = new BrowserWindow({
     width: popupWidth,
     height: popupHeight,
+    useContentSize: true,
     ...(Number.isFinite(x) && Number.isFinite(y) ? { x, y } : {}),
     show: false,
     resizable: false,
@@ -1315,9 +1337,14 @@ async function openPairingPopup({ focusPairingId = null, stealFocus = true } = {
   popup.webContents.on('will-navigate', event => event.preventDefault());
   popup.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   popup.webContents.session.setPermissionCheckHandler(() => false);
+  popup.on('focus', () => {
+    if (isWin) popup.flashFrame(false);
+  });
   popup.once('ready-to-show', () => {
     if (quitAllowed || popup.isDestroyed() || pairingPopupWindow !== popup) return;
-    if (stealFocus) {
+    pairingPopupReady = true;
+    publishPairingPopup();
+    if (pairingPopupStealFocus) {
       popup.show();
       popup.focus();
     } else {
@@ -1331,7 +1358,9 @@ async function openPairingPopup({ focusPairingId = null, stealFocus = true } = {
     if (pairingPopupWindow === popup) {
       pairingPopupWindow = undefined;
       pairingPopupLoading = undefined;
+      pairingPopupReady = false;
       pairingPopupFocusId = null;
+      pairingPopupApproving = 0;
     }
   });
 
@@ -1360,9 +1389,9 @@ function showPairingNotification({ pairing, totalCount }) {
       pairingPrompt.openPrompt(pairing?.id || null);
     });
     notification.on('close', () => {
-      if (activePairingNotification === notification) activePairingNotification = null;
+      activePairingNotifications.delete(notification);
     });
-    activePairingNotification = notification;
+    activePairingNotifications.add(notification);
     notification.show();
   } catch (error) {
     logDesktop(`pairing notification failed: ${error?.message || error}`);
@@ -1431,6 +1460,7 @@ async function createWindow() {
   view.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
   view.webContents.session.setPermissionCheckHandler(() => false);
   view.on('focus', () => {
+    if (isWin) view.flashFrame(false);
     if (isMac) {
       void host.refresh().finally(publish);
     }

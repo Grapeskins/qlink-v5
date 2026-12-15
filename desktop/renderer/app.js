@@ -101,6 +101,10 @@ const addDeviceDialog = byId('add-device-dialog');
 const clientPairDialog = byId('client-pair-dialog');
 const launchStreamDialog = byId('launch-stream-dialog');
 const logsDialog = byId('logs-dialog');
+const modalDialogs = [
+  pairDialog, preferencesDialog, permissionGuideDialog, confirmDialog,
+  applicationDialog, addDeviceDialog, clientPairDialog, launchStreamDialog, logsDialog
+];
 
 const applicationFields = {
   name: byId('stream-app-name'),
@@ -123,6 +127,8 @@ let pairValidationFailed = false;
 let pairExpired = false;
 let pairSubmitting = false;
 let pairingsSyncedAt = Date.now();
+let pendingPairingPrompt = null;
+const failedPairingIds = new Set();
 let confirmation;
 let currentPage = 'devices';
 let currentHostTab = 'overview';
@@ -1339,12 +1345,17 @@ function receiveState(next) {
   const phaseChanged = state?.phase !== next.phase;
   state = next;
   pairingsSyncedAt = Date.now();
+  const activeIds = new Set((next.phase === 'running' && Array.isArray(next.pairings) ? next.pairings : []).map(p => p.id));
+  for (const id of [...failedPairingIds]) {
+    if (!activeIds.has(id)) failedPairingIds.delete(id);
+  }
   if (phaseChanged) {
     applications = null;
     applicationsError = '';
   }
   render();
   if (phaseChanged && currentPage === 'host' && currentHostTab === 'apps') void refreshApplications();
+  if (!busy) flushPendingPairingPrompt();
 }
 
 async function run(command, report = showError) {
@@ -1362,6 +1373,7 @@ async function run(command, report = showError) {
   } finally {
     busy = false;
     render();
+    flushPendingPairingPrompt();
   }
 }
 
@@ -1519,7 +1531,8 @@ function renderPairing() {
   const activePairings = state?.phase === 'running' ? (state.pairings ?? []) : [];
   const isLegacy = currentPairing.id === null;
   const live = isLegacy ? currentPairing : activePairings.find(p => p.id === currentPairing.id);
-  if (!isLegacy && !live && !pairSubmitting) {
+  const failedPreviously = !isLegacy && failedPairingIds.has(currentPairing.id);
+  if ((!isLegacy && !live && !pairSubmitting) || failedPreviously) {
     pairExpired = true;
   } else if (live) {
     currentPairing = live;
@@ -1537,8 +1550,14 @@ function renderPairing() {
     if (showQueue && queueCount) {
       queueCount.textContent = t('pairingPopupQueue', { current: activeIndex + 1, total: activePairings.length });
     }
-    if (queuePrev) queuePrev.disabled = busy;
-    if (queueNext) queueNext.disabled = busy;
+    if (queuePrev) {
+      queuePrev.disabled = busy;
+      queuePrev.setAttribute('aria-label', t('pairingPopupPrev'));
+    }
+    if (queueNext) {
+      queueNext.disabled = busy;
+      queueNext.setAttribute('aria-label', t('pairingPopupNext'));
+    }
   }
 
   const meta = byId('pair-dialog-meta');
@@ -1594,6 +1613,23 @@ function openPairing(pairing) {
   renderPairing();
   if (!pairDialog.open) pairDialog.showModal();
   byId('pair-pin').focus();
+}
+
+function hasOpenModalDialog() {
+  return Boolean(ui.querySelector?.('dialog[open]')) || modalDialogs.some(dialog => Boolean(dialog?.open));
+}
+
+function flushPendingPairingPrompt() {
+  if (!pendingPairingPrompt || !state || busy) return;
+  const { pairingId, forceFocus } = pendingPairingPrompt;
+  pendingPairingPrompt = null;
+  if (state.phase !== 'running') return;
+  const pairings = state.pairings ?? [];
+  if (!pairings.length) return;
+  if (!forceFocus && hasOpenModalDialog()) return;
+  if (pairDialog.open && !forceFocus && currentPairing && !pairExpired) return;
+  const target = (pairingId && pairings.find(p => p.id === pairingId)) || pairings[0];
+  if (target) openPairing(target);
 }
 
 function stepPairDialogQueue(delta) {
@@ -1936,12 +1972,14 @@ byId('pin-form').addEventListener('submit', async (event) => {
   pairValidationFailed = false;
   pairSubmitting = true;
   setStatusMessage('pair-feedback', t('pairingPopupVerifying'));
+  const submittedId = currentPairing.id;
   const success = await run(() => api.approvePairing({
-    id: currentPairing.id,
+    id: submittedId,
     pin,
     name
   }), () => {
-    pairExpired = currentPairing?.id !== null;
+    if (submittedId !== null) failedPairingIds.add(submittedId);
+    pairExpired = submittedId !== null;
     setStatusMessage('pair-feedback', t('pairingPopupWrongPin'));
   });
   pairSubmitting = false;
@@ -2289,12 +2327,8 @@ byId('restart-engine-permissions')?.addEventListener('click', restartPermissionE
 if (api) {
   const unsubscribe = api.onState(receiveState);
   const unsubscribePrompt = api.onOpenPairingPrompt?.(({ pairingId, forceFocus } = {}) => {
-    if (state?.phase !== 'running') return;
-    const pairings = state.pairings ?? [];
-    if (!pairings.length) return;
-    if (pairDialog.open && !forceFocus && currentPairing && !pairExpired) return;
-    const target = (pairingId && pairings.find(p => p.id === pairingId)) || pairings[0];
-    if (target) openPairing(target);
+    pendingPairingPrompt = { pairingId: pairingId || null, forceFocus: Boolean(forceFocus) };
+    flushPendingPairingPrompt();
   });
   const pairingCountdownTimer = typeof setInterval === 'function'
     ? setInterval(() => {

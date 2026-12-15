@@ -334,3 +334,56 @@ test('pairing-popup UI handles Tailscale badge, queue switching, Escape dismiss,
 
   popup.destroy();
 });
+
+test('pairing-popup does not yank focus on routine polls and switches selection on explicit focusNonce', async (t) => {
+  const { doc, elements } = createStubPopupDom();
+  let stateListener = null;
+
+  const api = {
+    getState: async () => ({
+      phase: 'running',
+      pairings: [P1, P2],
+      focusPairingId: P1.id,
+      focusNonce: 1,
+      language: 'en',
+      theme: 'light'
+    }),
+    approvePairing: async () => ({ phase: 'running', pairings: [] }),
+    cancelPairing: async () => ({ phase: 'running', pairings: [] }),
+    dismiss: async () => {},
+    onState: cb => { stateListener = cb; return () => {}; }
+  };
+
+  const popup = initPairingPopup(doc, api);
+  t.after(() => popup.destroy());
+  await new Promise(r => setImmediate(r));
+
+  // Initial load focuses #pin-input on P1
+  assert.equal(elements.get('device-name').textContent, 'iPad Pro');
+  assert.equal(doc.activeElement, elements.get('pin-input'));
+
+  // User tabs to Reject button; routine 1.5s state push (same focusNonce) must NOT yank focus back
+  elements.get('reject-btn').focus();
+  assert.equal(doc.activeElement, elements.get('reject-btn'));
+  stateListener({
+    phase: 'running',
+    pairings: [{ ...P1, expiresInMs: 238000 }, { ...P2, expiresInMs: 293000 }],
+    focusPairingId: P1.id,
+    focusNonce: 1,
+    language: 'en',
+    theme: 'light'
+  });
+  assert.equal(doc.activeElement, elements.get('reject-btn'));
+
+  // Explicit click on P2 in tray menu increments focusNonce -> switches selection to P2 and focuses PIN input
+  stateListener({
+    phase: 'running',
+    pairings: [P1, P2],
+    focusPairingId: P2.id,
+    focusNonce: 2,
+    language: 'en',
+    theme: 'light'
+  });
+  assert.equal(elements.get('device-name').textContent, 'MacBook Air');
+  assert.equal(doc.activeElement, elements.get('pin-input'));
+});

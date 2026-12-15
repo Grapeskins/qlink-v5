@@ -1432,3 +1432,67 @@ test('host pairing UX shows nav badge, Tailscale source, reject action, prompt a
   assert.equal(savedPrefs.length, 1);
   assert.equal(savedPrefs[0].pairingPopupEnabled, false);
 });
+
+test('main pairing prompt buffers before initial getState, avoids stacking over open dialogs, keeps wrong-PIN disabled, and localizes queue labels', async () => {
+  let promptListener = null;
+  let resolveInitial;
+  const p1 = {
+    id: '0123456789abcdef0123456789abcdef',
+    name: 'iPad',
+    address: '192.168.1.20',
+    expiresInMs: 240000,
+    viaTailscale: false
+  };
+  const p2 = {
+    id: 'fedcba9876543210fedcba9876543210',
+    name: 'MacBook',
+    address: '127.0.0.1',
+    expiresInMs: 290000,
+    viaTailscale: true
+  };
+  const initial = getState({
+    phase: 'running',
+    pairings: [p1, p2],
+    preferences: { theme: 'system', launchAtLogin: false, language: 'en', pairingPopupEnabled: false }
+  });
+
+  const renderer = mount(
+    initial,
+    async () => { throw new Error('PIN mismatch'); },
+    undefined,
+    {
+      getState: () => new Promise((resolve) => { resolveInitial = () => resolve(initial); }),
+      onOpenPairingPrompt: (cb) => {
+        promptListener = cb;
+        return () => { promptListener = null; };
+      }
+    }
+  );
+
+  // Prompt arrives BEFORE initial getState resolves -> buffered until getState settles
+  assert.ok(promptListener);
+  promptListener({ pairingId: p2.id, forceFocus: true });
+  assert.equal(Boolean(renderer.element('pair-dialog').open), false);
+
+  resolveInitial();
+  await nextTurn();
+  await nextTurn();
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.equal(renderer.element('pair-name').value, 'MacBook');
+  assert.equal(renderer.element('pair-queue-prev').attributes.get('aria-label'), 'Previous request');
+  assert.equal(renderer.element('pair-queue-next').attributes.get('aria-label'), 'Next request');
+
+  // Wrong PIN keeps form disabled even before next poll removes p2 from state.pairings
+  renderer.element('pair-pin').value = '9999';
+  await renderer.element('pin-form').handlers.get('submit')({ preventDefault() {} });
+  await nextTurn();
+  assert.equal(renderer.element('pair-pin').disabled, true);
+  assert.equal(renderer.element('approve-pin').disabled, true);
+  assert.match(renderer.element('pair-feedback').textContent, /PIN did not match/i);
+
+  // Close pair-dialog and open preferences-dialog: non-forced prompt must NOT stack over open modal
+  renderer.element('pair-dialog').close();
+  renderer.element('preferences-dialog').showModal();
+  promptListener({ pairingId: p1.id, forceFocus: false });
+  assert.equal(Boolean(renderer.element('pair-dialog').open), false);
+});

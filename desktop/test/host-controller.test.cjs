@@ -174,11 +174,13 @@ test('preserves structured portConflict on startup failure and clears it on retr
   assert.equal(host.getState().portConflict, null);
 });
 
-test('refreshPairings polls only getPairings, deduplicates in-flight calls, and skips when stopped', async () => {
+test('refreshPairings polls only getPairings when idle, fetches getSessions when pairings arrive, deduplicates in-flight calls, and skips when stopped', async () => {
   let getPairingsCalls = 0;
   let getDevicesCalls = 0;
+  let getSessionsCalls = 0;
   let resolveSlow;
   let pending = [];
+  let liveSessions = [];
   const host = createHostController({
     open: async () => ({
       engine: { exited: new Promise(() => {}), failure: () => 0, stop: async () => {} },
@@ -186,12 +188,12 @@ test('refreshPairings polls only getPairings, deduplicates in-flight calls, and 
         getDevices: async () => { getDevicesCalls += 1; return []; },
         getPairings: () => {
           getPairingsCalls += 1;
-          if (getPairingsCalls === 2) {
+          if (getPairingsCalls === 3) {
             return new Promise(resolve => { resolveSlow = () => resolve(pending); });
           }
           return Promise.resolve(pending);
         },
-        getSessions: async () => []
+        getSessions: async () => { getSessionsCalls += 1; return liveSessions; }
       },
       settings,
       outputId: ''
@@ -205,14 +207,24 @@ test('refreshPairings polls only getPairings, deduplicates in-flight calls, and 
   await host.start();
   assert.equal(getDevicesCalls, 1);
   assert.equal(getPairingsCalls, 1);
+  assert.equal(getSessionsCalls, 1);
 
+  // Idle background poll: only getPairings, NO getSessions
+  await host.refreshPairings();
+  assert.equal(getPairingsCalls, 2);
+  assert.equal(getSessionsCalls, 1);
+
+  // Non-empty pairings: deduplicates in-flight calls AND refreshes live sessions for active-stream guard
   pending = [{ id: '0123456789abcdef0123456789abcdef', name: 'iPad', address: '192.168.1.20', expiresInMs: 280000, viaTailscale: false }];
+  liveSessions = [{ deviceId: 'tv-1', name: 'Living Room TV', source: 'primary' }];
   const first = host.refreshPairings();
   const second = host.refreshPairings();
-  assert.equal(getPairingsCalls, 2);
+  assert.equal(getPairingsCalls, 3);
   assert.equal(getDevicesCalls, 1);
   resolveSlow();
   await Promise.all([first, second]);
+  assert.equal(getSessionsCalls, 2);
   assert.equal(host.getState().pairings.length, 1);
   assert.equal(host.getState().pairings[0].name, 'iPad');
+  assert.equal(host.getState().sessions.length, 1);
 });
