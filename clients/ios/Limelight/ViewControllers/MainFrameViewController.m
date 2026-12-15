@@ -122,12 +122,19 @@ static NSMutableSet* hostList;
     dispatch_async(dispatch_get_main_queue(), ^{
         // Store the cert from pairing with the host
         self->_selectedHost.serverCert = serverCert;
-        
-        [self->_pairAlert dismissViewControllerAnimated:YES completion:nil];
+
+        UIAlertController *pairAlert = self->_pairAlert;
         self->_pairAlert = nil;
-        
-        [self->_discMan startDiscovery];
-        [self alreadyPaired];
+        void (^finishPairing)(void) = ^{
+            [self->_discMan startDiscovery];
+            [self alreadyPaired];
+        };
+
+        if (pairAlert != nil && pairAlert.presentingViewController != nil) {
+            [pairAlert dismissViewControllerAnimated:YES completion:finishPairing];
+        } else {
+            finishPairing();
+        }
     });
 }
 

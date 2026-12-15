@@ -312,7 +312,12 @@ static void CheckDeviceBrowserPushNavigation(void) {
                 [discMan performSelector:NSSelectorFromString(@"stopDiscovery")];
 #pragma clang diagnostic pop
             }
+            [mainVC setValue:nil forKey:@"_discMan"];
             [mainVC setValue:@YES forKey:@"_background"];
+        });
+        // Drain any already-queued mDNS updateAllHosts: main-queue dispatch before pushing hostA.
+        usleep(100000);
+        OnMain(^{
             [mainBrowser updateHosts:@[hostA]];
             [mainVC setValue:hostA forKey:@"_selectedHost"];
             [mainVC setValue:@YES forKey:@"_showHiddenApps"];
@@ -365,6 +370,68 @@ static void CheckDeviceBrowserPushNavigation(void) {
         Require(WaitForConditionOnMain(2.5, ^BOOL {
             return ![loadingFrame isShown] && loadingCompletions == 2;
         }), @"Overlapping dismissLoadingFrame: calls dropped a completion handler");
+
+        // 10) LoadingFrameViewController with presented == YES and presentingViewController == nil
+        //     must NOT wedge dismissing = YES or drop completions.
+        __block NSInteger orphanCompletions = 0;
+        OnMain(^{
+            Require(loadingFrame.presentingViewController == nil,
+                    @"Expected loadingFrame to be unpresented before orphan-state check");
+            [loadingFrame setValue:@YES forKey:@"presented"];
+            [loadingFrame dismissLoadingFrame:^{ orphanCompletions++; }];
+            Require(orphanCompletions == 1,
+                    @"dismissLoadingFrame: with presented == YES and presentingViewController == nil did not complete immediately");
+            Require(![loadingFrame isShown],
+                    @"Orphan dismissLoadingFrame: left presented == YES");
+            Require(![[loadingFrame valueForKey:@"dismissing"] boolValue],
+                    @"Orphan dismissLoadingFrame: left dismissing == YES");
+            // Subsequent dismiss must still work cleanly
+            [loadingFrame dismissLoadingFrame:^{ orphanCompletions++; }];
+            Require(orphanCompletions == 2,
+                    @"Subsequent dismissLoadingFrame: after orphan recovery failed to run completion");
+        });
+
+        // 11) LoadingFrameViewController dismissed while a child UIAlertController is mid-dismiss
+        //     (simulating pairSuccessful: race): both must dismiss cleanly and completion must fire.
+        __block NSInteger childRaceCompletions = 0;
+        __block BOOL childAlertPresented = NO;
+        OnMain(^{
+            [loadingFrame showLoadingFrame:^{
+                UIAlertController *childAlert = [UIAlertController alertControllerWithTitle:@"Pairing"
+                                                                                    message:@"Enter PIN"
+                                                                             preferredStyle:UIAlertControllerStyleAlert];
+                [childAlert addAction:[UIAlertAction actionWithTitle:@"Cancel"
+                                                               style:UIAlertActionStyleCancel
+                                                             handler:nil]];
+                [loadingFrame presentViewController:childAlert animated:NO completion:^{
+                    childAlertPresented = YES;
+                    // Begin animated dismissal of childAlert and immediately request loadingFrame dismissal
+                    [childAlert dismissViewControllerAnimated:YES completion:nil];
+                    [loadingFrame dismissLoadingFrame:^{
+                        childRaceCompletions++;
+                    }];
+                }];
+            }];
+        });
+        Require(WaitForConditionOnMain(3.0, ^BOOL {
+            return childAlertPresented &&
+                   ![loadingFrame isShown] &&
+                   ![[loadingFrame valueForKey:@"dismissing"] boolValue] &&
+                   loadingFrame.presentingViewController == nil &&
+                   loadingFrame.presentedViewController == nil &&
+                   childRaceCompletions == 1;
+        }), @"dismissLoadingFrame: wedged or dropped completion when child alert was mid-dismiss");
+
+        // 12) LoadingFrameViewController dismissLoadingFrame: called off main thread executes completion on main thread
+        __block BOOL bgCompletionRanOnMain = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            [loadingFrame dismissLoadingFrame:^{
+                bgCompletionRanOnMain = NSThread.isMainThread;
+            }];
+        });
+        Require(WaitForConditionOnMain(2.0, ^BOOL {
+            return bgCompletionRanOnMain;
+        }), @"Background-thread dismissLoadingFrame: did not invoke completion on main thread");
     } @finally {
         OnMain(^{
             if (window && savedRoot) {
@@ -373,7 +440,7 @@ static void CheckDeviceBrowserPushNavigation(void) {
         });
     }
 
-    puts("Device detail push runtime checks passed: embedded UINavigationController push/pop, same-host in-place refresh, cross-host replacement, safe-area layout, interactivePopGestureRecognizer root/pushed/disabled/scroll-yield guards, cancelled-swipe rollback, completed-swipe MainFrame sync, host-removal pop, and LoadingFrame completion queueing.");
+    puts("Device detail push runtime checks passed: embedded UINavigationController push/pop, same-host in-place refresh, cross-host replacement, safe-area layout, interactivePopGestureRecognizer root/pushed/disabled/scroll-yield guards, cancelled-swipe rollback, completed-swipe MainFrame sync, host-removal pop, and LoadingFrame dismissal queueing/orphan/child-modal/main-thread guards.");
 }
 
 __attribute__((constructor)) static void StartDeviceDetailPushCheck(void) {
