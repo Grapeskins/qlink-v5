@@ -24,7 +24,12 @@ test('NSIS installer supports custom directory selection and safe in-place upgra
   assert.match(nsi, /^!insertmacro MUI_PAGE_DIRECTORY$/m);
 
   // Upgrade reads 64-bit HKLM InstallLocation and locks the directory widgets on the directory page.
-  assert.match(nsi, /SetRegView 64/);
+  const onInitFn = nsi.match(/Function \.onInit[\s\S]*?FunctionEnd/);
+  const unOnInitFn = nsi.match(/Function un\.onInit[\s\S]*?FunctionEnd/);
+  assert.ok(onInitFn, 'Function .onInit must exist');
+  assert.ok(unOnInitFn, 'Function un.onInit must exist');
+  assert.match(onInitFn[0], /^\s*SetRegView 64$/m);
+  assert.match(unOnInitFn[0], /^\s*SetRegView 64$/m);
   assert.match(nsi, /ReadRegStr \$1 HKLM "\$\{SETUP_KEY\}" "InstallLocation"/);
   assert.match(nsi, /StrCpy \$INSTDIR \$1/);
   assert.match(nsi, /Function DirectoryPageShow[\s\S]*?EnableWindow \$mui\.DirectoryPage\.Directory 0[\s\S]*?EnableWindow \$mui\.DirectoryPage\.BrowseButton 0[\s\S]*?FunctionEnd/);
@@ -50,7 +55,9 @@ test('NSIS installer quotes all $INSTDIR paths safely for spaces and Unicode', (
 test('NSIS Finish page offers a default-checked de-elevated launch option skipped in silent mode', () => {
   const instFilesIdx = nsi.indexOf('!insertmacro MUI_PAGE_INSTFILES');
   const finishIdx = nsi.indexOf('!insertmacro MUI_PAGE_FINISH');
+  const langIdx = nsi.indexOf('!insertmacro MUI_LANGUAGE');
   assert.ok(instFilesIdx > 0 && finishIdx > instFilesIdx, 'MUI_PAGE_FINISH must follow MUI_PAGE_INSTFILES');
+  assert.ok(langIdx > finishIdx, 'MUI_PAGE_FINISH must precede MUI_LANGUAGE');
 
   assert.match(nsi, /^!define MUI_FINISHPAGE_RUN$/m);
   assert.match(nsi, /^!define MUI_FINISHPAGE_RUN_TEXT "Launch SideLantern"$/m);
@@ -64,31 +71,65 @@ test('NSIS Finish page offers a default-checked de-elevated launch option skippe
   assert.doesNotMatch(launchFn[0], /ExecShell|ExecWait.*SideLantern\.exe/);
 });
 
-test('SetupSupport launch-app de-elevates via the interactive desktop shell token and environment', () => {
+test('SetupSupport launch-app de-elevates via COM IShellDispatch2 with token-privilege fallback', () => {
   assert.match(setupSupport, /case "launch-app": LaunchApp\(\); return 0;/);
+
+  // Primary path: COM Shell de-elevation on an STA thread via IShellWindows -> IShellDispatch2.ShellExecute.
+  assert.match(setupSupport, /9BA05972-F6A8-11CF-A442-00A0C90A8F39/);
+  assert.match(setupSupport, /interface IShellWindows/);
+  assert.match(setupSupport, /interface IShellBrowser/);
+  assert.match(setupSupport, /interface IShellFolderViewDual/);
+  assert.match(setupSupport, /interface IShellDispatch2/);
+  assert.match(setupSupport, /FindWindowSW\(/);
+  assert.match(setupSupport, /QueryActiveShellView\(/);
+  assert.match(setupSupport, /shellDispatch\.ShellExecute\(AppPath, "", InstallPath, "open", SwShowNormal\)/);
+  assert.match(setupSupport, /ApartmentState\.STA/);
+  assert.match(setupSupport, /Marshal\.FinalReleaseComObject\(/);
+
+  // Fallback path: explicitly enable required privileges before CreateProcessWithTokenW.
+  assert.match(setupSupport, /LookupPrivilegeValue\(/);
+  assert.match(setupSupport, /AdjustTokenPrivileges\(/);
+  assert.match(setupSupport, /"SeIncreaseQuotaPrivilege"/);
+  assert.match(setupSupport, /"SeImpersonatePrivilege"/);
+  assert.match(setupSupport, /GetShellWindow\(\)/);
+  assert.match(setupSupport, /DuplicateTokenEx\(/);
+  assert.match(setupSupport, /CreateEnvironmentBlock\(/);
+  assert.match(setupSupport, /CreateProcessWithTokenW\(/);
+  assert.match(setupSupport, /DestroyEnvironmentBlock\(/);
+
   const launchMethod = setupSupport.match(/private static void LaunchApp\(\)[\s\S]*?\n    \}/);
   assert.ok(launchMethod, 'LaunchApp method must exist in SetupSupport.cs');
   assert.match(launchMethod[0], /VerifyPackage\(true\);/);
-  assert.match(launchMethod[0], /GetShellWindow\(\)/);
-  assert.match(launchMethod[0], /DuplicateTokenEx\(/);
-  assert.match(launchMethod[0], /CreateEnvironmentBlock\(/);
-  assert.match(launchMethod[0], /CreateProcessWithTokenW\(/);
-  assert.match(launchMethod[0], /DestroyEnvironmentBlock\(/);
+  const shellIdx = launchMethod[0].indexOf('LaunchViaShell();');
+  const tokenIdx = launchMethod[0].indexOf('LaunchViaShellToken();');
+  assert.ok(shellIdx > 0 && tokenIdx > shellIdx, 'LaunchApp must try COM Shell launch before token fallback');
 });
 
-test('ProtectedInstallPath allows custom local NTFS folders while hardening $INSTDIR itself', () => {
+test('ProtectedInstallPath allows custom local NTFS folders while hardening $INSTDIR without TOCTOU races', () => {
   // Parents are checked for reparse points (no junctions/links/mount points) without rejecting user-owned drives/folders.
   assert.match(protectedPath, /private static void CheckParentDirectory\(string path, bool requireExisting\)/);
   assert.match(protectedPath, /FileAttributes\.ReparsePoint/);
   assert.doesNotMatch(protectedPath, /A parent folder is owned by a regular user/);
 
+  // Existing target directories are hardened via an open no-follow handle + SetSecurityInfo (not Directory.SetAccessControl).
+  assert.doesNotMatch(protectedPath, /Directory\.SetAccessControl\(/);
+  assert.match(protectedPath, /CreateFileW\(/);
+  assert.match(protectedPath, /FileFlagBackupSemantics \| FileFlagOpenReparsePoint/);
+  assert.match(protectedPath, /GetFileInformationByHandle\(/);
+  assert.match(protectedPath, /SetSecurityInfo\(/);
+  assert.match(protectedPath, /OwnerSecurityInformation \| DaclSecurityInformation \| ProtectedDaclSecurityInformation/);
+
   // Target install directory itself still enforces strict owner and ACL protection.
   assert.match(protectedPath, /private static void CheckDirectory\(string path\)/);
   assert.match(protectedPath, /Directory\.GetAccessControl\(path, AccessControlSections\.Access \| AccessControlSections\.Owner\)/);
-  assert.match(protectedPath, /Directory\.SetAccessControl\(full, security\)/);
 
-  // Allows existing empty folders and creates missing parent folders with default ACLs before hardening $INSTDIR.
-  assert.match(protectedPath, /Directory\.EnumerateFileSystemEntries\(full\)/);
+  // Create re-verifies emptiness AFTER ACL lockdown and Verify(full).
+  const createMethod = protectedPath.match(/internal static void Create\(string path\)[\s\S]*?\n    \}/);
+  assert.ok(createMethod, 'Create method must exist in ProtectedInstallPath.cs');
+  const verifyIdx = createMethod[0].indexOf('Verify(full);');
+  const emptyIdx = createMethod[0].indexOf('EnsureEmpty(full);');
+  assert.ok(verifyIdx > 0 && emptyIdx > verifyIdx, 'Create must re-check directory emptiness after Verify(full)');
+  assert.match(protectedPath, /Directory\.EnumerateFileSystemEntries\(path\)/);
   assert.match(protectedPath, /if \(!String\.IsNullOrEmpty\(parent\) && !Directory\.Exists\(parent\)\)/);
 
   // Preserves fixed local NTFS and outside-Windows checks.

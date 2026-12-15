@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
+using System.Threading;
 using Microsoft.Win32;
 
 internal static class SetupSupport
@@ -42,11 +43,136 @@ internal static class SetupSupport
     private const uint TokenAssignPrimary = 0x0001;
     private const uint TokenDuplicate = 0x0002;
     private const uint TokenQuery = 0x0008;
+    private const uint TokenAdjustPrivileges = 0x0020;
     private const uint TokenAdjustDefault = 0x0080;
     private const uint TokenAdjustSessionId = 0x0100;
+    private const uint SePrivilegeEnabled = 0x00000002;
     private const int SecurityImpersonation = 2;
     private const int TokenPrimary = 1;
     private const uint CreateUnicodeEnvironment = 0x00000400;
+    private const int SwcDesktop = 0x08;
+    private const int SwfoNeedDispatch = 0x01;
+    private const uint SvgioBackground = 0;
+    private const int SwShowNormal = 1;
+    private static readonly Guid ClsidShellWindows = new Guid("9BA05972-F6A8-11CF-A442-00A0C90A8F39");
+    private static readonly Guid SidTopLevelBrowser = new Guid("4C96BE40-915C-11CF-99D3-00AA004AE837");
+    private static readonly Guid IidShellBrowser = new Guid("000214E2-0000-0000-C000-000000000046");
+    private static readonly Guid IidDispatch = new Guid("00020400-0000-0000-C000-000000000046");
+
+    [ComImport]
+    [Guid("85CB6900-4D95-11CF-960C-0080C7F4EE85")]
+    [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface IShellWindows
+    {
+        void _Slot0();
+        void _Slot1();
+        void _Slot2();
+        void _Slot3();
+        void _Slot4();
+        void _Slot5();
+        void _Slot6();
+        void _Slot7();
+        [return: MarshalAs(UnmanagedType.IDispatch)]
+        object FindWindowSW(
+            [MarshalAs(UnmanagedType.Struct)] ref object pvarLoc,
+            [MarshalAs(UnmanagedType.Struct)] ref object pvarLocRoot,
+            int swClass,
+            out int pHWND,
+            int swfwOptions);
+    }
+
+    [ComImport]
+    [Guid("6D5140C1-7436-11CE-8034-00AA006009FA")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IServiceProvider
+    {
+        [return: MarshalAs(UnmanagedType.IUnknown)]
+        object QueryService(ref Guid guidService, ref Guid riid);
+    }
+
+    [ComImport]
+    [Guid("000214E2-0000-0000-C000-000000000046")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellBrowser
+    {
+        void _Slot0();
+        void _Slot1();
+        void _Slot2();
+        void _Slot3();
+        void _Slot4();
+        void _Slot5();
+        void _Slot6();
+        void _Slot7();
+        void _Slot8();
+        void _Slot9();
+        void _Slot10();
+        void _Slot11();
+        [return: MarshalAs(UnmanagedType.Interface)]
+        IShellView QueryActiveShellView();
+    }
+
+    [ComImport]
+    [Guid("000214E3-0000-0000-C000-000000000046")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellView
+    {
+        void _Slot0();
+        void _Slot1();
+        void _Slot2();
+        void _Slot3();
+        void _Slot4();
+        void _Slot5();
+        void _Slot6();
+        void _Slot7();
+        void _Slot8();
+        void _Slot9();
+        void _Slot10();
+        void _Slot11();
+        [return: MarshalAs(UnmanagedType.IUnknown)]
+        object GetItemObject(uint uItem, ref Guid riid);
+    }
+
+    [ComImport]
+    [Guid("E7A1AF80-4D96-11CF-960C-0080C7F4EE85")]
+    [InterfaceType(ComInterfaceType.InterfaceIsDual)]
+    private interface IShellFolderViewDual
+    {
+        object Application { [return: MarshalAs(UnmanagedType.IDispatch)] get; }
+    }
+
+    [ComImport]
+    [Guid("A4C6892C-3BA9-11D2-9DEA-00C04FB16162")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+    private interface IShellDispatch2
+    {
+        void ShellExecute(
+            [MarshalAs(UnmanagedType.BStr)] string file,
+            [MarshalAs(UnmanagedType.Struct)] object vArgs,
+            [MarshalAs(UnmanagedType.Struct)] object vDir,
+            [MarshalAs(UnmanagedType.Struct)] object vOperation,
+            [MarshalAs(UnmanagedType.Struct)] object vShow);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Luid
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LuidAndAttributes
+    {
+        public Luid Luid;
+        public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenPrivileges
+    {
+        public uint PrivilegeCount;
+        public LuidAndAttributes Privileges;
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct StartupInfo
@@ -80,6 +206,9 @@ internal static class SetupSupport
         public uint dwThreadId;
     }
 
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
     [DllImport("user32.dll")]
     private static extern IntPtr GetShellWindow();
 
@@ -96,6 +225,15 @@ internal static class SetupSupport
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool LookupPrivilegeValue(string systemName, string name, out Luid luid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AdjustTokenPrivileges(IntPtr tokenHandle, [MarshalAs(UnmanagedType.Bool)] bool disableAllPrivileges,
+        ref TokenPrivileges newState, uint bufferLength, IntPtr previousState, IntPtr returnLength);
 
     [DllImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -514,9 +652,120 @@ internal static class SetupSupport
         }
     }
 
-    private static void LaunchApp()
+    private static void ReleaseComObject(object comObject)
     {
-        VerifyPackage(true);
+        if (comObject != null && Marshal.IsComObject(comObject))
+            Marshal.FinalReleaseComObject(comObject);
+    }
+
+    private static void LaunchViaShellOnSta()
+    {
+        object shellWindowsObj = null;
+        object desktopDispatch = null;
+        object shellBrowserObj = null;
+        IShellView shellView = null;
+        object backgroundDispatch = null;
+        object applicationObj = null;
+        try
+        {
+            Type shellWindowsType = Type.GetTypeFromCLSID(ClsidShellWindows, true);
+            shellWindowsObj = Activator.CreateInstance(shellWindowsType);
+            var shellWindows = (IShellWindows)shellWindowsObj;
+
+            object loc = 0; // CSIDL_DESKTOP
+            object locRoot = null;
+            int hwnd;
+            desktopDispatch = shellWindows.FindWindowSW(ref loc, ref locRoot, SwcDesktop, out hwnd, SwfoNeedDispatch);
+            if (desktopDispatch == null)
+                throw new InvalidOperationException("No active desktop shell view was found.");
+
+            var serviceProvider = (IServiceProvider)desktopDispatch;
+            Guid serviceId = SidTopLevelBrowser;
+            Guid browserIid = IidShellBrowser;
+            shellBrowserObj = serviceProvider.QueryService(ref serviceId, ref browserIid);
+            if (shellBrowserObj == null)
+                throw new InvalidOperationException("The desktop shell browser could not be queried.");
+
+            var shellBrowser = (IShellBrowser)shellBrowserObj;
+            shellView = shellBrowser.QueryActiveShellView();
+            if (shellView == null)
+                throw new InvalidOperationException("The active desktop shell view could not be queried.");
+
+            Guid dispatchIid = IidDispatch;
+            backgroundDispatch = shellView.GetItemObject(SvgioBackground, ref dispatchIid);
+            if (backgroundDispatch == null)
+                throw new InvalidOperationException("The desktop folder view could not be queried.");
+
+            var folderView = (IShellFolderViewDual)backgroundDispatch;
+            applicationObj = folderView.Application;
+            if (applicationObj == null)
+                throw new InvalidOperationException("The desktop shell application object could not be queried.");
+
+            var shellDispatch = (IShellDispatch2)applicationObj;
+            shellDispatch.ShellExecute(AppPath, "", InstallPath, "open", SwShowNormal);
+        }
+        finally
+        {
+            ReleaseComObject(applicationObj);
+            ReleaseComObject(backgroundDispatch);
+            ReleaseComObject(shellView);
+            ReleaseComObject(shellBrowserObj);
+            ReleaseComObject(desktopDispatch);
+            ReleaseComObject(shellWindowsObj);
+        }
+    }
+
+    private static void LaunchViaShell()
+    {
+        Exception staError = null;
+        var thread = new Thread(() =>
+        {
+            try { LaunchViaShellOnSta(); }
+            catch (Exception error) { staError = error; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (staError != null)
+            throw staError;
+    }
+
+    private static void TryEnablePrivilege(IntPtr tokenHandle, string privilegeName)
+    {
+        Luid luid;
+        if (!LookupPrivilegeValue(null, privilegeName, out luid))
+            return;
+        var privileges = new TokenPrivileges
+        {
+            PrivilegeCount = 1,
+            Privileges = new LuidAndAttributes
+            {
+                Luid = luid,
+                Attributes = SePrivilegeEnabled
+            }
+        };
+        AdjustTokenPrivileges(tokenHandle, false, ref privileges, 0, IntPtr.Zero, IntPtr.Zero);
+    }
+
+    private static void EnableTokenLaunchPrivileges()
+    {
+        IntPtr currentToken;
+        if (!OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out currentToken))
+            return;
+        try
+        {
+            TryEnablePrivilege(currentToken, "SeIncreaseQuotaPrivilege");
+            TryEnablePrivilege(currentToken, "SeImpersonatePrivilege");
+        }
+        finally
+        {
+            CloseHandle(currentToken);
+        }
+    }
+
+    private static void LaunchViaShellToken()
+    {
+        EnableTokenLaunchPrivileges();
         IntPtr shellWindow = GetShellWindow();
         if (shellWindow == IntPtr.Zero)
             throw new InvalidOperationException("No active desktop shell was found to launch SideLantern.");
@@ -557,6 +806,28 @@ internal static class SetupSupport
             if (primaryToken != IntPtr.Zero) CloseHandle(primaryToken);
             if (shellToken != IntPtr.Zero) CloseHandle(shellToken);
             if (shellProcess != IntPtr.Zero) CloseHandle(shellProcess);
+        }
+    }
+
+    private static void LaunchApp()
+    {
+        VerifyPackage(true);
+        try
+        {
+            LaunchViaShell();
+        }
+        catch (Exception shellError)
+        {
+            try
+            {
+                LaunchViaShellToken();
+            }
+            catch (Exception tokenError)
+            {
+                throw new InvalidOperationException(
+                    "SideLantern could not be launched via the desktop shell (" + shellError.Message +
+                    ") or shell token fallback (" + tokenError.Message + ").", tokenError);
+            }
         }
     }
 
