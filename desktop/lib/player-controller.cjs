@@ -1,6 +1,7 @@
 const { spawn: defaultSpawn } = require('node:child_process');
 const { once } = require('node:events');
 const { existsSync: defaultExistsSync } = require('node:fs');
+const { formatRemoteError } = require('./remote-error.cjs');
 
 const STOP_GRACE_MS = 3000;
 const KILL_GRACE_MS = 2000;
@@ -117,6 +118,7 @@ function createPlayerController({
   binaryPath = '',
   existsSync = defaultExistsSync,
   spawn = defaultSpawn,
+  getLanguage = () => 'zh-CN',
   onChange = () => {},
   onLog = () => {}
 } = {}) {
@@ -146,10 +148,20 @@ function createPlayerController({
     relayBitrateCapped: false
   };
 
+  let activeSessionMeta = { hostName: '', hostAddress: '', isOverlay: false };
   let child = null;
   let stopping = false;
   let stdoutBuffer = '';
   let queue = Promise.resolve();
+
+  function formatPlayerError(error) {
+    return formatRemoteError(error, {
+      hostName: activeSessionMeta.hostName || state.hostName,
+      hostAddress: activeSessionMeta.hostAddress,
+      isOverlay: activeSessionMeta.isOverlay,
+      language: typeof getLanguage === 'function' ? getLanguage() : 'zh-CN'
+    });
+  }
 
   function update(patch) {
     const next = { ...state, available: isAvailable(), ...patch };
@@ -176,6 +188,9 @@ function createPlayerController({
         : state.phase;
       const msg = typeof event.message === 'string' ? event.message : '';
       emitLog(`[lifecycle] state phase=${phase}${msg ? ` message=${msg}` : ''}`);
+      if (phase === 'stopped') {
+        activeSessionMeta = { hostName: '', hostAddress: '', isOverlay: false };
+      }
       update({
         phase: phase === 'stopped' ? 'idle' : phase,
         message: msg,
@@ -189,9 +204,13 @@ function createPlayerController({
         ? event.message
         : (typeof event.code === 'string' ? event.code : '播放器发生未知错误。');
       emitLog(`[lifecycle] error code=${event.code || 'UNKNOWN'} message=${errMsg}`);
+      const userError = formatPlayerError({
+        message: errMsg,
+        code: typeof event.code === 'string' ? event.code : ''
+      }) || errMsg;
       update({
         phase: 'error',
-        error: errMsg
+        error: userError
       });
       return;
     }
@@ -251,6 +270,7 @@ function createPlayerController({
 
     if (child === proc) child = null;
     stopping = false;
+    activeSessionMeta = { hostName: '', hostAddress: '', isOverlay: false };
     update({ phase: 'idle', hostId: null, hostName: '', appTitle: '', message: '', stats: null, relayMode: false, relayBitrateCapped: false });
   }
 
@@ -289,6 +309,11 @@ function createPlayerController({
         hostAddress: options.hostAddress,
         packetSize: options.packetSize
       });
+      activeSessionMeta = {
+        hostName: options.hostName || options.title || '',
+        hostAddress: options.targetHostAddress || (isLoopbackAddress(options.hostAddress) ? '' : String(options.hostAddress || '')),
+        isOverlay: isOverlayRoute(route) || isLoopbackAddress(options.hostAddress)
+      };
 
       // Security contract: NEVER pass riKeyHex or session secrets via argv!
       emitLog(
@@ -321,7 +346,7 @@ function createPlayerController({
             stats: null,
             relayMode: false,
             relayBitrateCapped: false,
-            error: error.message
+            error: formatPlayerError(error) || error.message
           });
         }
       });

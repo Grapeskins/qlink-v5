@@ -293,3 +293,54 @@ test('player controller enforces route-aware packetSize (1392B LAN vs 1024B Tail
   assert.equal(controller.getState().relayMode, false);
   assert.equal(controller.getState().relayBitrateCapped, false);
 });
+
+test('player controller formats overlay loopback connection errors without leaking 127.0.0.1:<port> while keeping raw logs', async () => {
+  let spawnedProc = null;
+  const logged = [];
+  const controller = createPlayerController({
+    binaryPath: '/opt/sidelantern/sidelantern-player',
+    existsSync: () => true,
+    getLanguage: () => 'en',
+    spawn(_bin, args) {
+      spawnedProc = new FakePlayerProcess(args);
+      return spawnedProc;
+    },
+    onLog(data) {
+      logged.push(Buffer.isBuffer(data) ? data.toString('utf8') : String(data));
+    }
+  });
+
+  await controller.start({
+    hostId: 'ts:100.64.0.21:47989',
+    hostName: 'Mac-Studio',
+    hostAddress: '127.0.0.1',
+    targetHostAddress: '100.64.0.21',
+    rtspSessionUrl: 'rtsp://127.0.0.1:50003',
+    riKeyHex: '0123456789ABCDEF0123456789ABCDEF',
+    route: 'tailscale'
+  });
+
+  spawnedProc.emitEvent({
+    type: 'error',
+    code: 'STAGE_FAILED',
+    message: 'RTSP connect failed to 127.0.0.1:50003: ECONNREFUSED'
+  });
+  await new Promise(r => setImmediate(r));
+
+  const state = controller.getState();
+  assert.equal(state.phase, 'error');
+  assert.match(state.error, /Mac-Studio/);
+  assert.match(state.error, /offline|exited/i);
+  assert.equal(state.error.includes('127.0.0.1'), false);
+  assert.equal(state.error.includes('50003'), false);
+
+  const combinedLogs = logged.join('\n');
+  assert.match(combinedLogs, /127\.0\.0\.1:50003/);
+  assert.match(combinedLogs, /ECONNREFUSED/);
+
+  const stopPromise = controller.stop();
+  await new Promise(r => setImmediate(r));
+  spawnedProc.emit('exit', 0, null);
+  await stopPromise;
+});
+

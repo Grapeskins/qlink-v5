@@ -36,6 +36,8 @@ const { createLanDiscovery } = require('./lib/lan-discovery.cjs');
 const { createPlayerController, resolveLaunchNetworkPlan } = require('./lib/player-controller.cjs');
 const { createDiagnosticsLog } = require('./lib/diagnostics-log.cjs');
 const { mergeRemoteDevices } = require('./lib/remote-devices.cjs');
+const { createQuitGuard } = require('./lib/quit-guard.cjs');
+const { toFriendlyRemoteError } = require('./lib/remote-error.cjs');
 const gamestream = require('./lib/gamestream-client.cjs');
 const { translate, formatPairingSource: resolvePairingSource } = require('./renderer/i18n.js');
 
@@ -70,7 +72,6 @@ let pairingPopupHoldUntil = 0;
 let pairingPopupCloseTimer = null;
 const activePairingNotifications = new Set();
 let tray;
-let quitJob;
 let quitAllowed = false;
 let timer;
 let display = {available: false, detected: false, enabled: false};
@@ -82,7 +83,7 @@ let activeRemoteSession = null;
 let previousTailscalePhase = 'stopped';
 let pendingInitialPeerWarmup = false;
 const lastWarmupByIp = new Map();
-let powerResumeRegistered = false;
+let powerMonitorRegistered = false;
 
 app.setName('SideLantern');
 app.setAppUserModelId('com.sidelantern.desktop');
@@ -130,6 +131,7 @@ function isPlayerActive() {
 
 const player = createPlayerController({
   binaryPath: playerBinary,
+  getLanguage: () => preferences.language,
   onLog: (data, isChunk) => {
     if (isChunk) void diagnosticsLog.appendChunk('player', data);
     else void diagnosticsLog.append('player', data);
@@ -256,25 +258,32 @@ function warmupKnownOverlayHosts(reason, { force = false } = {}) {
 }
 
 function onPowerResume() {
-  if (quitAllowed || quitJob) return;
+  if (quitAllowed || quitGuard.isQuitting()) return;
   logDesktop('system resumed from sleep; refreshing and warming up overlay peers');
   void networkRouter.refreshPeers().catch(() => {}).finally(() => {
-    if (!quitAllowed && !quitJob) {
+    if (!quitAllowed && !quitGuard.isQuitting()) {
       warmupKnownOverlayHosts('power-resume', { force: true });
     }
   });
 }
 
+function onPowerShutdown() {
+  logDesktop('system shutdown event received; forcing quit');
+  void requestQuit({source: 'shutdown', force: true}).catch(console.error);
+}
+
 function registerPowerMonitor() {
-  if (powerResumeRegistered) return;
+  if (powerMonitorRegistered) return;
   powerMonitor.on('resume', onPowerResume);
-  powerResumeRegistered = true;
+  powerMonitor.on('shutdown', onPowerShutdown);
+  powerMonitorRegistered = true;
 }
 
 function unregisterPowerMonitor() {
-  if (!powerResumeRegistered) return;
-  powerResumeRegistered = false;
+  if (!powerMonitorRegistered) return;
+  powerMonitorRegistered = false;
   powerMonitor.removeListener('resume', onPowerResume);
+  powerMonitor.removeListener('shutdown', onPowerShutdown);
 }
 
 async function syncRemoteAccessToEngine() {
@@ -714,10 +723,16 @@ async function refreshDisplay(force = false) {
   publish();
 }
 
-function requestQuit() {
-  if (!quitJob) quitJob = (async () => {
+const quitGuard = createQuitGuard({
+  host,
+  showMessageBox: (...args) => dialog.showMessageBox(...args),
+  getWindow: () => window,
+  getLanguage: () => preferences.language,
+  translate,
+  log: logDesktop,
+  performQuit: async ({source = 'unknown', force = false} = {}) => {
     try {
-      logDesktop('quit requested');
+      logDesktop(`quit requested (source=${source}${force ? ', force=true' : ''})`);
       unregisterPowerMonitor();
       activePairAbort?.abort();
       lanDiscovery.stop();
@@ -733,14 +748,27 @@ function requestQuit() {
       tray?.destroy();
       app.quit();
     } catch (error) {
-      logDesktop(`quit failed: ${error?.message || error}`);
-      openDesktop();
+      logDesktop(`quit failed (source=${source}): ${error?.message || error}`);
+      if (!force) openDesktop();
       throw error;
-    } finally {
-      quitJob = null;
     }
-  })();
-  return quitJob;
+  }
+});
+
+function requestQuit(options = {}) {
+  return quitGuard.requestQuit(options);
+}
+
+function formatRemoteActionError(error, {device = null, endpoint = null, hostName = '', hostAddress = '', isOverlay} = {}) {
+  return toFriendlyRemoteError(error, {
+    hostName: hostName || device?.name || '',
+    hostAddress: hostAddress || device?.address || '',
+    isOverlay: isOverlay !== undefined
+      ? Boolean(isOverlay)
+      : Boolean(endpoint?.isOverlay ?? (device ? isOverlayRoute(device.route) : false)),
+    language: preferences.language,
+    translate
+  });
 }
 
 function registerIpc() {
@@ -791,7 +819,16 @@ function registerIpc() {
     setRemoteAccessEnabled: async value => {await tailscaleProvider.setEnabled(Boolean(value)); await syncRemoteAccessToEngine(); return state();},
     loginRemoteAccess: async () => {await tailscaleProvider.login(); await syncRemoteAccessToEngine(); return state();},
     logoutRemoteAccess: async () => {await tailscaleProvider.logout(); await syncRemoteAccessToEngine(); return state();},
-    probeTailscaleHost: async value => networkRouter.probeHost('tailscale', value || {}),
+    probeTailscaleHost: async value => {
+      try {
+        return await networkRouter.probeHost('tailscale', value || {});
+      } catch (error) {
+        throw formatRemoteActionError(error, {
+          hostAddress: value?.targetIp || '',
+          isOverlay: true
+        });
+      }
+    },
     warmupRemoteDevices: async () => {
       warmupKnownOverlayHosts('open-devices-view');
       return true;
@@ -839,19 +876,27 @@ function registerIpc() {
           await networkRouter.clearTarget(providerId).catch(() => {});
         }
       }
-      await clientStore.upsertHost({
-        name: String(value?.name || '').trim() || info?.hostname || address,
-        address,
-        port: customPort,
-        httpsPort: info?.httpsPort || customPort - 5,
-        route,
-        providerId,
-        uniqueId: info?.uniqueId || '',
-        platform: info?.hostPlatform || '',
-        paired: Boolean(info?.pairStatus),
-        manual: true
-      });
-      return state();
+      try {
+        await clientStore.upsertHost({
+          name: String(value?.name || '').trim() || info?.hostname || address,
+          address,
+          port: customPort,
+          httpsPort: info?.httpsPort || customPort - 5,
+          route,
+          providerId,
+          uniqueId: info?.uniqueId || '',
+          platform: info?.hostPlatform || '',
+          paired: Boolean(info?.pairStatus),
+          manual: true
+        });
+        return state();
+      } catch (error) {
+        throw formatRemoteActionError(error, {
+          hostName: String(value?.name || '').trim(),
+          hostAddress: address,
+          isOverlay: providerRunning
+        });
+      }
     },
     removeRemoteHost: async id => {
       await clientStore.removeHost(String(id || ''));
@@ -878,8 +923,9 @@ function registerIpc() {
       activePairAbort?.abort();
       const controller = new AbortController();
       activePairAbort = controller;
-      const endpoint = await resolveEndpointForDevice(device);
+      let endpoint = null;
       try {
+        endpoint = await resolveEndpointForDevice(device);
         const info = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 5000, signal: controller.signal}).catch(() => null);
         const pairEndpoint = info?.httpsPort && !endpoint.isOverlay ? {...endpoint, httpsPort: info.httpsPort} : endpoint;
         const result = await gamestream.pairHost(pairEndpoint, identity, pin, {
@@ -895,9 +941,11 @@ function registerIpc() {
         });
         logDesktop(`paired remote host name=${device.name} address=${device.address}`);
         return state();
+      } catch (error) {
+        throw formatRemoteActionError(error, {device, endpoint});
       } finally {
         if (activePairAbort === controller) activePairAbort = null;
-        if (endpoint.isOverlay && !isPlayerActive()) {
+        if (endpoint?.isOverlay && !isPlayerActive()) {
           await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
         }
       }
@@ -925,8 +973,9 @@ function registerIpc() {
     getRemoteHostDetails: async id => {
       const device = findRemoteDevice(id);
       const identity = await ensureClientIdentity();
-      const endpoint = await resolveEndpointForDevice(device);
+      let endpoint = null;
       try {
+        endpoint = await resolveEndpointForDevice(device);
         const serverInfo = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 6000});
         const activeEndpoint = serverInfo.httpsPort && !endpoint.isOverlay
           ? {...endpoint, httpsPort: serverInfo.httpsPort}
@@ -936,8 +985,10 @@ function registerIpc() {
           gamestream.fetchStreamModes(activeEndpoint, identity, {timeoutMs: 5000})
         ]);
         return {device, serverInfo, apps, streamModes};
+      } catch (error) {
+        throw formatRemoteActionError(error, {device, endpoint});
       } finally {
-        if (endpoint.isOverlay && !isPlayerActive()) {
+        if (endpoint?.isOverlay && !isPlayerActive()) {
           await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
         }
       }
@@ -969,14 +1020,16 @@ function registerIpc() {
       } else if (launchPlan.relayMode) {
         logDesktop(`overlay peer (${providerId || 'mesh'}) ${device.address} stayed on relay after direct wait (bitrate=${effectiveBitrateKbps}kbps)`);
       }
-      const endpoint = await resolveEndpointForDevice(device);
-      logDesktop(
-        `starting remote stream host=${device.name} (${device.address}:${device.port}) route=${device.route}${endpoint.providerId ? ` provider=${endpoint.providerId}` : ''} ` +
-        `${width}x${height}@${clientSettings.fps}fps bitrate=${effectiveBitrateKbps}kbps packetSize=${launchPlan.packetSize} ` +
-        `(${launchPlan.packetSize <= 1024 ? 'remote' : 'lan'}) codec=${clientSettings.codec} hdr=${Boolean(clientSettings.hdr)}`
-      );
 
+      let endpoint = null;
       try {
+        endpoint = await resolveEndpointForDevice(device);
+        logDesktop(
+          `starting remote stream host=${device.name} (${device.address}:${device.port}) route=${device.route}${endpoint.providerId ? ` provider=${endpoint.providerId}` : ''} ` +
+          `${width}x${height}@${clientSettings.fps}fps bitrate=${effectiveBitrateKbps}kbps packetSize=${launchPlan.packetSize} ` +
+          `(${launchPlan.packetSize <= 1024 ? 'remote' : 'lan'}) codec=${clientSettings.codec} hdr=${Boolean(clientSettings.hdr)}`
+        );
+
         const serverInfo = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 6000});
         const activeEndpoint = serverInfo.httpsPort && !endpoint.isOverlay
           ? {...endpoint, httpsPort: serverInfo.httpsPort}
@@ -1034,6 +1087,7 @@ function registerIpc() {
 
         activeRemoteSession = {
           hostId: device.id,
+          hostName: device.name,
           targetIp: device.address,
           basePort: device.port,
           endpoint: activeEndpoint,
@@ -1047,6 +1101,7 @@ function registerIpc() {
           hostName: device.name,
           appTitle,
           hostAddress: activeEndpoint.host,
+          targetHostAddress: device.address,
           httpPort: activeEndpoint.httpPort,
           httpsPort: activeEndpoint.httpsPort,
           rtspSessionUrl,
@@ -1074,28 +1129,36 @@ function registerIpc() {
 
         return state();
       } catch (error) {
-        if (endpoint.isOverlay && !isPlayerActive()) {
+        if (endpoint?.isOverlay && !isPlayerActive()) {
           if (activeRemoteSession?.hostId === device.id) {
             activeRemoteSession = null;
           }
           await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
         }
-        throw error;
+        throw formatRemoteActionError(error, {device, endpoint, isOverlay});
       }
     },
     stopRemoteStream: async value => {
       logDesktop(`stopping remote stream cancelRemote=${Boolean(value?.cancelRemote)}`);
       const current = activeRemoteSession;
       activeRemoteSession = null;
-      await player.stop();
-      if (value?.cancelRemote && current?.endpoint) {
-        const identity = await ensureClientIdentity();
-        await gamestream.cancelApp(current.endpoint, identity).catch(() => {});
+      try {
+        await player.stop();
+        if (value?.cancelRemote && current?.endpoint) {
+          const identity = await ensureClientIdentity();
+          await gamestream.cancelApp(current.endpoint, identity).catch(() => {});
+        }
+        if (current?.isOverlay) {
+          await networkRouter.clearTarget(current.providerId).catch(() => {});
+        }
+        return state();
+      } catch (error) {
+        throw formatRemoteActionError(error, {
+          hostName: current?.hostName || '',
+          hostAddress: current?.targetIp || '',
+          isOverlay: Boolean(current?.isOverlay)
+        });
       }
-      if (current?.isOverlay) {
-        await networkRouter.clearTarget(current.providerId).catch(() => {});
-      }
-      return state();
     },
     setClientStreamSettings: async patch => {
       await clientStore.updateStreamSettings(patch);
@@ -1168,7 +1231,13 @@ function registerIpc() {
       try {
         return await action(input);
       } catch (error) {
-        logDesktop(`IPC ${name} failed: ${error?.message || error}`);
+        const primary = error?.message || String(error);
+        const raw = error?.technicalMessage && error.technicalMessage !== primary
+          ? `${primary} (raw: ${error.technicalMessage})`
+          : (error?.cause instanceof Error && error.cause.message && error.cause.message !== primary
+              ? `${primary} (cause: ${error.cause.message})`
+              : primary);
+        logDesktop(`IPC ${name} failed: ${raw}`);
         throw error;
       }
     });
@@ -1492,7 +1561,7 @@ function updateApplicationMenu() {
         {role: 'hideOthers'},
         {role: 'unhide'},
         {type: 'separator'},
-        {label: translate(preferences.language, 'trayExit'), accelerator: 'Command+Q', click: () => {void requestQuit().catch(console.error);}}
+        {label: translate(preferences.language, 'trayExit'), accelerator: 'Command+Q', click: () => {void requestQuit({source: 'menu'}).catch(console.error);}}
       ]
     },
     {role: 'editMenu'},
@@ -1532,7 +1601,7 @@ function updateTrayMenu() {
     ...(pairingItems.length ? [...pairingItems, { type: 'separator' }] : []),
     {label: translate(lang, 'trayOpen'), click: openDesktop},
     {type: 'separator'},
-    {label: translate(lang, 'trayExit'), click: () => {void requestQuit().catch(console.error);}}
+    {label: translate(lang, 'trayExit'), click: () => {void requestQuit({source: 'tray'}).catch(console.error);}}
   ];
   tray.setContextMenu(Menu.buildFromTemplate(template));
 }
@@ -1634,7 +1703,7 @@ async function boot() {
       if (!success) throw new Error('Streaming app changes did not round-trip through the management API.');
     }
     console.log(`SideLantern smoke passed: renderer release and restore, theme, language, authenticated API, private host on port ${hostPort}.`);
-    if (!process.argv.includes('--smoke-hold')) await requestQuit();
+    if (!process.argv.includes('--smoke-hold')) await requestQuit({source: 'smoke', force: true});
     return;
   }
   if (clientState.allowRemoteControl) {
@@ -1678,8 +1747,17 @@ if (!app.requestSingleInstanceLock()) {
   app.on('before-quit', event => {
     if (quitAllowed) return;
     event.preventDefault();
-    void requestQuit().catch(console.error);
+    void requestQuit({source: 'before-quit', force: smoke}).catch(console.error);
   });
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.on(signal, () => {
+      logDesktop(`received ${signal}; forcing quit`);
+      void requestQuit({source: signal, force: true}).catch(error => {
+        console.error(error);
+        app.exit(1);
+      });
+    });
+  }
   app.whenReady().then(boot).catch(async error => {
     console.error(error.stack);
     if (error.cause) console.error(error.cause.message);
