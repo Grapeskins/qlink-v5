@@ -777,13 +777,6 @@ preservingProviderId:(nullable NSString *)providerIdToPreserve {
     if (emptyAddress || loopbackAddress) {
         return vpnActive && !onLinkLAN;
     }
-    SLHostRoute route = [self hostRouteForUUID:hostUUID];
-    if (route == SLHostRouteLAN) {
-        return NO;
-    }
-    if (SLRouteIsMesh(route) || route == SLHostRouteWAN) {
-        return YES;
-    }
     if ([self isOverlayAddress:addressPortString forHostUUID:hostUUID]) {
         return YES;
     }
@@ -791,6 +784,13 @@ preservingProviderId:(nullable NSString *)providerIdToPreserve {
         return YES;
     }
     if (vpnActive && !onLinkLAN) {
+        return YES;
+    }
+    SLHostRoute route = [self hostRouteForUUID:hostUUID];
+    if (route == SLHostRouteLAN) {
+        return NO;
+    }
+    if (SLRouteIsMesh(route) || route == SLHostRouteWAN) {
         return YES;
     }
     if (!onLinkLAN && !SLIsPrivateLANAddressString(addressPortString)) {

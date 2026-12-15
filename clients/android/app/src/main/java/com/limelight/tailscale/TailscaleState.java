@@ -614,8 +614,24 @@ public final class TailscaleState {
     }
 
     /**
+     * Returns true when {@code hostAddress} is an IPv4 link-local / APIPA address
+     * ({@code 169.254.0.0/16}, RFC 3927).
+     */
+    public static boolean isLinkLocalIpv4Address(String hostAddress) {
+        if (hostAddress == null) {
+            return false;
+        }
+        String trimmed = stripBrackets(hostAddress.trim()).toLowerCase(Locale.ROOT);
+        if (trimmed.isEmpty()) {
+            return false;
+        }
+        int[] octets = parseIpv4Octets(trimmed);
+        return octets != null && octets[0] == 169 && octets[1] == 254;
+    }
+
+    /**
      * Returns true when {@code hostAddress} is a LAN-scoped IP or local mDNS/single-label
-     * hostname (excluding loopback and Tailscale CGNAT ranges).
+     * hostname (excluding loopback, IPv4 link-local 169.254.0.0/16, and Tailscale CGNAT ranges).
      */
     public static boolean isLanAddress(String hostAddress) {
         if (hostAddress == null) {
@@ -633,10 +649,7 @@ public final class TailscaleState {
             if (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) {
                 return true;
             }
-            if (octets[0] == 192 && octets[1] == 168) {
-                return true;
-            }
-            return octets[0] == 169 && octets[1] == 254;
+            return octets[0] == 192 && octets[1] == 168;
         }
         if (trimmed.contains(":")) {
             return trimmed.startsWith("fe80:")

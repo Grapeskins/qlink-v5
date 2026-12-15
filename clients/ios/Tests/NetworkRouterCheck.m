@@ -707,6 +707,43 @@ int main(int argc, const char *argv[]) {
             [router clearHostRouteForUUID:@"RACE-CLEAR-IOS"];
         }
 
+        // 17. Link-local 169.254.0.0/16 exclusion & SLNetworkRouter remote-route precedence over stale LAN
+        {
+            assert(!SLIsPrivateLANAddressString(@"169.254.0.1"));
+            assert(!SLIsPrivateLANAddressString(@"169.254.254.254:47989"));
+            assert(!TailscaleIsPrivateLANAddress(@"169.254.12.34:47989"));
+            assert(SLIsPrivateLANAddressString(@"192.168.1.50:47989"));
+            assert(SLIsPrivateLANAddressString(@"10.0.0.1"));
+            assert(SLIsPrivateLANAddressString(@"172.16.0.1"));
+
+            [router setHostRoute:SLHostRouteLAN providerId:nil relay:nil forUUID:@"STALE-LAN-UUID"];
+            // Stale LAN route must NEVER override 5G+VPN off-link private IP, CGNAT, or Tailscale ULA
+            assert([router isRemoteRouteForAddress:@"192.168.1.50:47989"
+                                          hostUUID:@"STALE-LAN-UUID"
+                                         vpnActive:YES
+                                         onLinkLAN:NO]);
+            assert([router isRemoteRouteForAddress:@"100.64.1.9:47989"
+                                          hostUUID:@"STALE-LAN-UUID"
+                                         vpnActive:NO
+                                         onLinkLAN:NO]);
+            assert([router isRemoteRouteForAddress:@"[fd7a:115c:a1e0::1]:47989"
+                                          hostUUID:@"STALE-LAN-UUID"
+                                         vpnActive:NO
+                                         onLinkLAN:NO]);
+            // Split-tunnel VPN on home Wi-Fi (onLinkLAN == YES) with real LAN route stays LAN
+            assert(![router isRemoteRouteForAddress:@"192.168.1.50:47989"
+                                           hostUUID:@"STALE-LAN-UUID"
+                                          vpnActive:YES
+                                          onLinkLAN:YES]);
+            [router clearHostRouteForUUID:@"STALE-LAN-UUID"];
+
+            // Unclassified 169.254.x.x is not private LAN, so off-link treats it as remote
+            assert([router isRemoteRouteForAddress:@"169.254.10.20:47989"
+                                          hostUUID:@"LINKLOCAL-UUID"
+                                         vpnActive:NO
+                                         onLinkLAN:NO]);
+        }
+
         [defaults removePersistentDomainForName:suite];
         NSLog(@"NetworkRouterCheck passed!");
     }

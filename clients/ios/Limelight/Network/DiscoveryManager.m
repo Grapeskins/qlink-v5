@@ -285,7 +285,7 @@
         if (host.address != nil) {
             existingHost.address = host.address;
         }
-        if (host.localAddress != nil) {
+        if (host.localAddress != nil && ![Utils isLinkLocalIPv4Address:host.localAddress]) {
             existingHost.localAddress = host.localAddress;
         }
         if (host.ipv6Address != nil) {
@@ -352,8 +352,11 @@
 - (void)updateHost:(TemporaryHost*)host {
     // Discover the hosts before adding to eliminate duplicates
     Log(LOG_D, @"Found host through MDNS: %@:", host.name);
-    // Since this is on a background thread, we do not need to use the opQueue
+    // Since this is on a background thread, we do not need to use the opQueue.
+    // Do not persist unauthenticated mDNS temp-host probes directly to CoreData
+    // before addHostToDiscovery: deduplicates against existing paired hosts.
     DiscoveryWorker* worker = (DiscoveryWorker*)[self createWorkerForHost:host];
+    worker.skipPersistence = YES;
     [worker discoverHost];
     if ([self addHostToDiscovery:host]) {
         Log(LOG_I, @"Found new host through MDNS: %@:", host.name);

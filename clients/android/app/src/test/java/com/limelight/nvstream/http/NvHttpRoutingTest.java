@@ -140,4 +140,18 @@ public class NvHttpRoutingTest {
         assertTrue(NvHTTP.shouldUseRemoteTimeouts((NetworkRouter) null, "100.64.0.5"));
         assertTrue(NvHTTP.shouldUseRemoteTimeouts((NetworkRouter) null, "203.0.113.10"));
     }
+
+    @Test
+    public void makeLocalTupleFiltersLinkLocalIpv4AndPreservesValidLan() {
+        org.junit.Assert.assertNull(NvHTTP.makeLocalTuple(null, 47989));
+        org.junit.Assert.assertNull(NvHTTP.makeLocalTuple("   ", 47989));
+        org.junit.Assert.assertNull(NvHTTP.makeLocalTuple("169.254.0.1", 47989));
+        org.junit.Assert.assertNull(NvHTTP.makeLocalTuple("169.254.254.254", 47989));
+
+        com.limelight.nvstream.http.ComputerDetails.AddressTuple lan =
+                NvHTTP.makeLocalTuple("192.168.1.50", 47989);
+        org.junit.Assert.assertNotNull(lan);
+        org.junit.Assert.assertEquals("192.168.1.50", lan.address);
+        org.junit.Assert.assertEquals(47989, lan.port);
+    }
 }

@@ -64,7 +64,7 @@
     if (self.externalAddress != nil) {
         parentHost.externalAddress = self.externalAddress;
     }
-    if (self.localAddress != nil) {
+    if (self.localAddress != nil && ![Utils isLinkLocalIPv4Address:self.localAddress]) {
         parentHost.localAddress = self.localAddress;
     }
     if (self.ipv6Address != nil) {
@@ -79,7 +79,10 @@
     parentHost.name = self.name;
     parentHost.uuid = self.uuid;
     parentHost.serverCodecModeSupport = self.serverCodecModeSupport;
-    parentHost.pairState = [NSNumber numberWithInt:self.pairState];
+    // Never let an unauthenticated probe (serverCert == nil) downgrade an already-paired host.
+    if (self.serverCert != nil || [parentHost.pairState intValue] != PairStatePaired) {
+        parentHost.pairState = [NSNumber numberWithInt:self.pairState];
+    }
 }
 
 - (NSComparisonResult)compareName:(TemporaryHost *)other {

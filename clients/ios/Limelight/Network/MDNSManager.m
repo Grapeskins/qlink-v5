@@ -197,8 +197,16 @@ static NSString* NV_SERVICE_TYPE = @"_nvstream._tcp";
         
         // First, look for an IPv4 record for the local address
         for (NSData* addrData in addresses) {
+            if (addrData.length < sizeof(struct sockaddr_in)) {
+                continue;
+            }
             struct sockaddr_in* sin = (struct sockaddr_in*)[addrData bytes];
             if (sin->sin_family != AF_INET) {
+                continue;
+            }
+            uint32_t ip = ntohl(sin->sin_addr.s_addr);
+            if ((ip & 0xFFFF0000) == 0xA9FE0000) {
+                Log(LOG_I, @"Ignoring link-local IPv4 mDNS address: %@ -> %@", [service hostName], [MDNSManager sockAddrToString:addrData]);
                 continue;
             }
             

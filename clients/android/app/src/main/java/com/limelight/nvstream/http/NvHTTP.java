@@ -383,6 +383,17 @@ public class NvHTTP {
         return new ComputerDetails.AddressTuple(address, port);
     }
 
+    static ComputerDetails.AddressTuple makeLocalTuple(String address, int port) {
+        if (address == null) {
+            return null;
+        }
+        String trimmed = address.trim();
+        if (trimmed.isEmpty() || TailscaleState.isLinkLocalIpv4Address(trimmed)) {
+            return null;
+        }
+        return new ComputerDetails.AddressTuple(trimmed, port);
+    }
+
     public ComputerDetails getComputerDetails(String serverInfo) throws IOException, XmlPullParserException {
         ComputerDetails details = new ComputerDetails();
 
@@ -399,7 +410,7 @@ public class NvHTTP {
         details.macAddress = getXmlString(serverInfo, "mac", false);
 
         // FIXME: Do we want to use the current port?
-        details.localAddress = makeTuple(getXmlString(serverInfo, "LocalIP", false), baseUrlHttp.port());
+        details.localAddress = makeLocalTuple(getXmlString(serverInfo, "LocalIP", false), baseUrlHttp.port());
 
         // This is missing on on recent GFE versions, but it's present on Sunshine
         details.externalPort = getExternalPort(serverInfo);

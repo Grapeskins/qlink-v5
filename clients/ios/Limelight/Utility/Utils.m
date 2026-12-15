@@ -109,6 +109,23 @@
     return (ip & 0xFFC00000) == 0x64400000;
 }
 
++ (BOOL)isLinkLocalIPv4Address:(NSString *)addressPort {
+    if (addressPort.length == 0) {
+        return NO;
+    }
+    NSString *address = [[self addressPortStringToAddress:addressPort] trim];
+    if (address.length == 0) {
+        return NO;
+    }
+    struct in_addr addr;
+    if (inet_pton(AF_INET, address.UTF8String, &addr) != 1) {
+        return NO;
+    }
+    uint32_t ip = ntohl(addr.s_addr);
+    // 169.254.0.0/16 (RFC 3927 link-local / APIPA)
+    return (ip & 0xFFFF0000) == 0xA9FE0000;
+}
+
 + (BOOL)isAddressOnLocalEnInterface:(NSString *)addressPort {
     if (addressPort.length == 0) {
         return NO;
@@ -139,8 +156,8 @@
 
     if (isIPv4) {
         uint32_t ip = ntohl(target4.s_addr);
-        // Never treat unspecified, loopback, or Tailscale CGNAT (100.64.0.0/10) as local LAN.
-        if (ip == 0 || (ip & 0xFF000000) == 0x7F000000 || (ip & 0xFFC00000) == 0x64400000) {
+        // Never treat unspecified, loopback, link-local (169.254.0.0/16), or Tailscale CGNAT (100.64.0.0/10) as local LAN.
+        if (ip == 0 || (ip & 0xFF000000) == 0x7F000000 || (ip & 0xFFFF0000) == 0xA9FE0000 || (ip & 0xFFC00000) == 0x64400000) {
             return NO;
         }
     } else if (isIPv6) {

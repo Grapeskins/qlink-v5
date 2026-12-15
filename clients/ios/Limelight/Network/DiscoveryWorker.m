@@ -105,6 +105,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
         }
     }
     BOOL hasActiveProxy = tsManager.enabled && tsManager.activeTargetIP.length > 0;
+    BOOL vpnActive = [self isActiveNetworkVPN];
 
     for (NSString *address in allAddresses) {
         NSString *hostOnly = TailscaleStripPortFromAddress(address);
@@ -120,11 +121,22 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
             [lanAddresses addObject:address];
             continue;
         }
-        if (_host.localAddress.length > 0 && [address isEqualToString:_host.localAddress]) {
-            // Preserve mDNS/local LAN addresses even on corporate CGNAT (100.64.0.0/10) Wi-Fi.
-            [lanAddresses addObject:address];
-        } else if (TailscaleIsPrivateLANAddress(address)) {
-            [lanAddresses addObject:address];
+        if ([Utils isLinkLocalIPv4Address:address]) {
+            // Never classify 169.254.0.0/16 link-local addresses as LAN candidates.
+            continue;
+        }
+        BOOL isLocalCandidate = (_host.localAddress.length > 0 && [address isEqualToString:_host.localAddress]) ||
+                                TailscaleIsPrivateLANAddress(address);
+        if (isLocalCandidate) {
+            if (vpnActive && ![self isAddressOnLocalEnInterface:address]) {
+                // On 5G+VPN (or off-link VPN), private/local addresses are not on-link LAN;
+                // route via Tailscale / WAN instead of classifying them as LAN.
+                if (!(TailscaleIsCGNATAddress(address) && tsManager.enabled)) {
+                    [wanAddresses addObject:address];
+                }
+            } else {
+                [lanAddresses addObject:address];
+            }
         } else if (TailscaleIsCGNATAddress(address) && tsManager.enabled) {
             // Unrecognized CGNAT manual/external address while Tailscale is enabled: leave for Tailscale step.
             continue;
@@ -149,8 +161,10 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
                 _host.activeAddress = address;
                 [serverInfoResp populateHost:_host];
                 _host.state = StateOnline;
-                if ([tsManager isProxyingHostUUID:_host.uuid]) {
-                    [tsManager setActiveTargetUuid:nil];
+                if ([tsManager isProxyingHostUUID:_host.uuid] ||
+                    (persistedTSIP.length > 0 && tsManager.activeTargetIP.length > 0 &&
+                     [tsManager.activeTargetIP isEqualToString:persistedTSIP])) {
+                    [tsManager clearTarget];
                 }
                 [tsManager setHostRoute:TailscaleHostRouteLAN relay:nil forUUID:_host.uuid];
                 [self persistHostUpdate];
@@ -307,9 +321,20 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
 - (TailscaleManager *)tailscaleManager {
     return [TailscaleManager sharedManager];
 }
+
+- (BOOL)isActiveNetworkVPN {
+    return [Utils isActiveNetworkVPN];
+}
+
+- (BOOL)isAddressOnLocalEnInterface:(NSString *)address {
+    return [Utils isAddressOnLocalEnInterface:address];
+}
 #endif
 
 - (void)persistHostUpdate {
+    if (self.skipPersistence) {
+        return;
+    }
     DataManager *dataManager = [[DataManager alloc] init];
     [dataManager updateHost:_host];
 }
