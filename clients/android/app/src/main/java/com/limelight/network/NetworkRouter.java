@@ -344,6 +344,19 @@ public final class NetworkRouter {
         }
     }
 
+    public void clearHostRouteForProvider(String hostUuid, String providerId) {
+        if (hostUuid == null || hostUuid.isEmpty()) return;
+        if (providerId != null && !providerId.isEmpty()
+                && !providerId.equals(getHostProviderId(hostUuid))) {
+            return;
+        }
+        clearHostRoute(hostUuid);
+    }
+
+    public void notifyProviderStateChanged(String providerId) {
+        notifyRouteChanged("");
+    }
+
     public void addListener(Listener listener) {
         if (listener != null && !listeners.contains(listener)) {
             listeners.add(listener);
@@ -425,11 +438,13 @@ public final class NetworkRouter {
                 if (provider.isOverlayAddress(strippedTarget)) {
                     return provider;
                 }
-                List<MeshRoute.Peer> peers = provider.getPeers();
-                if (peers != null) {
-                    for (MeshRoute.Peer peer : peers) {
-                        if (peer != null && strippedTarget.equals(hostOnly(peer.ip))) {
-                            return provider;
+                if (hostUuid == null || hostUuid.isEmpty()) {
+                    List<MeshRoute.Peer> peers = provider.getPeers();
+                    if (peers != null) {
+                        for (MeshRoute.Peer peer : peers) {
+                            if (peer != null && strippedTarget.equals(hostOnly(peer.ip))) {
+                                return provider;
+                            }
                         }
                     }
                 }
@@ -499,24 +514,22 @@ public final class NetworkRouter {
         if (stripped.isEmpty()) {
             return false;
         }
+        boolean globalScan = hostUuid == null || hostUuid.isEmpty();
         Map<String, MeshRoute.HostBinding> hostBindingsForUuid = getAllBindings(hostUuid);
         for (MeshRoute.HostBinding binding : hostBindingsForUuid.values()) {
             if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
                 return true;
             }
         }
-        synchronized (bindingsLock) {
-            for (Map<String, MeshRoute.HostBinding> perProvider : this.hostBindings.values()) {
-                for (MeshRoute.HostBinding binding : perProvider.values()) {
-                    if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
-                        return true;
+        if (globalScan) {
+            synchronized (bindingsLock) {
+                for (Map<String, MeshRoute.HostBinding> perProvider : this.hostBindings.values()) {
+                    for (MeshRoute.HostBinding binding : perProvider.values()) {
+                        if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
+                            return true;
+                        }
                     }
                 }
-            }
-        }
-        synchronized (targetLock) {
-            if (!activeTargetIp.isEmpty() && stripped.equals(hostOnly(activeTargetIp))) {
-                return true;
             }
         }
         for (MeshProvider provider : getProviders()) {
@@ -526,11 +539,13 @@ public final class NetworkRouter {
             if (provider.isOverlayAddress(stripped)) {
                 return true;
             }
-            List<MeshRoute.Peer> peers = provider.getPeers();
-            if (peers != null) {
-                for (MeshRoute.Peer peer : peers) {
-                    if (peer != null && stripped.equals(hostOnly(peer.ip))) {
-                        return true;
+            if (globalScan) {
+                List<MeshRoute.Peer> peers = provider.getPeers();
+                if (peers != null) {
+                    for (MeshRoute.Peer peer : peers) {
+                        if (peer != null && stripped.equals(hostOnly(peer.ip))) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -557,6 +572,10 @@ public final class NetworkRouter {
             }
         }
         return isAnyProviderProxyingLoopback();
+    }
+
+    public boolean isProviderOverlayTransportAddress(String hostAddress) {
+        return isActiveLoopbackAddress(hostAddress) || isOverlayAddressForHost(null, hostAddress);
     }
 
     public String resolveTargetIpForHost(String hostUuid, String hostAddress) {
@@ -611,11 +630,13 @@ public final class NetworkRouter {
             if (provider.isOverlayAddress(stripped)) {
                 return stripped;
             }
-            List<MeshRoute.Peer> peers = provider.getPeers();
-            if (peers != null) {
-                for (MeshRoute.Peer peer : peers) {
-                    if (peer != null && stripped.equals(hostOnly(peer.ip))) {
-                        return peer.ip;
+            if (hostUuid == null || hostUuid.isEmpty()) {
+                List<MeshRoute.Peer> peers = provider.getPeers();
+                if (peers != null) {
+                    for (MeshRoute.Peer peer : peers) {
+                        if (peer != null && stripped.equals(hostOnly(peer.ip))) {
+                            return peer.ip;
+                        }
                     }
                 }
             }

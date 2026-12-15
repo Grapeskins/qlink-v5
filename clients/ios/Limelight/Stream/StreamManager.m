@@ -57,6 +57,7 @@
         _config.remoteTargetIP = remoteTargetIP;
     }
     if (remoteTargetIP.length > 0 &&
+        [networkRouter isOverlayTargetReadyForHostUUID:streamHostUUID targetIP:remoteTargetIP] &&
         ![[networkRouter connectionModeForHostUUID:streamHostUUID targetIP:remoteTargetIP] isEqualToString:@"direct"]) {
         [networkRouter warmupPeers:@[remoteTargetIP] forHostUUID:streamHostUUID];
     }
@@ -141,7 +142,8 @@
     _config.rtspSessionUrl = sessionUrl;
 
 #if !TARGET_OS_TV
-    if (!self.cancelled && !atomic_load(&_stopped) && remoteTargetIP.length > 0) {
+    if (!self.cancelled && !atomic_load(&_stopped) && remoteTargetIP.length > 0 &&
+        [networkRouter isOverlayTargetReadyForHostUUID:streamHostUUID targetIP:remoteTargetIP]) {
         NSString *currentMode = [networkRouter connectionModeForHostUUID:streamHostUUID targetIP:remoteTargetIP];
         if (![currentMode isEqualToString:@"direct"]) {
             currentMode = [networkRouter waitForDirectForHostUUID:streamHostUUID

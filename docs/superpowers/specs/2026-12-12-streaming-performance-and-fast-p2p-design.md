@@ -174,14 +174,14 @@
 
 ### 4.4 Pre-Launch Direct Wait + Relay Bitrate Protection + Automatic Upgrade Recovery
 - **Pre-launch** (on background connection thread before `LiStartConnection`):
-  - If the normalized `NetworkRouter` / `SLNetworkRouter` route is an overlay/mesh route and the provider connection mode for the resolved target IP is not `"direct"`, call `waitForDirect(targetIP, 1500)` through the router/provider abstraction (bounded/clamped `[0, 3000]` ms). The same flow applies to any future provider without streaming-layer changes.
+  - If the normalized `NetworkRouter` / `SLNetworkRouter` route/target resolves to an enabled, `RUNNING` overlay provider and the provider connection mode for the resolved target IP is not `"direct"`, call `waitForDirect(targetIP, 1500)` through the router/provider abstraction (bounded/clamped `[0, 3000]` ms). Recovering/disabled providers and LAN routes skip the wait; the same flow applies to any future provider without streaming-layer changes.
   - If still `"relay"` after `1500ms`:
     - Launch with session bitrate capped to `RELAY_SAFE_BITRATE_KBPS = 6000` (`min(userRemoteBitrateKbps, 6000)`), WITHOUT overwriting the user's persisted remote bitrate preference.
     - Show a non-blocking subtle toast/banner: `当前网络走中继，已自动降低码率保障流畅` / `Using relay — bitrate reduced for smoothness`.
     - Mark session state `relayBitrateCapped = true`, `savedTargetRemoteBitrateKbps = userRemoteBitrateKbps`, `userManuallyAdjustedBitrate = false`.
 - **Mid-stream automatic upgrade recovery**:
   - While streaming with `relayBitrateCapped == true` and `!userManuallyAdjustedBitrate`:
-    - Listen for generic router/provider route updates (`SLNetworkRouterDidUpdateStateNotification` on iOS, `NetworkRouter.Listener` on Android) upgrading the provider connection mode from `relay` -> `direct`.
+    - Listen for generic router/provider route updates (`SLNetworkRouterDidUpdateStateNotification` on iOS, `NetworkRouter.Listener` on Android) upgrading the provider connection mode from `relay` -> `direct`; provider state publication emits a notification even if the host has no synced route entry, so persisted-binding/route-less launches still auto-restore.
     - Once upgraded to `direct` (debounced e.g. `1s` stable direct), automatically send `/sidelantern/v1/manual-video` to restore `savedTargetRemoteBitrateKbps`!
     - On success, clear `relayBitrateCapped` and show subtle toast: `已切换为直连，已恢复清晰画质` / `Direct P2P active — full quality restored`.
     - If the user manually moves the in-stream bitrate slider at any time, set `userManuallyAdjustedBitrate = true` and NEVER override their manual choice.

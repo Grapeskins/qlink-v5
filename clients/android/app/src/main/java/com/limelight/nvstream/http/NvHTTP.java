@@ -48,10 +48,10 @@ import org.xmlpull.v1.XmlPullParserFactory;
 
 import com.limelight.BuildConfig;
 import com.limelight.LimeLog;
+import com.limelight.network.NetworkRouter;
 import com.limelight.nvstream.ConnectionContext;
 import com.limelight.nvstream.http.PairingManager.PairState;
 import com.limelight.nvstream.jni.MoonBridge;
-import com.limelight.tailscale.TailscaleManager;
 import com.limelight.tailscale.TailscaleState;
 import com.limelight.utils.DeviceNameHelper;
 
@@ -92,6 +92,7 @@ public class NvHTTP {
     private X509TrustManager trustManager;
     private X509KeyManager keyManager;
     private X509Certificate serverCert;
+    private LimelightCryptoProvider cryptoProvider;
 
     void setServerCert(X509Certificate serverCert) {
         this.serverCert = serverCert;
@@ -217,9 +218,13 @@ public class NvHTTP {
         this.uniqueId = "0123456789ABCDEF";
 
         this.serverCert = serverCert;
+        this.cryptoProvider = cryptoProvider;
 
-        boolean activeLoopback = TailscaleManager.isActiveLoopbackTarget(address);
-        this.useRemoteTimeouts = shouldUseRemoteTimeouts(address != null ? address.address : null, activeLoopback);
+        String hostAddress = address != null ? address.address : null;
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        boolean activeLoopback = router != null && router.isActiveLoopbackAddress(hostAddress);
+        boolean providerOverlay = router != null && router.isProviderOverlayTransportAddress(hostAddress);
+        this.useRemoteTimeouts = shouldUseRemoteTimeouts(hostAddress, activeLoopback, providerOverlay);
         initializeHttpState(cryptoProvider, this.useRemoteTimeouts);
 
         this.httpsPort = httpsPort;
@@ -444,7 +449,13 @@ public class NvHTTP {
     }
 
     public static boolean shouldUseRemoteTimeouts(String hostAddress, boolean activeLoopbackTarget) {
-        if (activeLoopbackTarget) {
+        return shouldUseRemoteTimeouts(hostAddress, activeLoopbackTarget, false);
+    }
+
+    public static boolean shouldUseRemoteTimeouts(String hostAddress,
+                                                  boolean activeLoopbackTarget,
+                                                  boolean providerOverlayAddress) {
+        if (activeLoopbackTarget || providerOverlayAddress) {
             return true;
         }
         if (hostAddress == null || hostAddress.trim().isEmpty()) {
@@ -465,7 +476,13 @@ public class NvHTTP {
     }
 
     public void setUseRemoteTimeouts(boolean useRemoteTimeouts) {
+        if (this.useRemoteTimeouts == useRemoteTimeouts) {
+            return;
+        }
         this.useRemoteTimeouts = useRemoteTimeouts;
+        if (cryptoProvider != null) {
+            initializeHttpState(cryptoProvider, useRemoteTimeouts);
+        }
     }
 
     public boolean hasPinnedServerCert() {

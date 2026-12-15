@@ -29,6 +29,7 @@
 - (id)initWithUserDefaults:(NSUserDefaults *)userDefaults enableSystemObservers:(BOOL)enableSystemObservers;
 - (void)publishState:(id)newState;
 - (void)setActiveTargetUuid:(NSString *)uuid;
+- (void)bindHostUUID:(NSString *)uuid toTailscaleIP:(NSString *)ip peerID:(NSString *)peerID hostname:(NSString *)hostname basePort:(NSInteger)basePort;
 - (BOOL)isLoopbackTargetForUUID:(NSString *)uuid;
 - (BOOL)isProxiedLoopbackAddress:(NSString *)addressPortString;
 - (BOOL)isRemoteRouteForAddress:(NSString *)addressPortString hostUUID:(NSString *)hostUUID vpnActive:(BOOL)vpnActive;
@@ -47,6 +48,7 @@
 
 @protocol DualCheckNetworkRouter <NSObject>
 + (id)sharedRouter;
+- (void)registerProvider:(id)provider;
 - (void)setHostRoute:(NSInteger)route
           providerId:(NSString *)providerId
                relay:(NSString *)relay
@@ -55,13 +57,92 @@
 - (NSString *)hostProviderIdForUUID:(NSString *)uuid;
 - (NSString *)hostRelayForUUID:(NSString *)uuid;
 - (void)clearHostRouteForUUID:(NSString *)uuid;
+- (void)clearHostRouteForUUID:(NSString *)uuid providerId:(NSString *)providerId;
 - (void)bindHostUUID:(NSString *)uuid binding:(id)binding;
 - (void)removeBindingForHostUUID:(NSString *)uuid providerId:(NSString *)providerId;
+- (NSString *)connectionModeForHostUUID:(NSString *)uuid targetIP:(NSString *)targetIP;
+@end
+
+@protocol DualCheckRelayUpgradeController <NSObject>
+- (id)initWithSavedTargetBitrateKbps:(NSInteger)savedTargetBitrateKbps
+                            schedule:(void (^)(NSTimeInterval delay, void (^operation)(void)))schedule
+                      restoreHandler:(void (^)(NSInteger targetBitrateKbps))restoreHandler;
+- (void)handleConnectionMode:(NSString *)connectionMode;
+- (void)markManualVideoReady;
+- (void)markRestoreSucceeded;
+@property (nonatomic, readonly) BOOL pendingDirectDebounce;
+@property (nonatomic, readonly) BOOL restoreInFlight;
+@property (nonatomic, readonly) BOOL relayBitrateCapped;
+@end
+
+@interface DualCheckForwardingProvider : NSObject
+@property (nonatomic, strong) id forwarder;
+@end
+
+@implementation DualCheckForwardingProvider
+- (NSString *)providerId { return @"tailscale"; }
+- (NSString *)displayName { return @"Tailscale"; }
+- (NSInteger)authType { return 1; }
+- (BOOL)supportsRelay { return YES; }
+- (BOOL)supportsPeerDiscovery { return YES; }
+- (NSInteger)mtuPacketCap { return 1024; }
+- (NSInteger)relayPreferenceRank { return 100; }
+- (BOOL)isAvailable { return YES; }
+- (BOOL)enabled { return YES; }
+- (NSInteger)phase {
+    return [self.forwarder respondsToSelector:@selector(phase)] ? [self.forwarder phase] : 4;
+}
+- (NSString *)selfIP { return @""; }
+- (NSArray *)peers { return @[]; }
+- (void)startIfEnabled {}
+- (void)setEnabled:(BOOL)enabled completion:(void (^)(NSError *))completion { if (completion) completion(nil); }
+- (void)recoverIfNeededWithCompletion:(void (^)(NSError *))completion { if (completion) completion(nil); }
+- (void)refreshPeersWithCompletion:(void (^)(NSError *))completion { if (completion) completion(nil); }
+- (void)warmupPeers:(NSArray<NSString *> *)ips {
+    if ([self.forwarder respondsToSelector:@selector(warmupPeers:)]) {
+        [self.forwarder warmupPeers:ips];
+    }
+}
+- (NSString *)waitForDirect:(NSString *)targetIP timeoutMs:(NSInteger)timeoutMs {
+    if ([self.forwarder respondsToSelector:@selector(waitForDirect:timeoutMs:)]) {
+        return [self.forwarder waitForDirect:targetIP timeoutMs:timeoutMs];
+    }
+    return @"direct";
+}
+- (NSString *)connectionModeForTargetIP:(NSString *)targetIP {
+    if ([self.forwarder respondsToSelector:@selector(connectionModeForTargetIP:)]) {
+        return [self.forwarder connectionModeForTargetIP:targetIP];
+    }
+    return @"idle";
+}
+- (BOOL)isOverlayAddress:(NSString *)addressPortString {
+    if ([self.forwarder respondsToSelector:@selector(isOverlayAddress:)]) {
+        return [self.forwarder isOverlayAddress:addressPortString];
+    }
+    return NO;
+}
+- (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError **)error {
+    return NO;
+}
+- (void)selectTargetIP:(NSString *)targetIP basePort:(NSInteger)basePort completion:(void (^)(NSString *, NSError *))completion {
+    if (completion) completion(@"127.0.0.1", nil);
+}
+- (void)clearTarget {}
+- (BOOL)isProxiedLoopbackAddress:(NSString *)addressPortString {
+    if ([self.forwarder respondsToSelector:@selector(isProxiedLoopbackAddress:)]) {
+        return [self.forwarder isProxiedLoopbackAddress:addressPortString];
+    }
+    return NO;
+}
 @end
 
 @protocol DualCheckTailscaleState <NSObject>
 + (id)stoppedState;
 + (id)stateFromJSONString:(NSString *)jsonString;
+@end
+
+@protocol DualCheckTailscaleProviderClass <NSObject>
++ (id)sharedProvider;
 @end
 
 @protocol DualCheckMainFrame <NSObject>
@@ -260,6 +341,17 @@ static void CheckRouteSelectionAndTimeouts(id<DualCheckDataManager> dataMan) {
         [suiteDefaults removePersistentDomainForName:suite];
     }
 
+    // Ensure the shared router has a ready Tailscale provider that reflects real manager phase.
+    Class tsProviderCls = NSClassFromString(@"SLTailscaleProvider");
+    id realProvider = (tsProviderCls != Nil)
+        ? [(id<DualCheckTailscaleProviderClass>)tsProviderCls sharedProvider]
+        : nil;
+    DualCheckForwardingProvider *readyProvider = [[DualCheckForwardingProvider alloc] init];
+    readyProvider.forwarder = realProvider;
+    id<DualCheckNetworkRouter> sharedRouter =
+        [(id<DualCheckNetworkRouter>)NSClassFromString(@"SLNetworkRouter") sharedRouter];
+    [sharedRouter registerProvider:readyProvider];
+
     // End-to-end MainFrameViewController.prepareToStreamApp:
     [dataMan saveVideoBitrate:80000 forRemoteRoute:NO];
     [dataMan saveVideoBitrate:12000 forRemoteRoute:YES];
@@ -355,6 +447,98 @@ static void CheckRouteSelectionAndTimeouts(id<DualCheckDataManager> dataMan) {
     Require(loopbackModes != nil && loopbackModes.timeoutInterval == 25, @"Loopback remote stream-modes request should use 25s timeout");
 
     puts("DualBitrateRuntimeCheck: Route detection, prepareToStreamApp, and HttpManager timeouts passed");
+}
+
+static void CheckRouteLessUpgradeAndCrossProviderClear(void) {
+    Class tsMgrCls = NSClassFromString(@"TailscaleManager");
+    Class tsStateCls = NSClassFromString(@"TailscaleState");
+    Class ctrlCls = NSClassFromString(@"TailscaleRelayUpgradeController");
+    id<DualCheckTailscaleManager> sharedTs = [tsMgrCls sharedManager];
+    id<DualCheckNetworkRouter> router =
+        [(id<DualCheckNetworkRouter>)NSClassFromString(@"SLNetworkRouter") sharedRouter];
+    id savedState = [(id)sharedTs valueForKey:@"state"];
+    NSString *savedTargetUuid = [(id)sharedTs valueForKey:@"activeTargetUuid"];
+    @try {
+        // Route NONE + persisted binding: TailscaleManager publishState relay -> direct
+        // must notify the router and drive the generic upgrade controller into auto-restore.
+        [router clearHostRouteForUUID:@"route-less-uuid"];
+        [sharedTs bindHostUUID:@"route-less-uuid"
+                  toTailscaleIP:@"100.64.1.9"
+                        peerID:@"peer-rl"
+                      hostname:@"Route Less"
+                      basePort:47989];
+        id relayState = [tsStateCls stateFromJSONString:
+            @"{\"phase\":\"running\",\"ip\":\"100.64.1.2\",\"targetIp\":\"100.64.1.9\",\"connectionMode\":\"relay\",\"relay\":\"hkg\",\"peers\":[{\"id\":\"peer-rl\",\"hostname\":\"Route Less\",\"ip\":\"100.64.1.9\",\"online\":true,\"isSideLantern\":true,\"connectionMode\":\"relay\",\"relay\":\"hkg\"}]}"];
+        [sharedTs publishState:relayState];
+
+        NSMutableArray<void (^)(void)> *scheduledBlocks = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *restoredBitrates = [NSMutableArray array];
+        id<DualCheckRelayUpgradeController> ctrl = [(id<DualCheckRelayUpgradeController>)[ctrlCls alloc]
+            initWithSavedTargetBitrateKbps:18000
+                                  schedule:^(NSTimeInterval delay, void (^operation)(void)) {
+                                      (void)delay;
+                                      [scheduledBlocks addObject:[operation copy]];
+                                  }
+                            restoreHandler:^(NSInteger targetBitrateKbps) {
+                                [restoredBitrates addObject:@(targetBitrateKbps)];
+                            }];
+        [ctrl markManualVideoReady];
+        [ctrl handleConnectionMode:@"relay"];
+        id token = [NSNotificationCenter.defaultCenter
+            addObserverForName:@"SideLanternNetworkRouterDidUpdateStateNotification"
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        NSString *mode = [router connectionModeForHostUUID:@"route-less-uuid"
+                                                                  targetIP:@"100.64.1.9"];
+                        [ctrl handleConnectionMode:mode];
+                    }];
+        @try {
+            id directState = [tsStateCls stateFromJSONString:
+                @"{\"phase\":\"running\",\"ip\":\"100.64.1.2\",\"targetIp\":\"100.64.1.9\",\"connectionMode\":\"direct\",\"relay\":\"\",\"peers\":[{\"id\":\"peer-rl\",\"hostname\":\"Route Less\",\"ip\":\"100.64.1.9\",\"online\":true,\"isSideLantern\":true,\"connectionMode\":\"direct\",\"relay\":\"\"}]}"];
+            [sharedTs publishState:directState];
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
+            while (!ctrl.pendingDirectDebounce && deadline.timeIntervalSinceNow > 0) {
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                                      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            Require([router hostRouteForUUID:@"route-less-uuid"] == 0,
+                    @"Route-less host should still have no host route entry");
+            Require(ctrl.pendingDirectDebounce,
+                    @"Tailscale publishState relay->direct must notify router even without a host route");
+            Require(scheduledBlocks.count == 1, @"Upgrade debounce should be scheduled exactly once");
+            scheduledBlocks.firstObject();
+            Require(restoredBitrates.count == 1 && restoredBitrates.firstObject.integerValue == 18000,
+                    @"Route-less provider upgrade should restore saved remote bitrate");
+            [ctrl markRestoreSucceeded];
+        } @finally {
+            [NSNotificationCenter.defaultCenter removeObserver:token];
+        }
+
+        // TailscaleManager clear must not wipe another provider's route for the same host.
+        id etBinding = [(id<DualCheckHostBinding>)[NSClassFromString(@"SLMeshHostBinding") alloc]
+            initWithProviderId:@"easytier"
+                       peerIP:@"10.126.126.99"
+                       peerID:@"et-cross"
+                     hostname:@"Cross Host"
+                     basePort:47989];
+        [router bindHostUUID:@"cross-runtime-uuid" binding:etBinding];
+        [router setHostRoute:3 providerId:@"easytier" relay:@"pub" forUUID:@"cross-runtime-uuid"];
+        [sharedTs clearHostRouteForUUID:@"cross-runtime-uuid"];
+        Require([router hostRouteForUUID:@"cross-runtime-uuid"] == 3,
+                @"Tailscale clearHostRoute wiped another provider's route");
+        Require([[router hostProviderIdForUUID:@"cross-runtime-uuid"] isEqualToString:@"easytier"],
+                @"Tailscale clearHostRoute changed another provider's route owner");
+        [router clearHostRouteForUUID:@"cross-runtime-uuid" providerId:@"easytier"];
+        [router removeBindingForHostUUID:@"cross-runtime-uuid" providerId:@"easytier"];
+    } @finally {
+        [sharedTs setActiveTargetUuid:savedTargetUuid];
+        [sharedTs publishState:savedState ?: [tsStateCls stoppedState]];
+        [router clearHostRouteForUUID:@"route-less-uuid" providerId:@"tailscale"];
+        [router removeBindingForHostUUID:@"route-less-uuid" providerId:@"tailscale"];
+    }
+    puts("DualBitrateRuntimeCheck: Route-less provider upgrade notification and cross-provider clear protection passed");
 }
 
 static void CheckBitrateBudgetInApp(void) {
@@ -506,6 +690,7 @@ static void RunChecks(void) {
         OnMain(^{
             CheckPersistence(dataMan);
             CheckRouteSelectionAndTimeouts(dataMan);
+            CheckRouteLessUpgradeAndCrossProviderClear();
             CheckBitrateBudgetInApp();
             CheckSettingsUI(dataMan);
         });

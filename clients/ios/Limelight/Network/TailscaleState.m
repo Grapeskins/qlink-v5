@@ -1,5 +1,4 @@
 #import "TailscaleState.h"
-#include <arpa/inet.h>
 
 NSTimeInterval const TailscaleDirectGraceDuration = 2.0;
 NSTimeInterval const TailscaleDirectUpgradeDebounceDuration = 1.0;
@@ -57,71 +56,19 @@ NSURL * _Nullable TailscaleValidatedAuthURL(NSString * _Nullable urlString) {
 }
 
 NSString *TailscaleStripPortFromAddress(NSString * _Nullable addressPortString) {
-    if (addressPortString.length == 0) {
-        return @"";
-    }
-    NSString *trimmed = [addressPortString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([trimmed hasPrefix:@"["]) {
-        NSRange close = [trimmed rangeOfString:@"]"];
-        if (close.location != NSNotFound) {
-            return [trimmed substringWithRange:NSMakeRange(1, close.location - 1)];
-        }
-        return trimmed;
-    }
-    NSArray<NSString *> *parts = [trimmed componentsSeparatedByString:@":"];
-    if (parts.count == 2) {
-        return parts.firstObject;
-    }
-    return trimmed;
+    return SLStripPortFromAddress(addressPortString);
 }
 
 BOOL TailscaleIsLoopbackAddress(NSString * _Nullable addressPortString) {
-    NSString *host = TailscaleStripPortFromAddress(addressPortString);
-    if (host.length == 0) {
-        return NO;
-    }
-    if ([host isEqualToString:@"::1"] || [host.lowercaseString isEqualToString:@"localhost"]) {
-        return YES;
-    }
-    struct in_addr addr;
-    if (inet_pton(AF_INET, host.UTF8String, &addr) == 1) {
-        uint32_t ip = ntohl(addr.s_addr);
-        return (ip & 0xFF000000) == 0x7F000000;
-    }
-    return NO;
+    return SLIsLoopbackAddressString(addressPortString);
 }
 
 BOOL TailscaleIsCGNATAddress(NSString * _Nullable addressPortString) {
-    NSString *host = TailscaleStripPortFromAddress(addressPortString);
-    if (host.length == 0) {
-        return NO;
-    }
-    struct in_addr addr;
-    if (inet_pton(AF_INET, host.UTF8String, &addr) != 1) {
-        return NO;
-    }
-    uint32_t ip = ntohl(addr.s_addr);
-    // 100.64.0.0/10 (RFC 6598 / Tailscale CGNAT)
-    return (ip & 0xFFC00000) == 0x64400000;
+    return SLIsCGNATAddressString(addressPortString);
 }
 
 BOOL TailscaleIsPrivateLANAddress(NSString * _Nullable addressPortString) {
-    NSString *host = TailscaleStripPortFromAddress(addressPortString);
-    if (host.length == 0 || TailscaleIsLoopbackAddress(host) || TailscaleIsCGNATAddress(host)) {
-        return NO;
-    }
-    if ([host.lowercaseString hasSuffix:@".local"]) {
-        return YES;
-    }
-    struct in_addr addr;
-    if (inet_pton(AF_INET, host.UTF8String, &addr) == 1) {
-        uint32_t ip = ntohl(addr.s_addr);
-        if ((ip & 0xFF000000) == 0x0A000000) return YES; // 10.0.0.0/8
-        if ((ip & 0xFFF00000) == 0xAC100000) return YES; // 172.16.0.0/12
-        if ((ip & 0xFFFF0000) == 0xC0A80000) return YES; // 192.168.0.0/16
-        if ((ip & 0xFFFF0000) == 0xA9FE0000) return YES; // 169.254.0.0/16
-    }
-    return NO;
+    return SLIsPrivateLANAddressString(addressPortString);
 }
 
 NSString *TailscaleFormatHostname(NSString * _Nullable deviceName) {

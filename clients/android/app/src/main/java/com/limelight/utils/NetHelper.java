@@ -298,6 +298,18 @@ public class NetHelper {
         if (explicitRemoteFlag || activeLoopbackTarget) {
             return true;
         }
+        String trimmedHost = hostAddress != null ? hostAddress.trim() : "";
+        boolean emptyHost = trimmedHost.isEmpty();
+        boolean loopbackHost = !emptyHost && TailscaleState.isLoopbackAddress(trimmedHost);
+        if (!emptyHost && loopbackTargetForUuid && loopbackHost) {
+            return true;
+        }
+        if (emptyHost) {
+            return loopbackTargetForUuid || activeVpn;
+        }
+        if (loopbackHost) {
+            return false;
+        }
         if (normalizedRoute == MeshRoute.LAN) {
             return false;
         }
@@ -309,19 +321,10 @@ public class NetHelper {
         if (providerOverlayAddress) {
             return true;
         }
-        if (hostAddress == null || hostAddress.trim().isEmpty()) {
-            return loopbackTargetForUuid || activeVpn;
-        }
-        if (loopbackTargetForUuid && TailscaleState.isLoopbackAddress(hostAddress)) {
+        if (TailscaleState.isTailscaleIp(trimmedHost)) {
             return true;
         }
-        if (TailscaleState.isTailscaleIp(hostAddress)) {
-            return true;
-        }
-        if (TailscaleState.isLoopbackAddress(hostAddress)) {
-            return false;
-        }
-        if (TailscaleState.isLanAddress(hostAddress)) {
+        if (TailscaleState.isLanAddress(trimmedHost)) {
             return activeVpn && !onLinkLocalNetwork;
         }
         return true;

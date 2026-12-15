@@ -785,12 +785,15 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         }
     }
     if (route == TailscaleHostRouteNone) {
-        [[SLNetworkRouter sharedRouter] clearHostRouteForUUID:uuid];
+        [[SLNetworkRouter sharedRouter] clearHostRouteForUUID:uuid providerId:@"tailscale"];
     } else {
-        [[SLNetworkRouter sharedRouter] setHostRoute:SLHostRouteFromTailscaleHostRoute(route)
-                                          providerId:@"tailscale"
-                                               relay:relay
-                                             forUUID:uuid];
+        NSString *existingProvider = [[SLNetworkRouter sharedRouter] hostProviderIdForUUID:uuid];
+        if (existingProvider.length == 0 || [existingProvider isEqualToString:@"tailscale"]) {
+            [[SLNetworkRouter sharedRouter] setHostRoute:SLHostRouteFromTailscaleHostRoute(route)
+                                              providerId:@"tailscale"
+                                                   relay:relay
+                                                 forUUID:uuid];
+        }
     }
     if (changed) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -814,7 +817,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     for (NSString *uuid in toRemove) {
         [_hostRoutes removeObjectForKey:uuid];
         [_hostRelays removeObjectForKey:uuid];
-        [[SLNetworkRouter sharedRouter] clearHostRouteForUUID:uuid];
+        [[SLNetworkRouter sharedRouter] clearHostRouteForUUID:uuid providerId:@"tailscale"];
     }
 }
 
@@ -855,10 +858,13 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         }
         TailscaleHostRoute finalRoute = (TailscaleHostRoute)_hostRoutes[uuid].integerValue;
         NSString *finalRelay = _hostRelays[uuid];
-        [[SLNetworkRouter sharedRouter] setHostRoute:SLHostRouteFromTailscaleHostRoute(finalRoute)
-                                          providerId:@"tailscale"
-                                               relay:finalRelay
-                                             forUUID:uuid];
+        NSString *existingProvider = [[SLNetworkRouter sharedRouter] hostProviderIdForUUID:uuid];
+        if (existingProvider.length == 0 || [existingProvider isEqualToString:@"tailscale"]) {
+            [[SLNetworkRouter sharedRouter] setHostRoute:SLHostRouteFromTailscaleHostRoute(finalRoute)
+                                              providerId:@"tailscale"
+                                                   relay:finalRelay
+                                                 forUUID:uuid];
+        }
     }
 }
 
@@ -901,6 +907,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     } else {
         [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
     }
+    [[SLNetworkRouter sharedRouter] notifyProviderStateChangedForProviderId:@"tailscale"];
     if (enteredRunning) {
         [self beginDirectGraceWindow];
         if (boundIPsToWarm.count > 0) {

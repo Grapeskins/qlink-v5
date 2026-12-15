@@ -4,6 +4,7 @@ import com.limelight.network.MeshProvider;
 import com.limelight.network.MeshRoute;
 import com.limelight.network.NetworkRouter;
 import com.limelight.network.RouteArbitrator;
+import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.tailscale.TailscaleFastP2pHelper;
 import com.limelight.tailscale.TailscaleState;
 import com.limelight.utils.NetHelper;
@@ -21,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -420,5 +422,95 @@ public class NetworkRouterTest {
         assertEquals(0, session.onDirectDebounceElapsed(MeshRoute.MODE_DIRECT, true));
         assertEquals(TailscaleFastP2pHelper.DirectObservationAction.NONE,
                 session.onPeerConnectionModeObserved(MeshRoute.MODE_DIRECT));
+    }
+
+    @Test
+    public void providerOverlayTransportDrivesNvHttpTimeoutsAndNonTailscaleLoopback() {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        List<String> events = new ArrayList<>();
+        FakeProvider easyTier = new FakeProvider("easytier", 10, events);
+        easyTier.overlayPrefix = "10.126.";
+        easyTier.connectionMode = MeshRoute.MODE_RELAY;
+        router.registerProvider(easyTier);
+        router.bindHost("ET-HTTP", new MeshRoute.HostBinding(
+                "easytier", "10.126.126.42", "et-peer", "Studio", 47989));
+
+        assertTrue(router.isProviderOverlayTransportAddress("10.126.126.42"));
+        assertTrue(router.isOverlayAddressForHost(null, "10.126.126.42"));
+        // EasyTier 10.126.x needs provider metadata to avoid RFC1918 LAN misclassification.
+        assertTrue(NvHTTP.shouldUseRemoteTimeouts(
+                "10.126.126.42", false, router.isProviderOverlayTransportAddress("10.126.126.42")));
+        assertTrue(NvHTTP.shouldUseRemoteTimeouts("10.126.126.42", false, true));
+
+        // Non-Tailscale provider loopback target forces remote timeouts/overlay transport.
+        assertTrue(router.selectTarget("ET-HTTP", "easytier", "10.126.126.42", 47989));
+        assertTrue(router.isActiveLoopbackAddress("127.0.0.1"));
+        assertTrue(router.isProviderOverlayTransportAddress("127.0.0.1"));
+        assertTrue(NvHTTP.shouldUseRemoteTimeouts(
+                "127.0.0.1", router.isActiveLoopbackAddress("127.0.0.1"), false));
+        router.clearActiveTarget();
+    }
+
+    @Test
+    public void routeLessProviderStateUpdateDrivesUpgradeAutoRestore() {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        List<String> events = new ArrayList<>();
+        FakeProvider easyTier = new FakeProvider("easytier", 10, events);
+        easyTier.overlayPrefix = "10.126.";
+        easyTier.connectionMode = MeshRoute.MODE_RELAY;
+        router.registerProvider(easyTier);
+        router.bindHost("ET-NOROUTE", new MeshRoute.HostBinding(
+                "easytier", "10.126.126.7", "et-peer-7", "Studio", 47989));
+        assertEquals(MeshRoute.NONE, router.getHostRoute("ET-NOROUTE"));
+
+        TailscaleFastP2pHelper.RelayBitrateSession session =
+                new TailscaleFastP2pHelper.RelayBitrateSession();
+        TailscaleFastP2pHelper.PreLaunchResult capped = session.evaluatePreLaunch(
+                true, MeshRoute.MODE_RELAY, 18000);
+        assertTrue(capped.capped);
+
+        List<TailscaleFastP2pHelper.DirectObservationAction> actions = new ArrayList<>();
+        router.addListener(hostUuid -> {
+            String mode = router.getConnectionModeForHost("ET-NOROUTE", "10.126.126.7");
+            actions.add(session.onPeerConnectionModeObserved(mode));
+        });
+        easyTier.connectionMode = MeshRoute.MODE_DIRECT;
+        router.notifyProviderStateChanged("easytier");
+        assertEquals(Collections.singletonList(
+                TailscaleFastP2pHelper.DirectObservationAction.SCHEDULE_DEBOUNCE), actions);
+        assertTrue(session.isDirectUpgradePendingDebounce());
+        assertEquals(MeshRoute.NONE, router.getHostRoute("ET-NOROUTE"));
+        assertEquals(18000, session.onDirectDebounceElapsed(MeshRoute.MODE_DIRECT, true));
+        assertTrue(session.isRestoreInFlight());
+        assertTrue(session.onManualVideoBitrateApplied());
+        assertFalse(session.isRelayBitrateCapped());
+    }
+
+    @Test
+    public void overlayBindingScanIsScopedAndCrossProviderClearIsGuarded() {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        List<String> events = new ArrayList<>();
+        FakeProvider provider = new FakeProvider("easytier", 10, events);
+        provider.overlayPrefix = "";
+        router.registerProvider(provider);
+        router.bindHost("HOST-A", new MeshRoute.HostBinding(
+                "easytier", "10.10.0.5", "peer-a", "Host A", 47989));
+        router.bindHost("HOST-B", new MeshRoute.HostBinding(
+                "easytier", "10.20.0.9", "peer-b", "Host B", 47989));
+
+        // Host A's mesh peer IP must not classify a different host's on-link LAN address as remote.
+        assertTrue(router.isOverlayAddressForHost("HOST-A", "10.10.0.5"));
+        assertFalse(router.isOverlayAddressForHost("HOST-B", "10.10.0.5"));
+        assertTrue(router.isOverlayAddressForHost(null, "10.10.0.5"));
+        assertFalse(NetHelper.isRemoteRoute("10.10.0.5", false, false, false,
+                false, true, null, router.isOverlayAddressForHost("HOST-B", "10.10.0.5")));
+
+        router.setHostRoute("CROSS-1", MeshRoute.MESH_RELAY, "easytier", "pub");
+        router.clearHostRouteForProvider("CROSS-1", "tailscale");
+        assertEquals(MeshRoute.MESH_RELAY, router.getHostRoute("CROSS-1"));
+        assertEquals("easytier", router.getHostProviderId("CROSS-1"));
+        router.clearHostRouteForProvider("CROSS-1", "easytier");
+        assertEquals(MeshRoute.NONE, router.getHostRoute("CROSS-1"));
+        assertEquals("", router.getHostProviderId("CROSS-1"));
     }
 }

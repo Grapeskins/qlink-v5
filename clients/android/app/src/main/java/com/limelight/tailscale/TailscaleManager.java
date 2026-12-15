@@ -1063,10 +1063,11 @@ public final class TailscaleManager {
             return;
         }
         if (route == null || route == TailscaleState.HostRoute.NONE) {
-            if (TailscaleProvider.PROVIDER_ID.equals(router.getHostProviderId(uuid))
-                    || router.getHostRoute(uuid) == MeshRoute.NONE) {
-                router.clearHostRoute(uuid);
-            }
+            router.clearHostRouteForProvider(uuid, TailscaleProvider.PROVIDER_ID);
+            return;
+        }
+        String existingProvider = router.getHostProviderId(uuid);
+        if (!existingProvider.isEmpty() && !TailscaleProvider.PROVIDER_ID.equals(existingProvider)) {
             return;
         }
         router.setHostRoute(uuid, mapHostRouteToMeshRoute(route), TailscaleProvider.PROVIDER_ID, relay);
@@ -1196,9 +1197,8 @@ public final class TailscaleManager {
         if (uuid != null && !uuid.isEmpty()) {
             hostRoutes.remove(uuid);
             NetworkRouter router = getRouter();
-            if (router != null && (TailscaleProvider.PROVIDER_ID.equals(router.getHostProviderId(uuid))
-                    || router.getHostRoute(uuid) == MeshRoute.NONE)) {
-                router.clearHostRoute(uuid);
+            if (router != null) {
+                router.clearHostRouteForProvider(uuid, TailscaleProvider.PROVIDER_ID);
             }
         }
     }
@@ -1217,9 +1217,7 @@ public final class TailscaleManager {
         NetworkRouter router = getRouter();
         if (router != null) {
             for (String uuid : removed) {
-                if (TailscaleProvider.PROVIDER_ID.equals(router.getHostProviderId(uuid))) {
-                    router.clearHostRoute(uuid);
-                }
+                router.clearHostRouteForProvider(uuid, TailscaleProvider.PROVIDER_ID);
             }
         }
     }
@@ -1588,18 +1586,27 @@ public final class TailscaleManager {
         syncTailscaleHostRoutes(resolved);
         String currentTargetIp = activeTargetIp;
         String currentTargetUuid = activeTargetUuid;
-        NetworkRouter router = getRouter();
-        if (router != null) {
-            if (currentTargetIp != null && !currentTargetIp.isEmpty()) {
-                router.recordActiveTarget(currentTargetUuid, TailscaleProvider.PROVIDER_ID, currentTargetIp);
-            } else {
-                router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);
-            }
-        }
+        syncProviderStateToRouter(getRouter(), currentTargetUuid, currentTargetIp);
         mainHandler.post(() -> {
             for (Listener l : listeners) {
                 l.onTailscaleStateChanged(resolved);
             }
         });
+    }
+
+    /**
+     * Syncs provider target metadata and emits a generic router state notification so
+     * upgrade observers work even when the host has no synced route entry yet.
+     */
+    static void syncProviderStateToRouter(NetworkRouter router, String targetUuid, String targetIp) {
+        if (router == null) {
+            return;
+        }
+        if (targetIp != null && !targetIp.isEmpty()) {
+            router.recordActiveTarget(targetUuid, TailscaleProvider.PROVIDER_ID, targetIp);
+        } else {
+            router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);
+        }
+        router.notifyProviderStateChanged(TailscaleProvider.PROVIDER_ID);
     }
 }

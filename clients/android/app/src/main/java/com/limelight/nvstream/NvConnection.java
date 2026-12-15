@@ -30,6 +30,7 @@ import org.xmlpull.v1.XmlPullParserException;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.network.NetworkRouter;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -41,7 +42,6 @@ import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.http.StreamModesResponse;
 import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.nvstream.jni.MoonBridge;
-import com.limelight.tailscale.TailscaleManager;
 import com.limelight.utils.NetHelper;
 
 public class NvConnection {
@@ -145,10 +145,21 @@ public class NvConnection {
         }
     }
 
+    private boolean usesProviderOverlayTransport() {
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        if (router == null && appContext != null) {
+            router = NetworkRouter.getInstance(appContext);
+        }
+        if (router == null || context == null || context.serverAddress == null) {
+            return false;
+        }
+        return router.isProviderOverlayTransportAddress(context.serverAddress.address);
+    }
+
     private int detectServerConnectionType() {
-        // Embedded Tailscale proxies traffic over 127.0.0.1 -> WireGuard (1280B MTU).
-        // Treat it as remote so moonlight-common-c uses 1024B packets without fragmentation.
-        if (TailscaleManager.isActiveLoopbackTarget(context.serverAddress)) {
+        // Any provider loopback proxy or overlay address must be treated as remote so
+        // moonlight-common-c uses 1024B packets without fragmentation over the overlay MTU.
+        if (usesProviderOverlayTransport()) {
             return StreamConfiguration.STREAM_CFG_REMOTE;
         }
         ConnectivityManager connMgr = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -251,7 +262,8 @@ public class NvConnection {
         boolean remoteByConfig = context.streamConfig.getRemote() == StreamConfiguration.STREAM_CFG_REMOTE;
         boolean remoteByVpn = NetHelper.isActiveNetworkVpn(appContext)
                 && !NetHelper.isOnLinkLocalAddress(appContext, context.serverAddress.address);
-        if (!h.isUsingRemoteTimeouts() && (remoteByConfig || remoteByVpn)) {
+        boolean remoteByOverlay = usesProviderOverlayTransport();
+        if (!h.isUsingRemoteTimeouts() && (remoteByConfig || remoteByVpn || remoteByOverlay)) {
             h.setUseRemoteTimeouts(true);
         }
 
@@ -354,7 +366,7 @@ public class NvConnection {
                             Math.min(context.streamConfig.getMaxPacketSize(), 1024) :
                             context.streamConfig.getMaxPacketSize();
         }
-        if (TailscaleManager.isActiveLoopbackTarget(context.serverAddress)) {
+        if (usesProviderOverlayTransport()) {
             context.negotiatedRemoteStreaming = StreamConfiguration.STREAM_CFG_REMOTE;
             context.negotiatedPacketSize = Math.min(context.negotiatedPacketSize, 1024);
         }

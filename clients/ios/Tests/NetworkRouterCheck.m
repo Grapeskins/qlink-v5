@@ -22,6 +22,8 @@
 @property (nonatomic, copy) NSString *connectionMode;
 @property (nonatomic) BOOL overlayAddress;
 @property (nonatomic, copy) NSString *waitForDirectMode;
+@property (nonatomic) BOOL proxiedLoopbackAddress;
+@property (nonatomic) NSInteger waitForDirectCallCount;
 @end
 
 @implementation FakeMeshProvider
@@ -43,6 +45,8 @@
         _connectionMode = @"direct";
         _overlayAddress = NO;
         _waitForDirectMode = @"direct";
+        _proxiedLoopbackAddress = NO;
+        _waitForDirectCallCount = 0;
     }
     return self;
 }
@@ -51,7 +55,10 @@
 - (void)recoverIfNeededWithCompletion:(void (^)(NSError * _Nullable))completion { if (completion) completion(nil); }
 - (void)refreshPeersWithCompletion:(void (^)(NSError * _Nullable))completion { if (completion) completion(nil); }
 - (void)warmupPeers:(NSArray<NSString *> *)ips {}
-- (NSString *)waitForDirect:(NSString *)targetIP timeoutMs:(NSInteger)timeoutMs { return _waitForDirectMode ?: @"direct"; }
+- (NSString *)waitForDirect:(NSString *)targetIP timeoutMs:(NSInteger)timeoutMs {
+    _waitForDirectCallCount++;
+    return _waitForDirectMode ?: @"direct";
+}
 - (NSString *)connectionModeForTargetIP:(NSString *)targetIP { return _connectionMode; }
 - (BOOL)isOverlayAddress:(NSString *)addressPortString { return _overlayAddress; }
 - (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError * _Nullable __autoreleasing *)error { return YES; }
@@ -66,7 +73,7 @@
 - (void)clearTarget {
     [_events addObject:[NSString stringWithFormat:@"%@:clear", _providerId]];
 }
-- (BOOL)isProxiedLoopbackAddress:(NSString *)addressPortString { return NO; }
+- (BOOL)isProxiedLoopbackAddress:(NSString *)addressPortString { return _proxiedLoopbackAddress; }
 @end
 
 int main(int argc, const char *argv[]) {
@@ -426,6 +433,147 @@ int main(int argc, const char *argv[]) {
             [ctrl handleConnectionMode:@"direct"];
             assert(scheduledBlocks.count == 1);
             assert(restoredBitrates.count == 0);
+        }
+
+        // 10. Nil/empty addresses are not remote unless VPN/loopback-target metadata applies
+        [router clearHostRouteForUUID:@"EMPTY-UUID"];
+        [router clearActiveTarget];
+        p2.enabled = YES;
+        p2.phase = SLMeshPhaseRunning;
+        assert(![router isRemoteRouteForAddress:nil hostUUID:@"EMPTY-UUID" vpnActive:NO onLinkLAN:NO]);
+        assert(![router isRemoteRouteForAddress:@"" hostUUID:@"EMPTY-UUID" vpnActive:NO onLinkLAN:NO]);
+        assert([router isRemoteRouteForAddress:@"" hostUUID:@"EMPTY-UUID" vpnActive:YES onLinkLAN:NO]);
+        [router noteActiveTargetForHostUUID:@"EMPTY-UUID" providerId:@"easytier" targetIP:@"10.126.126.42"];
+        assert([router isRemoteRouteForAddress:nil hostUUID:@"EMPTY-UUID" vpnActive:NO onLinkLAN:NO]);
+        assert([router isRemoteRouteForAddress:@"" hostUUID:@"EMPTY-UUID" vpnActive:NO onLinkLAN:NO]);
+        [router clearActiveTargetForProviderId:@"easytier"];
+
+        // 11. Loopback metadata is gated on provider enabled + RUNNING (not recovering/disabled)
+        [router clearHostRouteForUUID:@"PHASE-UUID"];
+        p2.enabled = YES;
+        p2.phase = SLMeshPhaseRunning;
+        p2.proxiedLoopbackAddress = NO;
+        p2.overlayAddress = NO;
+        [router noteActiveTargetForHostUUID:@"PHASE-UUID" providerId:@"easytier" targetIP:@"10.126.126.42"];
+        assert([router isActiveLoopbackAddress:@"127.0.0.1"]);
+        assert([router isLoopbackTargetForUUID:@"PHASE-UUID"]);
+        assert([[router targetIPForStreamAddress:@"127.0.0.1" hostUUID:@"PHASE-UUID"] isEqualToString:@"10.126.126.42"]);
+        // Active loopback metadata wins over a stale LAN route, while a real LAN address stays LAN.
+        [router setHostRoute:SLHostRouteLAN providerId:@"tailscale" relay:nil forUUID:@"PHASE-UUID"];
+        assert([router isRemoteRouteForAddress:@"127.0.0.1" hostUUID:@"PHASE-UUID" vpnActive:NO onLinkLAN:NO]);
+        assert(![router isRemoteRouteForAddress:@"192.168.1.50" hostUUID:@"PHASE-UUID" vpnActive:NO onLinkLAN:YES]);
+        [router clearHostRouteForUUID:@"PHASE-UUID"];
+        p2.phase = SLMeshPhaseRecovering;
+        assert(![router isActiveLoopbackAddress:@"127.0.0.1"]);
+        assert(![router isLoopbackTargetForUUID:@"PHASE-UUID"]);
+        assert(![router isRemoteRouteForAddress:@"127.0.0.1" hostUUID:@"PHASE-UUID" vpnActive:NO onLinkLAN:NO]);
+        assert([router targetIPForStreamAddress:@"127.0.0.1" hostUUID:@"PHASE-UUID"] == nil);
+        p2.phase = SLMeshPhaseRunning;
+        p2.enabled = NO;
+        assert(![router isActiveLoopbackAddress:@"127.0.0.1"]);
+        assert(![router isLoopbackTargetForUUID:@"PHASE-UUID"]);
+        assert([router targetIPForStreamAddress:@"127.0.0.1" hostUUID:@"PHASE-UUID"] == nil);
+        p2.enabled = YES;
+        assert([router isActiveLoopbackAddress:@"127.0.0.1"]);
+        // Proxied loopback provider hook is also gated on readiness.
+        p2.proxiedLoopbackAddress = YES;
+        p2.phase = SLMeshPhaseRecovering;
+        assert(![router isAnyProviderProxyingLoopbackAddress:@"127.0.0.1"]);
+        p2.phase = SLMeshPhaseRunning;
+        assert([router isAnyProviderProxyingLoopbackAddress:@"127.0.0.1"]);
+        p2.proxiedLoopbackAddress = NO;
+        [router clearActiveTargetForProviderId:@"easytier"];
+
+        // 12. waitForDirect / overlay readiness gated on provider enabled + RUNNING
+        [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"pub" forUUID:@"HOST-UUID-ET"];
+        p2.connectionMode = @"relay";
+        p2.waitForDirectMode = @"direct";
+        p2.enabled = YES;
+        p2.phase = SLMeshPhaseRunning;
+        assert([router isOverlayTargetReadyForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"]);
+        p2.enabled = NO;
+        assert(![router isOverlayTargetReadyForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"]);
+        p2.waitForDirectCallCount = 0;
+        assert([[router waitForDirectForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42" timeoutMs:1500]
+                isEqualToString:@"relay"]);
+        assert(p2.waitForDirectCallCount == 0);
+        p2.enabled = YES;
+        p2.phase = SLMeshPhaseRecovering;
+        assert(![router isOverlayTargetReadyForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"]);
+        assert([[router waitForDirectForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42" timeoutMs:1500]
+                isEqualToString:@"relay"]);
+        assert(p2.waitForDirectCallCount == 0);
+        p2.phase = SLMeshPhaseRunning;
+        assert([[router waitForDirectForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42" timeoutMs:1500]
+                isEqualToString:@"direct"]);
+        assert(p2.waitForDirectCallCount == 1);
+
+        // 13. Provider-scoped clear preserves another provider's route
+        [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"pub" forUUID:@"CROSS-UUID"];
+        [router clearHostRouteForUUID:@"CROSS-UUID" providerId:@"tailscale"];
+        assert([router hostRouteForUUID:@"CROSS-UUID"] == SLHostRouteMeshRelay);
+        assert([[router hostProviderIdForUUID:@"CROSS-UUID"] isEqualToString:@"easytier"]);
+        [router clearHostRouteForUUID:@"CROSS-UUID" providerId:@"easytier"];
+        assert([router hostRouteForUUID:@"CROSS-UUID"] == SLHostRouteNone);
+
+        // 14. Overlay binding scan is scoped to requested hostUUID (global only when nil/empty)
+        p2.overlayAddress = NO;
+        SLMeshHostBinding *scopeBinding = [[SLMeshHostBinding alloc] initWithProviderId:@"easytier"
+                                                                                 peerIP:@"10.10.0.5"
+                                                                                 peerID:@"scope-a"
+                                                                               hostname:@"Scope A"
+                                                                               basePort:47989];
+        [router bindHostUUID:@"SCOPE-A" binding:scopeBinding];
+        [router clearHostRouteForUUID:@"SCOPE-B"];
+        assert([router isOverlayAddress:@"10.10.0.5" forHostUUID:@"SCOPE-A"]);
+        assert(![router isOverlayAddress:@"10.10.0.5" forHostUUID:@"SCOPE-B"]);
+        assert([router isOverlayAddress:@"10.10.0.5" forHostUUID:nil]);
+        assert(![router isRemoteRouteForAddress:@"10.10.0.5"
+                                       hostUUID:@"SCOPE-B"
+                                      vpnActive:NO
+                                      onLinkLAN:YES]);
+        p2.overlayAddress = YES;
+
+        // 15. Route-less provider state update drives router notification into auto-restore
+        {
+            [router clearHostRouteForUUID:@"HOST-UUID-ET"];
+            p2.connectionMode = @"relay";
+            NSMutableArray<void (^)(void)> *scheduledBlocks = [NSMutableArray array];
+            NSMutableArray<NSNumber *> *restoredBitrates = [NSMutableArray array];
+            TailscaleRelayUpgradeController *ctrl = [[TailscaleRelayUpgradeController alloc]
+                initWithSavedTargetBitrateKbps:18000
+                                      schedule:^(NSTimeInterval delay, void (^operation)(void)) {
+                                          (void)delay;
+                                          [scheduledBlocks addObject:[operation copy]];
+                                      }
+                                restoreHandler:^(NSInteger targetBitrateKbps) {
+                                    [restoredBitrates addObject:@(targetBitrateKbps)];
+                                }];
+            [ctrl markManualVideoReady];
+            [ctrl handleConnectionMode:@"relay"];
+            id token = [NSNotificationCenter.defaultCenter addObserverForName:SLNetworkRouterDidUpdateStateNotification
+                                                                       object:router
+                                                                        queue:nil
+                                                                   usingBlock:^(NSNotification *note) {
+                (void)note;
+                NSString *mode = [router connectionModeForHostUUID:@"HOST-UUID-ET"
+                                                           targetIP:@"10.126.126.42"];
+                [ctrl handleConnectionMode:mode];
+            }];
+            p2.connectionMode = @"direct";
+            [router notifyProviderStateChangedForProviderId:@"easytier"];
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
+            while (!ctrl.pendingDirectDebounce && deadline.timeIntervalSinceNow > 0) {
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                                      beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            assert([router hostRouteForUUID:@"HOST-UUID-ET"] == SLHostRouteNone);
+            assert(ctrl.pendingDirectDebounce);
+            assert(scheduledBlocks.count == 1);
+            scheduledBlocks.firstObject();
+            assert(restoredBitrates.count == 1 && restoredBitrates.firstObject.integerValue == 18000);
+            [NSNotificationCenter.defaultCenter removeObserver:token];
+            [ctrl markRestoreSucceeded];
         }
 
         [defaults removePersistentDomainForName:suite];

@@ -39,6 +39,8 @@ FOUNDATION_EXPORT NSNotificationName const SLNetworkRouterDidUpdateStateNotifica
                relay:(nullable NSString *)relay
              forUUID:(nullable NSString *)uuid;
 - (void)clearHostRouteForUUID:(nullable NSString *)uuid;
+- (void)clearHostRouteForUUID:(nullable NSString *)uuid providerId:(nullable NSString *)providerId;
+- (void)notifyProviderStateChangedForProviderId:(nullable NSString *)providerId;
 
 - (BOOL)isOverlayRouteForUUID:(nullable NSString *)uuid;
 - (BOOL)isRemoteRouteForAddress:(nullable NSString *)addressPortString
@@ -46,6 +48,8 @@ FOUNDATION_EXPORT NSNotificationName const SLNetworkRouterDidUpdateStateNotifica
                       vpnActive:(BOOL)vpnActive
                       onLinkLAN:(BOOL)onLinkLAN;
 - (nullable NSString *)providerIdForHostUUID:(nullable NSString *)uuid;
+- (nullable id<SLMeshProvider>)providerForHostUUID:(nullable NSString *)uuid targetIP:(nullable NSString *)targetIP;
+- (BOOL)isOverlayTargetReadyForHostUUID:(nullable NSString *)uuid targetIP:(nullable NSString *)targetIP;
 - (nullable NSString *)connectionModeForHostUUID:(nullable NSString *)uuid targetIP:(nullable NSString *)targetIP;
 - (nullable NSString *)waitForDirectForHostUUID:(nullable NSString *)uuid
                                        targetIP:(nullable NSString *)targetIP
