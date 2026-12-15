@@ -34,7 +34,7 @@
           </button>
           <button type="button" class="nav-button" data-page="host">
             <svg class="icon" aria-hidden="true"><use href="#i-laptop"/></svg>
-            <span data-i18n="thisHost">本机主机</span>
+            <span data-i18n="thisHost">主机设置</span>
             <span class="nav-badge" id="host-pairing-badge" hidden></span>
           </button>
           <button type="button" class="nav-button" data-page="client-settings">
@@ -160,7 +160,7 @@
                 </div>
                 <p class="aside-note tray-note" id="summary-tray-note" hidden data-i18n="hostTrayNotice">开启本机被控后，关闭窗口会驻留托盘以保持随时可连。</p>
                 <button type="button" class="text-link quiet-action" id="go-manage-host" data-go="host">
-                  <span data-i18n="manageThisHost">管理本机主机</span>
+                  <span data-i18n="manageThisHost">管理主机设置</span>
                   <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
                 </button>
               </section>
@@ -194,7 +194,7 @@
         <section data-panel="host" aria-labelledby="host-title" hidden>
           <header class="page-heading">
             <div>
-              <h1 id="host-title" data-i18n="thisHost">本机主机</h1>
+              <h1 id="host-title" data-i18n="thisHost">主机设置</h1>
               <p class="page-subtitle" data-i18n="thisHostIntro">控制哪些设备可以连接这台电脑，并管理主机服务与虚拟显示器。</p>
             </div>
             <div class="inline-controls">
@@ -235,11 +235,11 @@
             </div>
           </section>
 
-          <div class="subtabs" role="tablist" aria-label="本机主机子标签">
+          <div class="subtabs" role="tablist" aria-label="主机设置子标签">
             <button type="button" class="subtab" role="tab" data-host-tab="overview" aria-selected="true" data-i18n="hostTabOverview">状态与配对</button>
             <button type="button" class="subtab" role="tab" data-host-tab="apps" aria-selected="false" data-i18n="hostTabApps">串流应用</button>
             <button type="button" class="subtab" role="tab" data-host-tab="display" aria-selected="false" data-i18n="hostTabDisplay">虚拟显示器</button>
-            <button type="button" class="subtab" role="tab" data-host-tab="settings" aria-selected="false" data-i18n="hostTabSettings">主机设置</button>
+            <button type="button" class="subtab" role="tab" data-host-tab="settings" aria-selected="false" data-i18n="hostTabSettings">引擎设置</button>
           </div>
 
           <div data-host-panel="overview">
@@ -339,12 +339,14 @@
           </div>
 
           <div data-host-panel="settings" hidden>
-            <section class="card" id="host-port-card" aria-labelledby="host-port-heading">
+            <section class="card host-settings-section" id="host-port-card" aria-labelledby="host-port-label">
               <form id="host-port-form">
                 <div class="setting-row host-port-row">
                   <div>
-                    <label for="host-port" id="host-port-heading" data-i18n="hostPortTitle">主机基础端口</label>
-                    <p data-i18n="hostPortHelp">默认 47989 兼容原版 Moonlight/Sunshine。如需与原版 Sunshine 或其他分支共存，可改为 48989 等端口。</p>
+                    <div class="setting-title">
+                      <label for="host-port" id="host-port-label" data-i18n="hostPortTitle">引擎端口</label>
+                      <span class="info-tip tip-bottom" tabindex="0" role="note" data-i18n-tip="hostPortTip">?</span>
+                    </div>
                     <p id="host-port-range" class="port-range-note"></p>
                   </div>
                   <div class="host-port-controls">
@@ -359,12 +361,14 @@
                 <p id="host-port-feedback" class="inline-message" role="status" hidden></p>
               </form>
             </section>
-            <p class="page-intro" data-i18n="streamingSettingsIntro">主屏和虚拟副屏共用此主机编码设置。串流分辨率、帧率和目标码率由客户端控制。</p>
-            <form id="stream-form">
-              <fieldset id="stream-fields" disabled>
-                <div class="card">
+            <section class="card host-settings-section" id="host-encoding-card" aria-label="主机编码设置" data-i18n-label="streamingSettings">
+              <form id="stream-form">
+                <fieldset id="stream-fields" disabled>
                   <div class="setting-row">
-                    <div><label for="source" data-i18n="streamingSource">串流来源</label><p id="source-note" data-i18n="defaultSource">主显示器为默认来源。</p></div>
+                    <div>
+                      <div class="setting-title"><label for="source" data-i18n="streamingSource">串流来源</label><span class="info-tip tip-bottom" tabindex="0" role="note" data-i18n-tip="hostSourceTip">?</span></div>
+                      <p id="source-note" data-i18n="defaultSource">主显示器为默认来源。</p>
+                    </div>
                     <select id="source" disabled>
                       <option value="primary" data-i18n="primaryDisplay">主显示器</option>
                       <option id="source-virtual" value="virtual" hidden data-i18n="virtualMonitor">虚拟副屏</option>
@@ -372,7 +376,10 @@
                     </select>
                   </div>
                   <div class="setting-row">
-                    <div><label for="encoder" data-i18n="encoder">编码器</label><p data-i18n="encoderHelp">自动选择可用的编码器。</p></div>
+                    <div>
+                      <div class="setting-title"><label for="encoder" data-i18n="encoder">编码器</label><span class="info-tip tip-bottom" tabindex="0" role="note" data-i18n-tip="encoderTip">?</span></div>
+                      <p data-i18n="encoderHelp">自动选择可用的编码器。</p>
+                    </div>
                     <select id="encoder" name="encoder">
                       <option value="auto" data-i18n="automatic">自动</option>
                       <option value="videotoolbox" hidden>Apple VideoToolbox</option>
@@ -384,7 +391,7 @@
                   </div>
                   <div class="setting-row">
                     <div>
-                      <label for="encoding-quality-preset" data-i18n="encodingQualityPreset">编码画质预设</label>
+                      <div class="setting-title"><label for="encoding-quality-preset" data-i18n="encodingQualityPreset">编码画质预设</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="encodingQualityPresetTip">?</span></div>
                       <p id="encoding-quality-preset-note" data-i18n="encodingQualityPresetAutoDesc">按显卡性能与网络场景自动匹配最优画质与延迟。</p>
                     </div>
                     <select id="encoding-quality-preset" name="encodingQualityPreset" aria-describedby="encoding-quality-preset-note">
@@ -395,42 +402,42 @@
                     </select>
                   </div>
                   <div class="setting-row">
-                    <div><label for="bitrate" data-i18n="bitrateLimit">码率上限</label><p id="bitrate-note" data-i18n="bitrateHelp">填 0 时采用客户端请求的码率。</p></div>
+                    <div>
+                      <div class="setting-title"><label for="bitrate" data-i18n="bitrateLimit">码率上限</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="bitrateTip">?</span></div>
+                      <p id="bitrate-note" data-i18n="bitrateHelp">填 0 时采用客户端请求的码率。</p>
+                    </div>
                     <div class="unit-control"><input id="bitrate" type="number" name="maxBitrateMbps" min="0" step="0.001" value="0" required aria-describedby="bitrate-note"><span>Mbps</span></div>
                   </div>
                   <div class="setting-row">
-                    <div><span class="setting-label" data-i18n="videoFormat">视频格式</span><p data-i18n="videoFormatHelp">自动模式根据编码器能力提供支持。</p></div>
+                    <div>
+                      <div class="setting-title"><span class="setting-label" data-i18n="videoFormat">视频格式</span><span class="info-tip" tabindex="0" role="note" data-i18n-tip="videoFormatTip">?</span></div>
+                      <p data-i18n="videoFormatHelp">自动模式根据编码器能力提供支持。</p>
+                    </div>
                     <div class="inline-controls">
                       <label class="small-field">HEVC<select name="hevc"><option value="auto" data-i18n="automatic">自动</option><option value="disabled" data-i18n="disabled">禁用</option></select></label>
                       <label class="small-field">AV1<select name="av1"><option value="auto" data-i18n="automatic">自动</option><option value="disabled" data-i18n="disabled">禁用</option></select></label>
                     </div>
                   </div>
                   <div class="setting-row">
-                    <div><label for="audio" data-i18n="hostAudio">传输主机声音</label></div>
+                    <div>
+                      <label for="audio" data-i18n="hostAudio">传输主机声音</label>
+                      <p data-i18n="hostAudioHelp">串流时将主机音频传输到客户端。</p>
+                    </div>
                     <label class="switch-label"><input type="checkbox" id="audio" name="audio" checked><span data-i18n="enabled">启用</span></label>
                   </div>
                   <div class="setting-row">
                     <div>
-                      <label for="adaptive-streaming" data-i18n="adaptiveStreaming">自适应串流</label>
-                      <p data-i18n="adaptiveStreamingHelp">根据网络丢包与波动自动调节纠错与码率，提升跨网流畅度。</p>
+                      <div class="setting-title"><label for="adaptive-streaming" data-i18n="adaptiveStreaming">自适应串流</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="adaptiveStreamingTip">?</span></div>
+                      <p data-i18n="adaptiveStreamingHelp">根据网络波动自动调节纠错与码率。</p>
                     </div>
                     <label class="switch-label"><input type="checkbox" id="adaptive-streaming" name="adaptiveStreaming" checked><span data-i18n="enabled">启用</span></label>
                   </div>
-                </div>
-                <div class="form-actions">
-                  <button type="submit" class="button primary" id="save-settings" disabled data-i18n="saveAndApply">保存并应用</button>
-                  <p id="stream-feedback" class="muted" role="status" data-i18n="startServiceForSettings">启动服务后可读取和修改主机编码设置。</p>
-                </div>
-              </fieldset>
-            </form>
-            <section class="card settings-card" aria-labelledby="pairing-popup-setting-heading">
-              <div class="setting-row">
-                <div>
-                  <label for="host-pairing-popup-toggle" id="pairing-popup-setting-heading" data-i18n="pairingPopupSettingTitle">配对请求弹窗</label>
-                  <p data-i18n="pairingPopupSettingHelp">开启后，即使 SideLantern 驻留托盘也会弹出紧凑的置顶配对小窗；关闭后仅通过系统通知与托盘提醒。</p>
-                </div>
-                <label class="switch-label"><input type="checkbox" id="host-pairing-popup-toggle" checked><span data-i18n="pairingPopupSettingLabel">收到配对请求时弹出置顶小窗</span></label>
-              </div>
+                  <div class="form-actions settings-section-actions">
+                    <button type="submit" class="button primary" id="save-settings" disabled data-i18n="saveAndApply">保存并应用</button>
+                    <p id="stream-feedback" class="muted" role="status" data-i18n="startServiceForSettings">启动服务后可读取和修改主机编码设置。</p>
+                  </div>
+                </fieldset>
+              </form>
             </section>
           </div>
         </section>
@@ -572,7 +579,7 @@
       <h2 id="client-pair-heading"></h2>
       <button type="button" class="text-button" data-close data-i18n="close">关闭</button>
     </header>
-    <p class="dialog-detail" data-i18n="clientPairDesc">请在远端主机的「本机主机 → 配对请求」（或 Sunshine 网页端）中输入以下四位配对码。</p>
+    <p class="dialog-detail" data-i18n="clientPairDesc">请在远端主机的「主机设置 → 配对请求」（或 Sunshine 网页端）中输入以下四位配对码。</p>
     <p class="pin-display" id="client-pair-pin">0000</p>
     <p class="inline-message" id="client-pair-status" role="status"></p>
     <p class="inline-message error" id="client-pair-error" role="alert" hidden></p>
@@ -618,6 +625,13 @@
     <div class="setting-row">
       <div><label for="launch-login" id="launch-login-label" data-i18n="launchAtLogin">登录 Windows 时启动</label><p data-i18n="launchAtLoginHelp">登录后在托盘启动。</p></div>
       <label class="switch-label"><input type="checkbox" id="launch-login" disabled><span data-i18n="enabled">启用</span></label>
+    </div>
+    <div class="setting-row">
+      <div>
+        <div class="setting-title"><label for="pairing-popup-enabled" data-i18n="pairingPopupSettingTitle">配对请求弹窗</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="pairingPopupSettingTip">?</span></div>
+        <p data-i18n="pairingPopupSettingHelp">作为主机收到配对请求时弹出置顶小窗。</p>
+      </div>
+      <label class="switch-label"><input type="checkbox" id="pairing-popup-enabled" disabled><span data-i18n="enabled">启用</span></label>
     </div>
     <div class="setting-row">
       <span class="setting-label" data-i18n="logs">日志</span>

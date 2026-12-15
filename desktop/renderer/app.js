@@ -1305,15 +1305,12 @@ function renderPreferences(snapshot) {
     byId('theme').value = theme;
     byId('language').value = language;
     byId('launch-login').checked = preferences.launchAtLogin === true;
+    byId('pairing-popup-enabled').checked = preferences.pairingPopupEnabled !== false;
   }
   byId('theme').disabled = busy || !preferences;
   byId('language').disabled = busy || !preferences;
   byId('launch-login').disabled = busy || !preferences;
-  const pairingPopupToggle = byId('host-pairing-popup-toggle');
-  if (pairingPopupToggle) {
-    pairingPopupToggle.checked = preferences?.pairingPopupEnabled !== false;
-    pairingPopupToggle.disabled = busy || !preferences;
-  }
+  byId('pairing-popup-enabled').disabled = busy || !preferences;
   const launchLabel = byId('launch-login-label');
   const launchKey = snapshot.platform === 'darwin' ? 'launchAtLoginMac' : 'launchAtLogin';
   if (launchLabel) {
@@ -1935,10 +1932,6 @@ byId('pair-pin')?.addEventListener('input', (event) => {
   const cleaned = String(event.target.value || '').replace(/\D+/g, '').slice(0, 4);
   if (event.target.value !== cleaned) event.target.value = cleaned;
 });
-byId('host-pairing-popup-toggle')?.addEventListener('change', (event) => {
-  const enabled = Boolean(event.target.checked);
-  void run(() => api.setPreferences({ pairingPopupEnabled: enabled }));
-});
 byId('reject-pin')?.addEventListener('click', async () => {
   if (busy || !currentPairing || currentPairing.id === null) return;
   const targetId = currentPairing.id;
@@ -2085,6 +2078,7 @@ async function updatePreferences() {
   const changes = {
     theme: byId('theme').value,
     launchAtLogin: byId('launch-login').checked,
+    pairingPopupEnabled: byId('pairing-popup-enabled').checked,
     language: byId('language').value
   };
   pendingLanguage = changes.language;
@@ -2098,6 +2092,7 @@ async function updatePreferences() {
 byId('theme').addEventListener('change', updatePreferences);
 byId('language').addEventListener('change', updatePreferences);
 byId('launch-login').addEventListener('change', updatePreferences);
+byId('pairing-popup-enabled').addEventListener('change', updatePreferences);
 byId('open-logs').addEventListener('click', () => {
   run(() => api.openLogs(), (message) => setStatusMessage('preferences-feedback', message));
 });
