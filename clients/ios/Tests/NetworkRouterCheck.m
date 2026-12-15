@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import "SLMeshProvider.h"
 #import "SLNetworkRouter.h"
+#import "TailscaleState.h"
 
 @interface FakeMeshProvider : NSObject <SLMeshProvider>
 @property (nonatomic, copy) NSString *providerId;
@@ -18,6 +19,9 @@
 @property (nonatomic, strong) NSMutableArray<NSString *> *events;
 @property (nonatomic) BOOL deferSelectCompletion;
 @property (nonatomic, copy, nullable) void (^pendingSelectCompletion)(NSString * _Nullable, NSError * _Nullable);
+@property (nonatomic, copy) NSString *connectionMode;
+@property (nonatomic) BOOL overlayAddress;
+@property (nonatomic, copy) NSString *waitForDirectMode;
 @end
 
 @implementation FakeMeshProvider
@@ -36,6 +40,9 @@
         _selfIP = @"100.64.0.1";
         _peers = @[];
         _events = events;
+        _connectionMode = @"direct";
+        _overlayAddress = NO;
+        _waitForDirectMode = @"direct";
     }
     return self;
 }
@@ -44,7 +51,9 @@
 - (void)recoverIfNeededWithCompletion:(void (^)(NSError * _Nullable))completion { if (completion) completion(nil); }
 - (void)refreshPeersWithCompletion:(void (^)(NSError * _Nullable))completion { if (completion) completion(nil); }
 - (void)warmupPeers:(NSArray<NSString *> *)ips {}
-- (NSString *)waitForDirect:(NSString *)targetIP timeoutMs:(NSInteger)timeoutMs { return @"direct"; }
+- (NSString *)waitForDirect:(NSString *)targetIP timeoutMs:(NSInteger)timeoutMs { return _waitForDirectMode ?: @"direct"; }
+- (NSString *)connectionModeForTargetIP:(NSString *)targetIP { return _connectionMode; }
+- (BOOL)isOverlayAddress:(NSString *)addressPortString { return _overlayAddress; }
 - (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError * _Nullable __autoreleasing *)error { return YES; }
 - (void)selectTargetIP:(NSString *)targetIP basePort:(NSInteger)basePort completion:(void (^)(NSString * _Nullable, NSError * _Nullable))completion {
     [_events addObject:[NSString stringWithFormat:@"%@:select:%@:%ld", _providerId, targetIP, (long)basePort]];
@@ -248,6 +257,176 @@ int main(int argc, const char *argv[]) {
         assert(router.activeProviderId == nil);
         assert([events.lastObject isEqualToString:@"tailscale:clear"]);
         p1.deferSelectCompletion = NO;
+
+        // 6. Normalized Tailscale route mapping + generic router route sync/notification
+        assert(SLHostRouteFromTailscaleHostRoute(TailscaleHostRouteNone) == SLHostRouteNone);
+        assert(SLHostRouteFromTailscaleHostRoute(TailscaleHostRouteLAN) == SLHostRouteLAN);
+        assert(SLHostRouteFromTailscaleHostRoute(TailscaleHostRouteTailscaleDirect) == SLHostRouteMeshDirect);
+        assert(SLHostRouteFromTailscaleHostRoute(TailscaleHostRouteTailscaleRelay) == SLHostRouteMeshRelay);
+        assert(SLHostRouteFromTailscaleHostRoute(TailscaleHostRouteWAN) == SLHostRouteWAN);
+
+        __block BOOL routeNotified = NO;
+        id routeToken = [NSNotificationCenter.defaultCenter addObserverForName:SLNetworkRouterDidUpdateStateNotification
+                                                                        object:router
+                                                                         queue:nil
+                                                                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            routeNotified = YES;
+        }];
+        [router setHostRoute:SLHostRouteFromTailscaleHostRoute(TailscaleHostRouteTailscaleRelay)
+                  providerId:@"tailscale"
+                       relay:@"hkg"
+                     forUUID:@"HOST-UUID-TS"];
+        assert([router hostRouteForUUID:@"HOST-UUID-TS"] == SLHostRouteMeshRelay);
+        assert([[router hostProviderIdForUUID:@"HOST-UUID-TS"] isEqualToString:@"tailscale"]);
+        assert([[router hostRelayForUUID:@"HOST-UUID-TS"] isEqualToString:@"hkg"]);
+        NSDate *notifyDeadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
+        while (!routeNotified && notifyDeadline.timeIntervalSinceNow > 0) {
+            [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                                  beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
+        assert(routeNotified);
+        routeNotified = NO;
+        [router setHostRoute:SLHostRouteFromTailscaleHostRoute(TailscaleHostRouteTailscaleDirect)
+                  providerId:@"tailscale"
+                       relay:nil
+                     forUUID:@"HOST-UUID-TS"];
+        assert([router hostRouteForUUID:@"HOST-UUID-TS"] == SLHostRouteMeshDirect);
+        assert([router hostRelayForUUID:@"HOST-UUID-TS"] == nil);
+        notifyDeadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
+        while (!routeNotified && notifyDeadline.timeIntervalSinceNow > 0) {
+            [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode
+                                  beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        }
+        assert(routeNotified);
+        [NSNotificationCenter.defaultCenter removeObserver:routeToken];
+
+        // 7. Non-Tailscale provider (EasyTier-style 10.126.x overlay IP) route classification
+        SLMeshHostBinding *etRouteBinding = [[SLMeshHostBinding alloc] initWithProviderId:@"easytier"
+                                                                                   peerIP:@"10.126.126.42"
+                                                                                   peerID:@"et-42"
+                                                                                 hostname:@"Studio"
+                                                                                 basePort:47989];
+        [router bindHostUUID:@"HOST-UUID-ET" binding:etRouteBinding];
+        p2.overlayAddress = YES;
+        p2.connectionMode = @"relay";
+        p2.waitForDirectMode = @"direct";
+        [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"pub" forUUID:@"HOST-UUID-ET"];
+        assert([router isOverlayRouteForUUID:@"HOST-UUID-ET"]);
+        assert([router isRemoteRouteForAddress:@"10.126.126.42:47989"
+                                      hostUUID:@"HOST-UUID-ET"
+                                     vpnActive:NO
+                                     onLinkLAN:YES]);
+        assert([router isRemoteRouteForAddress:@"10.126.126.42:47989"
+                                      hostUUID:@"HOST-UUID-ET"
+                                     vpnActive:NO
+                                     onLinkLAN:NO]);
+        assert([router isOverlayAddress:@"10.126.126.42" forHostUUID:@"HOST-UUID-ET"]);
+        assert([[router connectionModeForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"] isEqualToString:@"relay"]);
+        assert([[router waitForDirectForHostUUID:@"HOST-UUID-ET"
+                                        targetIP:@"10.126.126.42"
+                                       timeoutMs:99999] isEqualToString:@"direct"]);
+        assert([[router targetIPForStreamAddress:@"10.126.126.42:47989"
+                                         hostUUID:@"HOST-UUID-ET"] isEqualToString:@"10.126.126.42"]);
+        p2.connectionMode = @"direct";
+        assert([[router connectionModeForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"] isEqualToString:@"direct"]);
+
+        // Binding-only overlay state (route not yet synced) must also classify as remote.
+        [router clearHostRouteForUUID:@"HOST-UUID-ET"];
+        assert(![router isOverlayRouteForUUID:@"HOST-UUID-ET"]);
+        assert([router isRemoteRouteForAddress:@"10.126.126.42:47989"
+                                      hostUUID:@"HOST-UUID-ET"
+                                     vpnActive:NO
+                                     onLinkLAN:YES]);
+        assert([[router targetIPForStreamAddress:@"127.0.0.1"
+                                         hostUUID:@"HOST-UUID-ET"] isEqualToString:@"10.126.126.42"]);
+        [router clearActiveTarget];
+        [router noteActiveTargetForHostUUID:@"HOST-UUID-ET" providerId:@"easytier" targetIP:@"10.126.126.42"];
+        assert([[router targetIPForStreamAddress:@"127.0.0.1:47989"
+                                         hostUUID:@"HOST-UUID-ET"] isEqualToString:@"10.126.126.42"]);
+        assert([router isRemoteRouteForAddress:@"127.0.0.1"
+                                      hostUUID:@"HOST-UUID-ET"
+                                     vpnActive:NO
+                                     onLinkLAN:NO]);
+        [router clearActiveTargetForProviderId:@"easytier"];
+
+        // LAN route always wins over stale overlay binding/provider state.
+        [router setHostRoute:SLHostRouteLAN providerId:@"tailscale" relay:nil forUUID:@"HOST-UUID-ET"];
+        assert(![router isRemoteRouteForAddress:@"192.168.1.50:47989"
+                                       hostUUID:@"HOST-UUID-ET"
+                                      vpnActive:YES
+                                      onLinkLAN:YES]);
+        assert(![router isOverlayRouteForUUID:@"HOST-UUID-ET"]);
+
+        // 8. Provider-agnostic relay bitrate plan (6 Mbps cap) driven by normalized mode
+        SLRelayBitratePlan cappedPlan = SLResolveRelayBitratePlan(18000, @"relay");
+        assert(cappedPlan.relayBitrateCapped);
+        assert(cappedPlan.effectiveBitrateKbps == 6000);
+        assert(cappedPlan.savedTargetRemoteBitrateKbps == 18000);
+        SLRelayBitratePlan directPlan = SLResolveRelayBitratePlan(18000, @"direct");
+        assert(!directPlan.relayBitrateCapped);
+        assert(directPlan.effectiveBitrateKbps == 18000);
+        SLRelayBitratePlan nilPlan = SLResolveRelayBitratePlan(18000, nil);
+        assert(!nilPlan.relayBitrateCapped);
+        assert(nilPlan.effectiveBitrateKbps == 18000);
+        TailscaleRelayBitratePlan legacyPlan = TailscaleResolveRelayBitratePlan(15000, @"relay");
+        assert(legacyPlan.relayBitrateCapped && legacyPlan.effectiveBitrateKbps == 6000);
+
+        // 9. Relay upgrade controller driven by generic provider/router mode updates + manual override
+        {
+            NSMutableArray<void (^)(void)> *scheduledBlocks = [NSMutableArray array];
+            NSMutableArray<NSNumber *> *scheduledDelays = [NSMutableArray array];
+            NSMutableArray<NSNumber *> *restoredBitrates = [NSMutableArray array];
+            TailscaleRelayUpgradeController *ctrl = [[TailscaleRelayUpgradeController alloc]
+                initWithSavedTargetBitrateKbps:18000
+                                      schedule:^(NSTimeInterval delay, void (^operation)(void)) {
+                                          [scheduledDelays addObject:@(delay)];
+                                          [scheduledBlocks addObject:[operation copy]];
+                                      }
+                                restoreHandler:^(NSInteger targetBitrateKbps) {
+                                    [restoredBitrates addObject:@(targetBitrateKbps)];
+                                }];
+            [ctrl markManualVideoReady];
+            [ctrl handleConnectionMode:@"relay"];
+            assert(scheduledBlocks.count == 0);
+            p2.connectionMode = @"direct";
+            [router setHostRoute:SLHostRouteMeshDirect providerId:@"easytier" relay:nil forUUID:@"HOST-UUID-ET"];
+            NSString *mode = [router connectionModeForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"];
+            [ctrl handleConnectionMode:mode];
+            assert(ctrl.pendingDirectDebounce);
+            assert(scheduledBlocks.count == 1);
+            assert(scheduledDelays.firstObject.doubleValue == 1.0);
+            scheduledBlocks.firstObject();
+            assert(ctrl.restoreInFlight);
+            assert(restoredBitrates.count == 1 && restoredBitrates.firstObject.integerValue == 18000);
+            [ctrl markRestoreSucceeded];
+            assert(!ctrl.relayBitrateCapped);
+        }
+        {
+            NSMutableArray<void (^)(void)> *scheduledBlocks = [NSMutableArray array];
+            NSMutableArray<NSNumber *> *restoredBitrates = [NSMutableArray array];
+            TailscaleRelayUpgradeController *ctrl = [[TailscaleRelayUpgradeController alloc]
+                initWithSavedTargetBitrateKbps:20000
+                                      schedule:^(NSTimeInterval delay, void (^operation)(void)) {
+                                          (void)delay;
+                                          [scheduledBlocks addObject:[operation copy]];
+                                      }
+                                restoreHandler:^(NSInteger targetBitrateKbps) {
+                                    [restoredBitrates addObject:@(targetBitrateKbps)];
+                                }];
+            [ctrl markManualVideoReady];
+            [ctrl handleConnectionMode:@"direct"];
+            assert(ctrl.pendingDirectDebounce && scheduledBlocks.count == 1);
+            [ctrl markUserManuallyAdjustedBitrate];
+            assert(ctrl.userManuallyAdjustedBitrate);
+            assert(!ctrl.pendingDirectDebounce);
+            scheduledBlocks.firstObject();
+            assert(restoredBitrates.count == 0);
+            [ctrl handleConnectionMode:@"relay"];
+            [ctrl handleConnectionMode:@"direct"];
+            assert(scheduledBlocks.count == 1);
+            assert(restoredBitrates.count == 0);
+        }
 
         [defaults removePersistentDomainForName:suite];
         NSLog(@"NetworkRouterCheck passed!");

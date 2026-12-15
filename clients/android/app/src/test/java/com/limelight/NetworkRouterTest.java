@@ -4,6 +4,9 @@ import com.limelight.network.MeshProvider;
 import com.limelight.network.MeshRoute;
 import com.limelight.network.NetworkRouter;
 import com.limelight.network.RouteArbitrator;
+import com.limelight.tailscale.TailscaleFastP2pHelper;
+import com.limelight.tailscale.TailscaleState;
+import com.limelight.utils.NetHelper;
 
 import org.junit.Test;
 
@@ -49,6 +52,10 @@ public class NetworkRouterTest {
         private final int relayRank;
         private final List<String> events;
         private boolean proxying = false;
+        String connectionMode = MeshRoute.MODE_DIRECT;
+        String waitForDirectMode = MeshRoute.MODE_DIRECT;
+        String overlayPrefix = "";
+        int lastWaitTimeoutMs = -1;
 
         FakeProvider(String id, int relayRank, List<String> events) {
             this.id = id;
@@ -72,7 +79,15 @@ public class NetworkRouterTest {
         @Override public void resumeIfNeeded() {}
         @Override public void refreshPeers() {}
         @Override public void warmupPeers(Collection<String> targetIps) {}
-        @Override public String waitForDirect(String targetIp, int timeoutMs) { return "direct"; }
+        @Override public String waitForDirect(String targetIp, int timeoutMs) {
+            lastWaitTimeoutMs = timeoutMs;
+            return waitForDirectMode;
+        }
+        @Override public String getConnectionMode(String targetIp) { return connectionMode; }
+        @Override public boolean isOverlayAddress(String addressPortString) {
+            return overlayPrefix != null && !overlayPrefix.isEmpty()
+                    && addressPortString != null && addressPortString.startsWith(overlayPrefix);
+        }
         @Override public boolean probeHost(String targetIp, int basePort, int timeoutMs) { return true; }
         @Override public boolean selectTarget(String targetIp, int basePort) {
             proxying = true;
@@ -265,5 +280,145 @@ public class NetworkRouterTest {
         assertTrue("tailscale".equals(activeId) || "easytier".equals(activeId));
         assertEquals("tailscale".equals(activeId), slowTs.isProxyingLoopback());
         assertEquals("easytier".equals(activeId), slowEt.isProxyingLoopback());
+    }
+
+    @Test
+    public void routerReceivesNormalizedTailscaleRouteSyncAndClears() {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        assertEquals(MeshRoute.NONE, TailscaleState.toMeshRoute(TailscaleState.HostRoute.NONE));
+        assertEquals(MeshRoute.LAN, TailscaleState.toMeshRoute(TailscaleState.HostRoute.LAN));
+        assertEquals(MeshRoute.MESH_DIRECT,
+                TailscaleState.toMeshRoute(TailscaleState.HostRoute.TAILSCALE_DIRECT));
+        assertEquals(MeshRoute.MESH_RELAY,
+                TailscaleState.toMeshRoute(TailscaleState.HostRoute.TAILSCALE_RELAY));
+        assertEquals(MeshRoute.WAN, TailscaleState.toMeshRoute(TailscaleState.HostRoute.WAN));
+
+        // Mirrors TailscaleManager.setHostRoute -> NetworkRouter.setHostRoute sync.
+        router.setHostRoute("TS-UUID-1",
+                TailscaleState.toMeshRoute(TailscaleState.HostRoute.TAILSCALE_RELAY),
+                "tailscale", "hkg");
+        assertEquals(MeshRoute.MESH_RELAY, router.getHostRoute("TS-UUID-1"));
+        assertEquals("tailscale", router.getHostProviderId("TS-UUID-1"));
+        assertEquals("hkg", router.getHostRelay("TS-UUID-1"));
+        assertTrue(router.isOverlayRoute("TS-UUID-1"));
+
+        // Relay -> direct provider update flips normalized route and notifies listeners.
+        List<String> notified = new ArrayList<>();
+        router.addListener(notified::add);
+        router.setHostRoute("TS-UUID-1",
+                TailscaleState.toMeshRoute(TailscaleState.HostRoute.TAILSCALE_DIRECT),
+                "tailscale", "");
+        assertEquals(MeshRoute.MESH_DIRECT, router.getHostRoute("TS-UUID-1"));
+        assertEquals("", router.getHostRelay("TS-UUID-1"));
+        assertEquals(Collections.singletonList("TS-UUID-1"), notified);
+
+        // LAN route sync wins and clearing removes provider/relay metadata.
+        router.setHostRoute("TS-UUID-1",
+                TailscaleState.toMeshRoute(TailscaleState.HostRoute.LAN), "tailscale", "");
+        assertTrue(notified.size() >= 2);
+        assertEquals(MeshRoute.LAN, router.getHostRoute("TS-UUID-1"));
+        assertTrue(!router.isOverlayRoute("TS-UUID-1"));
+        router.clearHostRoute("TS-UUID-1");
+        assertEquals(MeshRoute.NONE, router.getHostRoute("TS-UUID-1"));
+        assertEquals("", router.getHostProviderId("TS-UUID-1"));
+        assertEquals("", router.getHostRelay("TS-UUID-1"));
+    }
+
+    @Test
+    public void genericNonTailscaleOverlayProviderClassifiesRemoteBitrateAndPacketSize() {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        List<String> events = new ArrayList<>();
+        FakeProvider easyTier = new FakeProvider("easytier", 10, events);
+        easyTier.overlayPrefix = "10.126.";
+        easyTier.connectionMode = MeshRoute.MODE_RELAY;
+        easyTier.waitForDirectMode = MeshRoute.MODE_DIRECT;
+        router.registerProvider(easyTier);
+
+        router.bindHost("ET-UUID-1", new MeshRoute.HostBinding(
+                "easytier", "10.126.126.42", "et-peer-1", "Studio", 47989));
+        router.setHostRoute("ET-UUID-1", MeshRoute.MESH_RELAY, "easytier", "public-relay");
+
+        assertEquals(MeshRoute.MESH_RELAY, router.getHostRoute("ET-UUID-1"));
+        assertEquals("easytier", router.getHostProviderId("ET-UUID-1"));
+        assertTrue(router.isOverlayRoute("ET-UUID-1"));
+        assertTrue(router.isOverlayAddressForHost("ET-UUID-1", "10.126.126.42"));
+        assertEquals("10.126.126.42",
+                router.resolveTargetIpForHost("ET-UUID-1", "10.126.126.42"));
+        assertEquals(MeshRoute.MODE_RELAY,
+                router.getConnectionModeForHost("ET-UUID-1", "10.126.126.42"));
+
+        assertEquals("direct",
+                router.waitForDirect("ET-UUID-1", "10.126.126.42", 1500));
+        assertEquals(1500, easyTier.lastWaitTimeoutMs);
+        router.waitForDirect("ET-UUID-1", "10.126.126.42", 99999);
+        assertEquals(3000, easyTier.lastWaitTimeoutMs);
+
+        // Pure classifier honors normalized overlay route / provider overlay state:
+        // 10.126.x would normally look like RFC1918 LAN, but EasyTier overlay must be remote.
+        assertTrue(NetHelper.isRemoteRoute("10.126.126.42", false, false, false,
+                false, true, MeshRoute.MESH_RELAY, true));
+        assertTrue(NetHelper.isRemoteRoute("10.126.126.42", false, false, false,
+                false, true, null, true));
+        // True on-link LAN route stays LAN.
+        assertTrue(!NetHelper.isRemoteRoute("192.168.1.50", false, false, false,
+                true, true, MeshRoute.LAN, false));
+        // Generic provider route selection yields 1024B packet size + remote bitrate.
+        boolean remote = NetHelper.isRemoteRoute("10.126.126.42", false, false, false,
+                false, true, router.getHostRoute("ET-UUID-1"), true);
+        assertTrue(remote);
+        assertEquals(1024, NetHelper.maxPacketSizeForRoute(remote));
+        assertEquals(1392, NetHelper.maxPacketSizeForRoute(false));
+        assertEquals(15000, NetHelper.selectBitrateKbps(remote, 80000, 15000));
+        assertEquals(80000, NetHelper.selectBitrateKbps(false, 80000, 15000));
+
+        // Binding-only overlay state (before route sync) also resolves and classifies remote.
+        router.clearHostRoute("ET-UUID-1");
+        assertTrue(router.isOverlayAddressForHost("ET-UUID-1", "10.126.126.42"));
+        assertEquals("10.126.126.42",
+                router.resolveTargetIpForHost("ET-UUID-1", "10.126.126.42"));
+        assertTrue(NetHelper.isRemoteRoute("10.126.126.42", false, false, false,
+                false, true, router.getHostRoute("ET-UUID-1"),
+                router.isOverlayAddressForHost("ET-UUID-1", "10.126.126.42")));
+    }
+
+    @Test
+    public void relayBitrateSessionUsesGenericOverlayRouteAndManualOverrideCancelsRestore() {
+        TailscaleFastP2pHelper.RelayBitrateSession session =
+                new TailscaleFastP2pHelper.RelayBitrateSession();
+        TailscaleFastP2pHelper.PreLaunchResult capped = session.evaluatePreLaunch(
+                MeshRoute.MESH_RELAY, MeshRoute.MODE_RELAY, 24000);
+        assertTrue(capped.capped);
+        assertEquals(6000, capped.launchBitrateKbps);
+        assertEquals(24000, capped.savedTargetRemoteBitrateKbps);
+        assertTrue(session.isRelayBitrateCapped());
+
+        // Non-overlay route never caps even if a stale mode says relay.
+        TailscaleFastP2pHelper.RelayBitrateSession lanSession =
+                new TailscaleFastP2pHelper.RelayBitrateSession();
+        TailscaleFastP2pHelper.PreLaunchResult lan = lanSession.evaluatePreLaunch(
+                MeshRoute.LAN, MeshRoute.MODE_RELAY, 30000);
+        assertTrue(!lan.capped);
+        assertEquals(30000, lan.launchBitrateKbps);
+
+        // Generic provider mode update relay -> direct schedules 1s debounce and restores full bitrate.
+        assertEquals(TailscaleFastP2pHelper.DirectObservationAction.SCHEDULE_DEBOUNCE,
+                session.onPeerConnectionModeObserved(MeshRoute.MODE_DIRECT));
+        assertEquals(24000, session.onDirectDebounceElapsed(MeshRoute.MODE_DIRECT, true));
+        assertTrue(session.isRestoreInFlight());
+        assertTrue(session.onManualVideoBitrateApplied());
+        assertTrue(!session.isRelayBitrateCapped());
+        assertEquals(24000, session.getActiveSessionBitrateKbps());
+
+        // Manual user bitrate interaction cancels pending auto-restore immediately.
+        session.evaluatePreLaunch(MeshRoute.MESH_RELAY, MeshRoute.MODE_RELAY, 24000);
+        assertEquals(TailscaleFastP2pHelper.DirectObservationAction.SCHEDULE_DEBOUNCE,
+                session.onPeerConnectionModeObserved(MeshRoute.MODE_DIRECT));
+        assertTrue(session.onUserManualBitrateInteraction(0));
+        assertTrue(session.isUserManuallyAdjustedBitrate());
+        assertTrue(!session.isRelayBitrateCapped());
+        assertTrue(!session.isDirectUpgradePendingDebounce());
+        assertEquals(0, session.onDirectDebounceElapsed(MeshRoute.MODE_DIRECT, true));
+        assertEquals(TailscaleFastP2pHelper.DirectObservationAction.NONE,
+                session.onPeerConnectionModeObserved(MeshRoute.MODE_DIRECT));
     }
 }

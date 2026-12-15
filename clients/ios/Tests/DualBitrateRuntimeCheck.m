@@ -33,6 +33,30 @@
 - (BOOL)isProxiedLoopbackAddress:(NSString *)addressPortString;
 - (BOOL)isRemoteRouteForAddress:(NSString *)addressPortString hostUUID:(NSString *)hostUUID vpnActive:(BOOL)vpnActive;
 - (BOOL)isRemoteRouteForAddress:(NSString *)addressPortString hostUUID:(NSString *)hostUUID vpnActive:(BOOL)vpnActive onLinkLAN:(BOOL)onLinkLAN;
+- (void)setHostRoute:(NSInteger)route relay:(NSString *)relay forUUID:(NSString *)uuid;
+- (void)clearHostRouteForUUID:(NSString *)uuid;
+@end
+
+@protocol DualCheckHostBinding <NSObject>
+- (id)initWithProviderId:(NSString *)providerId
+                   peerIP:(NSString *)peerIP
+                   peerID:(NSString *)peerID
+                 hostname:(NSString *)hostname
+                 basePort:(NSInteger)basePort;
+@end
+
+@protocol DualCheckNetworkRouter <NSObject>
++ (id)sharedRouter;
+- (void)setHostRoute:(NSInteger)route
+          providerId:(NSString *)providerId
+               relay:(NSString *)relay
+             forUUID:(NSString *)uuid;
+- (NSInteger)hostRouteForUUID:(NSString *)uuid;
+- (NSString *)hostProviderIdForUUID:(NSString *)uuid;
+- (NSString *)hostRelayForUUID:(NSString *)uuid;
+- (void)clearHostRouteForUUID:(NSString *)uuid;
+- (void)bindHostUUID:(NSString *)uuid binding:(id)binding;
+- (void)removeBindingForHostUUID:(NSString *)uuid providerId:(NSString *)providerId;
 @end
 
 @protocol DualCheckTailscaleState <NSObject>
@@ -218,6 +242,20 @@ static void CheckRouteSelectionAndTimeouts(id<DualCheckDataManager> dataMan) {
         Require([mgr isRemoteRouteForAddress:@"127.0.0.1" hostUUID:@"u1" vpnActive:NO onLinkLAN:NO], @"Loopback proxy should be remote");
         Require(![mgr isRemoteRouteForAddress:@"192.168.1.50:47989" hostUUID:@"u1" vpnActive:NO onLinkLAN:YES], @"LAN recovery with stale activeTargetUuid must stay LAN");
         Require(![mgr isRemoteRouteForAddress:@"192.168.1.50:47989" hostUUID:@"u1" vpnActive:YES onLinkLAN:YES], @"LAN recovery with split-tunnel VPN must stay LAN");
+
+        // TailscaleManager normalized route sync into SLNetworkRouter
+        id<DualCheckNetworkRouter> router = [(id<DualCheckNetworkRouter>)NSClassFromString(@"SLNetworkRouter") sharedRouter];
+        [mgr setHostRoute:3 relay:@"hkg" forUUID:@"u-sync"];
+        Require([router hostRouteForUUID:@"u-sync"] == 3, @"Tailscale relay route did not sync into SLNetworkRouter");
+        Require([[router hostProviderIdForUUID:@"u-sync"] isEqualToString:@"tailscale"],
+                @"Tailscale providerId did not sync into SLNetworkRouter");
+        Require([[router hostRelayForUUID:@"u-sync"] isEqualToString:@"hkg"],
+                @"Tailscale relay label did not sync into SLNetworkRouter");
+        [mgr clearHostRouteForUUID:@"u-sync"];
+        Require([router hostRouteForUUID:@"u-sync"] == 0,
+                @"Clearing Tailscale route did not clear SLNetworkRouter route");
+        Require([router hostProviderIdForUUID:@"u-sync"] == nil,
+                @"Clearing Tailscale route did not clear SLNetworkRouter providerId");
     } @finally {
         [suiteDefaults removePersistentDomainForName:suite];
     }
@@ -252,6 +290,26 @@ static void CheckRouteSelectionAndTimeouts(id<DualCheckDataManager> dataMan) {
     Require([[cfg valueForKey:@"remoteRoute"] boolValue], @"Tailscale CGNAT host should set remoteRoute=YES");
     Require([[cfg valueForKey:@"bitRate"] intValue] == 12000, @"Tailscale CGNAT host should pick Remote bitrate");
     Require([[cfg valueForKey:@"sideLanternMode"] isEqualToString:@"primary"], @"Normal desktop stream must use primary mode for manual video");
+
+    // 2b) Non-Tailscale (EasyTier-style 10.126.x overlay) binding/route selects remote bitrate
+    id<DualCheckNetworkRouter> router = [(id<DualCheckNetworkRouter>)NSClassFromString(@"SLNetworkRouter") sharedRouter];
+    id etBinding = [(id<DualCheckHostBinding>)[NSClassFromString(@"SLMeshHostBinding") alloc]
+        initWithProviderId:@"easytier"
+                   peerIP:@"10.126.126.42"
+                   peerID:@"et-42"
+                 hostname:@"Route Check PC"
+                 basePort:47989];
+    [router bindHostUUID:@"route-check-uuid" binding:etBinding];
+    [router setHostRoute:3 providerId:@"easytier" relay:@"pub" forUUID:@"route-check-uuid"];
+    [host setValue:@"10.126.126.42:47989" forKey:@"activeAddress"];
+    [main prepareToStreamApp:app];
+    cfg = [(id)main valueForKey:@"streamConfig"];
+    Require([[cfg valueForKey:@"remoteRoute"] boolValue], @"EasyTier 10.126.x overlay host should set remoteRoute=YES");
+    Require([[cfg valueForKey:@"bitRate"] intValue] == 12000, @"EasyTier overlay host should pick Remote bitrate");
+    Require([[cfg valueForKey:@"remoteTargetIP"] isEqualToString:@"10.126.126.42"],
+            @"EasyTier overlay host should resolve stream target IP from router binding");
+    [router clearHostRouteForUUID:@"route-check-uuid"];
+    [router removeBindingForHostUUID:@"route-check-uuid" providerId:@"easytier"];
 
     // 3) Embedded Tailscale loopback proxy host
     id<DualCheckTailscaleManager> sharedTs = [tsMgrCls sharedManager];

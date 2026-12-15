@@ -989,12 +989,15 @@ static NSMutableSet* hostList;
 #endif
     
 #if !TARGET_OS_TV
-    BOOL isRemoteRoute = [TailscaleManager.sharedManager isRemoteRouteForAddress:app.host.activeAddress
-                                                                        hostUUID:app.host.uuid
-                                                                       vpnActive:[Utils isActiveNetworkVPN]];
+    SLNetworkRouter *networkRouter = SLNetworkRouter.sharedRouter;
+    BOOL onLinkLAN = [Utils isAddressOnLocalEnInterface:app.host.activeAddress];
+    BOOL isRemoteRoute = [networkRouter isRemoteRouteForAddress:app.host.activeAddress
+                                                      hostUUID:app.host.uuid
+                                                     vpnActive:[Utils isActiveNetworkVPN]
+                                                     onLinkLAN:onLinkLAN];
     _streamConfig.remoteRoute = isRemoteRoute;
-    _streamConfig.tailscaleTargetIP = [TailscaleManager.sharedManager tailscaleTargetIPForStreamAddress:app.host.activeAddress
-                                                                                                   host:app.host];
+    _streamConfig.remoteTargetIP = [networkRouter targetIPForStreamAddress:app.host.activeAddress
+                                                                 hostUUID:app.host.uuid];
     _streamConfig.bitRate = isRemoteRoute ? [streamSettings.remoteBitrate intValue] : [streamSettings.bitrate intValue];
 #else
     BOOL onLinkLAN = [Utils isAddressOnLocalEnInterface:app.host.activeAddress];

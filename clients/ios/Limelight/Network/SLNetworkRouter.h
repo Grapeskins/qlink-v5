@@ -5,6 +5,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 FOUNDATION_EXPORT NSString *const SLNetworkHostBindingsV2DefaultsKey;
 FOUNDATION_EXPORT NSString *const SLLegacyTailscaleHostBindingsDefaultsKey;
+FOUNDATION_EXPORT NSNotificationName const SLNetworkRouterDidUpdateStateNotification;
 
 @interface SLNetworkRouter : NSObject
 
@@ -38,6 +39,28 @@ FOUNDATION_EXPORT NSString *const SLLegacyTailscaleHostBindingsDefaultsKey;
                relay:(nullable NSString *)relay
              forUUID:(nullable NSString *)uuid;
 - (void)clearHostRouteForUUID:(nullable NSString *)uuid;
+
+- (BOOL)isOverlayRouteForUUID:(nullable NSString *)uuid;
+- (BOOL)isRemoteRouteForAddress:(nullable NSString *)addressPortString
+                       hostUUID:(nullable NSString *)hostUUID
+                      vpnActive:(BOOL)vpnActive
+                      onLinkLAN:(BOOL)onLinkLAN;
+- (nullable NSString *)providerIdForHostUUID:(nullable NSString *)uuid;
+- (nullable NSString *)connectionModeForHostUUID:(nullable NSString *)uuid targetIP:(nullable NSString *)targetIP;
+- (nullable NSString *)waitForDirectForHostUUID:(nullable NSString *)uuid
+                                       targetIP:(nullable NSString *)targetIP
+                                      timeoutMs:(NSInteger)timeoutMs;
+- (void)warmupPeers:(NSArray<NSString *> *)ips forHostUUID:(nullable NSString *)uuid;
+- (BOOL)isOverlayAddress:(nullable NSString *)addressPortString forHostUUID:(nullable NSString *)uuid;
+- (BOOL)isLoopbackTargetForUUID:(nullable NSString *)uuid;
+- (BOOL)isActiveLoopbackAddress:(nullable NSString *)addressPortString;
+- (nullable NSString *)targetIPForStreamAddress:(nullable NSString *)addressPortString
+                                       hostUUID:(nullable NSString *)hostUUID;
+
+- (void)noteActiveTargetForHostUUID:(nullable NSString *)hostUUID
+                        providerId:(nullable NSString *)providerId
+                           targetIP:(nullable NSString *)targetIP;
+- (void)clearActiveTargetForProviderId:(nullable NSString *)providerId;
 
 - (void)selectTargetForHostUUID:(nullable NSString *)hostUUID
                      providerId:(nullable NSString *)providerId

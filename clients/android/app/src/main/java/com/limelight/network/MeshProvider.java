@@ -26,6 +26,8 @@ public interface MeshProvider {
     void refreshPeers();
     void warmupPeers(Collection<String> targetIps);
     String waitForDirect(String targetIp, int timeoutMs);
+    String getConnectionMode(String targetIp);
+    boolean isOverlayAddress(String addressPortString);
     boolean probeHost(String targetIp, int basePort, int timeoutMs);
     boolean selectTarget(String targetIp, int basePort);
     void clearTarget();

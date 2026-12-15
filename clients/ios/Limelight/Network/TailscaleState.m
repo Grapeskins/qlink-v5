@@ -195,16 +195,23 @@ TailscaleStatusBadgeKind TailscaleResolveStatusBadgeKind(BOOL isOnline,
 
 TailscaleRelayBitratePlan TailscaleResolveRelayBitratePlan(NSInteger userRemoteBitrateKbps,
                                                            NSString * _Nullable connectionMode) {
-    TailscaleRelayBitratePlan plan;
-    plan.savedTargetRemoteBitrateKbps = userRemoteBitrateKbps;
-    if ([connectionMode isEqualToString:@"relay"] && userRemoteBitrateKbps > TailscaleRelaySafeBitrateKbps) {
-        plan.effectiveBitrateKbps = MIN(userRemoteBitrateKbps, TailscaleRelaySafeBitrateKbps);
-        plan.relayBitrateCapped = YES;
-    } else {
-        plan.effectiveBitrateKbps = userRemoteBitrateKbps;
-        plan.relayBitrateCapped = NO;
+    return SLResolveRelayBitratePlan(userRemoteBitrateKbps, connectionMode);
+}
+
+SLHostRoute SLHostRouteFromTailscaleHostRoute(TailscaleHostRoute route) {
+    switch (route) {
+        case TailscaleHostRouteNone:
+            return SLHostRouteNone;
+        case TailscaleHostRouteLAN:
+            return SLHostRouteLAN;
+        case TailscaleHostRouteTailscaleDirect:
+            return SLHostRouteMeshDirect;
+        case TailscaleHostRouteTailscaleRelay:
+            return SLHostRouteMeshRelay;
+        case TailscaleHostRouteWAN:
+            return SLHostRouteWAN;
     }
-    return plan;
+    return SLHostRouteNone;
 }
 
 @implementation TailscaleRelayUpgradeController {

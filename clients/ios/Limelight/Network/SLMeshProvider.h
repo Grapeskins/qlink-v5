@@ -28,6 +28,23 @@ typedef NS_ENUM(NSInteger, SLHostRoute) {
 
 FOUNDATION_EXPORT NSInteger const SLMeshDefaultBasePort;
 FOUNDATION_EXPORT NSInteger const SLMeshDefaultMtuPacketCap;
+FOUNDATION_EXPORT NSInteger const SLRelaySafeBitrateKbps;
+FOUNDATION_EXPORT NSInteger const SLPreLaunchDirectWaitTimeoutMs;
+
+typedef struct {
+    NSInteger effectiveBitrateKbps;
+    NSInteger savedTargetRemoteBitrateKbps;
+    BOOL relayBitrateCapped;
+} SLRelayBitratePlan;
+
+SLRelayBitratePlan SLResolveRelayBitratePlan(NSInteger userRemoteBitrateKbps,
+                                             NSString * _Nullable connectionMode);
+
+NSString *SLStripPortFromAddress(NSString * _Nullable addressPortString);
+BOOL SLIsLoopbackAddressString(NSString * _Nullable addressPortString);
+BOOL SLIsCGNATAddressString(NSString * _Nullable addressPortString);
+BOOL SLIsPrivateLANAddressString(NSString * _Nullable addressPortString);
+BOOL SLIsTailscaleULAAddressString(NSString * _Nullable address);
 
 @interface SLMeshPeer : NSObject
 
@@ -140,6 +157,8 @@ FOUNDATION_EXPORT NSInteger const SLMeshDefaultMtuPacketCap;
 - (void)refreshPeersWithCompletion:(nullable void (^)(NSError * _Nullable error))completion;
 - (void)warmupPeers:(NSArray<NSString *> *)ips;
 - (NSString *)waitForDirect:(NSString *)targetIP timeoutMs:(NSInteger)timeoutMs;
+- (NSString *)connectionModeForTargetIP:(nullable NSString *)targetIP;
+- (BOOL)isOverlayAddress:(nullable NSString *)addressPortString;
 - (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError * _Nullable * _Nullable)error;
 - (void)selectTargetIP:(NSString *)targetIP
               basePort:(NSInteger)basePort

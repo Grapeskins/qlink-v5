@@ -16,6 +16,9 @@ public enum MeshRoute {
     MESH_RELAY,
     WAN;
 
+    public static final String MODE_DIRECT = "direct";
+    public static final String MODE_RELAY = "relay";
+    public static final String MODE_IDLE = "idle";
     public static final int DEFAULT_BASE_PORT = 47989;
     public static final int DEFAULT_MTU_PACKET_CAP = 1024;
 

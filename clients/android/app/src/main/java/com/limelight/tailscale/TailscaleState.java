@@ -1,5 +1,7 @@
 package com.limelight.tailscale;
 
+import com.limelight.network.MeshRoute;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -51,6 +53,29 @@ public final class TailscaleState {
 
         public boolean isTailscale() {
             return this == TAILSCALE_DIRECT || this == TAILSCALE_RELAY;
+        }
+    }
+
+    /**
+     * Maps a Tailscale-specific host route into the provider-agnostic {@link MeshRoute}
+     * stored by NetworkRouter.
+     */
+    public static MeshRoute toMeshRoute(HostRoute route) {
+        if (route == null) {
+            return MeshRoute.NONE;
+        }
+        switch (route) {
+            case LAN:
+                return MeshRoute.LAN;
+            case TAILSCALE_DIRECT:
+                return MeshRoute.MESH_DIRECT;
+            case TAILSCALE_RELAY:
+                return MeshRoute.MESH_RELAY;
+            case WAN:
+                return MeshRoute.WAN;
+            case NONE:
+            default:
+                return MeshRoute.NONE;
         }
     }
 

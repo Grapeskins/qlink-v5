@@ -21,6 +21,9 @@ import com.limelight.binding.video.CrashListener;
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
+import com.limelight.network.MeshProvider;
+import com.limelight.network.MeshRoute;
+import com.limelight.network.NetworkRouter;
 import com.limelight.nvstream.ManualVideoController;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.NvConnectionListener;
@@ -37,8 +40,6 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.tailscale.TailscaleFastP2pHelper;
-import com.limelight.tailscale.TailscaleManager;
-import com.limelight.tailscale.TailscaleState;
 import com.limelight.ui.GameGestures;
 import com.limelight.ui.ImeProxyView;
 import com.limelight.ui.KeyboardShortcutBar;
@@ -221,7 +222,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private String hostUniqueId;
     private String hostPlatform;
     private String hostPcUuid;
-    private String tailscaleTargetIp = "";
+    private String remoteTargetIp = "";
     private boolean isRemoteRoute = false;
     private X509Certificate hostServerCert;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -230,9 +231,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private final AtomicBoolean connectionLaunchCancelled = new AtomicBoolean(false);
     private final TailscaleFastP2pHelper.RelayBitrateSession relayBitrateSession =
             new TailscaleFastP2pHelper.RelayBitrateSession();
-    private boolean tailscaleStreamListenerRegistered = false;
+    private boolean networkRouteListenerRegistered = false;
     private final Runnable directUpgradeDebounceRunnable = this::onDirectUpgradeDebounceFired;
-    private final TailscaleManager.Listener tailscaleStreamListener = this::onTailscaleStreamStateChanged;
+    private final NetworkRouter.Listener networkRouteListener =
+            hostUuid -> mainHandler.post(() -> onNetworkRouteChanged(hostUuid));
 
     // SideLantern in-stream UI overlays
     private FrameLayout rootOverlayContainer;
@@ -405,22 +407,15 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         boolean resumeAnySession = Game.this.getIntent().getBooleanExtra(EXTRA_RESUME_ANY_SESSION, false);
         hostPlatform = Game.this.getIntent().getStringExtra(EXTRA_HOST_PLATFORM);
         boolean explicitRemoteRoute = Game.this.getIntent().getBooleanExtra(EXTRA_IS_REMOTE_ROUTE, false);
-        isRemoteRoute = NetHelper.isRemoteRoute(
-                this,
-                host,
-                explicitRemoteRoute,
-                TailscaleManager.isActiveLoopbackTarget(new ComputerDetails.AddressTuple(host, port)),
-                TailscaleManager.isLoopbackTargetForUuid(pcUuid));
+        NetworkRouter networkRouter = NetworkRouter.getInstance(this);
+        isRemoteRoute = NetHelper.isRemoteRoute(this, host, pcUuid, explicitRemoteRoute);
 
         hostAddress = host;
         hostPort = port;
         hostUniqueId = uniqueId;
         hostPcUuid = pcUuid;
         if (isRemoteRoute) {
-            TailscaleManager tsManager = TailscaleManager.getInstanceIfInitialized();
-            if (tsManager != null && tsManager.isEnabled()) {
-                tailscaleTargetIp = tsManager.resolveTailscaleIpForHost(pcUuid, host);
-            }
+            remoteTargetIp = networkRouter.resolveTargetIpForHost(pcUuid, host);
         }
 
         app = new NvApp(appName != null ? appName : "app", appId, appSupportsHdr);
@@ -568,7 +563,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
         }
 
-        relayBitrateSession.initSessionBitrate(isRemoteRoute ? prefConfig.remoteBitrate : prefConfig.bitrate);
+        relayBitrateSession.initSessionBitrate(NetHelper.selectBitrateKbps(
+                isRemoteRoute, prefConfig.bitrate, prefConfig.remoteBitrate));
         int activeBitrateKbps = getActiveBitrateKbps();
         LimeLog.info("Starting stream route=" + (isRemoteRoute ? "remote" : "lan")
                 + " bitrate=" + activeBitrateKbps + " kbps");
@@ -581,7 +577,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 .setBitrate(activeBitrateKbps)
                 .setEnableSops(prefConfig.enableSops)
                 .enableLocalAudioPlayback(prefConfig.playHostAudio)
-                .setMaxPacketSize(isRemoteRoute ? 1024 : 1392)
+                .setMaxPacketSize(NetHelper.maxPacketSizeForRoute(isRemoteRoute))
                 .setRemoteConfiguration(isRemoteRoute
                         ? StreamConfiguration.STREAM_CFG_REMOTE
                         : StreamConfiguration.STREAM_CFG_AUTO)
@@ -2862,25 +2858,32 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             UiHelper.notifyStreamConnecting(Game.this);
 
             decoderRenderer.setRenderTarget(holder);
-            startConnectionWithTailscalePreLaunchCheck();
+            startConnectionWithOverlayPreLaunchCheck();
         }
     }
 
-    private void startConnectionWithTailscalePreLaunchCheck() {
+    private void startConnectionWithOverlayPreLaunchCheck() {
         connectionLaunchCancelled.set(false);
-        final TailscaleManager ts = TailscaleManager.getInstanceIfInitialized();
-        final String targetIp = tailscaleTargetIp;
-        final boolean isTailscaleRoute = isRemoteRoute
-                && ts != null && ts.isEnabled() && targetIp != null && !targetIp.isEmpty();
+        final NetworkRouter router = NetworkRouter.getInstance(this);
+        final String targetIp = remoteTargetIp;
+        final MeshRoute route = router.getHostRoute(hostPcUuid);
+        final MeshProvider provider = router.resolveProviderForHostTarget(hostPcUuid, targetIp);
+        final boolean isOverlayRoute = isRemoteRoute
+                && provider != null
+                && provider.isEnabled()
+                && targetIp != null && !targetIp.isEmpty()
+                && (route.isMesh()
+                    || provider.isOverlayAddress(targetIp)
+                    || router.isOverlayAddressForHost(hostPcUuid, targetIp));
 
-        if (!isTailscaleRoute || !ts.getState().isRunning()) {
+        if (!isOverlayRoute || provider == null || provider.getPhase() != MeshRoute.Phase.RUNNING) {
             conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
                     decoderRenderer, Game.this);
             return;
         }
 
-        String currentMode = ts.getPeerConnectionMode(targetIp);
-        if (TailscaleState.MODE_DIRECT.equals(currentMode)) {
+        String currentMode = router.getConnectionModeForHost(hostPcUuid, targetIp);
+        if (MeshRoute.MODE_DIRECT.equals(currentMode)) {
             conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
                     decoderRenderer, Game.this);
             return;
@@ -2890,15 +2893,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         // Final lifecycle verification and conn.start() are serialized back onto the UI thread
         // so they cannot race with onStop() / stopConnection() / surfaceDestroyed().
         new Thread(() -> {
-            final String finalMode = ts.waitForDirect(targetIp, TailscaleFastP2pHelper.PRE_LAUNCH_WAIT_DIRECT_MS);
+            final String finalMode = router.waitForDirect(
+                    hostPcUuid, targetIp, TailscaleFastP2pHelper.PRE_LAUNCH_WAIT_DIRECT_MS);
             runOnUiThread(() -> {
                 if (connectionLaunchCancelled.get() || isFinishing() || isDestroyed() || !surfaceCreated) {
                     return;
                 }
                 TailscaleFastP2pHelper.PreLaunchResult decision = relayBitrateSession.evaluatePreLaunch(
-                        true, finalMode, prefConfig.remoteBitrate);
+                        isOverlayRoute, finalMode, prefConfig.remoteBitrate);
                 if (decision.capped) {
-                    LimeLog.info("Tailscale peer " + targetIp + " stayed on relay after pre-launch wait; "
+                    LimeLog.info("Overlay peer " + targetIp + " stayed on relay after pre-launch wait; "
                             + "capping session bitrate to " + decision.launchBitrateKbps
                             + " kbps (persisted target=" + decision.savedTargetRemoteBitrateKbps + " kbps)");
                     conn.setSessionBitrateKbps(decision.launchBitrateKbps);
@@ -3662,7 +3666,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (sessionKbps > 0) {
             return sessionKbps;
         }
-        return isRemoteRoute ? prefConfig.remoteBitrate : prefConfig.bitrate;
+        return NetHelper.selectBitrateKbps(isRemoteRoute, prefConfig.bitrate, prefConfig.remoteBitrate);
     }
 
     private void startDirectUpgradeObservationIfNeeded() {
@@ -3672,28 +3676,28 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (!relayBitrateSession.shouldObserveDirectUpgrade()) {
             return;
         }
-        if (tailscaleTargetIp == null || tailscaleTargetIp.isEmpty()) {
+        if (remoteTargetIp == null || remoteTargetIp.isEmpty()) {
             return;
         }
-        TailscaleManager ts = TailscaleManager.getInstanceIfInitialized();
-        if (ts == null || !ts.isEnabled()) {
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        if (router == null) {
             return;
         }
-        if (!tailscaleStreamListenerRegistered) {
-            ts.addListener(tailscaleStreamListener);
-            tailscaleStreamListenerRegistered = true;
+        if (!networkRouteListenerRegistered) {
+            router.addListener(networkRouteListener);
+            networkRouteListenerRegistered = true;
         }
-        onTailscaleStreamStateChanged(ts.getState());
+        onNetworkRouteChanged(hostPcUuid);
     }
 
     private void stopDirectUpgradeObservation(boolean resetSession) {
         mainHandler.removeCallbacks(directUpgradeDebounceRunnable);
-        if (tailscaleStreamListenerRegistered) {
-            TailscaleManager ts = TailscaleManager.getInstanceIfInitialized();
-            if (ts != null) {
-                ts.removeListener(tailscaleStreamListener);
+        if (networkRouteListenerRegistered) {
+            NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+            if (router != null) {
+                router.removeListener(networkRouteListener);
             }
-            tailscaleStreamListenerRegistered = false;
+            networkRouteListenerRegistered = false;
         }
         if (resetSession) {
             relayBitrateSession.reset();
@@ -3702,14 +3706,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
-    private void onTailscaleStreamStateChanged(TailscaleState state) {
+    private void onNetworkRouteChanged(String hostUuid) {
         if (!connected || isFinishing() || isDestroyed()) {
             return;
         }
-        if (tailscaleTargetIp == null || tailscaleTargetIp.isEmpty()) {
+        if (remoteTargetIp == null || remoteTargetIp.isEmpty()) {
             return;
         }
-        String mode = TailscaleFastP2pHelper.resolvePeerConnectionMode(state, tailscaleTargetIp);
+        if (hostUuid != null && !hostUuid.isEmpty()
+                && hostPcUuid != null && !hostPcUuid.isEmpty()
+                && !hostPcUuid.equals(hostUuid)) {
+            return;
+        }
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        String mode = router != null
+                ? router.getConnectionModeForHost(hostPcUuid, remoteTargetIp)
+                : MeshRoute.MODE_IDLE;
         TailscaleFastP2pHelper.DirectObservationAction action =
                 relayBitrateSession.onPeerConnectionModeObserved(mode);
         if (action == TailscaleFastP2pHelper.DirectObservationAction.SCHEDULE_DEBOUNCE) {
@@ -3726,11 +3738,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (!connected || isFinishing() || isDestroyed()) {
             return;
         }
-        TailscaleManager ts = TailscaleManager.getInstanceIfInitialized();
-        if (ts == null || tailscaleTargetIp == null || tailscaleTargetIp.isEmpty()) {
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        if (router == null || remoteTargetIp == null || remoteTargetIp.isEmpty()) {
             return;
         }
-        String currentMode = ts.getPeerConnectionMode(tailscaleTargetIp);
+        String currentMode = router.getConnectionModeForHost(hostPcUuid, remoteTargetIp);
         boolean manualAvailable = manualVideoController != null && manualVideoController.isAvailable();
         int restoreTargetKbps = relayBitrateSession.onDirectDebounceElapsed(currentMode, manualAvailable);
         if (restoreTargetKbps > 0) {
@@ -3754,7 +3766,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
             return;
         }
-        LimeLog.info("Tailscale peer " + tailscaleTargetIp + " upgraded to direct; "
+        LimeLog.info("Overlay peer " + remoteTargetIp + " upgraded to direct; "
                 + "auto-restoring remote bitrate to " + targetBitrateKbps + " kbps");
         boolean scheduled = manualVideoController.requestSettings(
                 resp.settings, ManualVideoSettings.FIELD_BITRATE, targetBitrateKbps);
@@ -3883,10 +3895,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 }
             }
         } else if (ctrl.isAvailable() && relayBitrateSession.isRestoreWaitingForManualVideo()) {
-            TailscaleManager ts = TailscaleManager.getInstanceIfInitialized();
-            String currentMode = ts != null
-                    ? ts.getPeerConnectionMode(tailscaleTargetIp)
-                    : TailscaleState.MODE_IDLE;
+            NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+            String currentMode = router != null
+                    ? router.getConnectionModeForHost(hostPcUuid, remoteTargetIp)
+                    : MeshRoute.MODE_IDLE;
             int restoreTargetKbps = relayBitrateSession.onManualVideoBecameAvailable(currentMode);
             if (restoreTargetKbps > 0) {
                 dispatchAutomaticBitrateRestore(restoreTargetKbps);

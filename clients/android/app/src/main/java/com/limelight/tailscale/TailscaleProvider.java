@@ -2,6 +2,7 @@ package com.limelight.tailscale;
 
 import com.limelight.network.MeshProvider;
 import com.limelight.network.MeshRoute;
+import com.limelight.network.NetworkRouter;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -129,6 +130,17 @@ public final class TailscaleProvider implements MeshProvider {
     @Override
     public String waitForDirect(String targetIp, int timeoutMs) {
         return manager.waitForDirect(targetIp, timeoutMs);
+    }
+
+    @Override
+    public String getConnectionMode(String targetIp) {
+        return manager.getPeerConnectionMode(targetIp);
+    }
+
+    @Override
+    public boolean isOverlayAddress(String addressPortString) {
+        String host = NetworkRouter.hostOnly(addressPortString);
+        return TailscaleState.isTailscaleIp(host);
     }
 
     @Override

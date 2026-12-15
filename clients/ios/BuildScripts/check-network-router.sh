@@ -10,6 +10,7 @@ xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
     "$ios_root/Tests/NetworkRouterCheck.m" \
     "$ios_root/Limelight/Network/SLMeshProvider.m" \
     "$ios_root/Limelight/Network/SLNetworkRouter.m" \
+    "$ios_root/Limelight/Network/TailscaleState.m" \
     -o "$tmp_dir/check-network-router"
 
 "$tmp_dir/check-network-router"

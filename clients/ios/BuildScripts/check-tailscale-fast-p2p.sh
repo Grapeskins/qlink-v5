@@ -8,6 +8,7 @@ trap 'rm -rf "$fast_p2p_check_dir"' EXIT
 xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
     -I "$fast_p2p_root/Limelight/Network" \
     "$fast_p2p_root/Tests/TailscaleFastP2PUXCheck.m" \
+    "$fast_p2p_root/Limelight/Network/SLMeshProvider.m" \
     "$fast_p2p_root/Limelight/Network/TailscaleState.m" \
     -o "$fast_p2p_check_dir/check-fast-p2p"
 
@@ -16,6 +17,7 @@ xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
 xcrun --sdk macosx clang -fobjc-arc -framework Foundation \
     -I "$fast_p2p_root/Limelight/Network" \
     "$fast_p2p_root/Tests/TailscaleStateCheck.m" \
+    "$fast_p2p_root/Limelight/Network/SLMeshProvider.m" \
     "$fast_p2p_root/Limelight/Network/TailscaleState.m" \
     -o "$fast_p2p_check_dir/check-state"
 

@@ -16,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Provider-agnostic coordinator managing registered MeshProviders, persistent per-host
@@ -34,6 +35,10 @@ public final class NetworkRouter {
         String readLegacyTailscaleJson();
     }
 
+    public interface Listener {
+        void onNetworkRouteChanged(String hostUuid);
+    }
+
     private static volatile NetworkRouter instance;
 
     private final BindingStorage storage;
@@ -41,9 +46,11 @@ public final class NetworkRouter {
     private final LinkedHashMap<String, MeshProvider> providers = new LinkedHashMap<>();
     private final Object bindingsLock = new Object();
     private final Map<String, Map<String, MeshRoute.HostBinding>> hostBindings = new LinkedHashMap<>();
+    private final Object routeLock = new Object();
     private final ConcurrentHashMap<String, MeshRoute> hostRoutes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> hostProviders = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> hostRelays = new ConcurrentHashMap<>();
+    private final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
 
     private final Object targetLock = new Object();
     private String activeProviderId = "";
@@ -271,42 +278,377 @@ public final class NetworkRouter {
 
     public MeshRoute getHostRoute(String hostUuid) {
         if (hostUuid == null) return MeshRoute.NONE;
-        MeshRoute route = hostRoutes.get(hostUuid);
-        return route != null ? route : MeshRoute.NONE;
+        synchronized (routeLock) {
+            MeshRoute route = hostRoutes.get(hostUuid);
+            return route != null ? route : MeshRoute.NONE;
+        }
     }
 
     public String getHostProviderId(String hostUuid) {
         if (hostUuid == null) return "";
-        String pid = hostProviders.get(hostUuid);
-        return pid != null ? pid : "";
+        synchronized (routeLock) {
+            String pid = hostProviders.get(hostUuid);
+            return pid != null ? pid : "";
+        }
     }
 
     public String getHostRelay(String hostUuid) {
         if (hostUuid == null) return "";
-        String relay = hostRelays.get(hostUuid);
-        return relay != null ? relay : "";
+        synchronized (routeLock) {
+            String relay = hostRelays.get(hostUuid);
+            return relay != null ? relay : "";
+        }
     }
 
     public void setHostRoute(String hostUuid, MeshRoute route, String providerId, String relay) {
         if (hostUuid == null || hostUuid.isEmpty()) return;
-        hostRoutes.put(hostUuid, route != null ? route : MeshRoute.NONE);
-        if (providerId != null && !providerId.isEmpty()) {
-            hostProviders.put(hostUuid, providerId);
-        } else {
-            hostProviders.remove(hostUuid);
+        MeshRoute normalizedRoute = route != null ? route : MeshRoute.NONE;
+        String normalizedProvider = providerId != null ? providerId : "";
+        String normalizedRelay = relay != null ? relay : "";
+        boolean changed;
+        synchronized (routeLock) {
+            MeshRoute oldRoute = hostRoutes.get(hostUuid);
+            String oldProvider = hostProviders.getOrDefault(hostUuid, "");
+            String oldRelay = hostRelays.getOrDefault(hostUuid, "");
+            changed = oldRoute != normalizedRoute
+                    || !oldProvider.equals(normalizedProvider)
+                    || !oldRelay.equals(normalizedRelay);
+            hostRoutes.put(hostUuid, normalizedRoute);
+            if (!normalizedProvider.isEmpty()) {
+                hostProviders.put(hostUuid, normalizedProvider);
+            } else {
+                hostProviders.remove(hostUuid);
+            }
+            if (!normalizedRelay.isEmpty()) {
+                hostRelays.put(hostUuid, normalizedRelay);
+            } else {
+                hostRelays.remove(hostUuid);
+            }
         }
-        if (relay != null && !relay.isEmpty()) {
-            hostRelays.put(hostUuid, relay);
-        } else {
-            hostRelays.remove(hostUuid);
+        if (changed) {
+            notifyRouteChanged(hostUuid);
         }
     }
 
     public void clearHostRoute(String hostUuid) {
         if (hostUuid == null || hostUuid.isEmpty()) return;
-        hostRoutes.remove(hostUuid);
-        hostProviders.remove(hostUuid);
-        hostRelays.remove(hostUuid);
+        boolean changed;
+        synchronized (routeLock) {
+            MeshRoute oldRoute = hostRoutes.remove(hostUuid);
+            String oldProvider = hostProviders.remove(hostUuid);
+            String oldRelay = hostRelays.remove(hostUuid);
+            changed = oldRoute != null || oldProvider != null || oldRelay != null;
+        }
+        if (changed) {
+            notifyRouteChanged(hostUuid);
+        }
+    }
+
+    public void addListener(Listener listener) {
+        if (listener != null && !listeners.contains(listener)) {
+            listeners.add(listener);
+        }
+    }
+
+    public void removeListener(Listener listener) {
+        if (listener != null) {
+            listeners.remove(listener);
+        }
+    }
+
+    private void notifyRouteChanged(String hostUuid) {
+        for (Listener listener : listeners) {
+            listener.onNetworkRouteChanged(hostUuid);
+        }
+    }
+
+    public boolean isOverlayRoute(String hostUuid) {
+        return getHostRoute(hostUuid).isMesh();
+    }
+
+    public String getProviderIdForHost(String hostUuid) {
+        if (hostUuid == null || hostUuid.isEmpty()) {
+            return "";
+        }
+        String providerId = getHostProviderId(hostUuid);
+        if (!providerId.isEmpty()) {
+            return providerId;
+        }
+        synchronized (targetLock) {
+            if (!activeProviderId.isEmpty() && hostUuid.equals(activeTargetUuid)) {
+                return activeProviderId;
+            }
+        }
+        Map<String, MeshRoute.HostBinding> bindings = getAllBindings(hostUuid);
+        for (Map.Entry<String, MeshRoute.HostBinding> entry : bindings.entrySet()) {
+            if (entry.getValue() != null && !entry.getKey().isEmpty()) {
+                return entry.getKey();
+            }
+        }
+        return "";
+    }
+
+    public MeshProvider resolveProviderForHostTarget(String hostUuid, String targetIp) {
+        String providerId = getProviderIdForHost(hostUuid);
+        if (!providerId.isEmpty()) {
+            MeshProvider provider = getProvider(providerId);
+            if (provider != null) {
+                return provider;
+            }
+        }
+        String strippedTarget = hostOnly(targetIp);
+        Map<String, MeshRoute.HostBinding> bindings = getAllBindings(hostUuid);
+        if (!bindings.isEmpty()) {
+            if (!strippedTarget.isEmpty()) {
+                for (Map.Entry<String, MeshRoute.HostBinding> entry : bindings.entrySet()) {
+                    MeshRoute.HostBinding binding = entry.getValue();
+                    if (binding != null && strippedTarget.equals(hostOnly(binding.peerIp))) {
+                        MeshProvider provider = getProvider(entry.getKey());
+                        if (provider != null) {
+                            return provider;
+                        }
+                    }
+                }
+            }
+            for (Map.Entry<String, MeshRoute.HostBinding> entry : bindings.entrySet()) {
+                MeshProvider provider = getProvider(entry.getKey());
+                if (provider != null) {
+                    return provider;
+                }
+            }
+        }
+        if (!strippedTarget.isEmpty()) {
+            for (MeshProvider provider : getProviders()) {
+                if (provider == null) {
+                    continue;
+                }
+                if (provider.isOverlayAddress(strippedTarget)) {
+                    return provider;
+                }
+                List<MeshRoute.Peer> peers = provider.getPeers();
+                if (peers != null) {
+                    for (MeshRoute.Peer peer : peers) {
+                        if (peer != null && strippedTarget.equals(hostOnly(peer.ip))) {
+                            return provider;
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    public String getConnectionModeForHost(String hostUuid, String targetIp) {
+        MeshRoute route = getHostRoute(hostUuid);
+        if (route == MeshRoute.LAN || route == MeshRoute.WAN) {
+            return MeshRoute.MODE_IDLE;
+        }
+        MeshProvider provider = resolveProviderForHostTarget(hostUuid, targetIp);
+        String providerMode = MeshRoute.MODE_IDLE;
+        if (provider != null && targetIp != null && !targetIp.isEmpty()) {
+            String rawMode = provider.getConnectionMode(targetIp);
+            if (rawMode != null) {
+                String normalized = rawMode.trim().toLowerCase(java.util.Locale.ROOT);
+                if (MeshRoute.MODE_DIRECT.equals(normalized) || MeshRoute.MODE_RELAY.equals(normalized)) {
+                    providerMode = normalized;
+                } else if (!normalized.isEmpty()) {
+                    providerMode = normalized;
+                }
+            }
+        }
+        if (MeshRoute.MODE_DIRECT.equals(providerMode) || MeshRoute.MODE_RELAY.equals(providerMode)) {
+            return providerMode;
+        }
+        if (route == MeshRoute.MESH_DIRECT) {
+            return MeshRoute.MODE_DIRECT;
+        }
+        if (route == MeshRoute.MESH_RELAY) {
+            return MeshRoute.MODE_RELAY;
+        }
+        return providerMode;
+    }
+
+    public String waitForDirect(String hostUuid, String targetIp, int timeoutMs) {
+        int clampedTimeout = Math.max(0, Math.min(3000, timeoutMs));
+        if (targetIp == null || targetIp.isEmpty()) {
+            return getConnectionModeForHost(hostUuid, targetIp);
+        }
+        MeshProvider provider = resolveProviderForHostTarget(hostUuid, targetIp);
+        if (provider == null) {
+            return getConnectionModeForHost(hostUuid, targetIp);
+        }
+        String mode = provider.waitForDirect(targetIp, clampedTimeout);
+        if (mode != null && !mode.trim().isEmpty()) {
+            return mode.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        return getConnectionModeForHost(hostUuid, targetIp);
+    }
+
+    public void warmupPeersForHost(String hostUuid, String targetIp) {
+        if (targetIp == null || targetIp.trim().isEmpty()) {
+            return;
+        }
+        MeshProvider provider = resolveProviderForHostTarget(hostUuid, targetIp);
+        if (provider != null) {
+            provider.warmupPeers(Collections.singletonList(targetIp.trim()));
+        }
+    }
+
+    public boolean isOverlayAddressForHost(String hostUuid, String hostAddress) {
+        String stripped = hostOnly(hostAddress);
+        if (stripped.isEmpty()) {
+            return false;
+        }
+        Map<String, MeshRoute.HostBinding> hostBindingsForUuid = getAllBindings(hostUuid);
+        for (MeshRoute.HostBinding binding : hostBindingsForUuid.values()) {
+            if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
+                return true;
+            }
+        }
+        synchronized (bindingsLock) {
+            for (Map<String, MeshRoute.HostBinding> perProvider : this.hostBindings.values()) {
+                for (MeshRoute.HostBinding binding : perProvider.values()) {
+                    if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        synchronized (targetLock) {
+            if (!activeTargetIp.isEmpty() && stripped.equals(hostOnly(activeTargetIp))) {
+                return true;
+            }
+        }
+        for (MeshProvider provider : getProviders()) {
+            if (provider == null) {
+                continue;
+            }
+            if (provider.isOverlayAddress(stripped)) {
+                return true;
+            }
+            List<MeshRoute.Peer> peers = provider.getPeers();
+            if (peers != null) {
+                for (MeshRoute.Peer peer : peers) {
+                    if (peer != null && stripped.equals(hostOnly(peer.ip))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public boolean isLoopbackTargetForHost(String hostUuid) {
+        if (hostUuid == null || hostUuid.isEmpty()) {
+            return false;
+        }
+        synchronized (targetLock) {
+            return !activeTargetIp.isEmpty() && hostUuid.equals(activeTargetUuid);
+        }
+    }
+
+    public boolean isActiveLoopbackAddress(String hostAddress) {
+        if (!isLoopbackAddress(hostAddress)) {
+            return false;
+        }
+        synchronized (targetLock) {
+            if (!activeTargetIp.isEmpty()) {
+                return true;
+            }
+        }
+        return isAnyProviderProxyingLoopback();
+    }
+
+    public String resolveTargetIpForHost(String hostUuid, String hostAddress) {
+        String stripped = hostOnly(hostAddress);
+        String activeIp;
+        String activeUuid;
+        synchronized (targetLock) {
+            activeIp = activeTargetIp;
+            activeUuid = activeTargetUuid;
+        }
+        if (hostAddress == null || hostAddress.trim().isEmpty() || isLoopbackAddress(hostAddress)) {
+            if (hostUuid != null && !hostUuid.isEmpty() && hostUuid.equals(activeUuid)
+                    && !activeIp.isEmpty()) {
+                return activeIp;
+            }
+            Map<String, MeshRoute.HostBinding> bindings = getAllBindings(hostUuid);
+            String providerId = getProviderIdForHost(hostUuid);
+            MeshRoute.HostBinding binding = providerId.isEmpty() ? null : bindings.get(providerId);
+            if (binding == null) {
+                for (MeshRoute.HostBinding candidate : bindings.values()) {
+                    if (candidate != null && !candidate.peerIp.isEmpty()) {
+                        binding = candidate;
+                        break;
+                    }
+                }
+            }
+            if (binding != null && !binding.peerIp.isEmpty()) {
+                return binding.peerIp;
+            }
+            return activeIp != null ? activeIp : "";
+        }
+        if (!activeIp.isEmpty() && stripped.equals(hostOnly(activeIp))) {
+            return stripped;
+        }
+        Map<String, MeshRoute.HostBinding> bindings = getAllBindings(hostUuid);
+        String providerId = getProviderIdForHost(hostUuid);
+        if (!providerId.isEmpty()) {
+            MeshRoute.HostBinding binding = bindings.get(providerId);
+            if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
+                return binding.peerIp;
+            }
+        }
+        for (MeshRoute.HostBinding binding : bindings.values()) {
+            if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
+                return binding.peerIp;
+            }
+        }
+        for (MeshProvider provider : getProviders()) {
+            if (provider == null) {
+                continue;
+            }
+            if (provider.isOverlayAddress(stripped)) {
+                return stripped;
+            }
+            List<MeshRoute.Peer> peers = provider.getPeers();
+            if (peers != null) {
+                for (MeshRoute.Peer peer : peers) {
+                    if (peer != null && stripped.equals(hostOnly(peer.ip))) {
+                        return peer.ip;
+                    }
+                }
+            }
+        }
+        return "";
+    }
+
+    public void recordActiveTarget(String hostUuid, String providerId, String targetIp) {
+        synchronized (targetLock) {
+            String resolvedProviderId = providerId != null && !providerId.isEmpty() ? providerId : activeProviderId;
+            if (!activeProviderId.isEmpty() && !resolvedProviderId.isEmpty()
+                    && !activeProviderId.equals(resolvedProviderId)) {
+                return;
+            }
+            if (!resolvedProviderId.isEmpty()) {
+                activeProviderId = resolvedProviderId;
+            }
+            activeTargetUuid = hostUuid != null ? hostUuid : "";
+            activeTargetIp = targetIp != null ? targetIp : "";
+        }
+    }
+
+    public void clearActiveTargetForProvider(String providerId) {
+        synchronized (targetLock) {
+            if (providerId != null && !providerId.isEmpty()
+                    && !activeProviderId.isEmpty()
+                    && !activeProviderId.equals(providerId)) {
+                return;
+            }
+            activeProviderId = "";
+            activeTargetUuid = "";
+            activeTargetIp = "";
+        }
     }
 
     public String getActiveProviderId() {
@@ -381,5 +723,39 @@ public final class NetworkRouter {
             }
         }
         return false;
+    }
+
+    public static boolean isLoopbackAddress(String hostAddress) {
+        String host = hostOnly(hostAddress).toLowerCase(java.util.Locale.ROOT);
+        if (host.isEmpty()) {
+            return false;
+        }
+        if ("localhost".equals(host) || "::1".equals(host)) {
+            return true;
+        }
+        return host.startsWith("127.");
+    }
+
+    public static String hostOnly(String addressPortString) {
+        if (addressPortString == null) {
+            return "";
+        }
+        String trimmed = addressPortString.trim();
+        if (trimmed.isEmpty()) {
+            return "";
+        }
+        if (trimmed.startsWith("[")) {
+            int close = trimmed.indexOf(']');
+            if (close > 0) {
+                return trimmed.substring(1, close);
+            }
+            return trimmed;
+        }
+        int firstColon = trimmed.indexOf(':');
+        int lastColon = trimmed.lastIndexOf(':');
+        if (firstColon > 0 && firstColon == lastColon) {
+            return trimmed.substring(0, firstColon);
+        }
+        return trimmed;
     }
 }

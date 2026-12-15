@@ -133,6 +133,17 @@ NSString *const SLTailscaleProviderId = @"tailscale";
     return [_manager waitForDirect:targetIP timeoutMs:timeoutMs];
 }
 
+- (NSString *)connectionModeForTargetIP:(nullable NSString *)targetIP {
+    return [_manager connectionModeForIP:targetIP] ?: @"idle";
+}
+
+- (BOOL)isOverlayAddress:(nullable NSString *)addressPortString {
+    if (addressPortString.length == 0) {
+        return NO;
+    }
+    return SLIsCGNATAddressString(addressPortString) || SLIsTailscaleULAAddressString(addressPortString);
+}
+
 - (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError * _Nullable * _Nullable)error {
     return [_manager probeHostIP:targetIP basePort:basePort timeoutMs:timeoutMs error:error];
 }

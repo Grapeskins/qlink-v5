@@ -2,6 +2,11 @@
 
 NSString *const SLNetworkHostBindingsV2DefaultsKey = @"SideLanternNetworkHostBindingsV2";
 NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscaleHostBindings";
+NSNotificationName const SLNetworkRouterDidUpdateStateNotification = @"SideLanternNetworkRouterDidUpdateStateNotification";
+
+static BOOL SLRouteIsMesh(SLHostRoute route) {
+    return route == SLHostRouteMeshDirect || route == SLHostRouteMeshRelay;
+}
 
 @implementation SLNetworkRouter {
     NSUserDefaults *_defaults;
@@ -265,12 +270,17 @@ NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscal
     if (uuid.length == 0) {
         return;
     }
+    BOOL changed = NO;
     @synchronized(self) {
+        changed = _hostRoutes[uuid] != nil || _hostProviders[uuid] != nil || _hostRelays[uuid] != nil;
         [_hostBindings removeObjectForKey:uuid];
         [_hostRoutes removeObjectForKey:uuid];
         [_hostProviders removeObjectForKey:uuid];
         [_hostRelays removeObjectForKey:uuid];
         [self persistBindingsLocked];
+    }
+    if (changed) {
+        [self notifyStateChanged];
     }
 }
 
@@ -278,13 +288,26 @@ NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscal
     if (uuid.length == 0 || providerId.length == 0) {
         return;
     }
+    BOOL clearedRoute = NO;
     @synchronized(self) {
         NSMutableDictionary<NSString *, SLMeshHostBinding *> *perProvider = _hostBindings[uuid];
         [perProvider removeObjectForKey:providerId];
         if (perProvider.count == 0) {
             [_hostBindings removeObjectForKey:uuid];
         }
+        NSString *routeProvider = _hostProviders[uuid];
+        if (routeProvider.length == 0 || [routeProvider isEqualToString:providerId]) {
+            if (_hostRoutes[uuid] != nil || routeProvider != nil || _hostRelays[uuid] != nil) {
+                clearedRoute = YES;
+            }
+            [_hostRoutes removeObjectForKey:uuid];
+            [_hostProviders removeObjectForKey:uuid];
+            [_hostRelays removeObjectForKey:uuid];
+        }
         [self persistBindingsLocked];
+    }
+    if (clearedRoute) {
+        [self notifyStateChanged];
     }
 }
 
@@ -325,7 +348,18 @@ NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscal
     if (uuid.length == 0) {
         return;
     }
+    BOOL changed = NO;
     @synchronized(self) {
+        NSNumber *oldRoute = _hostRoutes[uuid];
+        NSString *oldProvider = _hostProviders[uuid] ?: @"";
+        NSString *oldRelay = _hostRelays[uuid] ?: @"";
+        NSString *newProvider = providerId.length > 0 ? providerId : @"";
+        NSString *newRelay = relay.length > 0 ? relay : @"";
+        if (oldRoute == nil || oldRoute.integerValue != route ||
+            ![oldProvider isEqualToString:newProvider] ||
+            ![oldRelay isEqualToString:newRelay]) {
+            changed = YES;
+        }
         _hostRoutes[uuid] = @(route);
         if (providerId.length > 0) {
             _hostProviders[uuid] = [providerId copy];
@@ -338,17 +372,364 @@ NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscal
             [_hostRelays removeObjectForKey:uuid];
         }
     }
+    if (changed) {
+        [self notifyStateChanged];
+    }
 }
 
 - (void)clearHostRouteForUUID:(nullable NSString *)uuid {
     if (uuid.length == 0) {
         return;
     }
+    BOOL changed = NO;
     @synchronized(self) {
+        changed = _hostRoutes[uuid] != nil || _hostProviders[uuid] != nil || _hostRelays[uuid] != nil;
         [_hostRoutes removeObjectForKey:uuid];
         [_hostProviders removeObjectForKey:uuid];
         [_hostRelays removeObjectForKey:uuid];
     }
+    if (changed) {
+        [self notifyStateChanged];
+    }
+}
+
+- (void)noteActiveTargetForHostUUID:(nullable NSString *)hostUUID
+                        providerId:(nullable NSString *)providerId
+                           targetIP:(nullable NSString *)targetIP {
+    @synchronized(self) {
+        NSString *resolvedProviderId = providerId.length > 0 ? providerId : _activeProviderId;
+        if (_activeProviderId.length > 0 && resolvedProviderId.length > 0 &&
+            ![_activeProviderId isEqualToString:resolvedProviderId]) {
+            return;
+        }
+        if (resolvedProviderId.length > 0) {
+            _activeProviderId = [resolvedProviderId copy];
+        }
+        _activeTargetUUID = hostUUID.length > 0 ? [hostUUID copy] : nil;
+        _activeTargetIP = targetIP.length > 0 ? [targetIP copy] : nil;
+    }
+}
+
+- (void)clearActiveTargetForProviderId:(nullable NSString *)providerId {
+    @synchronized(self) {
+        if (providerId.length > 0 && _activeProviderId.length > 0 &&
+            ![_activeProviderId isEqualToString:providerId]) {
+            return;
+        }
+        ++_targetGeneration;
+        _activeProviderId = nil;
+        _activeTargetUUID = nil;
+        _activeTargetIP = nil;
+    }
+}
+
+#pragma mark - Route Resolution for Streaming & Launch
+
+- (void)notifyStateChanged {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:SLNetworkRouterDidUpdateStateNotification object:self];
+    });
+}
+
+- (BOOL)isOverlayRouteForUUID:(nullable NSString *)uuid {
+    return SLRouteIsMesh([self hostRouteForUUID:uuid]);
+}
+
+- (nullable NSString *)providerIdForHostUUID:(nullable NSString *)uuid {
+    if (uuid.length == 0) {
+        return nil;
+    }
+    @synchronized(self) {
+        NSString *providerId = _hostProviders[uuid];
+        if (providerId.length > 0) {
+            return [providerId copy];
+        }
+        if (_activeProviderId.length > 0 && _activeTargetUUID.length > 0 &&
+            [_activeTargetUUID isEqualToString:uuid]) {
+            return [_activeProviderId copy];
+        }
+        NSDictionary<NSString *, SLMeshHostBinding *> *bindings = _hostBindings[uuid];
+        if (bindings.count > 0) {
+            for (NSString *candidate in _providerOrder) {
+                if (bindings[candidate] != nil) {
+                    return [candidate copy];
+                }
+            }
+            return [[bindings.allKeys firstObject] copy];
+        }
+        return nil;
+    }
+}
+
+- (nullable id<SLMeshProvider>)resolveProviderForHostUUID:(nullable NSString *)uuid
+                                                  targetIP:(nullable NSString *)targetIP {
+    NSString *providerId = [self providerIdForHostUUID:uuid];
+    if (providerId.length > 0) {
+        id<SLMeshProvider> provider = [self providerForId:providerId];
+        if (provider != nil) {
+            return provider;
+        }
+    }
+    NSDictionary<NSString *, SLMeshHostBinding *> *bindings = [self allBindingsForHostUUID:uuid];
+    NSString *strippedTarget = SLStripPortFromAddress(targetIP);
+    if (bindings.count > 0) {
+        if (strippedTarget.length > 0) {
+            for (NSString *candidate in bindings.allKeys) {
+                if ([bindings[candidate].peerIP isEqualToString:strippedTarget]) {
+                    id<SLMeshProvider> provider = [self providerForId:candidate];
+                    if (provider != nil) {
+                        return provider;
+                    }
+                }
+            }
+        }
+        for (NSString *candidate in bindings.allKeys) {
+            id<SLMeshProvider> provider = [self providerForId:candidate];
+            if (provider != nil) {
+                return provider;
+            }
+        }
+    }
+    if (strippedTarget.length > 0) {
+        for (id<SLMeshProvider> provider in [self registeredProviders]) {
+            for (SLMeshPeer *peer in provider.peers) {
+                if ([peer.ip isEqualToString:strippedTarget]) {
+                    return provider;
+                }
+            }
+            if ([provider isOverlayAddress:strippedTarget]) {
+                return provider;
+            }
+        }
+    }
+    return nil;
+}
+
+- (nullable NSString *)connectionModeForHostUUID:(nullable NSString *)uuid targetIP:(nullable NSString *)targetIP {
+    SLHostRoute route = [self hostRouteForUUID:uuid];
+    if (route == SLHostRouteLAN || route == SLHostRouteWAN) {
+        return @"idle";
+    }
+    id<SLMeshProvider> provider = [self resolveProviderForHostUUID:uuid targetIP:targetIP];
+    NSString *providerMode = nil;
+    if (provider != nil && targetIP.length > 0) {
+        providerMode = [[provider connectionModeForTargetIP:targetIP] lowercaseString];
+    }
+    if (providerMode.length > 0 &&
+        ([providerMode isEqualToString:@"direct"] || [providerMode isEqualToString:@"relay"])) {
+        return providerMode;
+    }
+    if (route == SLHostRouteMeshDirect) {
+        return @"direct";
+    }
+    if (route == SLHostRouteMeshRelay) {
+        return @"relay";
+    }
+    return providerMode.length > 0 ? providerMode : @"idle";
+}
+
+- (nullable NSString *)waitForDirectForHostUUID:(nullable NSString *)uuid
+                                       targetIP:(nullable NSString *)targetIP
+                                      timeoutMs:(NSInteger)timeoutMs {
+    NSInteger clampedTimeout = MAX(0, MIN(3000, timeoutMs));
+    if (targetIP.length == 0) {
+        return [self connectionModeForHostUUID:uuid targetIP:targetIP] ?: @"idle";
+    }
+    id<SLMeshProvider> provider = [self resolveProviderForHostUUID:uuid targetIP:targetIP];
+    if (provider == nil) {
+        return [self connectionModeForHostUUID:uuid targetIP:targetIP] ?: @"idle";
+    }
+    NSString *mode = [provider waitForDirect:targetIP timeoutMs:clampedTimeout];
+    if (mode.length > 0) {
+        return [mode lowercaseString];
+    }
+    return [self connectionModeForHostUUID:uuid targetIP:targetIP] ?: @"idle";
+}
+
+- (void)warmupPeers:(NSArray<NSString *> *)ips forHostUUID:(nullable NSString *)uuid {
+    if (ips.count == 0) {
+        return;
+    }
+    id<SLMeshProvider> provider = [self resolveProviderForHostUUID:uuid targetIP:ips.firstObject];
+    if (provider != nil) {
+        [provider warmupPeers:ips];
+    }
+}
+
+- (BOOL)isOverlayAddress:(nullable NSString *)addressPortString forHostUUID:(nullable NSString *)uuid {
+    NSString *stripped = SLStripPortFromAddress(addressPortString);
+    if (stripped.length == 0) {
+        return NO;
+    }
+    @synchronized(self) {
+        NSDictionary<NSString *, SLMeshHostBinding *> *hostBindings = uuid.length > 0 ? _hostBindings[uuid] : nil;
+        for (SLMeshHostBinding *binding in hostBindings.allValues) {
+            if ([binding.peerIP isEqualToString:stripped]) {
+                return YES;
+            }
+        }
+        for (NSDictionary<NSString *, SLMeshHostBinding *> *perProvider in _hostBindings.allValues) {
+            for (SLMeshHostBinding *binding in perProvider.allValues) {
+                if ([binding.peerIP isEqualToString:stripped]) {
+                    return YES;
+                }
+            }
+        }
+        if (_activeTargetIP.length > 0 &&
+            [[SLStripPortFromAddress(_activeTargetIP) lowercaseString] isEqualToString:stripped.lowercaseString]) {
+            return YES;
+        }
+    }
+    for (id<SLMeshProvider> provider in [self registeredProviders]) {
+        if ([provider isOverlayAddress:stripped]) {
+            return YES;
+        }
+        for (SLMeshPeer *peer in provider.peers) {
+            if ([[SLStripPortFromAddress(peer.ip) lowercaseString] isEqualToString:stripped.lowercaseString]) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+- (BOOL)isLoopbackTargetForUUID:(nullable NSString *)uuid {
+    if (uuid.length == 0) {
+        return NO;
+    }
+    @synchronized(self) {
+        return _activeTargetIP.length > 0 &&
+               _activeTargetUUID.length > 0 &&
+               [_activeTargetUUID isEqualToString:uuid];
+    }
+}
+
+- (BOOL)isActiveLoopbackAddress:(nullable NSString *)addressPortString {
+    if (!SLIsLoopbackAddressString(addressPortString)) {
+        return NO;
+    }
+    @synchronized(self) {
+        if (_activeTargetIP.length > 0) {
+            return YES;
+        }
+    }
+    return [self isAnyProviderProxyingLoopbackAddress:addressPortString];
+}
+
+- (BOOL)isRemoteRouteForAddress:(nullable NSString *)addressPortString
+                       hostUUID:(nullable NSString *)hostUUID
+                      vpnActive:(BOOL)vpnActive
+                      onLinkLAN:(BOOL)onLinkLAN {
+    SLHostRoute route = [self hostRouteForUUID:hostUUID];
+    if (route == SLHostRouteLAN) {
+        return NO;
+    }
+    if (SLRouteIsMesh(route) || route == SLHostRouteWAN) {
+        return YES;
+    }
+    if ([self isAnyProviderProxyingLoopbackAddress:addressPortString]) {
+        return YES;
+    }
+    if ([self isLoopbackTargetForUUID:hostUUID] &&
+        (addressPortString.length == 0 || SLIsLoopbackAddressString(addressPortString))) {
+        return YES;
+    }
+    if ([self isOverlayAddress:addressPortString forHostUUID:hostUUID]) {
+        return YES;
+    }
+    if (SLIsCGNATAddressString(addressPortString) || SLIsTailscaleULAAddressString(addressPortString)) {
+        return YES;
+    }
+    if (vpnActive && !onLinkLAN) {
+        return YES;
+    }
+    if (SLIsLoopbackAddressString(addressPortString)) {
+        return NO;
+    }
+    if (!onLinkLAN && !SLIsPrivateLANAddressString(addressPortString)) {
+        return YES;
+    }
+    return NO;
+}
+
+- (nullable NSString *)targetIPForStreamAddress:(nullable NSString *)addressPortString
+                                       hostUUID:(nullable NSString *)hostUUID {
+    NSString *stripped = SLStripPortFromAddress(addressPortString);
+    BOOL isLoopback = SLIsLoopbackAddressString(addressPortString);
+    BOOL isEmptyAddress = addressPortString.length == 0;
+    NSString *activeIP = nil;
+    NSString *activeUUID = nil;
+    @synchronized(self) {
+        activeIP = [_activeTargetIP copy];
+        activeUUID = [_activeTargetUUID copy];
+    }
+    if (isLoopback || isEmptyAddress) {
+        BOOL activeTargetMatchesHost = activeIP.length > 0 &&
+            (hostUUID.length == 0 || activeUUID.length == 0 || [activeUUID isEqualToString:hostUUID]);
+        if (activeTargetMatchesHost) {
+            return activeIP;
+        }
+        NSDictionary<NSString *, SLMeshHostBinding *> *bindings = [self allBindingsForHostUUID:hostUUID];
+        if (bindings.count > 0) {
+            NSString *providerId = [self providerIdForHostUUID:hostUUID];
+            SLMeshHostBinding *binding = providerId.length > 0 ? bindings[providerId] : nil;
+            if (binding == nil) {
+                binding = bindings.allValues.firstObject;
+            }
+            if (binding.peerIP.length > 0) {
+                return binding.peerIP;
+            }
+        }
+        if (activeIP.length > 0) {
+            return activeIP;
+        }
+        return nil;
+    }
+    if (activeIP.length > 0 &&
+        [[SLStripPortFromAddress(activeIP) lowercaseString] isEqualToString:stripped.lowercaseString]) {
+        return stripped;
+    }
+    NSDictionary<NSString *, SLMeshHostBinding *> *bindings = [self allBindingsForHostUUID:hostUUID];
+    NSString *providerId = [self providerIdForHostUUID:hostUUID];
+    NSMutableArray<NSString *> *orderedProviderIds = [NSMutableArray array];
+    if (providerId.length > 0) {
+        [orderedProviderIds addObject:providerId];
+    }
+    for (NSString *pid in bindings.allKeys) {
+        if (![orderedProviderIds containsObject:pid]) {
+            [orderedProviderIds addObject:pid];
+        }
+    }
+    for (NSString *pid in orderedProviderIds) {
+        SLMeshHostBinding *binding = bindings[pid];
+        if (binding != nil &&
+            [[SLStripPortFromAddress(binding.peerIP) lowercaseString] isEqualToString:stripped.lowercaseString]) {
+            return binding.peerIP;
+        }
+    }
+    if (SLIsCGNATAddressString(stripped) || SLIsTailscaleULAAddressString(stripped)) {
+        for (id<SLMeshProvider> provider in [self registeredProviders]) {
+            if ([provider isOverlayAddress:stripped]) {
+                return stripped;
+            }
+        }
+        // Legacy address heuristic keeps CGNAT/ULA stream targets resolvable even before
+        // a provider has been registered (for example during early launch/check flows).
+        if ([self registeredProviders].count == 0) {
+            return stripped;
+        }
+    }
+    for (id<SLMeshProvider> provider in [self registeredProviders]) {
+        if ([provider isOverlayAddress:stripped]) {
+            return stripped;
+        }
+        for (SLMeshPeer *peer in provider.peers) {
+            if ([[SLStripPortFromAddress(peer.ip) lowercaseString] isEqualToString:stripped.lowercaseString]) {
+                return peer.ip;
+            }
+        }
+    }
+    return nil;
 }
 
 #pragma mark - Single Loopback Slot Coordination

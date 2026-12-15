@@ -57,6 +57,7 @@ All client platforms (Desktop, iOS, Android) adopt the same three-layer separati
 - **Layer 1 (UI / Discovery / Stream Launch)**:
   - Consumes provider-agnostic route decisions (`LAN`, `MESH_DIRECT`, `MESH_RELAY`, `WAN`, `NONE`) and optional `providerId` metadata for diagnostics.
   - Never hardcodes `"tailscale"` or `100.64.0.0/10` to decide remote MTU/packet size or relay bitrate capping; instead checks whether the active route is an overlay/mesh route (`isOverlayRoute`) and whether `connectionMode === "relay"`.
+  - Mobile streaming launch (`MainFrameViewController` / `Game` / `StreamManager`) resolves remote-vs-LAN bitrate, stream target IP, and 1024B overlay packet size solely through `SLNetworkRouter` / `NetworkRouter` route, binding, and provider metadata queries; legacy CGNAT/WAN address heuristics remain only as fallbacks for early pre-sync flows.
 - **Layer 2 (`NetworkRouter`)**:
   - Registers one or more `MeshProvider` instances keyed by `provider.id`.
   - Maintains persistent host-to-provider bindings (`hostUUID -> Map<providerId, binding>`), transparently migrating legacy single-provider Tailscale bindings on load.
@@ -122,6 +123,8 @@ Every platform expresses the same contract idiomatically (JS object/class in `de
    - `probeHost(targetIp, basePort, timeoutMs) -> bool`: non-disruptive TCP probe over the overlay; MUST NOT steal the active loopback slot.
    - `warmupPeers(targetIps[])`: non-blocking P2P hole-punching + fast status refresh burst.
    - `waitForDirect(targetIp, timeoutMs) -> { connectionMode, relay, directIpFamily }`: bounded pre-launch direct wait (clamped to `[0, 3000]` ms, typically `1500` ms).
+   - `connectionModeForTargetIP(targetIp)` / `getConnectionMode(targetIp)`: normalized `"direct" | "relay" | "idle"` for the active target, queried by `NetworkRouter` so mid-stream upgrades never read provider-specific managers directly.
+   - `isOverlayAddress(addressPortString)`: provider-owned overlay address recognition (for example Tailscale CGNAT/ULA or future EasyTier `10.x` ranges), used by the router for remote classification and target resolution.
    - `selectTarget(targetIp, basePort) -> LocalPorts` & `clearTarget()`: binds loopback forwarding for the active target host.
    - Desktop dual-role: `setTargetRtspKey(riKeyHex)` for plaintext/AES-128-GCM RTSP `server_port=` rewriting when local Host occupies `47989`.
 
@@ -148,8 +151,9 @@ Each known host is keyed by `hostUUID` (Sunshine's `uniqueid`), mapping directly
 ```
 
 - **Backward-compatible migration & runtime sync**:
-  - **iOS**: Reads existing `UserDefaults` key `SideLanternTailscaleHostBindings` (`hostUUID -> {ip, peerId, hostname, basePort}`) and imports entries into `SLNetworkRouter`'s provider-keyed store (`SideLanternNetworkHostBindingsV2`) on first load without deleting or corrupting existing user data. Runtime `TailscaleManager` bind/remove calls also sync into `SLNetworkRouter` so V1 and V2 never drift.
-  - **Android**: Reads existing `SharedPreferences` `sidelantern_tailscale` (`peer_bindings_json`) and imports entries into `NetworkRouter`'s provider-keyed binding store (`sidelantern_network_router` / `host_bindings_v2_json`). Runtime `TailscaleManager` `bindHostUuid`/`removeHostBinding` calls also sync into `NetworkRouter` so V1 and V2 stay consistent.
+  - **iOS**: Reads existing `UserDefaults` key `SideLanternTailscaleHostBindings` (`hostUUID -> {ip, peerId, hostname, basePort}`) and imports entries into `SLNetworkRouter`'s provider-keyed store (`SideLanternNetworkHostBindingsV2`) on first load without deleting or corrupting existing user data. Runtime `TailscaleManager` bind/remove calls and all runtime `setHostRoute:relay:forUUID:` / clear paths (including `DiscoveryWorker`, `MainFrameViewController`, peer-update sync, clear-all, and stop/logout) also sync normalized routes into `SLNetworkRouter` so V1 and V2 never drift.
+  - **Android**: Reads existing `SharedPreferences` `sidelantern_tailscale` (`peer_bindings_json`) and imports entries into `NetworkRouter`'s provider-keyed binding store (`sidelantern_network_router` / `host_bindings_v2_json`). Runtime `TailscaleManager` `bindHostUuid`/`removeHostBinding`, `setHostRoute`/`clearHostRoute`/`clearAllTailscaleRoutes`, peer-update sync, and active-target set/clear calls also sync into `NetworkRouter` so V1/V2 bindings, normalized routes, and loopback target metadata stay consistent.
+  - **Normalized route mapping (both)**: `LAN → LAN`, `TAILSCALE_DIRECT → MESH_DIRECT`, `TAILSCALE_RELAY → MESH_RELAY`, `WAN → WAN`, `NONE → NONE`, with `providerId = "tailscale"` and relay label preserved. The router holds route/provider/relay per host and emits generic update notifications (`SLNetworkRouterDidUpdateStateNotification` / `NetworkRouter.Listener`) when normalized state changes.
   - **Desktop**: `client-store.cjs` accepts both legacy `route: "tailscale"` and generalized `route: "remote"` (with `providerId: "tailscale"`), normalizing persisted records seamlessly and preserving backward compatibility with existing renderer/IPC consumers.
 
 ### 4.2 Route Arbitration Priority
@@ -169,6 +173,13 @@ For a given host with reachability signals `(lanReachable, providerCandidates[],
 5. **`NONE` (Offline)** — All paths unreachable.
 
 > Note: A `MESH_DIRECT` candidate from Provider B **always** beats a `MESH_RELAY` candidate from Provider A.
+
+### 4.3 Mobile Layer 1 Streaming Wiring (iOS & Android)
+
+- **Route & target resolution**: Stream launch asks the router for normalized route, provider connection mode, relay label, and target IP. Loopback targets resolve to the active target IP or persisted provider binding; overlay IPs resolve from provider bindings, matched provider peers, or `provider.isOverlayAddress(...)`. Any active mesh route, overlay binding, proxied provider loopback, WAN route, off-link/WAN address, or active VPN selects the persisted remote bitrate and 1024B overlay packet size; an explicit `LAN` route always selects the LAN bitrate and 1392B packets.
+- **Provider-agnostic remote classification**: iOS `SLNetworkRouter isRemoteRouteForAddress:hostUUID:vpnActive:onLinkLAN:` and Android `NetHelper.isRemoteRoute(..., MeshRoute, providerOverlayAddress)` replace Tailscale-only streaming checks. A future EasyTier `10.126.x` route/binding therefore classifies as remote even inside RFC1918 space, while true on-link LAN routes remain LAN. Manual-video / stream-modes HTTP transports (`HttpManager`, Android `NvHTTP`) derive remote timeouts from the same normalized route.
+- **Pre-launch direct wait**: iOS `StreamManager` and Android `Game` call `waitForDirect` through the router/provider abstraction (bounded `1500` ms, clamped to `[0, 3000]` ms) when the resolved overlay target is not already `direct`.
+- **Relay bitrate plan & upgrade recovery**: `SLResolveRelayBitratePlan` / `TailscaleFastP2pHelper.RelayBitrateSession.evaluatePreLaunch(route, connectionMode, ...)` cap the session launch bitrate to `min(remoteBitrate, 6000)` kbps only when the normalized route is an overlay/mesh route and connection mode is `relay`, without touching persisted preferences. Mid-stream auto-restore observes the generic router/provider mode updates (not `TailscaleManager` directly), preserves the `1s` debounce, restores via `/sidelantern/v1/manual-video`, suppresses restore after any manual user bitrate interaction, and keeps existing toast/notice copy.
 
 ---
 
@@ -217,9 +228,11 @@ struct overlay_endpoint_t {
 Adding a new networking backend (e.g., **EasyTier** in Phase 2, **Headscale**, **ZeroTier**, or **Direct IPv6**) requires **zero changes** to:
 - Sunshine's streaming pipeline (`src/stream.cpp`, `src/stream_congestion.h`, `src/rtsp.cpp`)
 - Desktop / Mobile discovery & route arbitration (`NetworkRouter` / `RouteArbitrator`)
+- Mobile streaming launch, bitrate/relay/upgrade recovery, and HTTP transport classification (`MainFrameViewController`, `StreamManager`, `StreamFrameViewController`, `Game`, `NetHelper`), which consume only router route/provider metadata and provider contract methods
 - Relay bitrate protection and overlay packet-size clamping (`player/src/stream_config.cpp`, `player-controller.cjs`)
 
 A new provider only needs to:
 1. Implement the `MeshProvider` contract on the target platform(s) and register itself with `NetworkRouter`.
 2. Report its overlay IP/CIDR/MTU to Host via `POST /api/remote-access` `overlays[]` (when hosting).
-3. Enforce the 6-port whitelist + `47980` discovery responder (when hosting) and reuse the RTSP `server_port=` rewriter on Desktop if using ephemeral loopback ports.
+3. Report normalized host routes (`setHostRoute`) and provider overlay/connection-mode metadata so the router's generic notifications drive streaming bitrate/upgrade decisions automatically.
+4. Enforce the 6-port whitelist + `47980` discovery responder (when hosting) and reuse the RTSP `server_port=` rewriter on Desktop if using ephemeral loopback ports.

@@ -10,6 +10,8 @@ import android.net.NetworkInfo;
 import android.os.Build;
 
 import com.limelight.tailscale.TailscaleState;
+import com.limelight.network.MeshRoute;
+import com.limelight.network.NetworkRouter;
 
 import java.net.InetAddress;
 import java.util.ArrayList;
@@ -17,6 +19,9 @@ import java.util.List;
 import java.util.Locale;
 
 public class NetHelper {
+    public static final int OVERLAY_MAX_PACKET_SIZE = 1024;
+    public static final int LAN_MAX_PACKET_SIZE = 1392;
+
     /**
      * Immutable numeric IP subnet prefix (e.g., 192.168.1.42/24) used for main-thread-safe
      * on-link LAN matching without performing DNS resolution.
@@ -167,15 +172,68 @@ public class NetHelper {
                                         boolean explicitRemoteFlag,
                                         boolean activeLoopbackTarget,
                                         boolean loopbackTargetForUuid) {
+        return isRemoteRoute(
+                context,
+                hostAddress,
+                null,
+                explicitRemoteFlag,
+                activeLoopbackTarget,
+                loopbackTargetForUuid);
+    }
+
+    /**
+     * Provider-agnostic route classification for the active stream/launch path.
+     * Consults the normalized {@link NetworkRouter} route/bindings/provider overlay metadata
+     * so any mesh provider (Tailscale, EasyTier, etc.) classifies as remote while LAN routes
+     * stay LAN.
+     */
+    public static boolean isRemoteRoute(Context context,
+                                        String hostAddress,
+                                        String hostUuid,
+                                        boolean explicitRemoteFlag) {
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        if (router == null && context != null) {
+            router = NetworkRouter.getInstance(context);
+        }
+        return isRemoteRoute(
+                context,
+                hostAddress,
+                hostUuid,
+                explicitRemoteFlag,
+                router != null && router.isActiveLoopbackAddress(hostAddress),
+                router != null && router.isLoopbackTargetForHost(hostUuid));
+    }
+
+    public static boolean isRemoteRoute(Context context,
+                                        String hostAddress,
+                                        String hostUuid,
+                                        boolean explicitRemoteFlag,
+                                        boolean activeLoopbackTarget,
+                                        boolean loopbackTargetForUuid) {
         boolean activeVpn = isActiveNetworkVpn(context);
         boolean onLinkLocal = activeVpn && isOnLinkLocalAddress(context, hostAddress);
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        if (router == null && context != null) {
+            router = NetworkRouter.getInstance(context);
+        }
+        MeshRoute normalizedRoute = (router != null && hostUuid != null)
+                ? router.getHostRoute(hostUuid)
+                : null;
+        boolean providerOverlayAddress = router != null
+                && router.isOverlayAddressForHost(hostUuid, hostAddress);
+        boolean loopbackProxyActive = activeLoopbackTarget
+                || (router != null && router.isActiveLoopbackAddress(hostAddress));
+        boolean loopbackForUuid = loopbackTargetForUuid
+                || (router != null && router.isLoopbackTargetForHost(hostUuid));
         return isRemoteRoute(
                 hostAddress,
                 explicitRemoteFlag,
-                activeLoopbackTarget,
-                loopbackTargetForUuid,
+                loopbackProxyActive,
+                loopbackForUuid,
                 activeVpn,
-                onLinkLocal);
+                onLinkLocal,
+                normalizedRoute,
+                providerOverlayAddress);
     }
 
     /**
@@ -212,7 +270,43 @@ public class NetHelper {
                                         boolean loopbackTargetForUuid,
                                         boolean activeVpn,
                                         boolean onLinkLocalNetwork) {
+        return isRemoteRoute(
+                hostAddress,
+                explicitRemoteFlag,
+                activeLoopbackTarget,
+                loopbackTargetForUuid,
+                activeVpn,
+                onLinkLocalNetwork,
+                null,
+                false);
+    }
+
+    /**
+     * Pure Java route classifier aware of normalized router route decisions and provider
+     * overlay metadata. Keeps legacy Tailscale CGNAT/ULA address heuristics for early
+     * launch flows while allowing any non-Tailscale overlay IP (e.g. EasyTier 10.x)
+     * to classify as remote even when it falls inside private RFC1918 space.
+     */
+    public static boolean isRemoteRoute(String hostAddress,
+                                        boolean explicitRemoteFlag,
+                                        boolean activeLoopbackTarget,
+                                        boolean loopbackTargetForUuid,
+                                        boolean activeVpn,
+                                        boolean onLinkLocalNetwork,
+                                        MeshRoute normalizedRoute,
+                                        boolean providerOverlayAddress) {
         if (explicitRemoteFlag || activeLoopbackTarget) {
+            return true;
+        }
+        if (normalizedRoute == MeshRoute.LAN) {
+            return false;
+        }
+        if (normalizedRoute == MeshRoute.MESH_DIRECT
+                || normalizedRoute == MeshRoute.MESH_RELAY
+                || normalizedRoute == MeshRoute.WAN) {
+            return true;
+        }
+        if (providerOverlayAddress) {
             return true;
         }
         if (hostAddress == null || hostAddress.trim().isEmpty()) {
@@ -231,6 +325,21 @@ public class NetHelper {
             return activeVpn && !onLinkLocalNetwork;
         }
         return true;
+    }
+
+    /**
+     * Provider-agnostic RTP packet-size cap: 1024B for any remote/overlay route,
+     * 1392B for true LAN routes.
+     */
+    public static int maxPacketSizeForRoute(boolean remoteRoute) {
+        return remoteRoute ? OVERLAY_MAX_PACKET_SIZE : LAN_MAX_PACKET_SIZE;
+    }
+
+    /**
+     * Selects the persisted LAN vs remote bitrate preference based on the normalized route.
+     */
+    public static int selectBitrateKbps(boolean remoteRoute, int lanBitrateKbps, int remoteBitrateKbps) {
+        return remoteRoute ? remoteBitrateKbps : lanBitrateKbps;
     }
 
     public static boolean prefixMatches(byte[] target, byte[] network, int prefixLength) {

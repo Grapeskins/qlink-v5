@@ -13,7 +13,8 @@
 #import "TemporaryApp.h"
 #import "ServerInfoResponse.h"
 #if !TARGET_OS_TV
-#import "TailscaleManager.h"
+#import "SLNetworkRouter.h"
+#import "TailscaleState.h"
 #endif
 
 #include <libxml2/libxml/xmlreader.h>
@@ -205,11 +206,18 @@
         return YES;
     }
 #if !TARGET_OS_TV
-    if ([TailscaleManager.sharedManager isProxiedLoopbackAddress:_urlSafeHostName]) {
+    SLNetworkRouter *networkRouter = SLNetworkRouter.sharedRouter;
+    if ([networkRouter isAnyProviderProxyingLoopbackAddress:_urlSafeHostName]) {
         return YES;
     }
-    if (_host != nil && TailscaleIsLoopbackAddress(_urlSafeHostName) &&
-        [TailscaleManager.sharedManager isLoopbackTargetForUUID:_host.uuid]) {
+    if ([networkRouter isActiveLoopbackAddress:_urlSafeHostName] &&
+        (_host == nil || _host.uuid.length == 0 || [networkRouter isLoopbackTargetForUUID:_host.uuid])) {
+        return YES;
+    }
+    if ([networkRouter isRemoteRouteForAddress:_urlSafeHostName
+                                      hostUUID:_host.uuid
+                                     vpnActive:[Utils isActiveNetworkVPN]
+                                     onLinkLAN:onLinkLAN]) {
         return YES;
     }
     if (_urlSafeHostName.length > 0 &&
@@ -229,7 +237,8 @@
     BOOL needsDerpFloor = [Utils isTailscaleCGNATAddress:_urlSafeHostName];
 #if !TARGET_OS_TV
     if (!needsDerpFloor) {
-        needsDerpFloor = [TailscaleManager.sharedManager isProxiedLoopbackAddress:_urlSafeHostName];
+        needsDerpFloor = [SLNetworkRouter.sharedRouter isAnyProviderProxyingLoopbackAddress:_urlSafeHostName] ||
+                         [SLNetworkRouter.sharedRouter isActiveLoopbackAddress:_urlSafeHostName];
     }
 #endif
     if (needsDerpFloor && effectiveTimeout < DERP_PROXY_TIMEOUT_SEC) {
