@@ -265,7 +265,6 @@
     unpair: ['Unpair', '解除配对'],
     unpairTitle: ['Unpair this device?', '解除设备配对？'],
     unpairDetail: ['{device} will need to pair again before it can connect.', '「{device}」需要再次配对才能连接。'],
-    streamingSettingsIntro: ['Host encoder and audio settings shared by incoming clients. Client resolution, frame rate, and bitrate are chosen in Client settings or Moonlight.', '主屏和虚拟副屏共用此主机编码设置。串流分辨率、帧率和目标码率由客户端控制。'],
     streamingSource: ['Streaming source', '串流来源'],
     hostSourceTip: ['Choose whether incoming streams capture the primary monitor or the extended virtual display. Switching takes effect on the next connection and requires no active stream.', '选择客户端连接时捕获主显示器还是虚拟副屏。切换将在下次连接时生效，需在无活跃串流时修改。'],
     defaultSource: ['The primary display is the default source.', '主显示器为默认来源。'],

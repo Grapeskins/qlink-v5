@@ -1445,8 +1445,8 @@ test('host pairing UX shows nav badge, Tailscale source, reject action, prompt a
   assert.match(prefsMarkup, /<p[^>]*data-i18n="pairingPopupSettingHelp"/);
   assert.doesNotMatch(hostSettingsMarkup, /pairing-popup/);
   assert.match(hostSettingsMarkup, /id="host-port-card"[\s\S]*?data-i18n="hostPortTitle"/);
-  assert.doesNotMatch(hostSettingsMarkup, /hostPortSectionTitle|hostPortSectionIntro/);
-  assert.match(hostSettingsMarkup, /id="host-encoding-card"[\s\S]*?class="settings-section-subtitle"[^>]*data-i18n="streamingSettingsIntro"/);
+  assert.match(hostSettingsMarkup, /id="host-encoding-card"[\s\S]*?id="stream-form"/);
+  assert.doesNotMatch(hostSettingsMarkup, /settings-section-header|hostPortSectionTitle|hostPortSectionIntro|streamingSettingsIntro/);
   for (const tipKey of ['hostPortTip', 'hostSourceTip', 'encoderTip', 'encodingQualityPresetTip', 'bitrateTip', 'videoFormatTip', 'adaptiveStreamingTip']) {
     assert.match(hostSettingsMarkup, new RegExp(`data-i18n-tip="${tipKey}"`));
   }
