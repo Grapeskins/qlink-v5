@@ -77,8 +77,8 @@ android {
         minSdk 21
         targetSdk 36
 
-        versionName "0.0.3-rc"
-        versionCode = 318
+        versionName "0.0.4-rc.1"
+        versionCode = 319
 
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'
@@ -194,8 +194,8 @@ android {
     }
 }
 
-def tsnetMobileVersion = 'tsnet-mobile-v0.3.0'
-def tsnetMobileSha256 = '125538454b13a185cfdc3c408e8704b5efb2f2a99f9d1f382af66b0aa54ba8cc'
+def tsnetMobileVersion = 'tsnet-mobile-v0.4.0'
+def tsnetMobileSha256 = '14161477bc66aed3249373c021570c44d494858b17debfc2c67cb573b5d961c9'
 def tsnetMobileAar = file('libs/tsnet-mobile.aar')
 
 def fetchTsnetMobileAar = tasks.register('fetchTsnetMobileAar') {

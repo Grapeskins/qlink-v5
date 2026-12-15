@@ -1,7 +1,7 @@
 {
   "name": "side-lantern",
   "productName": "SideLantern",
-  "version": "0.0.3-rc",
+  "version": "0.0.4-rc.1",
   "private": true,
   "main": "main.cjs",
   "scripts": {
