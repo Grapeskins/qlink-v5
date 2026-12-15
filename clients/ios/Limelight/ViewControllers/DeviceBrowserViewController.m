@@ -657,9 +657,17 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     NSArray<TemporaryHost *> *_hosts;
     NSTimer *_timer;
     BOOL _programmaticPopInProgress;
+    BOOL _isTransitioning;
     NSUInteger _navigationGeneration;
+    NSUInteger _transitionGeneration;
 }
 - (instancetype)initWithArtworkCache:(NSCache *)cache { if ((self = [super initWithNibName:nil bundle:nil])) { _cache = cache; _hosts = @[]; } return self; }
+- (void)cancelPendingBackToHosts {
+    _navigationGeneration++;
+}
+- (void)syncInteractivePopGestureEnabled {
+    _nav.interactivePopGestureRecognizer.enabled = (!_isTransitioning && _nav.viewControllers.count > 1);
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = DBBackground();
@@ -677,10 +685,20 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     [self.view addSubview:_nav.view];
     [_nav didMoveToParentViewController:self];
     _nav.interactivePopGestureRecognizer.delegate = self;
-    _nav.interactivePopGestureRecognizer.enabled = YES;
+    _nav.interactivePopGestureRecognizer.enabled = NO;
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshArtwork) name:FileTransferManagerDidChange object:nil];
 }
-- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self refreshArtwork]; [_timer invalidate]; __weak typeof(self) weakSelf = self; _timer = [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) { [weakSelf refreshArtwork]; }]; }
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (_nav.transitionCoordinator == nil) {
+        _isTransitioning = NO;
+        [self syncInteractivePopGestureEnabled];
+    }
+    [self refreshArtwork];
+    [_timer invalidate];
+    __weak typeof(self) weakSelf = self;
+    _timer = [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) { [weakSelf refreshArtwork]; }];
+}
 - (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; [_timer invalidate]; _timer = nil; }
 - (void)dealloc {
     [_timer invalidate];
@@ -691,6 +709,7 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     if (gestureRecognizer == _nav.interactivePopGestureRecognizer) {
         return _nav.viewControllers.count > 1 &&
+               !_isTransitioning &&
                _nav.transitionCoordinator == nil &&
                self.view.userInteractionEnabled;
     }
@@ -710,6 +729,26 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
       willShowViewController:(UIViewController *)viewController
                     animated:(BOOL)animated {
     if (navigationController != _nav) return;
+    id<UIViewControllerTransitionCoordinator> coordinator = navigationController.transitionCoordinator;
+    if (animated) {
+        _isTransitioning = YES;
+        NSUInteger transitionGen = ++_transitionGeneration;
+        if (coordinator == nil || !coordinator.isInteractive) {
+            _nav.interactivePopGestureRecognizer.enabled = NO;
+        }
+        if (coordinator != nil) {
+            __weak typeof(self) weakSelf = self;
+            [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                DeviceBrowserViewController *strongSelf = weakSelf;
+                if (!strongSelf || strongSelf->_transitionGeneration != transitionGen) return;
+                strongSelf->_isTransitioning = NO;
+                if (context.isCancelled) {
+                    strongSelf->_programmaticPopInProgress = NO;
+                }
+                [strongSelf syncInteractivePopGestureEnabled];
+            }];
+        }
+    }
     if (viewController == _list) {
         [_list refresh];
     }
@@ -718,18 +757,37 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
        didShowViewController:(UIViewController *)viewController
                     animated:(BOOL)animated {
     if (navigationController != _nav) return;
+    _isTransitioning = NO;
     if (viewController == _list) {
         BOOL wasProgrammatic = _programmaticPopInProgress;
         BOOL hadDetail = (_detail != nil);
         _programmaticPopInProgress = NO;
         _detail = nil;
+        [self syncInteractivePopGestureEnabled];
         [_list refresh];
         if (!wasProgrammatic && hadDetail && self.backToHosts) {
-            self.backToHosts();
+            NSUInteger generation = _navigationGeneration;
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                DeviceBrowserViewController *strongSelf = weakSelf;
+                if (!strongSelf ||
+                    strongSelf->_navigationGeneration != generation ||
+                    strongSelf->_detail != nil ||
+                    strongSelf->_nav.viewControllers.count != 1) {
+                    return;
+                }
+                if (strongSelf.backToHosts) {
+                    strongSelf.backToHosts();
+                }
+            });
         }
     } else if (viewController == _detail) {
         _programmaticPopInProgress = NO;
+        [self syncInteractivePopGestureEnabled];
         [_detail refresh];
+    } else {
+        _programmaticPopInProgress = NO;
+        [self syncInteractivePopGestureEnabled];
     }
 }
 - (void)updateHosts:(NSArray<TemporaryHost *> *)hosts {
@@ -802,10 +860,14 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
             return;
         }
         _programmaticPopInProgress = YES;
+        _isTransitioning = animated;
+        _nav.interactivePopGestureRecognizer.enabled = NO;
         [_nav popToRootViewControllerAnimated:animated];
         if (_nav.transitionCoordinator == nil) {
             _detail = nil;
             _programmaticPopInProgress = NO;
+            _isTransitioning = NO;
+            [self syncInteractivePopGestureEnabled];
             [_list refresh];
         }
     } else {
@@ -823,6 +885,8 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
         } else if (_nav.transitionCoordinator == nil) {
             _detail = nil;
             _programmaticPopInProgress = NO;
+            _isTransitioning = NO;
+            [self syncInteractivePopGestureEnabled];
         }
         [_list refresh];
     }
@@ -881,10 +945,16 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
     newDetail.allApps = allApps;
     _detail = newDetail;
     _programmaticPopInProgress = NO;
+    _isTransitioning = animated;
+    _nav.interactivePopGestureRecognizer.enabled = NO;
     if (_nav.viewControllers.count > 1) {
         [_nav setViewControllers:@[_list, newDetail] animated:animated];
     } else {
         [_nav pushViewController:newDetail animated:animated];
+    }
+    if (_nav.transitionCoordinator == nil) {
+        _isTransitioning = NO;
+        [self syncInteractivePopGestureEnabled];
     }
 }
 - (void)refreshArtwork { if (_detail && !_programmaticPopInProgress) [_detail refresh]; else [_list refresh]; }
