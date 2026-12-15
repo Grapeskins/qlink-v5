@@ -1,0 +1,379 @@
+(function () {
+  const release = window.SIDELANTERN_RELEASE;
+  if (!release) return;
+
+  const I18N = {
+    zh: {
+      pageTitle: "SideLantern — 低延迟远程桌面、游戏串流与无线副屏",
+      navFeatures: "核心特性",
+      navDownload: "下载安装",
+      navQuickstart: "快速上手",
+      navFaq: "常见问题",
+      navDownloadCta: "立即下载",
+      heroPill: "{version} · 开源免费 · GPLv3",
+      heroTitlePrefix: "把每一块屏幕，连成你的",
+      heroTitleAccent: "低延迟工作台",
+      heroSubtitle:
+        "面向 Windows、macOS、iOS / iPadOS 与 Android 的一体化远程桌面、游戏串流与无线扩展副屏套件。单应用双角色，内置远程组网，开箱即连。",
+      heroPrimaryFallback: "立即下载 SideLantern",
+      heroPrimaryDetected: "下载 {platform} 版",
+      heroSecondary: "查看四端下载",
+      heroMeta1: "兼容原版 Moonlight",
+      heroMeta2: "4K 高刷 · 10-bit HDR10 · AV1 硬解",
+      heroMeta3: "内置用户态 Tailscale 远程直连",
+      sc1Route: "外出 / 5G 远程",
+      sc1Title: "电脑留家里，随时远程连回去",
+      sc1Desc: "四端内置用户态 Tailscale，免公网 IPv4 即可优先尝试 P2P 直连，自动按局域网/远程切换两套码率。",
+      sc2Route: "iPad / 平板 / 笔记本",
+      sc2Title: "一键开启无线扩展副屏",
+      sc2Desc: "Windows 内置 MttVDD 虚拟屏，macOS 支持原生虚拟屏；按需扩展独立桌面，断开后自动还原原有显示器布局。",
+      sc3Route: "Windows ↔ macOS 互连",
+      sc3Title: "单应用主控 + 被控双角色",
+      sc3Desc: "一个桌面安装包同时充当被控主机与 SDL3 原生客户端，支持休眠唤醒与锁屏界面直接串流解锁。",
+      eyebrowFeatures: "核心能力",
+      featuresTitle: "把串流、副屏和远程组网装进一个顺手的工具里",
+      featuresDesc:
+        "基于 Sunshine 与 Moonlight 开源生态深度打磨，去掉繁琐配置，专注画质、低延迟和跨端一致性。",
+      f1Title: "内置远程直连，免公网 IP",
+      f1Desc:
+        "桌面端与移动端均内置用户态 Tailscale，无需额外装系统客户端；支持 IPv4 打洞与原生 IPv6 P2P 直连，局域网/远程双码率自动切换。",
+      f1Scope: "适用：Windows / macOS / iOS / Android",
+      f2Title: "开箱即用的无线扩展副屏",
+      f2Desc:
+        "Windows 安装器可选无损内置 MttVDD 虚拟显示器，macOS 支持原生虚拟屏；一键把 iPad、平板或闲置电脑变成无线副屏。",
+      f2Scope: "适用：Windows / macOS 主机",
+      f3Title: "纯 C++ SDL3 硬解播放器",
+      f3Desc:
+        "无 Qt 轻量客户端，支持 VideoToolbox（含 M3/M4 AV1 硬解）与 D3D11VA 硬解、原生 10-bit P010 HDR10 输出及实时 6 行性能浮层。",
+      f3Scope: "适用：Windows / macOS 客户端",
+      f4Title: "单应用双角色与锁屏直连",
+      f4Desc:
+        "Windows 和 macOS 一个安装包同时提供主机服务与客户端；发起串流前自动唤醒休眠屏幕，可直接串流锁屏界面输入密码解锁。",
+      f4Scope: "适用：Windows / macOS",
+      f5Title: "加密双向文件传输",
+      f5Desc:
+        "移动端连接 Windows 主机时，复用已配对设备证书，通过证书固定的 HTTPS 通道浏览主机目录并双向收发文件。",
+      f5Scope: "当前支持：Windows 主机 ↔ iOS / Android 客户端",
+      f6Title: "开放生态，兼容原版 Moonlight",
+      f6Desc:
+        "主机端完全兼容原版 Moonlight 客户端配对与串流；支持在设置中自定义主机基准端口，与原版 Sunshine 同机共存。",
+      f6Scope: "适用：Windows / macOS 主机",
+      eyebrowDownload: "四端下载",
+      downloadTitle: "选择你的设备，几分钟开始串流",
+      downloadDesc: "当前最新预发布版本：{version}（{date}）。开源免费，四端互通。",
+      recTag: "当前设备推荐",
+      btnDownload: "下载安装包",
+      btnTestflight: "通过 TestFlight 安装",
+      matrixColFeature: "功能支持一览",
+      matrixHost: "被控主机端",
+      matrixClient: "主控客户端",
+      matrixTailscale: "内置 Tailscale 远程直连",
+      matrixVdd: "虚拟扩展副屏（主机）",
+      matrixFiles: "双向文件传输",
+      matrixMoonlight: "兼容原版 Moonlight",
+      mYes: "支持",
+      mFilesWin: "服务端（对移动端）",
+      mFilesMobile: "客户端（连 Windows 主机）",
+      mNone: "暂未支持",
+      mDash: "—",
+      dlFooterText: "所有安装包均在 GitHub Releases 公开构建并附带 SHA-256 校验值。",
+      dlFooterChecksums: "查看 SHA256SUMS.txt",
+      dlFooterAllReleases: "历史版本与更新日志",
+      eyebrowQuickstart: "快速上手",
+      quickstartTitle: "三步完成首次连接",
+      s1Title: "安装并启动主机端",
+      s1Desc: "在被控的 Windows 或 macOS 电脑上安装 SideLantern 并启动，主机服务与防火墙规则自动就绪。",
+      s2Title: "局域网自动发现，或开启远程访问",
+      s2Desc: "同 Wi-Fi 下客户端自动扫描主机；需要跨公网远程时，在两端登录同一 Tailscale 账号即可直连。",
+      s3Title: "输入 PIN 配对，一键进入桌面或副屏",
+      s3Desc: "主机端弹窗确认配对后，随时选择主显示器、物理副屏或无线扩展屏开始低延迟串流。",
+      eyebrowFaq: "常见问题",
+      faqTitle: "使用前你可能关心的几个问题",
+      q1: "家里没有公网 IPv4，能在外面用 5G 远程连回家吗？",
+      a1: "可以。在两端开启内置 Tailscale 后，优先尝试 NAT 打洞与原生公网 IPv6 直连（无需公网 IPv4）。在家庭路由器开启 UPnP，或转发 <code>UDP 41642–41649</code> 端口，可进一步提升手机 5G 下的 P2P 直连成功率。",
+      q2: "已经装了原版 Sunshine 或 Moonlight，会冲突吗？",
+      a2: "SideLantern 主机端完全兼容原版 Moonlight 客户端。如需与原版 Sunshine 同机共存，只需在桌面端「主机设置」中一键切换共存基准端口（如 <code>48989</code>），移动端与桌面端会自动发现新端口。",
+      q3: "文件传输目前支持哪些设备？",
+      a3: "当前仅支持 <strong>iOS / iPadOS 或 Android 客户端连接 Windows 主机</strong> 进行双向文件浏览与收发；macOS 主机端与桌面客户端暂未开放文件传输功能。",
+      q4: "各端最低系统版本要求是什么？",
+      a4: "Windows 需 <code>Windows 10 / 11 (x64)</code>；macOS 需 <code>macOS 15.0+ (Apple Silicon)</code>；iOS / iPadOS 需 <code>15.0+</code>；Android 需 <code>5.0+</code>。",
+      q5: "画面会经过第三方服务器中转吗？",
+      a5: "不会。局域网与 P2P 远程直连场景下，音视频流与文件传输完全在你的设备之间点对点加密直连；仅在两端均被严格防火墙拦截无法打洞时，才会经 Tailscale DERP 加密中继转发。",
+      footerNote: "基于 Sunshine 与 Moonlight 开源项目构建 · 遵循 GNU GPLv3 协议",
+      footerGithub: "GitHub 仓库",
+      footerReleases: "版本发布",
+      footerLicense: "GPLv3 协议"
+    },
+    en: {
+      pageTitle: "SideLantern — Low-Latency Remote Desktop, Game Streaming & Wireless Display",
+      navFeatures: "Features",
+      navDownload: "Download",
+      navQuickstart: "Quick Start",
+      navFaq: "FAQ",
+      navDownloadCta: "Download",
+      heroPill: "{version} · Open Source · GPLv3",
+      heroTitlePrefix: "Turn every screen into your ",
+      heroTitleAccent: "low-latency workspace",
+      heroSubtitle:
+        "An all-in-one remote desktop, game streaming, and wireless extended display suite for Windows, macOS, iOS / iPadOS, and Android — with built-in remote mesh networking.",
+      heroPrimaryFallback: "Download SideLantern",
+      heroPrimaryDetected: "Download for {platform}",
+      heroSecondary: "All 4 Platforms",
+      heroMeta1: "Moonlight-compatible",
+      heroMeta2: "4K High-Refresh · 10-bit HDR10 · AV1",
+      heroMeta3: "Built-in user-space Tailscale P2P",
+      sc1Route: "Remote / 5G",
+      sc1Title: "Leave your workstation at home, stream anywhere",
+      sc1Desc: "Built-in user-space Tailscale across all four platforms establishes P2P links without public IPv4 and switches LAN/remote bitrates automatically.",
+      sc2Route: "iPad / Tablet / Laptop",
+      sc2Title: "One-tap wireless extended display",
+      sc2Desc: "Bundled MttVDD virtual display on Windows and native virtual display on macOS — extend your desktop on demand and restore cleanly on exit.",
+      sc3Route: "Windows ↔ macOS",
+      sc3Title: "One desktop app for both Host & Client",
+      sc3Desc: "A single installer runs both the streaming host engine and the pure C++ SDL3 player, with display wake and direct lock-screen unlock.",
+      eyebrowFeatures: "Capabilities",
+      featuresTitle: "Streaming, virtual displays, and remote networking in one cohesive app",
+      featuresDesc:
+        "Built on the open-source Sunshine and Moonlight ecosystem, refined for effortless setup, crisp image quality, and cross-platform consistency.",
+      f1Title: "Built-in Remote P2P, No Public IP Needed",
+      f1Desc:
+        "Embedded user-space Tailscale across desktop and mobile — no separate VPN client required. Supports IPv4 hole-punching, native IPv6 direct P2P, and automatic LAN/remote dual bitrates.",
+      f1Scope: "Platforms: Windows / macOS / iOS / Android",
+      f2Title: "Out-of-the-Box Wireless Extended Display",
+      f2Desc:
+        "Optional bundled MttVDD virtual display on Windows and native virtual display on macOS — turn your iPad, tablet, or spare laptop into a wireless second monitor.",
+      f2Scope: "Platforms: Windows / macOS Host",
+      f3Title: "Pure C++ SDL3 Hardware Player",
+      f3Desc:
+        "Lightweight Qt-free desktop player with VideoToolbox (including M3/M4 AV1) and D3D11VA hardware decoding, native 10-bit P010 HDR10, and a 6-line live telemetry HUD.",
+      f3Scope: "Platforms: Windows / macOS Client",
+      f4Title: "Dual-Role Desktop & Lock-Screen Unlock",
+      f4Desc:
+        "One Windows or macOS installer covers both hosting and controlling remote machines, waking sleeping displays automatically to unlock right from the lock screen.",
+      f4Scope: "Platforms: Windows / macOS",
+      f5Title: "Encrypted Bidirectional File Transfer",
+      f5Desc:
+        "When connecting to a Windows host from mobile, reuses paired device certificates over certificate-pinned HTTPS to browse folders and send or receive files.",
+      f5Scope: "Supported: Windows Host ↔ iOS / Android Client",
+      f6Title: "Open & Moonlight-Compatible",
+      f6Desc:
+        "Standard Moonlight clients pair and stream seamlessly. Customize the host base port in settings to coexist side-by-side with upstream Sunshine.",
+      f6Scope: "Platforms: Windows / macOS Host",
+      eyebrowDownload: "Download",
+      downloadTitle: "Pick your platform and start streaming in minutes",
+      downloadDesc: "Latest pre-release: {version} ({date}). Free, open source, and synced across all four platforms.",
+      recTag: "Recommended",
+      btnDownload: "Download",
+      btnTestflight: "Install via TestFlight",
+      matrixColFeature: "Platform Capability Matrix",
+      matrixHost: "Streaming Host",
+      matrixClient: "Streaming Client",
+      matrixTailscale: "Built-in Tailscale P2P",
+      matrixVdd: "Virtual Extended Display (Host)",
+      matrixFiles: "Bidirectional File Transfer",
+      matrixMoonlight: "Moonlight Compatibility",
+      mYes: "Supported",
+      mFilesWin: "Host Server (for mobile)",
+      mFilesMobile: "Client (to Windows host)",
+      mNone: "Not yet",
+      mDash: "—",
+      dlFooterText: "All binaries are published on GitHub Releases with verifiable SHA-256 checksums.",
+      dlFooterChecksums: "View SHA256SUMS.txt",
+      dlFooterAllReleases: "All Releases & Changelog",
+      eyebrowQuickstart: "Quick Start",
+      quickstartTitle: "Connected in three simple steps",
+      s1Title: "Install & launch on your host PC or Mac",
+      s1Desc: "Run the Windows or macOS installer. The host engine, firewall rules, and optional virtual display are configured automatically.",
+      s2Title: "Auto-discover on LAN or sign in for remote P2P",
+      s2Desc: "Devices on the same Wi-Fi appear automatically via mDNS. For remote access anywhere, sign into the same Tailscale account on both ends.",
+      s3Title: "Pair with PIN and stream desktop or extended display",
+      s3Desc: "Approve the host pairing prompt once, then launch your primary screen, physical monitor, or wireless virtual display anytime.",
+      eyebrowFaq: "FAQ",
+      faqTitle: "Common questions",
+      q1: "Can I stream over 5G without a public IPv4 address?",
+      a1: "Yes. With built-in Tailscale enabled, SideLantern establishes P2P direct links via NAT traversal or native IPv6. Enabling UPnP or forwarding <code>UDP 41642–41649</code> on your home router further improves cellular direct-connection rates.",
+      q2: "Will it conflict with upstream Sunshine or Moonlight?",
+      a2: "SideLantern hosts work seamlessly with standard Moonlight clients. To run alongside upstream Sunshine on the same machine, switch to a custom host base port (e.g. <code>48989</code>) in Host Settings — clients discover it automatically.",
+      q3: "Which platforms support file transfer?",
+      a3: "File transfer currently works between <strong>iOS / iPadOS or Android clients and a Windows host</strong>. macOS hosts and desktop clients do not include file transfer yet.",
+      q4: "What are the minimum OS requirements?",
+      a4: "Windows: <code>Windows 10 / 11 (x64)</code>; macOS: <code>macOS 15.0+ (Apple Silicon)</code>; iOS / iPadOS: <code>15.0+</code>; Android: <code>5.0+</code>.",
+      q5: "Does my video stream go through a central server?",
+      a5: "No. LAN and direct P2P streams stay encrypted end-to-end between your own devices. Encrypted Tailscale DERP relays are used only as a fallback when strict firewalls block direct UDP.",
+      footerNote: "Built on open-source Sunshine & Moonlight · Licensed under GNU GPLv3",
+      footerGithub: "GitHub",
+      footerReleases: "Releases",
+      footerLicense: "GPLv3 License"
+    }
+  };
+
+  function detectPlatform() {
+    const ua = navigator.userAgent || "";
+    const platform = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
+    if (/android/i.test(ua)) return "android";
+    if (/iphone|ipad|ipod/i.test(ua) || (/mac/i.test(platform) && navigator.maxTouchPoints > 1)) return "ios";
+    if (/win/i.test(platform) || /windows/i.test(ua)) return "windows";
+    if (/mac/i.test(platform) || /macintosh|mac os x/i.test(ua)) return "macos";
+    return null;
+  }
+
+  const detectedPlatform = detectPlatform();
+  let currentLang = localStorage.getItem("sl_lang") || ((navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en");
+  let currentTheme = localStorage.getItem("sl_theme") || "system";
+
+  function applyTheme(theme) {
+    currentTheme = theme;
+    const root = document.documentElement;
+    if (theme === "light" || theme === "dark") {
+      root.setAttribute("data-theme", theme);
+      localStorage.setItem("sl_theme", theme);
+    } else {
+      root.removeAttribute("data-theme");
+      localStorage.removeItem("sl_theme");
+    }
+    const isDark =
+      theme === "dark" ||
+      (theme === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    const btn = document.getElementById("theme-toggle");
+    if (btn) {
+      btn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
+      btn.querySelector("use").setAttribute("href", isDark ? "#i-sun" : "#i-moon");
+    }
+  }
+
+  function t(key, vars) {
+    let text = (I18N[currentLang] && I18N[currentLang][key]) || I18N.zh[key] || key;
+    if (vars) {
+      Object.keys(vars).forEach((k) => {
+        text = text.replaceAll("{" + k + "}", vars[k]);
+      });
+    }
+    return text;
+  }
+
+  function renderDownloads() {
+    const order = ["macos", "windows", "ios", "android"];
+    const iconMap = {
+      macos: "#i-apple",
+      windows: "#i-windows",
+      ios: "#i-phone",
+      android: "#i-android"
+    };
+    const grid = document.getElementById("download-grid");
+    grid.innerHTML = order
+      .map((key) => {
+        const p = release.platforms[key];
+        const isRec = detectedPlatform === key;
+        const badge = currentLang === "zh" ? p.badgeZh : p.badgeEn;
+        const req = currentLang === "zh" ? p.requirementZh : p.requirementEn;
+        const note = currentLang === "zh" ? p.noteZh : p.noteEn;
+        const btnLabel = key === "ios" ? t("btnTestflight") : t("btnDownload");
+        const secondary = p.secondaryUrl
+          ? `<a class="dl-secondary-link" href="${p.secondaryUrl}" target="_blank" rel="noopener">${
+              currentLang === "zh" ? p.secondaryLabelZh : p.secondaryLabelEn
+            }</a>`
+          : "";
+        return `
+      <article class="download-card${isRec ? " recommended" : ""}">
+        ${isRec ? `<span class="rec-tag">${t("recTag")}</span>` : ""}
+        <div class="dl-head">
+          <div class="dl-icon"><svg class="icon" aria-hidden="true"><use href="${iconMap[key]}"/></svg></div>
+          <div>
+            <div class="dl-name">${p.name}</div>
+            <div class="dl-badge">${badge}</div>
+          </div>
+        </div>
+        <p class="dl-note">${note}</p>
+        <div class="dl-meta">
+          <span>${req}</span>
+          <span>${p.size}</span>
+        </div>
+        <div class="dl-actions">
+          <a class="btn ${isRec ? "btn-primary" : "btn-secondary"}" href="${p.url}" target="_blank" rel="noopener">
+            <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>
+            <span>${btnLabel}</span>
+          </a>
+          ${secondary}
+        </div>
+      </article>`;
+      })
+      .join("");
+  }
+
+  function renderMatrix() {
+    const yes = `<span class="m-yes">✓ ${t("mYes")}</span>`;
+    const dash = `<span class="m-no">${t("mDash")}</span>`;
+    const none = `<span class="m-no">${t("mNone")}</span>`;
+    const rows = [
+      [t("matrixHost"), yes, yes, dash, dash],
+      [t("matrixClient"), yes, yes, yes, yes],
+      [t("matrixTailscale"), yes, yes, yes, yes],
+      [t("matrixVdd"), yes, yes, dash, dash],
+      [
+        t("matrixFiles"),
+        none,
+        `<span class="m-yes">✓</span> <span class="m-note">${t("mFilesWin")}</span>`,
+        `<span class="m-yes">✓</span> <span class="m-note">${t("mFilesMobile")}</span>`,
+        `<span class="m-yes">✓</span> <span class="m-note">${t("mFilesMobile")}</span>`
+      ],
+      [t("matrixMoonlight"), yes, yes, yes, yes]
+    ];
+    document.getElementById("matrix-body").innerHTML = rows
+      .map((r) => `<tr>${r.map((cell) => `<td>${cell}</td>`).join("")}</tr>`)
+      .join("");
+  }
+
+  function applyLanguage(lang) {
+    currentLang = lang;
+    localStorage.setItem("sl_lang", lang);
+    document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+    document.title = t("pageTitle");
+
+    const vars = { version: release.version, date: release.releaseDate };
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = t(el.dataset.i18n, vars);
+    });
+    document.querySelectorAll("[data-i18n-html]").forEach((el) => {
+      el.innerHTML = t(el.dataset.i18nHtml, vars);
+    });
+
+    const primaryBtn = document.getElementById("hero-primary-btn");
+    const primaryLabel = document.getElementById("hero-primary-label");
+    if (detectedPlatform && release.platforms[detectedPlatform]) {
+      const p = release.platforms[detectedPlatform];
+      primaryBtn.href = p.url;
+      primaryBtn.target = "_blank";
+      primaryBtn.rel = "noopener";
+      primaryLabel.textContent = t("heroPrimaryDetected", { platform: p.name });
+    } else {
+      primaryBtn.href = "#download";
+      primaryBtn.removeAttribute("target");
+      primaryLabel.textContent = t("heroPrimaryFallback");
+    }
+
+    document.getElementById("lang-toggle").textContent = lang === "zh" ? "EN" : "中文";
+    document.getElementById("checksums-link").href = release.checksumsUrl;
+    document.getElementById("all-releases-link").href = release.allReleasesUrl;
+    document.getElementById("header-github").href = release.repoUrl;
+    document.getElementById("footer-github").href = release.repoUrl;
+    document.getElementById("footer-releases").href = release.releasesUrl;
+    document.getElementById("footer-license").href = release.repoUrl + "/blob/master/LICENSE";
+
+    renderDownloads();
+    renderMatrix();
+  }
+
+  document.getElementById("lang-toggle").addEventListener("click", () => {
+    applyLanguage(currentLang === "zh" ? "en" : "zh");
+  });
+
+  document.getElementById("theme-toggle").addEventListener("click", () => {
+    const isDark =
+      currentTheme === "dark" ||
+      (currentTheme === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    applyTheme(isDark ? "light" : "dark");
+  });
+
+  applyTheme(currentTheme);
+  applyLanguage(currentLang);
+})();
