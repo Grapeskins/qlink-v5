@@ -1,5 +1,6 @@
 package com.limelight.nvstream.http;
 
+import android.content.Context;
 import android.os.Build;
 
 import java.io.FileNotFoundException;
@@ -213,6 +214,15 @@ public class NvHTTP {
     }
     
     public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
+        this(NetworkRouter.getInstanceIfInitialized(), address, httpsPort, uniqueId, serverCert, cryptoProvider);
+    }
+
+    public NvHTTP(Context appContext, ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
+        this(appContext != null ? NetworkRouter.getInstance(appContext) : NetworkRouter.getInstanceIfInitialized(),
+                address, httpsPort, uniqueId, serverCert, cryptoProvider);
+    }
+
+    NvHTTP(NetworkRouter router, ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
         // Use the same UID for all Moonlight clients so we can quit games
         // started by other Moonlight clients.
         this.uniqueId = "0123456789ABCDEF";
@@ -221,10 +231,7 @@ public class NvHTTP {
         this.cryptoProvider = cryptoProvider;
 
         String hostAddress = address != null ? address.address : null;
-        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
-        boolean activeLoopback = router != null && router.isActiveLoopbackAddress(hostAddress);
-        boolean providerOverlay = router != null && router.isProviderOverlayTransportAddress(hostAddress);
-        this.useRemoteTimeouts = shouldUseRemoteTimeouts(hostAddress, activeLoopback, providerOverlay);
+        this.useRemoteTimeouts = shouldUseRemoteTimeouts(router, hostAddress);
         initializeHttpState(cryptoProvider, this.useRemoteTimeouts);
 
         this.httpsPort = httpsPort;
@@ -452,6 +459,12 @@ public class NvHTTP {
         return shouldUseRemoteTimeouts(hostAddress, activeLoopbackTarget, false);
     }
 
+    public static boolean shouldUseRemoteTimeouts(NetworkRouter router, String hostAddress) {
+        boolean activeLoopback = router != null && router.isActiveLoopbackAddress(hostAddress);
+        boolean providerOverlay = router != null && router.isProviderOverlayTransportAddress(hostAddress);
+        return shouldUseRemoteTimeouts(hostAddress, activeLoopback, providerOverlay);
+    }
+
     public static boolean shouldUseRemoteTimeouts(String hostAddress,
                                                   boolean activeLoopbackTarget,
                                                   boolean providerOverlayAddress) {
@@ -473,6 +486,18 @@ public class NvHTTP {
 
     public boolean isUsingRemoteTimeouts() {
         return useRemoteTimeouts;
+    }
+
+    int getLongConnectTimeoutMillisForTest() {
+        return httpClientLongConnectTimeout.connectTimeoutMillis();
+    }
+
+    int getShortConnectTimeoutMillisForTest() {
+        return httpClientShortConnectTimeout.connectTimeoutMillis();
+    }
+
+    int getReadTimeoutMillisForTest() {
+        return httpClientLongConnectTimeout.readTimeoutMillis();
     }
 
     public void setUseRemoteTimeouts(boolean useRemoteTimeouts) {

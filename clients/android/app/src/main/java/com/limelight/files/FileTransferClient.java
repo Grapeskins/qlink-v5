@@ -114,6 +114,7 @@ public class FileTransferClient implements FileTransferProtocol.Transport {
             return;
         }
         NvHTTP nvHttp = new NvHTTP(
+                appContext,
                 currentHost.activeAddress,
                 currentHost.httpsPort,
                 null,

@@ -164,18 +164,6 @@ public final class TailscaleManager {
         return instance;
     }
 
-    /**
-     * Returns true when the given address points to 127.0.0.1 while an embedded
-     * Tailscale loopback target is active (used to force 1024B WireGuard-safe MTU).
-     */
-    public static boolean isActiveLoopbackTarget(ComputerDetails.AddressTuple address) {
-        TailscaleManager mgr = instance;
-        if (mgr == null || address == null) {
-            return false;
-        }
-        return TailscaleState.isLoopbackProxyActive(address.address, mgr.activeTargetIp);
-    }
-
     public static boolean isLoopbackTargetForUuid(String uuid) {
         TailscaleManager mgr = instance;
         if (mgr == null || uuid == null || uuid.isEmpty()) {
@@ -859,7 +847,7 @@ public final class TailscaleManager {
         }
         NetworkRouter router = getRouter();
         if (router != null) {
-            if (safeIp.isEmpty()) {
+            if (safeIp.isEmpty() || !state.isRunning()) {
                 router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);
             } else {
                 router.recordActiveTarget(recordedTargetUuid, TailscaleProvider.PROVIDER_ID, recordedTargetIp);
@@ -873,7 +861,11 @@ public final class TailscaleManager {
             persistLastTarget(uuid, targetIp, activeTargetBasePort);
             NetworkRouter router = getRouter();
             if (router != null) {
-                router.recordActiveTarget(uuid, TailscaleProvider.PROVIDER_ID, targetIp);
+                if (state.isRunning()) {
+                    router.recordActiveTarget(uuid, TailscaleProvider.PROVIDER_ID, targetIp);
+                } else {
+                    router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);
+                }
             }
         }
     }
@@ -1066,11 +1058,8 @@ public final class TailscaleManager {
             router.clearHostRouteForProvider(uuid, TailscaleProvider.PROVIDER_ID);
             return;
         }
-        String existingProvider = router.getHostProviderId(uuid);
-        if (!existingProvider.isEmpty() && !TailscaleProvider.PROVIDER_ID.equals(existingProvider)) {
-            return;
-        }
-        router.setHostRoute(uuid, mapHostRouteToMeshRoute(route), TailscaleProvider.PROVIDER_ID, relay);
+        router.setHostRouteForProvider(uuid, mapHostRouteToMeshRoute(route),
+                TailscaleProvider.PROVIDER_ID, relay, TailscaleProvider.PROVIDER_ID);
     }
 
     public void bindHostUuidFromActiveTarget(String uuid, String fallbackHostname, int basePort) {
@@ -1586,7 +1575,7 @@ public final class TailscaleManager {
         syncTailscaleHostRoutes(resolved);
         String currentTargetIp = activeTargetIp;
         String currentTargetUuid = activeTargetUuid;
-        syncProviderStateToRouter(getRouter(), currentTargetUuid, currentTargetIp);
+        syncProviderStateToRouter(getRouter(), resolved.isRunning(), currentTargetUuid, currentTargetIp);
         mainHandler.post(() -> {
             for (Listener l : listeners) {
                 l.onTailscaleStateChanged(resolved);
@@ -1598,11 +1587,14 @@ public final class TailscaleManager {
      * Syncs provider target metadata and emits a generic router state notification so
      * upgrade observers work even when the host has no synced route entry yet.
      */
-    static void syncProviderStateToRouter(NetworkRouter router, String targetUuid, String targetIp) {
+    static void syncProviderStateToRouter(NetworkRouter router,
+                                          boolean stateRunning,
+                                          String targetUuid,
+                                          String targetIp) {
         if (router == null) {
             return;
         }
-        if (targetIp != null && !targetIp.isEmpty()) {
+        if (stateRunning && targetIp != null && !targetIp.isEmpty()) {
             router.recordActiveTarget(targetUuid, TailscaleProvider.PROVIDER_ID, targetIp);
         } else {
             router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);

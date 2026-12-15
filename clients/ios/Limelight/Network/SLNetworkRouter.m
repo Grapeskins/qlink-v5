@@ -349,11 +349,30 @@ static BOOL SLProviderIsReady(id<SLMeshProvider> provider) {
           providerId:(nullable NSString *)providerId
                relay:(nullable NSString *)relay
              forUUID:(nullable NSString *)uuid {
+    (void)[self setHostRoute:route
+                  providerId:providerId
+                       relay:relay
+                     forUUID:uuid
+        preservingProviderId:nil];
+}
+
+- (BOOL)setHostRoute:(SLHostRoute)route
+          providerId:(nullable NSString *)providerId
+               relay:(nullable NSString *)relay
+             forUUID:(nullable NSString *)uuid
+preservingProviderId:(nullable NSString *)providerIdToPreserve {
     if (uuid.length == 0) {
-        return;
+        return NO;
     }
     BOOL changed = NO;
     @synchronized(self) {
+        if (providerIdToPreserve.length > 0) {
+            NSString *existingProvider = _hostProviders[uuid];
+            if (existingProvider.length > 0 &&
+                ![existingProvider isEqualToString:providerIdToPreserve]) {
+                return NO;
+            }
+        }
         NSNumber *oldRoute = _hostRoutes[uuid];
         NSString *oldProvider = _hostProviders[uuid] ?: @"";
         NSString *oldRelay = _hostRelays[uuid] ?: @"";
@@ -379,6 +398,7 @@ static BOOL SLProviderIsReady(id<SLMeshProvider> provider) {
     if (changed) {
         [self notifyStateChanged];
     }
+    return YES;
 }
 
 - (void)clearHostRouteForUUID:(nullable NSString *)uuid {
@@ -401,13 +421,22 @@ static BOOL SLProviderIsReady(id<SLMeshProvider> provider) {
     if (uuid.length == 0) {
         return;
     }
-    if (providerId.length > 0) {
-        NSString *currentProvider = [self hostProviderIdForUUID:uuid];
-        if (![currentProvider isEqualToString:providerId]) {
-            return;
+    BOOL changed = NO;
+    @synchronized(self) {
+        if (providerId.length > 0) {
+            NSString *currentProvider = _hostProviders[uuid] ?: @"";
+            if (![currentProvider isEqualToString:providerId]) {
+                return;
+            }
         }
+        changed = _hostRoutes[uuid] != nil || _hostProviders[uuid] != nil || _hostRelays[uuid] != nil;
+        [_hostRoutes removeObjectForKey:uuid];
+        [_hostProviders removeObjectForKey:uuid];
+        [_hostRelays removeObjectForKey:uuid];
     }
-    [self clearHostRouteForUUID:uuid];
+    if (changed) {
+        [self notifyStateChanged];
+    }
 }
 
 - (void)notifyProviderStateChangedForProviderId:(nullable NSString *)providerId {
@@ -565,6 +594,9 @@ static BOOL SLProviderIsReady(id<SLMeshProvider> provider) {
         return NO;
     }
     SLHostRoute route = [self hostRouteForUUID:uuid];
+    if (route == SLHostRouteLAN || route == SLHostRouteWAN) {
+        return NO;
+    }
     BOOL overlayRoute = SLRouteIsMesh(route) || [self isOverlayAddress:targetIP forHostUUID:uuid];
     if (!overlayRoute) {
         return NO;
@@ -599,6 +631,10 @@ static BOOL SLProviderIsReady(id<SLMeshProvider> provider) {
 - (nullable NSString *)waitForDirectForHostUUID:(nullable NSString *)uuid
                                        targetIP:(nullable NSString *)targetIP
                                       timeoutMs:(NSInteger)timeoutMs {
+    SLHostRoute route = [self hostRouteForUUID:uuid];
+    if (route == SLHostRouteLAN || route == SLHostRouteWAN) {
+        return @"idle";
+    }
     NSInteger clampedTimeout = MAX(0, MIN(3000, timeoutMs));
     if (targetIP.length == 0) {
         return [self connectionModeForHostUUID:uuid targetIP:targetIP] ?: @"idle";
@@ -630,24 +666,33 @@ static BOOL SLProviderIsReady(id<SLMeshProvider> provider) {
         return NO;
     }
     BOOL globalScan = uuid.length == 0;
+    NSMutableArray<NSString *> *matchingProviderIds = [NSMutableArray array];
     @synchronized(self) {
         NSDictionary<NSString *, SLMeshHostBinding *> *hostBindings = globalScan ? nil : _hostBindings[uuid];
         for (SLMeshHostBinding *binding in hostBindings.allValues) {
-            if ([binding.peerIP isEqualToString:stripped]) {
-                return YES;
+            if ([binding.peerIP isEqualToString:stripped] && binding.providerId.length > 0) {
+                [matchingProviderIds addObject:binding.providerId];
             }
         }
         if (globalScan) {
             for (NSDictionary<NSString *, SLMeshHostBinding *> *perProvider in _hostBindings.allValues) {
                 for (SLMeshHostBinding *binding in perProvider.allValues) {
-                    if ([binding.peerIP isEqualToString:stripped]) {
-                        return YES;
+                    if ([binding.peerIP isEqualToString:stripped] && binding.providerId.length > 0) {
+                        [matchingProviderIds addObject:binding.providerId];
                     }
                 }
             }
         }
     }
+    for (NSString *providerId in matchingProviderIds) {
+        if ([self isProviderReadyForId:providerId]) {
+            return YES;
+        }
+    }
     for (id<SLMeshProvider> provider in [self registeredProviders]) {
+        if (!SLProviderIsReady(provider)) {
+            continue;
+        }
         if ([provider isOverlayAddress:stripped]) {
             return YES;
         }

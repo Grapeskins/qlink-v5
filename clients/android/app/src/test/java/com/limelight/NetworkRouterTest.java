@@ -58,6 +58,8 @@ public class NetworkRouterTest {
         String waitForDirectMode = MeshRoute.MODE_DIRECT;
         String overlayPrefix = "";
         int lastWaitTimeoutMs = -1;
+        boolean enabled = true;
+        MeshRoute.Phase phase = MeshRoute.Phase.RUNNING;
 
         FakeProvider(String id, int relayRank, List<String> events) {
             this.id = id;
@@ -72,8 +74,8 @@ public class NetworkRouterTest {
         @Override public boolean supportsPeerDiscovery() { return true; }
         @Override public int getMtuPacketCap() { return MeshRoute.DEFAULT_MTU_PACKET_CAP; }
         @Override public int getRelayPreferenceRank() { return relayRank; }
-        @Override public boolean isEnabled() { return true; }
-        @Override public MeshRoute.Phase getPhase() { return MeshRoute.Phase.RUNNING; }
+        @Override public boolean isEnabled() { return enabled; }
+        @Override public MeshRoute.Phase getPhase() { return phase; }
         @Override public String getSelfIp() { return "100.64.0.1"; }
         @Override public List<MeshRoute.Peer> getPeers() { return Collections.emptyList(); }
         @Override public void startIfEnabled() {}
@@ -512,5 +514,127 @@ public class NetworkRouterTest {
         router.clearHostRouteForProvider("CROSS-1", "easytier");
         assertEquals(MeshRoute.NONE, router.getHostRoute("CROSS-1"));
         assertEquals("", router.getHostProviderId("CROSS-1"));
+    }
+
+    @Test
+    public void providerReadinessGatesOverlayLoopbackWaitAndTarget() {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        List<String> events = new ArrayList<>();
+        FakeProvider easyTier = new FakeProvider("easytier", 10, events);
+        easyTier.overlayPrefix = "10.126.";
+        easyTier.connectionMode = MeshRoute.MODE_RELAY;
+        easyTier.waitForDirectMode = MeshRoute.MODE_DIRECT;
+        router.registerProvider(easyTier);
+        router.bindHost("ET-PHASE", new MeshRoute.HostBinding(
+                "easytier", "10.126.126.42", "et-phase", "Studio", 47989));
+        router.setHostRoute("ET-PHASE", MeshRoute.MESH_RELAY, "easytier", "pub");
+
+        assertTrue(router.isOverlayAddressForHost("ET-PHASE", "10.126.126.42"));
+        assertTrue(router.isProviderOverlayTransportAddress("10.126.126.42"));
+        assertEquals("10.126.126.42",
+                router.resolveTargetIpForHost("ET-PHASE", "10.126.126.42"));
+        assertTrue(router.selectTarget("ET-PHASE", "easytier", "10.126.126.42", 47989));
+        assertTrue(router.isActiveLoopbackAddress("127.0.0.1"));
+        assertTrue(router.isLoopbackTargetForHost("ET-PHASE"));
+        assertTrue(router.isAnyProviderProxyingLoopback());
+        assertEquals("10.126.126.42",
+                router.resolveTargetIpForHost("ET-PHASE", "127.0.0.1"));
+        assertEquals(MeshRoute.MODE_DIRECT,
+                router.waitForDirect("ET-PHASE", "10.126.126.42", 1500));
+
+        easyTier.phase = MeshRoute.Phase.RECOVERING;
+        assertFalse(router.isOverlayAddressForHost("ET-PHASE", "10.126.126.42"));
+        assertFalse(router.isProviderOverlayTransportAddress("10.126.126.42"));
+        assertFalse(router.isActiveLoopbackAddress("127.0.0.1"));
+        assertFalse(router.isProviderOverlayTransportAddress("127.0.0.1"));
+        assertFalse(router.isLoopbackTargetForHost("ET-PHASE"));
+        assertFalse(router.isAnyProviderProxyingLoopback());
+        assertEquals("", router.resolveTargetIpForHost("ET-PHASE", "127.0.0.1"));
+        assertEquals("", router.resolveTargetIpForHost("ET-PHASE", "10.126.126.42"));
+        easyTier.lastWaitTimeoutMs = -1;
+        assertEquals(MeshRoute.MODE_RELAY,
+                router.waitForDirect("ET-PHASE", "10.126.126.42", 1500));
+        assertEquals(-1, easyTier.lastWaitTimeoutMs);
+
+        easyTier.phase = MeshRoute.Phase.RUNNING;
+        easyTier.enabled = false;
+        assertFalse(router.isOverlayAddressForHost("ET-PHASE", "10.126.126.42"));
+        assertFalse(router.isActiveLoopbackAddress("127.0.0.1"));
+        assertFalse(router.isLoopbackTargetForHost("ET-PHASE"));
+        assertEquals("", router.resolveTargetIpForHost("ET-PHASE", "127.0.0.1"));
+        assertEquals(MeshRoute.MODE_RELAY,
+                router.waitForDirect("ET-PHASE", "10.126.126.42", 1500));
+        assertEquals(-1, easyTier.lastWaitTimeoutMs);
+
+        easyTier.enabled = true;
+        assertTrue(router.isActiveLoopbackAddress("127.0.0.1"));
+        assertTrue(router.isLoopbackTargetForHost("ET-PHASE"));
+        // Explicit LAN route skips wait even if binding/provider would be ready.
+        easyTier.connectionMode = MeshRoute.MODE_RELAY;
+        router.setHostRoute("ET-PHASE", MeshRoute.LAN, "tailscale", "");
+        easyTier.lastWaitTimeoutMs = -1;
+        assertEquals(MeshRoute.MODE_IDLE,
+                router.waitForDirect("ET-PHASE", "10.126.126.42", 1500));
+        assertEquals(-1, easyTier.lastWaitTimeoutMs);
+        router.clearActiveTarget();
+    }
+
+    @Test
+    public void providerScopedSetAndClearAreAtomicAndPreserveOwnership() throws Exception {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        assertTrue(router.setHostRouteForProvider(
+                "CROSS-2", MeshRoute.MESH_RELAY, "easytier", "pub", "easytier"));
+        assertFalse(router.setHostRouteForProvider(
+                "CROSS-2", MeshRoute.MESH_DIRECT, "tailscale", "", "tailscale"));
+        assertEquals(MeshRoute.MESH_RELAY, router.getHostRoute("CROSS-2"));
+        assertEquals("easytier", router.getHostProviderId("CROSS-2"));
+        router.clearHostRouteForProvider("CROSS-2", "tailscale");
+        assertEquals(MeshRoute.MESH_RELAY, router.getHostRoute("CROSS-2"));
+        assertTrue(router.setHostRouteForProvider(
+                "CROSS-2", MeshRoute.MESH_DIRECT, "easytier", "", "easytier"));
+        assertEquals(MeshRoute.MESH_DIRECT, router.getHostRoute("CROSS-2"));
+        router.clearHostRouteForProvider("CROSS-2", "easytier");
+        assertEquals(MeshRoute.NONE, router.getHostRoute("CROSS-2"));
+        assertEquals("", router.getHostProviderId("CROSS-2"));
+
+        // Concurrent provider-owned writes must always leave route/provider/relay consistent.
+        NetworkRouter raceRouter = new NetworkRouter(new InMemoryStorage());
+        CountDownLatch start = new CountDownLatch(1);
+        CountDownLatch done = new CountDownLatch(2);
+        Thread t1 = new Thread(() -> {
+            try {
+                start.await();
+                for (int i = 0; i < 500; i++) {
+                    raceRouter.setHostRouteForProvider(
+                            "RACE-1", MeshRoute.MESH_DIRECT, "tailscale", "", "tailscale");
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                done.countDown();
+            }
+        });
+        Thread t2 = new Thread(() -> {
+            try {
+                start.await();
+                for (int i = 0; i < 500; i++) {
+                    raceRouter.setHostRouteForProvider(
+                            "RACE-1", MeshRoute.MESH_RELAY, "easytier", "pub", "easytier");
+                }
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                done.countDown();
+            }
+        });
+        t1.start();
+        t2.start();
+        start.countDown();
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        String owner = raceRouter.getHostProviderId("RACE-1");
+        MeshRoute route = raceRouter.getHostRoute("RACE-1");
+        assertTrue("tailscale".equals(owner) || "easytier".equals(owner));
+        assertTrue(("tailscale".equals(owner) && route == MeshRoute.MESH_DIRECT)
+                || ("easytier".equals(owner) && route == MeshRoute.MESH_RELAY));
     }
 }

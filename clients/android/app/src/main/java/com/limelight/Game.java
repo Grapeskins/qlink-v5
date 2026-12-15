@@ -3813,6 +3813,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         final NvHTTP manualHttp;
         try {
             manualHttp = new NvHTTP(
+                    this,
                     new ComputerDetails.AddressTuple(hostAddress, hostPort),
                     effectiveHttpsPort,
                     hostUniqueId,

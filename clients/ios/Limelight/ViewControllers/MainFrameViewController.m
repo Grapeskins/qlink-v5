@@ -1000,6 +1000,8 @@ static NSMutableSet* hostList;
                                                                  hostUUID:app.host.uuid];
     _streamConfig.bitRate = isRemoteRoute ? [streamSettings.remoteBitrate intValue] : [streamSettings.bitrate intValue];
 #else
+    // tvOS target intentionally has no embedded mesh provider/router; retain legacy CGNAT/VPN-only
+    // remote classification for the TV stream-launch path.
     BOOL onLinkLAN = [Utils isAddressOnLocalEnInterface:app.host.activeAddress];
     BOOL isRemoteRoute = [Utils isTailscaleCGNATAddress:app.host.activeAddress] ||
                          ([Utils isActiveNetworkVPN] && !onLinkLAN);

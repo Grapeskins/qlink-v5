@@ -77,7 +77,7 @@ public class TailscaleManagerRouteSyncTest {
 
         // TailscaleManager.publishState calls syncProviderStateToRouter on every state update.
         provider.connectionMode = MeshRoute.MODE_DIRECT;
-        TailscaleManager.syncProviderStateToRouter(router, "TS-ROUTELESS", "100.64.1.9");
+        TailscaleManager.syncProviderStateToRouter(router, true, "TS-ROUTELESS", "100.64.1.9");
 
         assertEquals(Collections.singletonList(
                 TailscaleFastP2pHelper.DirectObservationAction.SCHEDULE_DEBOUNCE), actions);
@@ -87,5 +87,13 @@ public class TailscaleManagerRouteSyncTest {
         assertTrue(session.isRestoreInFlight());
         assertTrue(session.onManualVideoBitrateApplied());
         assertFalse(session.isRelayBitrateCapped());
+    }
+
+    @Test
+    public void tailscaleRecoveringStateDoesNotRecordActiveTarget() {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        TailscaleManager.syncProviderStateToRouter(router, false, "TS-RECOVER", "100.64.1.9");
+        assertEquals("", router.getActiveTargetIp());
+        assertEquals("", router.getActiveTargetUuid());
     }
 }

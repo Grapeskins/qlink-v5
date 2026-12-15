@@ -145,15 +145,19 @@ public class NvConnection {
         }
     }
 
+    static boolean usesProviderOverlayTransport(NetworkRouter router,
+                                                ComputerDetails.AddressTuple serverAddress) {
+        return router != null && serverAddress != null
+                && router.isProviderOverlayTransportAddress(serverAddress.address);
+    }
+
     private boolean usesProviderOverlayTransport() {
         NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
         if (router == null && appContext != null) {
             router = NetworkRouter.getInstance(appContext);
         }
-        if (router == null || context == null || context.serverAddress == null) {
-            return false;
-        }
-        return router.isProviderOverlayTransportAddress(context.serverAddress.address);
+        return usesProviderOverlayTransport(router,
+                context != null ? context.serverAddress : null);
     }
 
     private int detectServerConnectionType() {
@@ -258,7 +262,8 @@ public class NvConnection {
     
     private boolean startApp() throws XmlPullParserException, IOException
     {
-        NvHTTP h = new NvHTTP(context.serverAddress, context.httpsPort, uniqueId, context.serverCert, cryptoProvider);
+        NvHTTP h = new NvHTTP(appContext, context.serverAddress, context.httpsPort, uniqueId,
+                context.serverCert, cryptoProvider);
         boolean remoteByConfig = context.streamConfig.getRemote() == StreamConfiguration.STREAM_CFG_REMOTE;
         boolean remoteByVpn = NetHelper.isActiveNetworkVpn(appContext)
                 && !NetHelper.isOnLinkLocalAddress(appContext, context.serverAddress.address);

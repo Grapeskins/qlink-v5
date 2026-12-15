@@ -493,6 +493,8 @@ int main(int argc, const char *argv[]) {
         assert([router isOverlayTargetReadyForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"]);
         p2.enabled = NO;
         assert(![router isOverlayTargetReadyForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"]);
+        assert(![router isOverlayAddress:@"10.126.126.42" forHostUUID:@"HOST-UUID-ET"]);
+        assert([router targetIPForStreamAddress:@"10.126.126.42" hostUUID:@"HOST-UUID-ET"] == nil);
         p2.waitForDirectCallCount = 0;
         assert([[router waitForDirectForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42" timeoutMs:1500]
                 isEqualToString:@"relay"]);
@@ -500,6 +502,8 @@ int main(int argc, const char *argv[]) {
         p2.enabled = YES;
         p2.phase = SLMeshPhaseRecovering;
         assert(![router isOverlayTargetReadyForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"]);
+        assert(![router isOverlayAddress:@"10.126.126.42" forHostUUID:@"HOST-UUID-ET"]);
+        assert([router targetIPForStreamAddress:@"10.126.126.42" hostUUID:@"HOST-UUID-ET"] == nil);
         assert([[router waitForDirectForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42" timeoutMs:1500]
                 isEqualToString:@"relay"]);
         assert(p2.waitForDirectCallCount == 0);
@@ -507,11 +511,38 @@ int main(int argc, const char *argv[]) {
         assert([[router waitForDirectForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42" timeoutMs:1500]
                 isEqualToString:@"direct"]);
         assert(p2.waitForDirectCallCount == 1);
+        // LAN/WAN routes never enter pre-launch wait or relay cap even with a ready overlay binding.
+        p2.connectionMode = @"relay";
+        [router setHostRoute:SLHostRouteLAN providerId:@"easytier" relay:nil forUUID:@"HOST-UUID-ET"];
+        p2.waitForDirectCallCount = 0;
+        assert(![router isOverlayTargetReadyForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"]);
+        assert([[router waitForDirectForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42" timeoutMs:1500]
+                isEqualToString:@"idle"]);
+        assert(p2.waitForDirectCallCount == 0);
+        [router setHostRoute:SLHostRouteWAN providerId:@"easytier" relay:nil forUUID:@"HOST-UUID-ET"];
+        assert(![router isOverlayTargetReadyForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42"]);
+        assert([[router waitForDirectForHostUUID:@"HOST-UUID-ET" targetIP:@"10.126.126.42" timeoutMs:1500]
+                isEqualToString:@"idle"]);
+        assert(p2.waitForDirectCallCount == 0);
+        [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"pub" forUUID:@"HOST-UUID-ET"];
 
         // 13. Provider-scoped clear preserves another provider's route
         [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"pub" forUUID:@"CROSS-UUID"];
-        [router clearHostRouteForUUID:@"CROSS-UUID" providerId:@"tailscale"];
+        assert(![router setHostRoute:SLHostRouteMeshDirect
+                          providerId:@"tailscale"
+                               relay:nil
+                             forUUID:@"CROSS-UUID"
+                preservingProviderId:@"tailscale"]);
         assert([router hostRouteForUUID:@"CROSS-UUID"] == SLHostRouteMeshRelay);
+        assert([[router hostProviderIdForUUID:@"CROSS-UUID"] isEqualToString:@"easytier"]);
+        assert([router setHostRoute:SLHostRouteMeshDirect
+                         providerId:@"easytier"
+                              relay:nil
+                            forUUID:@"CROSS-UUID"
+               preservingProviderId:@"easytier"]);
+        assert([router hostRouteForUUID:@"CROSS-UUID"] == SLHostRouteMeshDirect);
+        [router clearHostRouteForUUID:@"CROSS-UUID" providerId:@"tailscale"];
+        assert([router hostRouteForUUID:@"CROSS-UUID"] == SLHostRouteMeshDirect);
         assert([[router hostProviderIdForUUID:@"CROSS-UUID"] isEqualToString:@"easytier"]);
         [router clearHostRouteForUUID:@"CROSS-UUID" providerId:@"easytier"];
         assert([router hostRouteForUUID:@"CROSS-UUID"] == SLHostRouteNone);

@@ -38,6 +38,11 @@ FOUNDATION_EXPORT NSNotificationName const SLNetworkRouterDidUpdateStateNotifica
           providerId:(nullable NSString *)providerId
                relay:(nullable NSString *)relay
              forUUID:(nullable NSString *)uuid;
+- (BOOL)setHostRoute:(SLHostRoute)route
+          providerId:(nullable NSString *)providerId
+               relay:(nullable NSString *)relay
+             forUUID:(nullable NSString *)uuid
+preservingProviderId:(nullable NSString *)providerIdToPreserve;
 - (void)clearHostRouteForUUID:(nullable NSString *)uuid;
 - (void)clearHostRouteForUUID:(nullable NSString *)uuid providerId:(nullable NSString *)providerId;
 - (void)notifyProviderStateChangedForProviderId:(nullable NSString *)providerId;

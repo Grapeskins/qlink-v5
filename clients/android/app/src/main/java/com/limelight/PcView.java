@@ -1103,7 +1103,7 @@ public class PcView extends Activity {
             try {
                 stopComputerUpdates(true);
 
-                httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
+                httpConn = new NvHTTP(PcView.this, ServerHelper.getCurrentAddressFromComputer(computer),
                         computer.httpsPort, managerBinder.getUniqueId(), computer.serverCert,
                         PlatformBinding.getCryptoProvider(PcView.this));
                 if (httpConn.getPairState() == PairState.PAIRED) {
@@ -1195,7 +1195,7 @@ public class PcView extends Activity {
         new Thread(() -> {
             String message;
             try {
-                NvHTTP httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
+                NvHTTP httpConn = new NvHTTP(PcView.this, ServerHelper.getCurrentAddressFromComputer(computer),
                         computer.httpsPort, managerBinder.getUniqueId(), computer.serverCert,
                         PlatformBinding.getCryptoProvider(PcView.this));
                 if (httpConn.getPairState() == PairState.PAIRED) {

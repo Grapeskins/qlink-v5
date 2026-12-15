@@ -301,12 +301,30 @@ public final class NetworkRouter {
     }
 
     public void setHostRoute(String hostUuid, MeshRoute route, String providerId, String relay) {
-        if (hostUuid == null || hostUuid.isEmpty()) return;
+        setHostRouteForProvider(hostUuid, route, providerId, relay, null);
+    }
+
+    /**
+     * Atomically sets a host route. When {@code ownerProviderId} is non-empty, the mutation
+     * is skipped if the host is currently owned by a different provider.
+     */
+    public boolean setHostRouteForProvider(String hostUuid,
+                                           MeshRoute route,
+                                           String providerId,
+                                           String relay,
+                                           String ownerProviderId) {
+        if (hostUuid == null || hostUuid.isEmpty()) return false;
         MeshRoute normalizedRoute = route != null ? route : MeshRoute.NONE;
         String normalizedProvider = providerId != null ? providerId : "";
         String normalizedRelay = relay != null ? relay : "";
         boolean changed;
         synchronized (routeLock) {
+            if (ownerProviderId != null && !ownerProviderId.isEmpty()) {
+                String existingProvider = hostProviders.getOrDefault(hostUuid, "");
+                if (!existingProvider.isEmpty() && !ownerProviderId.equals(existingProvider)) {
+                    return false;
+                }
+            }
             MeshRoute oldRoute = hostRoutes.get(hostUuid);
             String oldProvider = hostProviders.getOrDefault(hostUuid, "");
             String oldRelay = hostRelays.getOrDefault(hostUuid, "");
@@ -328,6 +346,7 @@ public final class NetworkRouter {
         if (changed) {
             notifyRouteChanged(hostUuid);
         }
+        return true;
     }
 
     public void clearHostRoute(String hostUuid) {
@@ -346,11 +365,20 @@ public final class NetworkRouter {
 
     public void clearHostRouteForProvider(String hostUuid, String providerId) {
         if (hostUuid == null || hostUuid.isEmpty()) return;
-        if (providerId != null && !providerId.isEmpty()
-                && !providerId.equals(getHostProviderId(hostUuid))) {
-            return;
+        boolean changed = false;
+        synchronized (routeLock) {
+            if (providerId != null && !providerId.isEmpty()
+                    && !providerId.equals(hostProviders.getOrDefault(hostUuid, ""))) {
+                return;
+            }
+            MeshRoute oldRoute = hostRoutes.remove(hostUuid);
+            String oldProvider = hostProviders.remove(hostUuid);
+            String oldRelay = hostRelays.remove(hostUuid);
+            changed = oldRoute != null || oldProvider != null || oldRelay != null;
         }
-        clearHostRoute(hostUuid);
+        if (changed) {
+            notifyRouteChanged(hostUuid);
+        }
     }
 
     public void notifyProviderStateChanged(String providerId) {
@@ -453,6 +481,33 @@ public final class NetworkRouter {
         return null;
     }
 
+    private static boolean isProviderReady(MeshProvider provider) {
+        return provider != null && provider.isEnabled()
+                && provider.getPhase() == MeshRoute.Phase.RUNNING;
+    }
+
+    private boolean isProviderReadyForId(String providerId) {
+        if (providerId == null || providerId.isEmpty()) {
+            return true;
+        }
+        MeshProvider provider = getProvider(providerId);
+        if (provider == null) {
+            return true;
+        }
+        return isProviderReady(provider);
+    }
+
+    private boolean isProviderReadyForActiveTarget() {
+        String providerId;
+        synchronized (targetLock) {
+            providerId = activeProviderId;
+        }
+        if (providerId.isEmpty()) {
+            return getProviders().isEmpty();
+        }
+        return isProviderReadyForId(providerId);
+    }
+
     public String getConnectionModeForHost(String hostUuid, String targetIp) {
         MeshRoute route = getHostRoute(hostUuid);
         if (route == MeshRoute.LAN || route == MeshRoute.WAN) {
@@ -484,12 +539,16 @@ public final class NetworkRouter {
     }
 
     public String waitForDirect(String hostUuid, String targetIp, int timeoutMs) {
+        MeshRoute route = getHostRoute(hostUuid);
+        if (route == MeshRoute.LAN || route == MeshRoute.WAN) {
+            return MeshRoute.MODE_IDLE;
+        }
         int clampedTimeout = Math.max(0, Math.min(3000, timeoutMs));
         if (targetIp == null || targetIp.isEmpty()) {
             return getConnectionModeForHost(hostUuid, targetIp);
         }
         MeshProvider provider = resolveProviderForHostTarget(hostUuid, targetIp);
-        if (provider == null) {
+        if (!isProviderReady(provider)) {
             return getConnectionModeForHost(hostUuid, targetIp);
         }
         String mode = provider.waitForDirect(targetIp, clampedTimeout);
@@ -504,7 +563,7 @@ public final class NetworkRouter {
             return;
         }
         MeshProvider provider = resolveProviderForHostTarget(hostUuid, targetIp);
-        if (provider != null) {
+        if (isProviderReady(provider)) {
             provider.warmupPeers(Collections.singletonList(targetIp.trim()));
         }
     }
@@ -515,25 +574,34 @@ public final class NetworkRouter {
             return false;
         }
         boolean globalScan = hostUuid == null || hostUuid.isEmpty();
-        Map<String, MeshRoute.HostBinding> hostBindingsForUuid = getAllBindings(hostUuid);
-        for (MeshRoute.HostBinding binding : hostBindingsForUuid.values()) {
-            if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
-                return true;
-            }
-        }
-        if (globalScan) {
-            synchronized (bindingsLock) {
+        List<String> matchedProviderIds = new ArrayList<>();
+        synchronized (bindingsLock) {
+            if (globalScan) {
                 for (Map<String, MeshRoute.HostBinding> perProvider : this.hostBindings.values()) {
                     for (MeshRoute.HostBinding binding : perProvider.values()) {
                         if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
-                            return true;
+                            matchedProviderIds.add(binding.providerId);
+                        }
+                    }
+                }
+            } else {
+                Map<String, MeshRoute.HostBinding> perProvider = this.hostBindings.get(hostUuid);
+                if (perProvider != null) {
+                    for (MeshRoute.HostBinding binding : perProvider.values()) {
+                        if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
+                            matchedProviderIds.add(binding.providerId);
                         }
                     }
                 }
             }
         }
+        for (String providerId : matchedProviderIds) {
+            if (isProviderReadyForId(providerId)) {
+                return true;
+            }
+        }
         for (MeshProvider provider : getProviders()) {
-            if (provider == null) {
+            if (!isProviderReady(provider)) {
                 continue;
             }
             if (provider.isOverlayAddress(stripped)) {
@@ -557,21 +625,26 @@ public final class NetworkRouter {
         if (hostUuid == null || hostUuid.isEmpty()) {
             return false;
         }
+        boolean matches = false;
         synchronized (targetLock) {
-            return !activeTargetIp.isEmpty() && hostUuid.equals(activeTargetUuid);
+            matches = !activeTargetIp.isEmpty() && hostUuid.equals(activeTargetUuid);
         }
+        return matches && isProviderReadyForActiveTarget();
     }
 
     public boolean isActiveLoopbackAddress(String hostAddress) {
         if (!isLoopbackAddress(hostAddress)) {
             return false;
         }
+        if (isAnyProviderProxyingLoopback()) {
+            return true;
+        }
         synchronized (targetLock) {
-            if (!activeTargetIp.isEmpty()) {
-                return true;
+            if (activeTargetIp.isEmpty()) {
+                return false;
             }
         }
-        return isAnyProviderProxyingLoopback();
+        return isProviderReadyForActiveTarget();
     }
 
     public boolean isProviderOverlayTransportAddress(String hostAddress) {
@@ -586,45 +659,50 @@ public final class NetworkRouter {
             activeIp = activeTargetIp;
             activeUuid = activeTargetUuid;
         }
+        boolean activeReady = isProviderReadyForActiveTarget();
         if (hostAddress == null || hostAddress.trim().isEmpty() || isLoopbackAddress(hostAddress)) {
             if (hostUuid != null && !hostUuid.isEmpty() && hostUuid.equals(activeUuid)
-                    && !activeIp.isEmpty()) {
+                    && !activeIp.isEmpty() && activeReady) {
                 return activeIp;
             }
             Map<String, MeshRoute.HostBinding> bindings = getAllBindings(hostUuid);
             String providerId = getProviderIdForHost(hostUuid);
             MeshRoute.HostBinding binding = providerId.isEmpty() ? null : bindings.get(providerId);
-            if (binding == null) {
-                for (MeshRoute.HostBinding candidate : bindings.values()) {
-                    if (candidate != null && !candidate.peerIp.isEmpty()) {
-                        binding = candidate;
-                        break;
-                    }
-                }
-            }
-            if (binding != null && !binding.peerIp.isEmpty()) {
+            if (binding != null && !binding.peerIp.isEmpty()
+                    && isProviderReadyForId(binding.providerId)) {
                 return binding.peerIp;
             }
-            return activeIp != null ? activeIp : "";
+            for (MeshRoute.HostBinding candidate : bindings.values()) {
+                if (candidate != null && !candidate.peerIp.isEmpty()
+                        && isProviderReadyForId(candidate.providerId)) {
+                    return candidate.peerIp;
+                }
+            }
+            if (!activeIp.isEmpty() && activeReady) {
+                return activeIp;
+            }
+            return "";
         }
-        if (!activeIp.isEmpty() && stripped.equals(hostOnly(activeIp))) {
+        if (!activeIp.isEmpty() && activeReady && stripped.equals(hostOnly(activeIp))) {
             return stripped;
         }
         Map<String, MeshRoute.HostBinding> bindings = getAllBindings(hostUuid);
         String providerId = getProviderIdForHost(hostUuid);
         if (!providerId.isEmpty()) {
             MeshRoute.HostBinding binding = bindings.get(providerId);
-            if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
+            if (binding != null && stripped.equals(hostOnly(binding.peerIp))
+                    && isProviderReadyForId(providerId)) {
                 return binding.peerIp;
             }
         }
         for (MeshRoute.HostBinding binding : bindings.values()) {
-            if (binding != null && stripped.equals(hostOnly(binding.peerIp))) {
+            if (binding != null && stripped.equals(hostOnly(binding.peerIp))
+                    && isProviderReadyForId(binding.providerId)) {
                 return binding.peerIp;
             }
         }
         for (MeshProvider provider : getProviders()) {
-            if (provider == null) {
+            if (!isProviderReady(provider)) {
                 continue;
             }
             if (provider.isOverlayAddress(stripped)) {
@@ -739,14 +817,14 @@ public final class NetworkRouter {
 
     public boolean isAnyProviderProxyingLoopback() {
         for (MeshProvider provider : getProviders()) {
-            if (provider.isProxyingLoopback()) {
+            if (isProviderReady(provider) && provider.isProxyingLoopback()) {
                 return true;
             }
         }
         return false;
     }
 
-    public static boolean isLoopbackAddress(String hostAddress) {
+    private static boolean isLoopbackAddress(String hostAddress) {
         String host = hostOnly(hostAddress).toLowerCase(java.util.Locale.ROOT);
         if (host.isEmpty()) {
             return false;
