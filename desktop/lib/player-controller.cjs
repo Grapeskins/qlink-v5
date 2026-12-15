@@ -150,15 +150,15 @@ function createPlayerController({
 
   let activeSessionMeta = { hostName: '', hostAddress: '', isOverlay: false };
   let child = null;
+  let activeProcId = 0;
   let stopping = false;
-  let stdoutBuffer = '';
   let queue = Promise.resolve();
 
-  function formatPlayerError(error) {
+  function formatPlayerError(error, sessionMeta = activeSessionMeta) {
     return formatRemoteError(error, {
-      hostName: activeSessionMeta.hostName || state.hostName,
-      hostAddress: activeSessionMeta.hostAddress,
-      isOverlay: activeSessionMeta.isOverlay,
+      hostName: sessionMeta.hostName || state.hostName,
+      hostAddress: sessionMeta.hostAddress,
+      isOverlay: sessionMeta.isOverlay,
       language: typeof getLanguage === 'function' ? getLanguage() : 'zh-CN'
     });
   }
@@ -180,7 +180,7 @@ function createPlayerController({
     }
   }
 
-  function handleEvent(event) {
+  function handleEvent(event, sessionMeta = activeSessionMeta, hooks = {}) {
     if (!event || typeof event !== 'object') return;
     if (event.type === 'state') {
       const phase = ['connecting', 'streaming', 'stopped'].includes(event.phase)
@@ -188,6 +188,9 @@ function createPlayerController({
         : state.phase;
       const msg = typeof event.message === 'string' ? event.message : '';
       emitLog(`[lifecycle] state phase=${phase}${msg ? ` message=${msg}` : ''}`);
+      if (phase === 'streaming') {
+        hooks.onStreaming?.();
+      }
       if (phase === 'stopped') {
         activeSessionMeta = { hostName: '', hostAddress: '', isOverlay: false };
       }
@@ -204,10 +207,11 @@ function createPlayerController({
         ? event.message
         : (typeof event.code === 'string' ? event.code : '播放器发生未知错误。');
       emitLog(`[lifecycle] error code=${event.code || 'UNKNOWN'} message=${errMsg}`);
+      hooks.onErrorEvent?.();
       const userError = formatPlayerError({
         message: errMsg,
         code: typeof event.code === 'string' ? event.code : ''
-      }) || errMsg;
+      }, sessionMeta) || errMsg;
       update({
         phase: 'error',
         error: userError
@@ -224,22 +228,6 @@ function createPlayerController({
           height: Number(event.height || 0)
         }
       });
-    }
-  }
-
-  function onStdoutChunk(chunk) {
-    stdoutBuffer += chunk.toString('utf8');
-    while (true) {
-      const idx = stdoutBuffer.indexOf('\n');
-      if (idx === -1) break;
-      const line = stdoutBuffer.slice(0, idx).trim();
-      stdoutBuffer = stdoutBuffer.slice(idx + 1);
-      if (!line) continue;
-      try {
-        handleEvent(JSON.parse(line));
-      } catch {
-        // Ignore non-JSON diagnostic fragments on stdout.
-      }
     }
   }
 
@@ -269,6 +257,7 @@ function createPlayerController({
     }
 
     if (child === proc) child = null;
+    activeProcId += 1;
     stopping = false;
     activeSessionMeta = { hostName: '', hostAddress: '', isOverlay: false };
     update({ phase: 'idle', hostId: null, hostName: '', appTitle: '', message: '', stats: null, relayMode: false, relayBitrateCapped: false });
@@ -299,7 +288,6 @@ function createPlayerController({
       }
 
       stopping = false;
-      stdoutBuffer = '';
 
       const route = typeof options.route === 'string' && options.route.trim()
         ? options.route.trim().toLowerCase()
@@ -331,22 +319,47 @@ function createPlayerController({
         windowsHide: true
       });
       child = proc;
+      const procId = ++activeProcId;
+      const procSessionMeta = { ...activeSessionMeta };
+      let procStdoutBuffer = '';
+      let procReceivedErrorEvent = false;
 
-      proc.stdout?.on('data', onStdoutChunk);
+      proc.stdout?.on('data', (chunk) => {
+        if (procId !== activeProcId || stopping) return;
+        procStdoutBuffer += chunk.toString('utf8');
+        while (true) {
+          const idx = procStdoutBuffer.indexOf('\n');
+          if (idx === -1) break;
+          const line = procStdoutBuffer.slice(0, idx).trim();
+          procStdoutBuffer = procStdoutBuffer.slice(idx + 1);
+          if (!line) continue;
+          try {
+            handleEvent(JSON.parse(line), procSessionMeta, {
+              onErrorEvent: () => { procReceivedErrorEvent = true; },
+              onStreaming: () => { procReceivedErrorEvent = false; }
+            });
+          } catch {
+            // Ignore non-JSON diagnostic fragments on stdout.
+          }
+        }
+      });
       proc.stderr?.on('data', (chunk) => emitLog(chunk, true));
       proc.once('error', (error) => {
         emitLog(`[lifecycle] process error: ${error.message}`);
         if (child === proc) {
           child = null;
+          const formatted = formatPlayerError(error, procSessionMeta) || error.message;
+          activeSessionMeta = { hostName: '', hostAddress: '', isOverlay: false };
           update({
             phase: 'error',
             hostId: null,
             hostName: '',
             appTitle: '',
+            message: '',
             stats: null,
             relayMode: false,
             relayBitrateCapped: false,
-            error: formatPlayerError(error) || error.message
+            error: formatted
           });
         }
       });
@@ -354,6 +367,7 @@ function createPlayerController({
         emitLog(`[lifecycle] exit code=${code ?? 'null'} signal=${signal ?? 'null'} stopping=${stopping}`);
         if (child === proc) {
           child = null;
+          activeSessionMeta = { hostName: '', hostAddress: '', isOverlay: false };
           if (stopping || code === 0) {
             update({
               phase: 'idle',
@@ -366,15 +380,19 @@ function createPlayerController({
               relayBitrateCapped: false
             });
           } else {
+            const preserveError = !signal && procReceivedErrorEvent && state.phase === 'error' && Boolean(state.error);
             update({
               phase: 'error',
               hostId: null,
               hostName: '',
               appTitle: '',
+              message: '',
               stats: null,
               relayMode: false,
               relayBitrateCapped: false,
-              error: `播放器异常退出（${signal ?? code ?? 'unknown'}）。`
+              error: preserveError
+                ? state.error
+                : `播放器异常退出（${signal ?? code ?? 'unknown'}）。`
             });
           }
         }

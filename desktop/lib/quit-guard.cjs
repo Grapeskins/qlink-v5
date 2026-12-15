@@ -3,15 +3,88 @@
 const { translate: defaultTranslate } = require('../renderer/i18n.js');
 
 const DEFAULT_SESSION_REFRESH_TIMEOUT_MS = 800;
+const DEFAULT_FORCE_STEP_TIMEOUT_MS = 4000;
 
 function getVisibleParentWindow(win) {
   if (!win || typeof win.isDestroyed !== 'function' || typeof win.isVisible !== 'function') {
     return null;
   }
   try {
-    return !win.isDestroyed() && win.isVisible() ? win : null;
+    const minimized = typeof win.isMinimized === 'function' && win.isMinimized();
+    return !win.isDestroyed() && win.isVisible() && !minimized ? win : null;
   } catch {
     return null;
+  }
+}
+
+async function runTeardownSteps(steps, { log = () => {}, stepTimeoutMs = 0 } = {}) {
+  const errors = [];
+  const bounded = Number.isFinite(stepTimeoutMs) && stepTimeoutMs > 0;
+  for (const step of Array.isArray(steps) ? steps : []) {
+    if (!step || typeof step.run !== 'function') continue;
+    const name = step.name || 'teardown';
+    let timer = null;
+    try {
+      const work = Promise.resolve().then(() => step.run());
+      if (bounded) {
+        work.catch(() => {});
+        const timeout = new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`timed out after ${stepTimeoutMs}ms`)), stepTimeoutMs);
+          timer.unref?.();
+        });
+        await Promise.race([work, timeout]);
+      } else {
+        await work;
+      }
+    } catch (error) {
+      log(`teardown step "${name}" failed: ${error?.message || error}`);
+      errors.push({ name, error });
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  return errors;
+}
+
+async function executeQuitTeardown({
+  source = 'unknown',
+  force = false,
+  isForceRequested = () => false,
+  steps = [],
+  finalizeSteps = [],
+  onRecoverableError = () => {},
+  quitApp = () => {},
+  exitApp = () => {},
+  log = () => {},
+  forceStepTimeoutMs = DEFAULT_FORCE_STEP_TIMEOUT_MS
+} = {}) {
+  const checkForced = () => Boolean(force || (typeof isForceRequested === 'function' && isForceRequested()));
+  const initialForced = checkForced();
+  const useBoundedTimeout = initialForced && source !== 'smoke';
+  log(`quit requested (source=${source}${initialForced ? ', force=true' : ''})`);
+
+  const stepErrors = await runTeardownSteps(steps, {
+    log,
+    stepTimeoutMs: useBoundedTimeout ? forceStepTimeoutMs : 0
+  });
+
+  if (stepErrors.length > 0 && !checkForced()) {
+    const primary = stepErrors[0].error;
+    log(`quit failed (source=${source}): ${primary?.message || primary}`);
+    onRecoverableError(primary);
+    throw primary;
+  }
+
+  const exitForced = checkForced();
+  await runTeardownSteps(finalizeSteps, {
+    log,
+    stepTimeoutMs: exitForced && source !== 'smoke' ? forceStepTimeoutMs : 0
+  });
+
+  if (exitForced && source !== 'smoke') {
+    exitApp(0);
+  } else {
+    quitApp();
   }
 }
 
@@ -95,6 +168,8 @@ function createQuitGuard({
 
   let pendingPrompt = null;
   let teardownJob = null;
+  let promptGeneration = 0;
+  let forcedQuitRequested = false;
 
   function runTeardown(source, force) {
     if (!teardownJob) {
@@ -112,21 +187,28 @@ function createQuitGuard({
   }
 
   function requestQuit({ source = 'unknown', force = false } = {}) {
+    if (force) {
+      forcedQuitRequested = true;
+      promptGeneration += 1;
+      pendingPrompt = null;
+      return runTeardown(source, true);
+    }
     if (teardownJob) {
       return teardownJob;
-    }
-    if (force) {
-      return runTeardown(source, true);
     }
     if (pendingPrompt) {
       return pendingPrompt;
     }
 
+    const myGeneration = promptGeneration;
     const promptJob = (async () => {
       try {
         const sessionCount = await getActiveHostSessionCount({ host, refreshTimeoutMs });
         if (teardownJob) {
           return await teardownJob;
+        }
+        if (forcedQuitRequested || myGeneration !== promptGeneration) {
+          return { canceled: false, superseded: true, source };
         }
         if (sessionCount > 0 && typeof showMessageBox === 'function') {
           const dialogOptions = buildQuitDialogOptions({
@@ -142,6 +224,9 @@ function createQuitGuard({
           if (teardownJob) {
             return await teardownJob;
           }
+          if (forcedQuitRequested || myGeneration !== promptGeneration) {
+            return { canceled: false, superseded: true, source };
+          }
           if (result?.response !== 1) {
             log(`quit canceled (active host sessions=${sessionCount}, source=${source})`);
             return { canceled: true, sessionCount, source };
@@ -153,6 +238,9 @@ function createQuitGuard({
         }
       }
 
+      if (forcedQuitRequested || myGeneration !== promptGeneration) {
+        return teardownJob ? await teardownJob : { canceled: false, superseded: true, source };
+      }
       return await runTeardown(source, false);
     })();
 
@@ -168,9 +256,12 @@ function createQuitGuard({
 }
 
 module.exports = {
+  DEFAULT_FORCE_STEP_TIMEOUT_MS,
   DEFAULT_SESSION_REFRESH_TIMEOUT_MS,
   buildQuitDialogOptions,
   createQuitGuard,
+  executeQuitTeardown,
   getActiveHostSessionCount,
-  getVisibleParentWindow
+  getVisibleParentWindow,
+  runTeardownSteps
 };

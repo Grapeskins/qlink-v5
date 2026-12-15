@@ -36,8 +36,8 @@ const { createLanDiscovery } = require('./lib/lan-discovery.cjs');
 const { createPlayerController, resolveLaunchNetworkPlan } = require('./lib/player-controller.cjs');
 const { createDiagnosticsLog } = require('./lib/diagnostics-log.cjs');
 const { mergeRemoteDevices } = require('./lib/remote-devices.cjs');
-const { createQuitGuard } = require('./lib/quit-guard.cjs');
-const { toFriendlyRemoteError } = require('./lib/remote-error.cjs');
+const { createQuitGuard, executeQuitTeardown } = require('./lib/quit-guard.cjs');
+const { formatRemoteError, toFriendlyRemoteError } = require('./lib/remote-error.cjs');
 const gamestream = require('./lib/gamestream-client.cjs');
 const { translate, formatPairingSource: resolvePairingSource } = require('./renderer/i18n.js');
 
@@ -73,6 +73,7 @@ let pairingPopupCloseTimer = null;
 const activePairingNotifications = new Set();
 let tray;
 let quitAllowed = false;
+let forceQuitRequested = false;
 let timer;
 let display = {available: false, detected: false, enabled: false};
 let nextDisplayRefresh = 0;
@@ -269,7 +270,10 @@ function onPowerResume() {
 
 function onPowerShutdown() {
   logDesktop('system shutdown event received; forcing quit');
-  void requestQuit({source: 'shutdown', force: true}).catch(console.error);
+  void requestQuit({source: 'shutdown', force: true}).catch(error => {
+    console.error(error);
+    app.exit(1);
+  });
 }
 
 function registerPowerMonitor() {
@@ -730,32 +734,38 @@ const quitGuard = createQuitGuard({
   getLanguage: () => preferences.language,
   translate,
   log: logDesktop,
-  performQuit: async ({source = 'unknown', force = false} = {}) => {
-    try {
-      logDesktop(`quit requested (source=${source}${force ? ', force=true' : ''})`);
-      unregisterPowerMonitor();
-      activePairAbort?.abort();
-      lanDiscovery.stop();
-      await player.teardown();
-      await host.stop();
-      await networkRouter.teardown();
-      await virtualDisplay.teardown();
-      await diagnosticsLog.flush().catch(() => {});
-      quitAllowed = true;
-      pairingPrompt.dispose();
-      activePairingNotifications.clear();
-      clearInterval(timer);
-      tray?.destroy();
-      app.quit();
-    } catch (error) {
-      logDesktop(`quit failed (source=${source}): ${error?.message || error}`);
-      if (!force) openDesktop();
-      throw error;
-    }
-  }
+  performQuit: async ({source = 'unknown', force = false} = {}) => executeQuitTeardown({
+    source,
+    force,
+    isForceRequested: () => forceQuitRequested,
+    log: logDesktop,
+    steps: [
+      {name: 'powerMonitor', run: () => unregisterPowerMonitor()},
+      {name: 'activePairAbort', run: () => activePairAbort?.abort()},
+      {name: 'lanDiscovery', run: () => lanDiscovery.stop()},
+      {name: 'player', run: () => player.teardown()},
+      {name: 'host', run: () => host.stop()},
+      {name: 'networkRouter', run: () => networkRouter.teardown()},
+      {name: 'virtualDisplay', run: () => virtualDisplay.teardown()},
+      {name: 'diagnosticsLog', run: () => diagnosticsLog.flush().catch(() => {})}
+    ],
+    finalizeSteps: [
+      {name: 'quitAllowed', run: () => { quitAllowed = true; }},
+      {name: 'pairingPrompt', run: () => pairingPrompt.dispose()},
+      {name: 'activePairingNotifications', run: () => activePairingNotifications.clear()},
+      {name: 'timer', run: () => clearInterval(timer)},
+      {name: 'tray', run: () => tray?.destroy()}
+    ],
+    onRecoverableError: () => openDesktop(),
+    quitApp: () => app.quit(),
+    exitApp: code => app.exit(code)
+  })
 });
 
 function requestQuit(options = {}) {
+  if (options?.force && options?.source !== 'smoke') {
+    forceQuitRequested = true;
+  }
   return quitGuard.requestQuit(options);
 }
 
@@ -821,9 +831,26 @@ function registerIpc() {
     logoutRemoteAccess: async () => {await tailscaleProvider.logout(); await syncRemoteAccessToEngine(); return state();},
     probeTailscaleHost: async value => {
       try {
-        return await networkRouter.probeHost('tailscale', value || {});
+        const result = await networkRouter.probeHost('tailscale', value || {});
+        if (result && result.ok === false && result.error) {
+          const rawError = result.error;
+          const formatted = formatRemoteError(rawError, {
+            hostName: value?.hostName || '',
+            hostAddress: value?.targetIp || '',
+            isOverlay: true,
+            language: preferences.language,
+            translate
+          });
+          if (formatted && formatted !== rawError) {
+            logDesktop(`probeTailscaleHost failed (${value?.targetIp || 'unknown'}): ${formatted} (raw: ${rawError})`);
+            return {...result, error: formatted};
+          }
+          logDesktop(`probeTailscaleHost failed (${value?.targetIp || 'unknown'}): ${rawError}`);
+        }
+        return result;
       } catch (error) {
         throw formatRemoteActionError(error, {
+          hostName: value?.hostName || '',
           hostAddress: value?.targetIp || '',
           isOverlay: true
         });
@@ -1748,6 +1775,13 @@ if (!app.requestSingleInstanceLock()) {
     if (quitAllowed) return;
     event.preventDefault();
     void requestQuit({source: 'before-quit', force: smoke}).catch(console.error);
+  });
+  app.on('session-end', () => {
+    logDesktop('system session-end event received; forcing quit');
+    void requestQuit({source: 'session-end', force: true}).catch(error => {
+      console.error(error);
+      app.exit(1);
+    });
   });
   for (const signal of ['SIGTERM', 'SIGINT']) {
     process.on(signal, () => {

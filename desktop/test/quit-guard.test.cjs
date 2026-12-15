@@ -3,8 +3,10 @@ const { test } = require('node:test');
 const {
   buildQuitDialogOptions,
   createQuitGuard,
+  executeQuitTeardown,
   getActiveHostSessionCount,
-  getVisibleParentWindow
+  getVisibleParentWindow,
+  runTeardownSteps
 } = require('../lib/quit-guard.cjs');
 
 test('quit guard proceeds without confirmation when host is stopped or has no active sessions', async () => {
@@ -175,10 +177,66 @@ test('quit guard force=true bypasses confirmation even with active sessions or a
   assert.equal(forced.canceled, false);
   assert.deepEqual(quits, [{ source: 'shutdown', force: true }]);
 
-  // Resolving the old dialog afterward must NOT trigger a second teardown or cancel log
+  // Resolving the old dialog afterward (Confirm) must NOT trigger a second teardown or cancel log
   resolveDialog({ response: 1 });
   await interactive;
   assert.equal(quits.length, 1);
+
+  // Separate guard: forced quit while dialog is open followed by Cancel on stale dialog is also a no-op
+  const cancelLogs = [];
+  const cancelQuits = [];
+  let resolveCancelDialog;
+  const cancelGuard = createQuitGuard({
+    host: {
+      getState: () => ({ phase: 'running', sessions: [{ id: 's1' }] }),
+      refresh: async () => ({ phase: 'running', sessions: [{ id: 's1' }] })
+    },
+    showMessageBox: () => new Promise((resolve) => { resolveCancelDialog = resolve; }),
+    log: (msg) => cancelLogs.push(msg),
+    performQuit: async (info) => { cancelQuits.push(info); }
+  });
+
+  const interactiveCancel = cancelGuard.requestQuit({ source: 'tray' });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(cancelGuard.isPrompting(), true);
+
+  const forcedSessionEnd = await cancelGuard.requestQuit({ source: 'session-end', force: true });
+  assert.equal(forcedSessionEnd.canceled, false);
+  assert.equal(cancelGuard.isPrompting(), false);
+  assert.deepEqual(cancelQuits, [{ source: 'session-end', force: true }]);
+
+  resolveCancelDialog({ response: 0 });
+  await interactiveCancel;
+  assert.equal(cancelQuits.length, 1);
+  assert.equal(cancelLogs.length, 0);
+
+  // Separate guard: even if forced performQuit rejects, resolving the stale dialog afterward is a no-op
+  let throwingQuits = 0;
+  let resolveStaleDialog;
+  const staleLogs = [];
+  const throwingForceGuard = createQuitGuard({
+    host: {
+      getState: () => ({ phase: 'running', sessions: [{ id: 's1' }] }),
+      refresh: async () => ({ phase: 'running', sessions: [{ id: 's1' }] })
+    },
+    showMessageBox: () => new Promise((resolve) => { resolveStaleDialog = resolve; }),
+    log: (msg) => staleLogs.push(msg),
+    performQuit: async () => {
+      throwingQuits += 1;
+      throw new Error('unexpected forced error');
+    }
+  });
+
+  const staleInteractive = throwingForceGuard.requestQuit({ source: 'menu' });
+  await new Promise((r) => setImmediate(r));
+  await assert.rejects(() => throwingForceGuard.requestQuit({ source: 'SIGTERM', force: true }), /unexpected forced error/);
+  assert.equal(throwingQuits, 1);
+
+  resolveStaleDialog({ response: 1 });
+  const staleRes = await staleInteractive;
+  assert.equal(staleRes.superseded, true);
+  assert.equal(throwingQuits, 1);
+  assert.equal(staleLogs.length, 0);
 
   // Separate guard: direct SIGTERM / smoke force quit never calls refresh or showMessageBox
   let refreshed = false;
@@ -233,12 +291,16 @@ test('quit guard falls back to cached sessions on refresh timeout or error witho
   assert.equal(softErrorCount, 1);
 });
 
-test('quit guard omits parent window when window is null, destroyed, or hidden', async () => {
+test('quit guard omits parent window when window is null, destroyed, hidden, or minimized', async () => {
   assert.equal(getVisibleParentWindow(null), null);
   assert.equal(getVisibleParentWindow({ isDestroyed: () => true, isVisible: () => true }), null);
   assert.equal(getVisibleParentWindow({ isDestroyed: () => false, isVisible: () => false }), null);
+  assert.equal(
+    getVisibleParentWindow({ isDestroyed: () => false, isVisible: () => true, isMinimized: () => true }),
+    null
+  );
 
-  const visible = { isDestroyed: () => false, isVisible: () => true };
+  const visible = { isDestroyed: () => false, isVisible: () => true, isMinimized: () => false };
   assert.equal(getVisibleParentWindow(visible), visible);
 
   const calls = [];
@@ -261,15 +323,20 @@ test('quit guard omits parent window when window is null, destroyed, or hidden',
   assert.equal(calls.length, 1);
   assert.equal(calls[0].length, 1, 'hidden window must not be passed as parent');
 
-  currentWin = { isDestroyed: () => true, isVisible: () => true };
+  currentWin = { isDestroyed: () => false, isVisible: () => true, isMinimized: () => true };
   await guard.requestQuit({ source: 'tray' });
   assert.equal(calls.length, 2);
-  assert.equal(calls[1].length, 1, 'destroyed window must not be passed as parent');
+  assert.equal(calls[1].length, 1, 'minimized window must not be passed as parent');
+
+  currentWin = { isDestroyed: () => true, isVisible: () => true };
+  await guard.requestQuit({ source: 'tray' });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].length, 1, 'destroyed window must not be passed as parent');
 
   currentWin = null;
   await guard.requestQuit({ source: 'tray' });
-  assert.equal(calls.length, 3);
-  assert.equal(calls[2].length, 1, 'null window must not be passed as parent');
+  assert.equal(calls.length, 4);
+  assert.equal(calls[3].length, 1, 'null window must not be passed as parent');
 });
 
 test('buildQuitDialogOptions formats singular and plural English and Chinese dialog copy', () => {
@@ -308,4 +375,108 @@ test('quit guard allows retry when performQuit throws', async () => {
   const retryRes = await guard.requestQuit({ source: 'tray' });
   assert.equal(retryRes.canceled, false);
   assert.equal(attempts, 2);
+});
+
+test('forced quit with a throwing or hanging teardown step runs all remaining steps and exits cleanly without reopening UI', async () => {
+  const executed = [];
+  const logs = [];
+  let reopened = 0;
+  let quitCalls = 0;
+  const exitCodes = [];
+  let resolveDialog;
+
+  const guard = createQuitGuard({
+    host: {
+      getState: () => ({ phase: 'running', sessions: [{ id: 's1' }] }),
+      refresh: async () => ({ phase: 'running', sessions: [{ id: 's1' }] })
+    },
+    showMessageBox: () => new Promise((resolve) => { resolveDialog = resolve; }),
+    log: (msg) => logs.push(msg),
+    performQuit: async ({ source, force }) => executeQuitTeardown({
+      source,
+      force,
+      log: (msg) => logs.push(msg),
+      forceStepTimeoutMs: 30,
+      steps: [
+        { name: 'player', run: async () => { executed.push('player'); throw new Error('player teardown failed'); } },
+        { name: 'host', run: () => { executed.push('host'); return new Promise(() => {}); } },
+        { name: 'networkRouter', run: async () => { executed.push('networkRouter'); } },
+        { name: 'virtualDisplay', run: async () => { executed.push('virtualDisplay'); } }
+      ],
+      finalizeSteps: [
+        { name: 'tray', run: () => { executed.push('tray'); } }
+      ],
+      onRecoverableError: () => { reopened += 1; },
+      quitApp: () => { quitCalls += 1; },
+      exitApp: (code) => { exitCodes.push(code); }
+    })
+  });
+
+  // Open interactive dialog first, then deliver SIGTERM forced quit
+  const interactive = guard.requestQuit({ source: 'menu' });
+  await new Promise((r) => setImmediate(r));
+
+  const forcedRes = await guard.requestQuit({ source: 'SIGTERM', force: true });
+  assert.equal(forcedRes.canceled, false);
+  assert.deepEqual(executed, ['player', 'host', 'networkRouter', 'virtualDisplay', 'tray']);
+  assert.equal(reopened, 0, 'forced quit must never reopen desktop UI');
+  assert.equal(quitCalls, 0, 'forced quit must call app.exit(0) instead of app.quit()');
+  assert.deepEqual(exitCodes, [0]);
+  assert.ok(logs.some((line) => line.includes('teardown step "player" failed')));
+  assert.ok(logs.some((line) => line.includes('teardown step "host" failed') && line.includes('timed out')));
+
+  // Resolving stale modal dialog afterward must not re-run teardown
+  resolveDialog({ response: 1 });
+  await interactive;
+  assert.deepEqual(exitCodes, [0]);
+});
+
+test('executeQuitTeardown runs all steps on non-force failure, reopens UI, and uses app.quit() for interactive and smoke quits', async () => {
+  const ran = [];
+  let reopened = 0;
+  let quitCalls = 0;
+  let exitCalls = 0;
+
+  await assert.rejects(
+    () => executeQuitTeardown({
+      source: 'tray',
+      force: false,
+      steps: [
+        { name: 'player', run: async () => { ran.push('player'); throw new Error('boom'); } },
+        { name: 'host', run: async () => { ran.push('host'); } },
+        { name: 'networkRouter', run: async () => { ran.push('networkRouter'); } }
+      ],
+      finalizeSteps: [
+        { name: 'tray', run: () => { ran.push('tray'); } }
+      ],
+      onRecoverableError: () => { reopened += 1; },
+      quitApp: () => { quitCalls += 1; },
+      exitApp: () => { exitCalls += 1; }
+    }),
+    /boom/
+  );
+  assert.deepEqual(ran, ['player', 'host', 'networkRouter']);
+  assert.equal(reopened, 1);
+  assert.equal(quitCalls, 0);
+  assert.equal(exitCalls, 0);
+
+  // Smoke quit uses app.quit() even with force=true
+  await executeQuitTeardown({
+    source: 'smoke',
+    force: true,
+    steps: [{ name: 'host', run: async () => {} }],
+    finalizeSteps: [{ name: 'tray', run: () => {} }],
+    quitApp: () => { quitCalls += 1; },
+    exitApp: () => { exitCalls += 1; }
+  });
+  assert.equal(quitCalls, 1);
+  assert.equal(exitCalls, 0);
+
+  // Direct runTeardownSteps collects errors without throwing
+  const stepErrors = await runTeardownSteps([
+    { name: 'first', run: () => { throw new Error('err1'); } },
+    { name: 'second', run: () => {} }
+  ]);
+  assert.equal(stepErrors.length, 1);
+  assert.equal(stepErrors[0].name, 'first');
 });

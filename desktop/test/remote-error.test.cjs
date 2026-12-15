@@ -2,7 +2,10 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
   classifyRemoteError,
+  extractErrorDetails,
   formatRemoteError,
+  isLoopbackHostString,
+  resolveHostLabel,
   sanitizeLoopbackAddress,
   toFriendlyRemoteError
 } = require('../lib/remote-error.cjs');
@@ -215,4 +218,83 @@ test('distinguishes overlay vs non-overlay loopback sanitization and preserves r
   assert.match(friendly.technicalMessage, /ECONNREFUSED/);
   assert.match(friendly.technicalMessage, /127\.0\.0\.1:54321/);
   assert.equal(friendly.message.includes('127.0.0.1'), false);
+});
+
+test('extracts cause chain and AggregateError details and sanitizes unbracketed ::1:<port>', () => {
+  // Wrapped fetch-style TypeError -> cause: AggregateError -> errors: [ECONNREFUSED ::1:54321, 127.0.0.1:54321]
+  const wrapped = new TypeError('fetch failed', {
+    cause: new AggregateError(
+      [
+        Object.assign(new Error('connect ECONNREFUSED ::1:54321'), { code: 'ECONNREFUSED' }),
+        Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:54321'), { code: 'ECONNREFUSED' })
+      ],
+      ''
+    )
+  });
+
+  const details = extractErrorDetails(wrapped);
+  assert.deepEqual(details.codes, ['ECONNREFUSED']);
+  assert.match(details.technicalMessage, /fetch failed/);
+  assert.match(details.technicalMessage, /connect ECONNREFUSED ::1:54321/);
+  assert.match(details.technicalMessage, /connect ECONNREFUSED 127\.0\.0\.1:54321/);
+  assert.equal(classifyRemoteError(wrapped, { isOverlay: true }), 'connection_failed');
+
+  const friendly = toFriendlyRemoteError(wrapped, {
+    hostName: 'Mac-Studio',
+    hostAddress: '100.64.0.21',
+    isOverlay: true,
+    language: 'en'
+  });
+  assert.match(friendly.message, /Mac-Studio/);
+  assert.match(friendly.message, /offline|exited/i);
+  assert.equal(friendly.message.includes('::1'), false);
+  assert.equal(friendly.message.includes('54321'), false);
+  assert.match(friendly.technicalMessage, /connect ECONNREFUSED ::1:54321/);
+
+  // Nested cause with code only (no code text in outer message)
+  const causedTimeout = new Error('request failed', {
+    cause: Object.assign(new Error('socket stalled'), { code: 'ETIMEDOUT' })
+  });
+  assert.equal(classifyRemoteError(causedTimeout), 'timeout');
+  const timeoutDetails = extractErrorDetails(causedTimeout);
+  assert.match(timeoutDetails.technicalMessage, /ETIMEDOUT/);
+  assert.match(timeoutDetails.technicalMessage, /socket stalled/);
+
+  // Unbracketed ::1:<port> sanitization without touching non-loopback IPv6 addresses
+  assert.equal(
+    sanitizeLoopbackAddress(
+      'err ::1:54321 and [::1]:54322 and 127.0.0.1:54323 and localhost:54324 and fd7a:115c:a1e0::1:47989 and fe80::1:47989 and ::1:2:3',
+      'Mac-Studio'
+    ),
+    'err Mac-Studio and Mac-Studio and Mac-Studio and Mac-Studio and fd7a:115c:a1e0::1:47989 and fe80::1:47989 and ::1:2:3'
+  );
+  assert.equal(isLoopbackHostString('::1:54321'), true);
+  assert.equal(resolveHostLabel({ hostName: '', hostAddress: '::1:54321' }), '');
+
+  // Unclassified non-transport error mentioning ::1:54321 gets scrubbed
+  const scrubbedIpv6 = formatRemoteError('Unexpected response from ::1:54321', {
+    hostName: 'Studio-PC',
+    hostAddress: '100.64.0.21',
+    isOverlay: false,
+    language: 'en'
+  });
+  assert.equal(scrubbedIpv6, 'Unexpected response from Studio-PC');
+
+  // Go tsnet probeHost error strings (i/o timeout & connection refused) format cleanly
+  const probeTimeout = formatRemoteError('dial tcp 100.64.0.21:47989: i/o timeout', {
+    hostAddress: '100.64.0.21',
+    isOverlay: true,
+    language: 'zh-CN'
+  });
+  assert.match(probeTimeout, /100\.64\.0\.21/);
+  assert.match(probeTimeout, /超时/);
+
+  const probeRefused = formatRemoteError('dial tcp 127.0.0.1:54321: connect: connection refused', {
+    hostAddress: '100.64.0.21',
+    isOverlay: true,
+    language: 'en'
+  });
+  assert.match(probeRefused, /100\.64\.0\.21/);
+  assert.match(probeRefused, /offline|exited/i);
+  assert.equal(probeRefused.includes('127.0.0.1'), false);
 });

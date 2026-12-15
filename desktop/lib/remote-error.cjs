@@ -33,7 +33,7 @@ const CONNECTION_FAILED_ERROR_CODES = new Set([
   'UND_ERR_SOCKET'
 ]);
 
-const LOOPBACK_ENDPOINT_RE = /(?:(?:https?|rtsp(?:enc)?):\/\/)?(?:(?<![\d.])127\.\d{1,3}\.\d{1,3}\.\d{1,3}|(?<![\w.-])localhost|\[::1\]):\d+\b/gi;
+const LOOPBACK_ENDPOINT_RE = /(?:(?:https?|rtsp(?:enc)?):\/\/)?(?:(?<![\d.])127\.\d{1,3}\.\d{1,3}\.\d{1,3}|(?<![\w.-])localhost|\[::1\]|(?<![:\w.-])::1):\d+\b(?!:[0-9a-fA-F])/gi;
 const TRANSPORT_KEYWORD_RE = /\b(?:connect(?:ion|ing)?|socket|refused|reset|closed|disconnect(?:ed)?|hang up|eof|pipe|tls|ssl|rtsp|proxy|handshake|network|failed|unreachable)\b/i;
 
 function isLoopbackHostString(value) {
@@ -45,6 +45,8 @@ function isLoopbackHostString(value) {
   if (candidate.startsWith('[')) {
     const end = candidate.indexOf(']');
     if (end !== -1) candidate = candidate.slice(1, end);
+  } else if (/^::1:\d+$/.test(candidate)) {
+    candidate = '::1';
   } else if (/^[^:]+:\d+$/.test(candidate)) {
     candidate = candidate.slice(0, candidate.lastIndexOf(':'));
   }
@@ -66,14 +68,22 @@ function sanitizeLoopbackAddress(message, replacement = 'remote host') {
 function extractErrorDetails(error) {
   const codes = new Set();
   const messages = [];
+  const seenMessages = new Set();
   let statusCode = 0;
   const visited = new Set();
+
+  function addMessage(raw) {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (!trimmed || seenMessages.has(trimmed)) return;
+    seenMessages.add(trimmed);
+    messages.push(trimmed);
+  }
 
   function visit(item, depth) {
     if (item === null || item === undefined || depth > 4) return;
     if (typeof item === 'string') {
-      const trimmed = item.trim();
-      if (trimmed) messages.push(trimmed);
+      addMessage(item);
       return;
     }
     if (typeof item !== 'object') return;
@@ -83,11 +93,14 @@ function extractErrorDetails(error) {
     if (typeof item.code === 'string' && item.code.trim()) {
       codes.add(item.code.trim().toUpperCase());
     }
+    if (typeof item.errno === 'string' && item.errno.trim()) {
+      codes.add(item.errno.trim().toUpperCase());
+    }
     if (!statusCode && Number.isInteger(item.statusCode) && item.statusCode > 0) {
       statusCode = item.statusCode;
     }
-    if (typeof item.message === 'string' && item.message.trim()) {
-      messages.push(item.message.trim());
+    if (typeof item.message === 'string') {
+      addMessage(item.message);
     }
     if (Array.isArray(item.errors)) {
       for (const child of item.errors) {
@@ -108,10 +121,10 @@ function extractErrorDetails(error) {
         : (messages[0] || ''));
 
   const codeList = [...codes];
-  const technicalMessage = primaryMessage
-    ? (codeList.length && !codeList.some((c) => primaryMessage.toUpperCase().includes(c))
-        ? `[${codeList.join(',')}] ${primaryMessage}`
-        : primaryMessage)
+  const joinedMessages = messages.join(' | ');
+  const missingCodes = codeList.filter((c) => !joinedMessages.toUpperCase().includes(c));
+  const technicalMessage = joinedMessages
+    ? (missingCodes.length ? `[${missingCodes.join(',')}] ${joinedMessages}` : joinedMessages)
     : (codeList.length ? codeList.join(', ') : String(error ?? ''));
 
   return {
@@ -152,8 +165,10 @@ function classifyRemoteError(error, { isOverlay = false } = {}) {
     details.codes.some((code) => TIMEOUT_ERROR_CODES.has(code)) ||
     /GameStream request timed out/i.test(combined) ||
     /\bE(?:SOCKET)?TIMEDOUT\b/i.test(combined) ||
-    /\b(?:connect(?:ion|ing)?|socket|network|rtsp|handshake|proxy)\b[^\n]*\btimed?\s*out\b/i.test(combined) ||
-    /\btimed?\s*out\b[^\n]*\b(?:connect(?:ion|ing)?|socket|network|rtsp|handshake|proxy|127\.0\.0\.1:\d+|localhost:\d+)\b/i.test(combined)
+    /\b(?:i\/o timeout|context deadline exceeded)\b/i.test(combined) ||
+    /\b(?:connect(?:ion|ing)?|socket|network|rtsp|handshake|proxy|dial)\b[^\n]*\btimed?\s*out\b/i.test(combined) ||
+    /\btimed?\s*out\b[^\n]*\b(?:connect(?:ion|ing)?|socket|network|rtsp|handshake|proxy|dial)\b/i.test(combined) ||
+    (hasLoopbackEndpoint(combined) && /\btimed?\s*out\b/i.test(combined))
   ) {
     return 'timeout';
   }
