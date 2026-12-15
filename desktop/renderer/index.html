@@ -339,16 +339,12 @@
           </div>
 
           <div data-host-panel="settings" hidden>
-            <section class="card host-settings-section" id="host-port-card" aria-labelledby="host-port-section-heading">
-              <div class="settings-section-header">
-                <h2 id="host-port-section-heading" data-i18n="hostPortSectionTitle">主机端口与共存</h2>
-                <p class="settings-section-subtitle" data-i18n="hostPortSectionIntro">独立于主机编码配置，服务停止或发生端口冲突时仍可直接修改。</p>
-              </div>
+            <section class="card host-settings-section" id="host-port-card" aria-labelledby="host-port-label">
               <form id="host-port-form">
                 <div class="setting-row host-port-row">
                   <div>
                     <div class="setting-title">
-                      <label for="host-port" data-i18n="hostPortTitle">主机基础端口</label>
+                      <label for="host-port" id="host-port-label" data-i18n="hostPortTitle">引擎端口</label>
                       <span class="info-tip tip-bottom" tabindex="0" role="note" data-i18n-tip="hostPortTip">?</span>
                     </div>
                     <p id="host-port-range" class="port-range-note"></p>
