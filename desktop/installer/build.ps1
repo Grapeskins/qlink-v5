@@ -130,8 +130,18 @@ try {
     }
     $appExecutable = Join-Path $payload 'SideLantern.exe'
     Copy-Item -LiteralPath $electron -Destination $appExecutable
-    & $ResourceEditor $appExecutable --set-icon $appIcon
-    if ($LASTEXITCODE -ne 0) { throw 'SideLantern.exe could not be branded with the application icon.' }
+    & $ResourceEditor $appExecutable `
+        --set-icon $appIcon `
+        --set-version-string 'ProductName' 'SideLantern' `
+        --set-version-string 'FileDescription' 'SideLantern' `
+        --set-version-string 'CompanyName' 'SideLantern' `
+        --set-version-string 'OriginalFilename' 'SideLantern.exe'
+    if ($LASTEXITCODE -ne 0) { throw 'SideLantern.exe could not be branded with the application icon and metadata.' }
+    $branding = (Get-Item -LiteralPath $appExecutable).VersionInfo
+    if ($branding.ProductName -ne 'SideLantern' -or $branding.FileDescription -ne 'SideLantern' -or
+        $branding.CompanyName -ne 'SideLantern' -or $branding.OriginalFilename -ne 'SideLantern.exe') {
+        throw 'SideLantern.exe branding metadata did not apply.'
+    }
     $electronResources = Join-Path $ElectronDirectory 'resources'
     if (Test-Path -LiteralPath $electronResources -PathType Container) {
         foreach ($item in Get-ChildItem -LiteralPath $electronResources -Force) {

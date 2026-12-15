@@ -15,7 +15,16 @@ portable Electron version pinned in [package.json](../package.json), the
 engine installation staging directory containing `sunshine.exe` and
 `assets\apps.json`, and the NSIS compiler path. By default the script builds
 the service from [desktop/native/service](../native/service). Supply
-[rcedit 2.0.0](https://github.com/electron/rcedit/releases/tag/v2.0.0) to embed the SideLantern icon in the Electron executable.
+[rcedit 2.0.0](https://github.com/electron/rcedit/releases/tag/v2.0.0) to embed
+the SideLantern icon and version metadata (`ProductName`, `FileDescription`,
+`CompanyName`, `OriginalFilename`) in the Electron executable. The stock
+Electron executable is Authenticode-signed by GitHub, Inc.; rcedit rebuilds
+the resource section without preserving that signature, and this repository
+has no Windows code-signing step, so the staged `SideLantern.exe` has no valid
+Authenticode publisher.
+Windows Firewall alerts read the executable's `FileDescription` and
+`CompanyName`, so they show SideLantern as both the app and publisher. If
+release signing is added later, sign after rcedit.
 
 ```powershell
 .\desktop\installer\build.ps1 `
@@ -79,6 +88,14 @@ configuration untouched.
   profiles. Pairing is still required for streaming. The management port 47990
   stays local to the host. With a public IPv4 address on a NAT router, forward
   the streaming ports to the PC's LAN address. UPnP starts disabled.
+- Setup creates a program-scoped inbound rule `SideLantern-Desktop-In-UDP-5353`
+  for `SideLantern.exe` on UDP 5353 (the desktop app's LAN mDNS discovery
+  socket) on Domain and Private profiles from `LocalSubnet` only, plus
+  `SideLantern-Desktop-Block-Public-UDP-5353` on the Public profile. The
+  explicit rules prevent Windows Firewall's first-launch alert on every
+  profile without allowing LAN discovery traffic on untrusted Public networks.
+  Upgrade verifies and reuses owned rules, install failure rolls back newly
+  created rules, and uninstall removes them.
 - Setup owns the SideLantern service and firewall rules it creates. Exit
   Sunshine yourself when you intend to switch hosts on the default streaming
   ports.
@@ -107,4 +124,5 @@ configuration untouched.
 - To verify the default firewall rules without applying them, compile
   [SetupFirewallTest.cs](../test/SetupFirewallTest.cs) with the x64 .NET
   Framework compiler and reference `Microsoft.CSharp.dll`. Run the test with the
-  staged `payload\resources\SetupSupport.exe` as its argument.
+  staged `payload\resources\SetupSupport.exe` as its argument. The test checks
+  the streaming, tsnet, and desktop LAN discovery allow/block rules.

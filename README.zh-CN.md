@@ -50,6 +50,7 @@
   - 若路由器支持 NAT 类型设置，优先选择 **Full Cone NAT（NAT1）**。
 - **主机防火墙放行**：
   - Windows 安装包会自动为 `side-lantern-tsnet.exe` 创建入站放行规则 `SideLantern-Tsnet-In-UDP`（`UDP 41642–41649`）。如安装了第三方安全软件或处于企业内网，请同步放行该 UDP 端口段。
+  - 为支持局域网主机发现，Windows 安装包还会为 `SideLantern.exe` 创建入站规则 `SideLantern-Desktop-In-UDP-5353`（`UDP 5353`，仅限域/专用网络与本地子网），并添加公用网络配置文件的显式阻止规则，以避免首次启动时弹出 Windows 防火墙提示；公用网络下不会放行局域网发现流量。
 - **账号、建连切换与界面状态徽章**：
   - 两端需登录同一 Tailscale 账号（或通过 ACL 放行互通）。刚建连时可能先经 DERP 握手，几秒内打洞成功后会自动升级为 `DIRECT`。
   - 桌面端界面会实时显示链路状态徽章——**`直连 (IPv6)`**、**`直连 (IPv4)`** 或 **`DERP 中继`**（英文界面对应 **`Direct (IPv6)`** / **`Direct (IPv4)`** / **`DERP Relay`**），一眼即可确认当前是走公网 IPv6 直连、IPv4 打洞直连还是回落到了 DERP 中继。

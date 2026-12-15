@@ -21,8 +21,15 @@ internal static class SetupSupport
     private const string TcpRule = "SideLantern-Host-In-TCP";
     private const string UdpRule = "SideLantern-Host-In-UDP";
     private const string TsnetUdpRule = "SideLantern-Tsnet-In-UDP";
+    private const string DesktopMdnsRule = "SideLantern-Desktop-In-UDP-5353";
+    private const string DesktopMdnsBlockRule = "SideLantern-Desktop-Block-Public-UDP-5353";
     private const string TsnetUdpPorts = "41642-41649";
+    private const string MdnsUdpPort = "5353";
     private const int AllNetworkProfiles = 0x7fffffff; // NET_FW_PROFILE2_ALL
+    private const int PrivateDomainProfiles = 0x00000003; // NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE
+    private const int PublicProfile = 0x00000004; // NET_FW_PROFILE2_PUBLIC
+    private const int ActionAllow = 1; // NET_FW_ACTION_ALLOW
+    private const int ActionBlock = 0; // NET_FW_ACTION_BLOCK
     private const string ViGemSha256 = "89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a";
 
     private static readonly string InstallPath = Path.GetDirectoryName(Path.GetDirectoryName(typeof(SetupSupport).Assembly.Location));
@@ -380,19 +387,38 @@ internal static class SetupSupport
 
     private static void AddAppRule(dynamic rules, string name, string appPath, int protocol, string ports)
     {
+        AddScopedAppRule(rules, name, appPath, protocol, ports, AllNetworkProfiles, ActionAllow, "*",
+            "Allow paired SideLantern streaming over local and public networks.");
+    }
+
+    private static void AddScopedAppRule(dynamic rules, string name, string appPath, int protocol, string ports,
+        int profiles, int action, string remoteAddresses, string description)
+    {
         dynamic rule = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FWRule", true));
         rule.Name = name;
         rule.Grouping = FirewallGroup;
-        rule.Description = "Allow paired SideLantern streaming over local and public networks.";
+        rule.Description = description;
         rule.ApplicationName = appPath;
         rule.Protocol = protocol;
         rule.LocalPorts = ports;
-        rule.RemoteAddresses = "*";
+        rule.RemoteAddresses = remoteAddresses;
         rule.Direction = 1; // inbound
-        rule.Action = 1; // allow
-        rule.Profiles = AllNetworkProfiles;
+        rule.Action = action;
+        rule.Profiles = profiles;
         rule.Enabled = true;
         rules.Add(rule);
+    }
+
+    private static void AddDesktopMdnsRule(dynamic rules, string appPath)
+    {
+        AddScopedAppRule(rules, DesktopMdnsRule, appPath, 17, MdnsUdpPort, PrivateDomainProfiles, ActionAllow,
+            "LocalSubnet", "Allow SideLantern desktop LAN host discovery (mDNS) on private and domain networks.");
+    }
+
+    private static void AddDesktopMdnsBlockRule(dynamic rules, string appPath)
+    {
+        AddScopedAppRule(rules, DesktopMdnsBlockRule, appPath, 17, MdnsUdpPort, PublicProfile, ActionBlock,
+            "*", "Block SideLantern desktop LAN host discovery on public networks without prompting.");
     }
 
     private static string ValidateUpgradeDir(string path)
@@ -490,7 +516,10 @@ internal static class SetupSupport
         bool hasTcpRule = VerifyRule(rules, TcpRule, isUpgrade);
         bool hasUdpRule = VerifyRule(rules, UdpRule, isUpgrade);
         bool hasTsnetRule = VerifyAppRule(rules, TsnetUdpRule, TsnetPath, isUpgrade);
-        bool createdService = false, createdTcp = false, createdUdp = false, createdTsnet = false, createdMarker = false;
+        bool hasDesktopMdnsRule = VerifyAppRule(rules, DesktopMdnsRule, AppPath, isUpgrade);
+        bool hasDesktopMdnsBlockRule = VerifyAppRule(rules, DesktopMdnsBlockRule, AppPath, isUpgrade);
+        bool createdService = false, createdTcp = false, createdUdp = false, createdTsnet = false,
+            createdDesktopMdns = false, createdDesktopMdnsBlock = false, createdMarker = false;
         try
         {
             using (var marker = Registry.LocalMachine.CreateSubKey(SetupKey))
@@ -528,10 +557,22 @@ internal static class SetupSupport
                 AddAppRule(rules, TsnetUdpRule, TsnetPath, 17, TsnetUdpPorts);
                 createdTsnet = true;
             }
+            if (!hasDesktopMdnsRule)
+            {
+                AddDesktopMdnsRule(rules, AppPath);
+                createdDesktopMdns = true;
+            }
+            if (!hasDesktopMdnsBlockRule)
+            {
+                AddDesktopMdnsBlockRule(rules, AppPath);
+                createdDesktopMdnsBlock = true;
+            }
         }
         catch (Exception cause)
         {
             bool rolledBack = true;
+            if (createdDesktopMdnsBlock) rolledBack &= TryCleanup(() => rules.Remove(DesktopMdnsBlockRule));
+            if (createdDesktopMdns) rolledBack &= TryCleanup(() => rules.Remove(DesktopMdnsRule));
             if (createdTsnet) rolledBack &= TryCleanup(() => rules.Remove(TsnetUdpRule));
             if (createdUdp) rolledBack &= TryCleanup(() => rules.Remove(UdpRule));
             if (createdTcp) rolledBack &= TryCleanup(() => rules.Remove(TcpRule));
@@ -581,6 +622,8 @@ internal static class SetupSupport
         bool hasTcpRule = VerifyRule(rules, TcpRule, true);
         bool hasUdpRule = VerifyRule(rules, UdpRule, true);
         bool hasTsnetRule = VerifyAppRule(rules, TsnetUdpRule, TsnetPath, true);
+        bool hasDesktopMdnsRule = VerifyAppRule(rules, DesktopMdnsRule, AppPath, true);
+        bool hasDesktopMdnsBlockRule = VerifyAppRule(rules, DesktopMdnsBlockRule, AppPath, true);
         if (image != null)
         {
             using (var service = new ServiceController(ServiceName))
@@ -596,6 +639,8 @@ internal static class SetupSupport
         if (hasTcpRule) rules.Remove(TcpRule);
         if (hasUdpRule) rules.Remove(UdpRule);
         if (hasTsnetRule) rules.Remove(TsnetUdpRule);
+        if (hasDesktopMdnsRule) rules.Remove(DesktopMdnsRule);
+        if (hasDesktopMdnsBlockRule) rules.Remove(DesktopMdnsBlockRule);
         Registry.LocalMachine.DeleteSubKey(SetupKey, false);
     }
 
