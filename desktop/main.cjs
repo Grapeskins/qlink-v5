@@ -14,7 +14,7 @@ const { ensurePortsAvailable, launchEngine, waitForEngine } = require('./lib/eng
 const { createSunshineClient } = require('./lib/sunshine-api.cjs');
 const { createVirtualDisplay } = require('./lib/virtual-display.cjs');
 const { createNetworkRouter } = require('./lib/network-router.cjs');
-const { createTailscaleProvider, formatTailscaleHostname, isTailscaleAddress } = require('./lib/providers/tailscale-provider.cjs');
+const { createTailscaleProvider, formatTailscaleHostname } = require('./lib/providers/tailscale-provider.cjs');
 const { isOverlayRoute } = require('./lib/client-store.cjs');
 const { createMacPngConverter, createWindowsPngConverter, ensurePngCover } = require('./lib/cover-image.cjs');
 const { exportSunshineProfile, restoreSunshineProfile } = require('./lib/migration.cjs');
@@ -846,6 +846,8 @@ function registerIpc() {
         port: device.port,
         httpsPort: device.httpsPort,
         route: device.route,
+        providerId: device.providerId || '',
+        uniqueId: device.uniqueId || '',
         platform: device.platform,
         manual: device.manual
       });

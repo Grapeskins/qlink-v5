@@ -321,6 +321,7 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
             ...prev,
             ...normalized,
             id: prev.id,
+            providerId: normalized.providerId || (isOverlayRoute(normalized.route) ? prev.providerId : ''),
             paired: normalized.paired || prev.paired,
             serverCertPem: normalized.serverCertPem || prev.serverCertPem,
             uniqueId: normalized.uniqueId || prev.uniqueId,

@@ -324,6 +324,14 @@ TEST(NetworkEncryptionModeTest, ClassifiesDynamicEncryptedOverlayCidrsAndAddress
   EXPECT_FALSE(net::is_valid_ip_or_cidr(""));
   EXPECT_FALSE(net::is_valid_ip_or_cidr("not-an-ip"));
   EXPECT_FALSE(net::is_valid_ip_or_cidr("10.126.126.0/33"));
+  EXPECT_FALSE(net::is_valid_ip_or_cidr("0.0.0.0/0"));
+  EXPECT_FALSE(net::is_valid_ip_or_cidr("::/0"));
+
+  // /0 catch-all CIDRs must never be accepted or disable opportunistic encryption globally.
+  net::set_overlay_networks({"0.0.0.0/0", "::/0"});
+  EXPECT_FALSE(net::is_encrypted_overlay_address(ip::make_address("8.8.8.8")));
+  EXPECT_FALSE(net::is_encrypted_overlay_address(ip::make_address("2001:4860:4860::8888")));
+  net::set_overlay_networks({});
 
   // Built-in Tailscale ranges always match even with no dynamic overlay networks registered.
   EXPECT_TRUE(net::is_encrypted_overlay_address(ip::make_address("100.64.0.10")));

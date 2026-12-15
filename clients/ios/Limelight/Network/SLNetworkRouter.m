@@ -14,6 +14,7 @@ NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscal
     NSString *_activeProviderId;
     NSString *_activeTargetUUID;
     NSString *_activeTargetIP;
+    uint64_t _targetGeneration;
 }
 
 + (instancetype)sharedRouter {
@@ -371,12 +372,12 @@ NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscal
 }
 
 - (void)selectTargetForHostUUID:(nullable NSString *)hostUUID
-                     providerId:(NSString *)providerId
+                     providerId:(nullable NSString *)providerId
                        targetIP:(NSString *)targetIP
                        basePort:(NSInteger)basePort
-                     completion:(void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion {
+                     completion:(nullable void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion {
     id<SLMeshProvider> nextProvider = [self providerForId:providerId];
-    if (nextProvider == nil) {
+    if (nextProvider == nil || nextProvider.providerId.length == 0) {
         NSError *err = [NSError errorWithDomain:@"SideLantern.NetworkRouter"
                                            code:404
                                        userInfo:@{NSLocalizedDescriptionKey: @"Requested mesh provider is not registered."}];
@@ -386,9 +387,12 @@ NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscal
         return;
     }
 
+    NSString *resolvedProviderId = [nextProvider.providerId copy];
     id<SLMeshProvider> prevProvider = nil;
+    uint64_t selectionGen = 0;
     @synchronized(self) {
-        if (_activeProviderId.length > 0 && ![_activeProviderId isEqualToString:providerId]) {
+        selectionGen = ++_targetGeneration;
+        if (_activeProviderId.length > 0 && ![_activeProviderId isEqualToString:resolvedProviderId]) {
             prevProvider = _providers[_activeProviderId];
             _activeProviderId = nil;
             _activeTargetUUID = nil;
@@ -402,12 +406,20 @@ NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscal
     }
 
     [nextProvider selectTargetIP:targetIP basePort:basePort completion:^(NSString * _Nullable loopbackAddress, NSError * _Nullable error) {
-        if (error == nil && loopbackAddress.length > 0) {
-            @synchronized(self) {
-                self->_activeProviderId = [providerId copy];
+        BOOL stale = NO;
+        BOOL stillActiveProvider = NO;
+        @synchronized(self) {
+            if (self->_targetGeneration != selectionGen) {
+                stale = YES;
+                stillActiveProvider = [self->_activeProviderId isEqualToString:resolvedProviderId];
+            } else if (error == nil && loopbackAddress.length > 0) {
+                self->_activeProviderId = resolvedProviderId;
                 self->_activeTargetUUID = hostUUID.length > 0 ? [hostUUID copy] : nil;
                 self->_activeTargetIP = [targetIP copy];
             }
+        }
+        if (stale && error == nil && loopbackAddress.length > 0 && !stillActiveProvider) {
+            [nextProvider clearTarget];
         }
         if (completion) {
             completion(loopbackAddress, error);
@@ -418,6 +430,7 @@ NSString *const SLLegacyTailscaleHostBindingsDefaultsKey = @"SideLanternTailscal
 - (void)clearActiveTarget {
     id<SLMeshProvider> current = nil;
     @synchronized(self) {
+        ++_targetGeneration;
         if (_activeProviderId.length > 0) {
             current = _providers[_activeProviderId];
         }

@@ -192,6 +192,29 @@ test('mergeRemoteDevices deduplicates by uniqueId and ranks LAN > Mesh Direct > 
   assert.equal(mergedMeshArbitration[0].address, '10.126.126.1');
   assert.equal(mergedMeshArbitration[0].connectionMode, 'direct');
   assert.equal(mergedMeshArbitration[0].paired, true);
+
+  // Regression (P0): LAN-paired saved host must fail over to Mesh when away from LAN
+  const lanFailover = mergeRemoteDevices({
+    savedHosts: [
+      { id: 'lan-paired-1', name: 'Studio', address: '192.168.1.50', port: 47989, route: 'lan', uniqueId: 'HOST-UUID-1', paired: true }
+    ],
+    lanHosts: [],
+    providerPeers: [
+      {
+        providerId: 'tailscale',
+        enabled: true,
+        relayPreferenceRank: 100,
+        peers: [{ ip: '100.64.0.10', hostname: 'Studio-sl-server', uniqueId: 'HOST-UUID-1', online: true, sideLanternHost: true, connectionMode: 'direct', directIpFamily: 'ipv4' }]
+      }
+    ]
+  });
+
+  assert.equal(lanFailover.length, 1);
+  assert.equal(lanFailover[0].route, 'tailscale');
+  assert.equal(lanFailover[0].providerId, 'tailscale');
+  assert.equal(lanFailover[0].address, '100.64.0.10');
+  assert.equal(lanFailover[0].online, true);
+  assert.equal(lanFailover[0].paired, true);
 });
 
 test('client-store migrates legacy tailscale entries and supports generic remote/mesh routes', async () => {
@@ -217,6 +240,40 @@ test('client-store migrates legacy tailscale entries and supports generic remote
     });
     assert.equal(normalizedMesh.route, 'remote');
     assert.equal(normalizedMesh.providerId, 'easytier');
+
+    // Regression (P1): Persisting a non-Tailscale overlay host preserves providerId & uniqueId across upsert and reload
+    const upserted = await store.upsertHost({
+      id: 'mesh:easytier:10.126.126.2:47989',
+      name: 'EasyTier PC',
+      address: '10.126.126.2',
+      port: 47989,
+      httpsPort: 47984,
+      route: 'remote',
+      providerId: 'easytier',
+      uniqueId: 'HOST-UUID-ET',
+      platform: 'windows',
+      manual: false
+    });
+    assert.equal(upserted.providerId, 'easytier');
+    assert.equal(upserted.uniqueId, 'HOST-UUID-ET');
+
+    // Partial upsert without providerId on an overlay route must not wipe out providerId
+    const updatedWithoutProvider = await store.upsertHost({
+      id: upserted.id,
+      name: 'EasyTier PC',
+      address: '10.126.126.2',
+      port: 47989,
+      route: 'remote'
+    });
+    assert.equal(updatedWithoutProvider.providerId, 'easytier');
+
+    const reloadedStore = createClientStore({ dataDirectory: dir });
+    const reloaded = await reloadedStore.load();
+    const persistedEt = reloaded.hosts.find((h) => h.id === upserted.id);
+    assert.ok(persistedEt);
+    assert.equal(persistedEt.route, 'remote');
+    assert.equal(persistedEt.providerId, 'easytier');
+    assert.equal(persistedEt.uniqueId, 'HOST-UUID-ET');
 
     const settings = { bitrateKbps: 50000, remoteBitrateKbps: 18000 };
     assert.equal(resolveStreamBitrateKbps(settings, 'tailscale'), 18000);

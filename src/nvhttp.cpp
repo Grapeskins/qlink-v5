@@ -196,6 +196,43 @@ namespace nvhttp {
       }
       return std::nullopt;
     }
+
+    /**
+     * @brief Format a host string for embedding in a URL authority component, bracketing IPv6 literals.
+     *
+     * @param raw_host Bare IP literal or hostname.
+     * @return URL-safe host string (e.g. "[fd00::1]" for IPv6 literals).
+     */
+    std::string format_url_host(std::string_view raw_host) {
+      boost::system::error_code ec;
+      const auto parsed = boost::asio::ip::make_address(raw_host, ec);
+      if (!ec) {
+        return net::addr_to_url_escaped_string(parsed);
+      }
+      if (raw_host.find(':') != std::string_view::npos && (raw_host.front() != '[' || raw_host.back() != ']')) {
+        return std::format("[{}]", raw_host);
+      }
+      return std::string {raw_host};
+    }
+
+    /**
+     * @brief Format an RTSP sessionUrl0 string for either an overlay endpoint or a local socket address.
+     *
+     * @param scheme RTSP URL scheme (e.g. "rtsp://" or "rtspenc://").
+     * @param overlay Matched overlay endpoint, if any.
+     * @param local_address Local socket address that accepted the request.
+     * @param port Mapped RTSP setup port.
+     * @return Formatted RTSP URL string.
+     */
+    std::string format_rtsp_session_url_impl(
+      std::string_view scheme,
+      const std::optional<overlay_endpoint_t> &overlay,
+      const boost::asio::ip::address &local_address,
+      int port
+    ) {
+      const auto host = overlay ? format_url_host(overlay->ip) : net::addr_to_url_escaped_string(local_address);
+      return std::format("{}{}:{}", scheme, host, port);
+    }
   }  // namespace
 
   /**
@@ -1962,10 +1999,10 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
-      std::format(
-        "{}{}:{}",
+      format_rtsp_session_url_impl(
         launch_session->rtsp_url_scheme,
-        overlay ? overlay->ip : net::addr_to_url_escaped_string(request->local_endpoint().address()),
+        overlay,
+        request->local_endpoint().address(),
         static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
       )
     );
@@ -2078,10 +2115,10 @@ namespace nvhttp {
     tree.put("root.<xmlattr>.status_code", 200);
     tree.put(
       "root.sessionUrl0",
-      std::format(
-        "{}{}:{}",
+      format_rtsp_session_url_impl(
         launch_session->rtsp_url_scheme,
-        overlay ? overlay->ip : net::addr_to_url_escaped_string(request->local_endpoint().address()),
+        overlay,
+        request->local_endpoint().address(),
         static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
       )
     );
@@ -2504,6 +2541,15 @@ namespace nvhttp {
     void reload_client_state() {
       load_state();
     }
+
+    std::string format_rtsp_session_url(
+      std::string_view scheme,
+      const std::optional<overlay_endpoint_t> &overlay,
+      const boost::asio::ip::address &local_address,
+      int port
+    ) {
+      return format_rtsp_session_url_impl(scheme, overlay, local_address, port);
+    }
   }  // namespace test_support
 #endif
 
@@ -2528,11 +2574,15 @@ namespace nvhttp {
         .max_packetsize = rtsp_stream::DEFAULT_OVERLAY_MAX_PACKETSIZE,
       });
     } else if (ts_it != config.overlays.end()) {
-      if (config.tailscale_ip.empty()) {
+      if (!ts_it->ip.empty()) {
         config.tailscale_ip = ts_it->ip;
+      } else if (!config.tailscale_ip.empty()) {
+        ts_it->ip = config.tailscale_ip;
       }
-      if (config.magic_dns.empty()) {
+      if (!ts_it->dns_name.empty()) {
         config.magic_dns = ts_it->dns_name;
+      } else if (!config.magic_dns.empty()) {
+        ts_it->dns_name = config.magic_dns;
       }
     }
 
@@ -2545,9 +2595,9 @@ namespace nvhttp {
         overlay_networks.push_back(ep.ip);
       }
     }
-    net::set_overlay_networks(overlay_networks);
 
     std::lock_guard lock {remote_access_mutex()};
+    net::set_overlay_networks(overlay_networks);
     remote_access_state() = std::move(config);
   }
 

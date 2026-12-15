@@ -250,6 +250,25 @@ public final class NetworkRouter {
         clearHostRoute(hostUuid);
     }
 
+    public void removeBinding(String hostUuid, String providerId) {
+        if (hostUuid == null || hostUuid.isEmpty() || providerId == null || providerId.isEmpty()) {
+            return;
+        }
+        synchronized (bindingsLock) {
+            Map<String, MeshRoute.HostBinding> perProvider = hostBindings.get(hostUuid);
+            if (perProvider != null) {
+                perProvider.remove(providerId);
+                if (perProvider.isEmpty()) {
+                    hostBindings.remove(hostUuid);
+                }
+                persistBindingsLocked();
+            }
+        }
+        if (providerId.equals(hostProviders.get(hostUuid))) {
+            clearHostRoute(hostUuid);
+        }
+    }
+
     public MeshRoute getHostRoute(String hostUuid) {
         if (hostUuid == null) return MeshRoute.NONE;
         MeshRoute route = hostRoutes.get(hostUuid);
@@ -317,44 +336,41 @@ public final class NetworkRouter {
         if (nextProvider == null) {
             return false;
         }
+        String resolvedProviderId = nextProvider.getId();
+        if (resolvedProviderId == null || resolvedProviderId.isEmpty()) {
+            return false;
+        }
 
-        MeshProvider prevProvider = null;
         synchronized (targetLock) {
-            if (!activeProviderId.isEmpty() && !activeProviderId.equals(providerId)) {
-                prevProvider = getProvider(activeProviderId);
+            if (!activeProviderId.isEmpty() && !activeProviderId.equals(resolvedProviderId)) {
+                MeshProvider prevProvider = getProvider(activeProviderId);
                 activeProviderId = "";
                 activeTargetUuid = "";
                 activeTargetIp = "";
+                if (prevProvider != null) {
+                    prevProvider.clearTarget();
+                }
             }
-        }
 
-        if (prevProvider != null) {
-            prevProvider.clearTarget();
-        }
-
-        boolean ok = nextProvider.selectTarget(targetIp, basePort);
-        if (ok) {
-            synchronized (targetLock) {
-                activeProviderId = providerId;
+            boolean ok = nextProvider.selectTarget(targetIp, basePort);
+            if (ok) {
+                activeProviderId = resolvedProviderId;
                 activeTargetUuid = hostUuid != null ? hostUuid : "";
                 activeTargetIp = targetIp != null ? targetIp : "";
             }
+            return ok;
         }
-        return ok;
     }
 
     public void clearActiveTarget() {
-        MeshProvider current = null;
         synchronized (targetLock) {
-            if (!activeProviderId.isEmpty()) {
-                current = getProvider(activeProviderId);
-            }
+            MeshProvider current = !activeProviderId.isEmpty() ? getProvider(activeProviderId) : null;
             activeProviderId = "";
             activeTargetUuid = "";
             activeTargetIp = "";
-        }
-        if (current != null) {
-            current.clearTarget();
+            if (current != null) {
+                current.clearTarget();
+            }
         }
     }
 

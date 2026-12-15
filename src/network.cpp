@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <algorithm>
+#include <cstdint>
 #include <mutex>
 #include <sstream>
 
@@ -215,12 +216,18 @@ namespace net {
       if (value.find('/') != std::string_view::npos) {
         const auto net4 = ip::make_network_v4(value, ec);
         if (!ec) {
+          if (net4.prefix_length() == 0) {
+            return false;
+          }
           v4_out.push_back(net4.canonical());
           return true;
         }
         ec.clear();
         const auto net6 = ip::make_network_v6(value, ec);
         if (!ec) {
+          if (net6.prefix_length() == 0) {
+            return false;
+          }
           v6_out.push_back(net6.canonical());
           return true;
         }
@@ -243,7 +250,7 @@ namespace net {
     bool ipv4_in_network(const ip::address_v4 &addr, const ip::network_v4 &network) {
       const auto prefix = network.prefix_length();
       if (prefix == 0) {
-        return true;
+        return false;
       }
       const std::uint32_t mask = prefix == 32 ? 0xFFFFFFFFU : (~0U << (32 - prefix));
       return (addr.to_uint() & mask) == (network.network().to_uint() & mask);
@@ -251,6 +258,9 @@ namespace net {
 
     bool ipv6_in_network(const ip::address_v6 &addr, const ip::network_v6 &network) {
       const auto prefix = network.prefix_length();
+      if (prefix == 0) {
+        return false;
+      }
       const auto addr_bytes = addr.to_bytes();
       const auto net_bytes = network.network().to_bytes();
       const std::size_t full_bytes = prefix / 8;

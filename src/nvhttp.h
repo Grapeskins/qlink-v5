@@ -508,6 +508,22 @@ namespace nvhttp {
      * @brief Reload paired-client authorization state from the configured state file.
      */
     void reload_client_state();
+
+    /**
+     * @brief Format an RTSP sessionUrl0 value using an optional overlay endpoint or local socket address.
+     *
+     * @param scheme RTSP URL scheme (e.g. "rtsp://" or "rtspenc://").
+     * @param overlay Matched overlay endpoint, if the request arrived via an overlay proxy.
+     * @param local_address Local socket address that accepted the HTTPS request.
+     * @param port Mapped RTSP setup port.
+     * @return Properly formatted RTSP URL with bracketed IPv6 host literals.
+     */
+    std::string format_rtsp_session_url(
+      std::string_view scheme,
+      const std::optional<overlay_endpoint_t> &overlay,
+      const boost::asio::ip::address &local_address,
+      int port
+    );
   }  // namespace test_support
 #endif
 }  // namespace nvhttp

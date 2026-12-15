@@ -1,4 +1,5 @@
 #import "TailscaleManager.h"
+#import "SLNetworkRouter.h"
 #import "TemporaryHost.h"
 #import "Utils.h"
 #import <UIKit/UIKit.h>
@@ -601,6 +602,12 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         _hostBindings[uuid] = entry;
         [_defaults setObject:[_hostBindings copy] forKey:kTailscaleHostBindingsDefaultsKey];
     }
+    SLMeshHostBinding *v2Binding = [[SLMeshHostBinding alloc] initWithProviderId:@"tailscale"
+                                                                          peerIP:ip
+                                                                          peerID:peerID
+                                                                        hostname:hostname
+                                                                        basePort:resolvedPort];
+    [[SLNetworkRouter sharedRouter] bindHostUUID:uuid binding:v2Binding];
 }
 
 - (nullable NSString *)persistedTailscaleIPForHostUUID:(nullable NSString *)uuid {
@@ -628,6 +635,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         [_hostRoutes removeObjectForKey:uuid];
         [_hostRelays removeObjectForKey:uuid];
     }
+    [[SLNetworkRouter sharedRouter] removeBindingForHostUUID:uuid providerId:@"tailscale"];
 }
 
 - (nullable TailscalePeer *)matchingOnlinePeerForHost:(nullable TemporaryHost *)host {

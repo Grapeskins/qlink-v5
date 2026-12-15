@@ -131,32 +131,25 @@ Every platform expresses the same contract idiomatically (JS object/class in `de
 
 ### 4.1 Host-Binding Data Model
 
-Each known host is keyed by `hostUUID` (Sunshine's `uniqueid`):
+Each known host is keyed by `hostUUID` (Sunshine's `uniqueid`), mapping directly to its per-provider bindings:
 
 ```json
 {
-  "version": 2,
-  "hosts": {
-    "<hostUUID>": {
-      "lastProviderId": "tailscale",
-      "bindings": {
-        "tailscale": {
-          "providerId": "tailscale",
-          "peerIp": "100.64.0.10",
-          "peerId": "node-abc",
-          "hostname": "MyPC",
-          "basePort": 47989,
-          "updatedAt": 1765700000000
-        }
-      }
+  "<hostUUID>": {
+    "tailscale": {
+      "providerId": "tailscale",
+      "ip": "100.64.0.10",
+      "peerId": "node-abc",
+      "hostname": "MyPC",
+      "basePort": 47989
     }
   }
 }
 ```
 
-- **Backward-compatible migration**:
-  - **iOS**: Reads existing `UserDefaults` key `SLTailscaleHostBindingsV1` (`hostUUID -> {peerIp, peerId, hostname, basePort}`) and imports entries into `SLNetworkRouter`'s `bindings["tailscale"]` store (`SLNetworkHostBindingsV2`) on first load without deleting or corrupting existing user data.
-  - **Android**: Reads existing `SharedPreferences` `tailscale_prefs` (`host_bindings_v1`) and imports entries into `NetworkRouter`'s provider-keyed binding store (`network_host_bindings_v2`) while keeping `TailscaleManager` compatibility methods synced.
+- **Backward-compatible migration & runtime sync**:
+  - **iOS**: Reads existing `UserDefaults` key `SideLanternTailscaleHostBindings` (`hostUUID -> {ip, peerId, hostname, basePort}`) and imports entries into `SLNetworkRouter`'s provider-keyed store (`SideLanternNetworkHostBindingsV2`) on first load without deleting or corrupting existing user data. Runtime `TailscaleManager` bind/remove calls also sync into `SLNetworkRouter` so V1 and V2 never drift.
+  - **Android**: Reads existing `SharedPreferences` `sidelantern_tailscale` (`peer_bindings_json`) and imports entries into `NetworkRouter`'s provider-keyed binding store (`sidelantern_network_router` / `host_bindings_v2_json`). Runtime `TailscaleManager` `bindHostUuid`/`removeHostBinding` calls also sync into `NetworkRouter` so V1 and V2 stay consistent.
   - **Desktop**: `client-store.cjs` accepts both legacy `route: "tailscale"` and generalized `route: "remote"` (with `providerId: "tailscale"`), normalizing persisted records seamlessly and preserving backward compatibility with existing renderer/IPC consumers.
 
 ### 4.2 Route Arbitration Priority

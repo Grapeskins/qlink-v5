@@ -40,10 +40,10 @@ FOUNDATION_EXPORT NSString *const SLLegacyTailscaleHostBindingsDefaultsKey;
 - (void)clearHostRouteForUUID:(nullable NSString *)uuid;
 
 - (void)selectTargetForHostUUID:(nullable NSString *)hostUUID
-                     providerId:(NSString *)providerId
+                     providerId:(nullable NSString *)providerId
                        targetIP:(NSString *)targetIP
                        basePort:(NSInteger)basePort
-                     completion:(void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion;
+                     completion:(nullable void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion;
 - (void)clearActiveTarget;
 - (BOOL)isAnyProviderProxyingLoopbackAddress:(nullable NSString *)addressPortString;
 

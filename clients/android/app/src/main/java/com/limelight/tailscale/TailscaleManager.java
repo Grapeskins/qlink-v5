@@ -20,6 +20,8 @@ import android.widget.Toast;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.network.MeshRoute;
+import com.limelight.network.NetworkRouter;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
 import com.sidelantern.tsnet.tsnetmobile.Client;
@@ -1004,11 +1006,22 @@ public final class TailscaleManager {
         }
         synchronized (bindingsLock) {
             TailscaleState.PeerBinding previous = peerBindings.get(uuid);
-            if (binding.equals(previous)) {
-                return;
+            if (!binding.equals(previous)) {
+                peerBindings.put(uuid, binding);
+                prefs.edit().putString(KEY_PEER_BINDINGS, TailscaleState.encodeBindings(peerBindings)).apply();
             }
-            peerBindings.put(uuid, binding);
-            prefs.edit().putString(KEY_PEER_BINDINGS, TailscaleState.encodeBindings(peerBindings)).apply();
+        }
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        if (router == null && appContext != null) {
+            router = NetworkRouter.getInstance(appContext);
+        }
+        if (router != null) {
+            router.bindHost(uuid, new MeshRoute.HostBinding(
+                    TailscaleProvider.PROVIDER_ID,
+                    binding.ip,
+                    binding.peerId,
+                    binding.hostname,
+                    binding.basePort));
         }
     }
 
@@ -1055,6 +1068,13 @@ public final class TailscaleManager {
         }
         if (uuid.equals(lastActiveTargetUuid)) {
             persistLastTarget(null, "", TailscaleState.DEFAULT_BASE_PORT);
+        }
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        if (router == null && appContext != null) {
+            router = NetworkRouter.getInstance(appContext);
+        }
+        if (router != null) {
+            router.removeBinding(uuid, TailscaleProvider.PROVIDER_ID);
         }
     }
 

@@ -2406,6 +2406,22 @@ TEST_F(ConfigHttpTest, RemoteAccessEndpointsValidateAndUpdateState) {
   );
   EXPECT_EQ(bad_cidr->status_code, "400 Bad Request");
 
+  const auto zero_cidr_v4 = client->request(
+    "POST",
+    "/api/remote-access",
+    nlohmann::json {{"overlays", nlohmann::json::array({{{"provider", "easytier"}, {"ip", "10.126.126.1"}, {"cidr", "0.0.0.0/0"}}})}}.dump(),
+    headers
+  );
+  EXPECT_EQ(zero_cidr_v4->status_code, "400 Bad Request");
+
+  const auto zero_cidr_v6 = client->request(
+    "POST",
+    "/api/remote-access",
+    nlohmann::json {{"overlays", nlohmann::json::array({{{"provider", "easytier"}, {"ip", "fd00::1"}, {"cidr", "::/0"}}})}}.dump(),
+    headers
+  );
+  EXPECT_EQ(zero_cidr_v6->status_code, "400 Bad Request");
+
   const auto bad_mtu = client->request(
     "POST",
     "/api/remote-access",
@@ -2413,6 +2429,51 @@ TEST_F(ConfigHttpTest, RemoteAccessEndpointsValidateAndUpdateState) {
     headers
   );
   EXPECT_EQ(bad_mtu->status_code, "400 Bad Request");
+
+  // When both legacy tailscaleIp and overlays[provider=tailscale] are provided, overlays[] is authoritative.
+  const auto conflict_payload = nlohmann::json {
+    {"tailscaleIp", "100.64.0.99"},
+    {"magicDns", "old.tailnet.ts.net"},
+    {
+      "overlays",
+      nlohmann::json::array({
+        {
+          {"provider", "tailscale"},
+          {"ip", "100.64.0.20"},
+          {"dnsName", "new.tailnet.ts.net"},
+        },
+      }),
+    },
+  };
+  const auto conflict_post = client->request("POST", "/api/remote-access", conflict_payload.dump(), headers);
+  ASSERT_EQ(conflict_post->status_code, "200 OK");
+  const auto conflict_json = nlohmann::json::parse(conflict_post->content.string());
+  EXPECT_EQ(conflict_json.at("tailscaleIp"), "100.64.0.20");
+  EXPECT_EQ(conflict_json.at("magicDns"), "new.tailnet.ts.net");
+
+  // IPv6 overlay endpoints must be bracketed when formatting RTSP sessionUrl0.
+  const nvhttp::overlay_endpoint_t ipv6_overlay {
+    .provider = "easytier",
+    .ip = "fd00::1",
+  };
+  const nvhttp::overlay_endpoint_t ipv4_overlay {
+    .provider = "tailscale",
+    .ip = "100.64.0.20",
+  };
+  const auto local_v4 = boost::asio::ip::make_address("127.0.0.1");
+  const auto local_v6 = boost::asio::ip::make_address("::1");
+  EXPECT_EQ(
+    nvhttp::test_support::format_rtsp_session_url("rtsp://", ipv6_overlay, local_v4, 48010),
+    "rtsp://[fd00::1]:48010"
+  );
+  EXPECT_EQ(
+    nvhttp::test_support::format_rtsp_session_url("rtspenc://", ipv4_overlay, local_v4, 48010),
+    "rtspenc://100.64.0.20:48010"
+  );
+  EXPECT_EQ(
+    nvhttp::test_support::format_rtsp_session_url("rtsp://", std::nullopt, local_v6, 48010),
+    "rtsp://[::1]:48010"
+  );
 
   const auto cleared = client->request("POST", "/api/remote-access", "{}", headers);
   ASSERT_EQ(cleared->status_code, "200 OK");

@@ -96,7 +96,7 @@ function mergeRemoteDevices({
 
   const applyBestRoute = (entry) => {
     const candidates = entry._overlayCandidates || [];
-    if (entry._lanReachable || entry.route === 'lan') {
+    if (entry._lanReachable) {
       entry.route = 'lan';
       entry.providerId = '';
       entry.connectionMode = '';

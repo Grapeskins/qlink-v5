@@ -16,6 +16,8 @@
 @property (nonatomic, copy) NSString *selfIP;
 @property (nonatomic, copy) NSArray<SLMeshPeer *> *peers;
 @property (nonatomic, strong) NSMutableArray<NSString *> *events;
+@property (nonatomic) BOOL deferSelectCompletion;
+@property (nonatomic, copy, nullable) void (^pendingSelectCompletion)(NSString * _Nullable, NSError * _Nullable);
 @end
 
 @implementation FakeMeshProvider
@@ -46,6 +48,10 @@
 - (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError * _Nullable __autoreleasing *)error { return YES; }
 - (void)selectTargetIP:(NSString *)targetIP basePort:(NSInteger)basePort completion:(void (^)(NSString * _Nullable, NSError * _Nullable))completion {
     [_events addObject:[NSString stringWithFormat:@"%@:select:%@:%ld", _providerId, targetIP, (long)basePort]];
+    if (_deferSelectCompletion) {
+        _pendingSelectCompletion = [completion copy];
+        return;
+    }
     if (completion) completion(@"127.0.0.1", nil);
 }
 - (void)clearTarget {
@@ -184,6 +190,64 @@ int main(int argc, const char *argv[]) {
         assert([events[0] isEqualToString:@"tailscale:select:100.64.0.10:48989"]);
         assert([events[1] isEqualToString:@"tailscale:clear"]);
         assert([events[2] isEqualToString:@"easytier:select:10.126.126.1:47989"]);
+
+        // 4. Regression (P1): nil/empty providerId resolves to first registered provider and clears previous provider
+        [events removeAllObjects];
+        [router clearActiveTarget];
+        [events removeAllObjects];
+
+        [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:nil targetIP:@"100.64.0.10" basePort:47989 completion:^(NSString *addr, NSError *err) {
+            assert(err == nil && [addr isEqualToString:@"127.0.0.1"]);
+        }];
+        assert([router.activeProviderId isEqualToString:@"tailscale"]);
+
+        [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"easytier" targetIP:@"10.126.126.1" basePort:47989 completion:^(NSString *addr, NSError *err) {
+            assert(err == nil && [addr isEqualToString:@"127.0.0.1"]);
+        }];
+        assert([router.activeProviderId isEqualToString:@"easytier"]);
+
+        [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"" targetIP:@"100.64.0.11" basePort:47989 completion:^(NSString *addr, NSError *err) {
+            assert(err == nil && [addr isEqualToString:@"127.0.0.1"]);
+        }];
+        assert([router.activeProviderId isEqualToString:@"tailscale"]);
+        assert(events.count == 5);
+        assert([events[0] isEqualToString:@"tailscale:select:100.64.0.10:47989"]);
+        assert([events[1] isEqualToString:@"tailscale:clear"]);
+        assert([events[2] isEqualToString:@"easytier:select:10.126.126.1:47989"]);
+        assert([events[3] isEqualToString:@"easytier:clear"]);
+        assert([events[4] isEqualToString:@"tailscale:select:100.64.0.11:47989"]);
+
+        // 5. Regression (P1): stale async completion must not clobber newer active target or clearActiveTarget
+        [router clearActiveTarget];
+        [events removeAllObjects];
+        p1.deferSelectCompletion = YES;
+        [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"tailscale" targetIP:@"100.64.0.10" basePort:47989 completion:nil];
+        assert(p1.pendingSelectCompletion != nil);
+
+        // Newer selection supersedes p1 while p1 is still in flight
+        [router selectTargetForHostUUID:@"HOST-UUID-2" providerId:@"easytier" targetIP:@"10.126.126.1" basePort:47989 completion:nil];
+        assert([router.activeProviderId isEqualToString:@"easytier"]);
+        assert([router.activeTargetUUID isEqualToString:@"HOST-UUID-2"]);
+
+        // Now p1's stale completion arrives: must not clobber easytier and must clear p1
+        void (^staleCompletion)(NSString *, NSError *) = p1.pendingSelectCompletion;
+        p1.pendingSelectCompletion = nil;
+        staleCompletion(@"127.0.0.1", nil);
+        assert([router.activeProviderId isEqualToString:@"easytier"]);
+        assert([router.activeTargetUUID isEqualToString:@"HOST-UUID-2"]);
+        assert([events.lastObject isEqualToString:@"tailscale:clear"]);
+
+        // Stale completion arriving after clearActiveTarget must leave activeProviderId nil
+        [router clearActiveTarget];
+        [events removeAllObjects];
+        [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"tailscale" targetIP:@"100.64.0.10" basePort:47989 completion:nil];
+        [router clearActiveTarget];
+        void (^staleAfterClear)(NSString *, NSError *) = p1.pendingSelectCompletion;
+        p1.pendingSelectCompletion = nil;
+        staleAfterClear(@"127.0.0.1", nil);
+        assert(router.activeProviderId == nil);
+        assert([events.lastObject isEqualToString:@"tailscale:clear"]);
+        p1.deferSelectCompletion = NO;
 
         [defaults removePersistentDomainForName:suite];
         NSLog(@"NetworkRouterCheck passed!");

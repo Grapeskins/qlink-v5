@@ -12,9 +12,14 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class NetworkRouterTest {
@@ -39,7 +44,7 @@ public class NetworkRouterTest {
         }
     }
 
-    private static final class FakeProvider implements MeshProvider {
+    private static class FakeProvider implements MeshProvider {
         private final String id;
         private final int relayRank;
         private final List<String> events;
@@ -151,5 +156,114 @@ public class NetworkRouterTest {
                 "tailscale:select:100.64.0.10:48989",
                 "tailscale:clear",
                 "easytier:select:10.126.126.1:47989"), events);
+
+        // Single-provider removal preserves sibling provider bindings
+        router.removeBinding("HOST-UUID-1", "tailscale");
+        assertNull(router.getBinding("HOST-UUID-1", "tailscale"));
+        assertNotNull(router.getBinding("HOST-UUID-1", "easytier"));
+    }
+
+    @Test
+    public void selectTargetResolvesNullAndEmptyProviderIdWithoutNpeAndClearsPrevious() {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        List<String> events = new ArrayList<>();
+        router.registerProvider(new FakeProvider("tailscale", 100, events));
+        router.registerProvider(new FakeProvider("easytier", 10, events));
+
+        // Null providerId resolves to first registered provider ("tailscale")
+        assertTrue(router.selectTarget("HOST-UUID-1", null, "100.64.0.10", 47989));
+        assertEquals("tailscale", router.getActiveProviderId());
+
+        // Switching to easytier must clear tailscale without NPE
+        assertTrue(router.selectTarget("HOST-UUID-1", "easytier", "10.126.126.1", 47989));
+        assertEquals("easytier", router.getActiveProviderId());
+
+        // Empty providerId resolves to first registered provider ("tailscale") and clears easytier
+        assertTrue(router.selectTarget("HOST-UUID-1", "", "100.64.0.11", 47989));
+        assertEquals("tailscale", router.getActiveProviderId());
+
+        assertEquals(Arrays.asList(
+                "tailscale:select:100.64.0.10:47989",
+                "tailscale:clear",
+                "easytier:select:10.126.126.1:47989",
+                "easytier:clear",
+                "tailscale:select:100.64.0.11:47989"), events);
+    }
+
+    @Test
+    public void selectTargetSerializesConcurrentProviderSwitches() throws Exception {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        List<String> events = new CopyOnWriteArrayList<>();
+        AtomicInteger activeInSelect = new AtomicInteger(0);
+        AtomicInteger maxConcurrentInSelect = new AtomicInteger(0);
+
+        MeshProvider slowTs = new FakeProvider("tailscale", 100, events) {
+            @Override
+            public boolean selectTarget(String targetIp, int basePort) {
+                int current = activeInSelect.incrementAndGet();
+                maxConcurrentInSelect.accumulateAndGet(current, Math::max);
+                try {
+                    Thread.sleep(40);
+                    return super.selectTarget(targetIp, basePort);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                } finally {
+                    activeInSelect.decrementAndGet();
+                }
+            }
+        };
+        MeshProvider slowEt = new FakeProvider("easytier", 10, events) {
+            @Override
+            public boolean selectTarget(String targetIp, int basePort) {
+                int current = activeInSelect.incrementAndGet();
+                maxConcurrentInSelect.accumulateAndGet(current, Math::max);
+                try {
+                    Thread.sleep(40);
+                    return super.selectTarget(targetIp, basePort);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                } finally {
+                    activeInSelect.decrementAndGet();
+                }
+            }
+        };
+        router.registerProvider(slowTs);
+        router.registerProvider(slowEt);
+
+        CountDownLatch startLatch = new CountDownLatch(1);
+        CountDownLatch doneLatch = new CountDownLatch(2);
+        Thread t1 = new Thread(() -> {
+            try {
+                startLatch.await();
+                router.selectTarget("HOST-1", "tailscale", "100.64.0.10", 47989);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                doneLatch.countDown();
+            }
+        });
+        Thread t2 = new Thread(() -> {
+            try {
+                startLatch.await();
+                router.selectTarget("HOST-2", "easytier", "10.126.126.1", 47989);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            } finally {
+                doneLatch.countDown();
+            }
+        });
+        t1.start();
+        t2.start();
+        startLatch.countDown();
+        assertTrue(doneLatch.await(5, TimeUnit.SECONDS));
+
+        assertEquals(1, maxConcurrentInSelect.get());
+        // Exactly one provider must remain proxying loopback and match activeProviderId
+        String activeId = router.getActiveProviderId();
+        assertTrue("tailscale".equals(activeId) || "easytier".equals(activeId));
+        assertEquals("tailscale".equals(activeId), slowTs.isProxyingLoopback());
+        assertEquals("easytier".equals(activeId), slowEt.isProxyingLoopback());
     }
 }
