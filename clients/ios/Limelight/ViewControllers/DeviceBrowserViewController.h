@@ -23,6 +23,7 @@
 - (void)showHost:(TemporaryHost *)host allApps:(BOOL)allApps animated:(BOOL)animated;
 - (void)refreshArtwork;
 - (void)setInteractionEnabled:(BOOL)enabled;
+- (void)cancelPendingBackToHosts;
 + (TemporaryApp *)desktopApplicationForHost:(TemporaryHost *)host;
 + (void)setDesktopApplication:(TemporaryApp *)app forHost:(TemporaryHost *)host;
 @end

@@ -714,6 +714,117 @@ static void CheckDeviceBrowserPushNavigation(void) {
                    ![[loadingFrame valueForKey:@"dismissing"] boolValue] &&
                    loadingFrame.presentingViewController == nil;
         }), @"showLoadingFrame: while dismissing == YES dropped completion or wedged state");
+
+        // 17) LoadingFrameViewController dismissLoadingFrame: called while showLoadingFrame: is mid-presentation,
+        //     followed immediately by a new showLoadingFrame: queued during dismissing:
+        //     must NOT prematurely fire the queued post-dismiss callback, drop callbacks, or double-invoke them.
+        __block NSInteger midPresentShow1Count = 0;
+        __block NSInteger midPresentDismiss1Count = 0;
+        __block NSInteger midPresentShow2Count = 0;
+        __block NSInteger midPresentDismiss2Count = 0;
+        __block BOOL midPresentShow2RanWhileDismissing = NO;
+        __block BOOL midPresentShow2SawDismiss1Complete = NO;
+        OnMain(^{
+            [loadingFrame showLoadingFrame:^{
+                midPresentShow1Count++;
+            }];
+            Require([[loadingFrame valueForKey:@"presented"] boolValue] &&
+                    [[loadingFrame valueForKey:@"presenting"] boolValue],
+                    @"Expected loadingFrame to be mid-presentation (presented && presenting)");
+            Require(midPresentShow1Count == 0,
+                    @"Expected show1 completion to still be async/in-flight");
+
+            [loadingFrame dismissLoadingFrame:^{
+                midPresentDismiss1Count++;
+            }];
+            Require(midPresentShow1Count == 1,
+                    @"Cancelling mid-presentation should drain show1 completion exactly once");
+            Require([[loadingFrame valueForKey:@"dismissing"] boolValue],
+                    @"Expected loadingFrame.dismissing == YES after dismiss-during-present");
+
+            [loadingFrame showLoadingFrame:^{
+                midPresentShow2Count++;
+                midPresentShow2RanWhileDismissing = [[loadingFrame valueForKey:@"dismissing"] boolValue];
+                midPresentShow2SawDismiss1Complete = (midPresentDismiss1Count == 1);
+                [loadingFrame dismissLoadingFrame:^{
+                    midPresentDismiss2Count++;
+                }];
+            }];
+            Require(midPresentShow2Count == 0,
+                    @"show2 must remain queued until dismissal completes");
+        });
+        Require(WaitForConditionOnMain(3.5, ^BOOL {
+            return midPresentShow1Count == 1 &&
+                   midPresentDismiss1Count == 1 &&
+                   midPresentShow2Count == 1 &&
+                   midPresentDismiss2Count == 1 &&
+                   ![loadingFrame isShown] &&
+                   ![[loadingFrame valueForKey:@"dismissing"] boolValue] &&
+                   loadingFrame.presentingViewController == nil;
+        }), @"dismiss-during-present + queued showAfterDismiss dropped callbacks or wedged state");
+        OnMain(^{
+            Require(midPresentShow1Count == 1, @"show1 callback fired more than once");
+            Require(midPresentShow2Count == 1, @"show2 callback fired more than once");
+            Require(!midPresentShow2RanWhileDismissing,
+                    @"Stale presentViewController: completion prematurely fired post-dismiss show2 while dismissing == YES");
+            Require(midPresentShow2SawDismiss1Complete,
+                    @"post-dismiss show2 fired before dismiss1 completed");
+        });
+
+        // 18) Interactive swipe-back completing (didShowViewController:_list) immediately followed by
+        //     synchronous MainFrameViewController.hostClicked: BEFORE the main queue drains deferred backToHosts():
+        //     must NOT clobber _selectedHost to nil or swallow the newly tapped host.
+        __block id retapHostA = nil;
+        __block id retapHostB = nil;
+        OnMain(^{
+            retapHostA = MakeHost(@"push-check-retap-a", @"Retap Alpha");
+            [retapHostA setValue:@"127.0.0.1:1" forKey:@"activeAddress"];
+            [retapHostA setValue:@1 forKey:@"httpsPort"];
+            retapHostB = MakeHost(@"push-check-retap-b", @"Retap Beta");
+            [retapHostB setValue:@"127.0.0.1:1" forKey:@"activeAddress"];
+            [retapHostB setValue:@1 forKey:@"httpsPort"];
+            [mainVC setValue:@YES forKey:@"_background"];
+            [mainVC updateAllHosts:@[retapHostA, retapHostB]];
+        });
+        Require(WaitForConditionOnMain(2.0, ^BOOL {
+            NSArray *hosts = [mainBrowser valueForKey:@"_hosts"];
+            return hosts.count == 2;
+        }), @"Failed to propagate retap hosts to _deviceBrowser");
+
+        OnMain(^{
+            [mainVC hostClicked:retapHostA view:mainBrowser.view];
+        });
+        Require(WaitForConditionOnMain(2.5, ^BOOL {
+            return mainEmbeddedNav.viewControllers.count == 2 &&
+                   mainEmbeddedNav.transitionCoordinator == nil &&
+                   [mainVC valueForKey:@"_selectedHost"] == retapHostA;
+        }), @"Failed to push retapHostA before swipe-back + fast re-tap test");
+
+        OnMain(^{
+            // Mirror completed interactive swipe-back landing on _list (with _programmaticPopInProgress == NO):
+            // pop _nav to root and deliver didShowViewController:_list so deferred backToHosts() is enqueued
+            // onto the main queue right before the user's immediate re-tap runs.
+            UIViewController *mainListVC = [mainBrowser valueForKey:@"_list"];
+            [mainEmbeddedNav popViewControllerAnimated:NO];
+            [mainBrowser navigationController:mainEmbeddedNav didShowViewController:mainListVC animated:YES];
+            Require(mainEmbeddedNav.viewControllers.count == 1,
+                    @"Expected mainEmbeddedNav at root immediately after swipe-back completion");
+            Require([mainBrowser valueForKey:@"_detail"] == nil,
+                    @"Expected _detail cleared synchronously in didShowViewController:_list");
+
+            // Synchronously tap retapHostB BEFORE the main queue drains the deferred backToHosts() block.
+            [mainVC hostClicked:retapHostB view:mainBrowser.view];
+            Require([mainVC valueForKey:@"_selectedHost"] == retapHostB,
+                    @"hostClicked: did not synchronously select retapHostB");
+        });
+        Require(WaitForConditionOnMain(2.5, ^BOOL {
+            return mainEmbeddedNav.viewControllers.count == 2 &&
+                   mainEmbeddedNav.transitionCoordinator == nil &&
+                   [mainVC valueForKey:@"_selectedHost"] == retapHostB &&
+                   [[[mainEmbeddedNav.topViewController valueForKey:@"host"] valueForKey:@"uuid"] isEqualToString:@"push-check-retap-b"] &&
+                   mainBrowser.view.userInteractionEnabled &&
+                   mainEmbeddedNav.interactivePopGestureRecognizer.enabled;
+        }), @"Deferred backToHosts() clobbered fast re-tap hostClicked: after interactive swipe-back");
     } @finally {
         OnMain(^{
             if (window && savedRoot) {
@@ -722,7 +833,7 @@ static void CheckDeviceBrowserPushNavigation(void) {
         });
     }
 
-    puts("Device detail push runtime checks passed: embedded UINavigationController push/pop, same-host in-place refresh, cross-host replacement, safe-area layout, interactivePopGestureRecognizer root/pushed/disabled/scroll-yield/enabled-state guards, cancelled-swipe rollback, rapid push-cancel-pop-repush cycle, completed-swipe MainFrame sync, host-removal pop, and LoadingFrame active-transition/refused-presenter/detached-presenter/dismissing-reshow/queueing/orphan/child-modal/main-thread guards.");
+    puts("Device detail push runtime checks passed: embedded UINavigationController push/pop, same-host in-place refresh, cross-host replacement, safe-area layout, interactivePopGestureRecognizer root/pushed/disabled/scroll-yield/enabled-state guards, cancelled-swipe rollback, rapid push-cancel-pop-repush cycle, completed-swipe MainFrame sync, fast re-tap after swipe-back, host-removal pop, and LoadingFrame active-transition/refused-presenter/detached-presenter/dismiss-during-present/dismissing-reshow/queueing/orphan/child-modal/main-thread guards.");
 }
 
 __attribute__((constructor)) static void StartDeviceDetailPushCheck(void) {

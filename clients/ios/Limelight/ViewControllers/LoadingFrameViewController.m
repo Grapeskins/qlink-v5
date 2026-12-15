@@ -17,7 +17,8 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
     BOOL dismissing;
     BOOL showAfterDismiss;
     NSUInteger showGeneration;
-    NSMutableArray<void (^)(void)> *pendingShowCompletions;
+    NSMutableArray<void (^)(void)> *activeShowCompletions;
+    NSMutableArray<void (^)(void)> *postDismissShowCompletions;
     NSMutableArray<void (^)(void)> *dismissCompletions;
 };
 
@@ -122,9 +123,17 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
     return foundCoordinator;
 }
 
-- (void)flushPendingShowCompletions {
-    NSArray<void (^)(void)> *callbacks = [self->pendingShowCompletions copy];
-    [self->pendingShowCompletions removeAllObjects];
+- (void)flushActiveShowCompletions {
+    NSArray<void (^)(void)> *callbacks = [self->activeShowCompletions copy];
+    [self->activeShowCompletions removeAllObjects];
+    for (void (^callback)(void) in callbacks) {
+        callback();
+    }
+}
+
+- (void)flushPostDismissShowCompletions {
+    NSArray<void (^)(void)> *callbacks = [self->postDismissShowCompletions copy];
+    [self->postDismissShowCompletions removeAllObjects];
     for (void (^callback)(void) in callbacks) {
         callback();
     }
@@ -138,7 +147,7 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
         Log(LOG_W, @"Loading frame presentation retry limit reached; resetting state and invoking completion");
         self->presented = NO;
         self->presenting = NO;
-        [self flushPendingShowCompletions];
+        [self flushActiveShowCompletions];
         return;
     }
     if (retriesRemaining == kLoadingFrameMaxShowRetries) {
@@ -159,13 +168,20 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
     }
     if (self->dismissing) {
         self->presenting = NO;
+        if (self->activeShowCompletions.count > 0) {
+            if (self->postDismissShowCompletions == nil) {
+                self->postDismissShowCompletions = [NSMutableArray array];
+            }
+            [self->postDismissShowCompletions addObjectsFromArray:self->activeShowCompletions];
+            [self->activeShowCompletions removeAllObjects];
+        }
         self->showAfterDismiss = YES;
         return;
     }
     if (self.presentingViewController != nil && !self.isBeingDismissed) {
         self->presented = YES;
         self->presenting = NO;
-        [self flushPendingShowCompletions];
+        [self flushActiveShowCompletions];
         return;
     }
 
@@ -173,14 +189,14 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
     if (presenter == self) {
         self->presented = YES;
         self->presenting = NO;
-        [self flushPendingShowCompletions];
+        [self flushActiveShowCompletions];
         return;
     }
     if (presenter == nil || presenter.viewIfLoaded.window == nil) {
         Log(LOG_W, @"Loading frame has no attached presenter; resetting state and invoking completion");
         self->presented = NO;
         self->presenting = NO;
-        [self flushPendingShowCompletions];
+        [self flushActiveShowCompletions];
         return;
     }
 
@@ -202,15 +218,18 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
             Log(LOG_W, @"Loading frame presentation transition wait limit reached; resetting state and invoking completion");
             self->presented = NO;
             self->presenting = NO;
-            [self flushPendingShowCompletions];
+            [self flushActiveShowCompletions];
             return;
         }
         if (activeCoordinator != nil) {
-            [activeCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            BOOL scheduled = [activeCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self attemptShowWithGeneration:generation retriesRemaining:retriesRemaining - 1];
                 });
             }];
+            if (!scheduled) {
+                [self scheduleShowRetryWithGeneration:generation retriesRemaining:retriesRemaining];
+            }
         } else {
             [self scheduleShowRetryWithGeneration:generation retriesRemaining:retriesRemaining];
         }
@@ -224,7 +243,6 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
     [presenter presentViewController:self animated:NO completion:^{
         completionInvoked = YES;
         if (self->showGeneration != generation) {
-            [self flushPendingShowCompletions];
             return;
         }
         Log(LOG_I, @"Loading frame presenting complete");
@@ -232,16 +250,17 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
         if (self.presentingViewController == nil && !self.isBeingPresented) {
             self->presented = NO;
         }
-        [self flushPendingShowCompletions];
+        [self flushActiveShowCompletions];
     }];
     if (!completionInvoked &&
+        self->showGeneration == generation &&
         self.presentingViewController == nil &&
         !self.isBeingPresented &&
         presenter.presentedViewController != self) {
         Log(LOG_W, @"Loading frame presentation did not attach; resetting state and invoking completion");
         self->presented = NO;
         self->presenting = NO;
-        [self flushPendingShowCompletions];
+        [self flushActiveShowCompletions];
     }
 }
 
@@ -252,19 +271,22 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
         });
         return;
     }
-    if (pendingShowCompletions == nil) {
-        pendingShowCompletions = [NSMutableArray array];
+    if (activeShowCompletions == nil) {
+        activeShowCompletions = [NSMutableArray array];
+    }
+    if (postDismissShowCompletions == nil) {
+        postDismissShowCompletions = [NSMutableArray array];
     }
     if (dismissing) {
         if (completion != nil) {
-            [pendingShowCompletions addObject:[completion copy]];
+            [postDismissShowCompletions addObject:[completion copy]];
         }
         showAfterDismiss = YES;
         return;
     }
     if (presenting) {
         if (completion != nil) {
-            [pendingShowCompletions addObject:[completion copy]];
+            [activeShowCompletions addObject:[completion copy]];
         }
         return;
     }
@@ -281,7 +303,7 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
         }
     }
     if (completion != nil) {
-        [pendingShowCompletions addObject:[completion copy]];
+        [activeShowCompletions addObject:[completion copy]];
     }
     presenting = YES;
     NSUInteger generation = ++showGeneration;
@@ -306,7 +328,29 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
 
     if (self->showAfterDismiss) {
         self->showAfterDismiss = NO;
-        if (!self->presented && !self->dismissing && !self->presenting) {
+        NSArray<void (^)(void)> *queuedShows = [self->postDismissShowCompletions copy];
+        [self->postDismissShowCompletions removeAllObjects];
+
+        if (self->dismissing) {
+            if (self->postDismissShowCompletions == nil) {
+                self->postDismissShowCompletions = [NSMutableArray array];
+            }
+            [self->postDismissShowCompletions addObjectsFromArray:queuedShows];
+            self->showAfterDismiss = YES;
+        } else if (self->presenting) {
+            if (self->activeShowCompletions == nil) {
+                self->activeShowCompletions = [NSMutableArray array];
+            }
+            [self->activeShowCompletions addObjectsFromArray:queuedShows];
+        } else if (self->presented) {
+            for (void (^callback)(void) in queuedShows) {
+                callback();
+            }
+        } else {
+            if (self->activeShowCompletions == nil) {
+                self->activeShowCompletions = [NSMutableArray array];
+            }
+            [self->activeShowCompletions addObjectsFromArray:queuedShows];
             self->presenting = YES;
             NSUInteger generation = ++self->showGeneration;
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -349,11 +393,14 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
         self.transitionCoordinator ?: self.presentingViewController.transitionCoordinator;
     if (self.isBeingPresented || self.isBeingDismissed || activeCoordinator != nil) {
         if (activeCoordinator != nil) {
-            [activeCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            BOOL scheduled = [activeCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self attemptDismissWithRetriesRemaining:retriesRemaining - 1];
                 });
             }];
+            if (!scheduled) {
+                [self scheduleDismissRetryWithRemaining:retriesRemaining];
+            }
         } else {
             [self scheduleDismissRetryWithRemaining:retriesRemaining];
         }
@@ -364,11 +411,14 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
     if (childModal != nil) {
         id<UIViewControllerTransitionCoordinator> childCoordinator = childModal.transitionCoordinator;
         if (childCoordinator != nil) {
-            [childCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            BOOL scheduled = [childCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self attemptDismissWithRetriesRemaining:retriesRemaining - 1];
                 });
             }];
+            if (!scheduled) {
+                [self scheduleDismissRetryWithRemaining:retriesRemaining];
+            }
             return;
         }
         if (childModal.isBeingDismissed || childModal.isBeingPresented) {
@@ -406,21 +456,24 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
     }
     if (showAfterDismiss) {
         showAfterDismiss = NO;
-        [self flushPendingShowCompletions];
+        [self flushPostDismissShowCompletions];
     }
     if (presenting && !presented) {
         showGeneration++;
         presenting = NO;
-        [self flushPendingShowCompletions];
+        [self flushActiveShowCompletions];
         if (completion != nil) {
             completion();
         }
         return;
     }
     if (presented) {
+        NSArray<void (^)(void)> *cancelledShowCallbacks = nil;
         if (presenting) {
             showGeneration++;
             presenting = NO;
+            cancelledShowCallbacks = [activeShowCompletions copy];
+            [activeShowCompletions removeAllObjects];
         }
         if (dismissCompletions == nil) {
             dismissCompletions = [NSMutableArray array];
@@ -428,11 +481,14 @@ static const NSUInteger kLoadingFrameMaxDismissRetries = 10;
         if (completion != nil) {
             [dismissCompletions addObject:[completion copy]];
         }
-        if (dismissing) {
-            return;
-        }
+        BOOL shouldStartDismiss = !dismissing;
         dismissing = YES;
-        [self attemptDismissWithRetriesRemaining:kLoadingFrameMaxDismissRetries];
+        for (void (^callback)(void) in cancelledShowCallbacks) {
+            callback();
+        }
+        if (shouldStartDismiss && dismissing && presented) {
+            [self attemptDismissWithRetriesRemaining:kLoadingFrameMaxDismissRetries];
+        }
     }
     else if (completion) {
         completion();

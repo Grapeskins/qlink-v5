@@ -628,6 +628,10 @@ static NSMutableSet* hostList;
     }
 #endif
     _selectedHost = host;
+    _selectedHostRefreshGeneration++;
+#if !TARGET_OS_TV
+    [_deviceBrowser cancelPendingBackToHosts];
+#endif
     [self updateTitle];
     [self enableUpButton];
 
@@ -1489,8 +1493,7 @@ static NSMutableSet* hostList;
     id<UIViewControllerTransitionCoordinator> coordinator = [self activeAppearanceTransitionCoordinator];
     if (coordinator != nil) {
         __weak typeof(self) weakSelf = self;
-        [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
-            BOOL cancelled = context.isCancelled;
+        void (^resumeRefresh)(BOOL) = ^(BOOL cancelled) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 MainFrameViewController *strongSelf = weakSelf;
                 if (strongSelf == nil ||
@@ -1509,7 +1512,13 @@ static NSMutableSet* hostList;
                 }
                 [strongSelf hostClicked:strongSelf->_selectedHost view:nil];
             });
+        };
+        BOOL scheduled = [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            resumeRefresh(context.isCancelled);
         }];
+        if (!scheduled) {
+            resumeRefresh(NO);
+        }
         return;
     }
     [self hostClicked:_selectedHost view:nil];

@@ -659,8 +659,12 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     BOOL _programmaticPopInProgress;
     BOOL _isTransitioning;
     NSUInteger _navigationGeneration;
+    NSUInteger _transitionGeneration;
 }
 - (instancetype)initWithArtworkCache:(NSCache *)cache { if ((self = [super initWithNibName:nil bundle:nil])) { _cache = cache; _hosts = @[]; } return self; }
+- (void)cancelPendingBackToHosts {
+    _navigationGeneration++;
+}
 - (void)syncInteractivePopGestureEnabled {
     _nav.interactivePopGestureRecognizer.enabled = (!_isTransitioning && _nav.viewControllers.count > 1);
 }
@@ -728,6 +732,7 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
     id<UIViewControllerTransitionCoordinator> coordinator = navigationController.transitionCoordinator;
     if (animated) {
         _isTransitioning = YES;
+        NSUInteger transitionGen = ++_transitionGeneration;
         if (coordinator == nil || !coordinator.isInteractive) {
             _nav.interactivePopGestureRecognizer.enabled = NO;
         }
@@ -735,7 +740,7 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
             __weak typeof(self) weakSelf = self;
             [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
                 DeviceBrowserViewController *strongSelf = weakSelf;
-                if (!strongSelf) return;
+                if (!strongSelf || strongSelf->_transitionGeneration != transitionGen) return;
                 strongSelf->_isTransitioning = NO;
                 if (context.isCancelled) {
                     strongSelf->_programmaticPopInProgress = NO;
