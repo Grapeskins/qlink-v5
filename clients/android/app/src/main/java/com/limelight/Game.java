@@ -2872,6 +2872,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 && provider != null
                 && provider.isEnabled()
                 && targetIp != null && !targetIp.isEmpty()
+                && route != MeshRoute.LAN && route != MeshRoute.WAN
                 && (route.isMesh()
                     || provider.isOverlayAddress(targetIp)
                     || router.isOverlayAddressForHost(hostPcUuid, targetIp));

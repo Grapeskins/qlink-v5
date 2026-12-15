@@ -271,9 +271,7 @@ public final class NetworkRouter {
                 persistBindingsLocked();
             }
         }
-        if (providerId.equals(hostProviders.get(hostUuid))) {
-            clearHostRoute(hostUuid);
-        }
+        clearHostRouteForProvider(hostUuid, providerId);
     }
 
     public MeshRoute getHostRoute(String hostUuid) {
@@ -488,11 +486,11 @@ public final class NetworkRouter {
 
     private boolean isProviderReadyForId(String providerId) {
         if (providerId == null || providerId.isEmpty()) {
-            return true;
+            return false;
         }
         MeshProvider provider = getProvider(providerId);
         if (provider == null) {
-            return true;
+            return false;
         }
         return isProviderReady(provider);
     }
@@ -569,6 +567,10 @@ public final class NetworkRouter {
     }
 
     public boolean isOverlayAddressForHost(String hostUuid, String hostAddress) {
+        MeshRoute route = getHostRoute(hostUuid);
+        if (route == MeshRoute.LAN || route == MeshRoute.WAN) {
+            return false;
+        }
         String stripped = hostOnly(hostAddress);
         if (stripped.isEmpty()) {
             return false;

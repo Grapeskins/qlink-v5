@@ -738,16 +738,6 @@ public final class TailscaleManager {
         return "";
     }
 
-    public String resolveTailscaleIpForHost(String uuid, String hostAddress) {
-        boolean hostRouteIsTailscale = uuid != null && !uuid.isEmpty() && getHostRoute(uuid).isTailscale();
-        return TailscaleFastP2pHelper.resolveTailscaleTargetIp(
-                hostAddress,
-                hostRouteIsTailscale,
-                isLoopbackTargetForUuid(uuid),
-                activeTargetIp,
-                getPersistedTailscaleIp(uuid));
-    }
-
     /**
      * Collects known Tailscale IPs for paired hosts (plus persisted peer bindings not explicitly
      * marked unpaired) so foreground/device-list triggers can pre-warm DISCO paths.

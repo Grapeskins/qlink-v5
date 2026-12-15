@@ -457,6 +457,8 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     return [self connectionModeForIP:targetIP inState:snapshot relayOut:nil];
 }
 
+// Legacy Phase 1.5 compatibility helper (checks only); production launch uses
+// SLNetworkRouter targetIPForStreamAddress:hostUUID:.
 - (nullable NSString *)tailscaleTargetIPForStreamAddress:(nullable NSString *)address host:(nullable TemporaryHost *)host {
     if (!self.enabled || self.state.phase != TailscalePhaseRunning) {
         return nil;
@@ -541,6 +543,8 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     }
 }
 
+// Legacy Phase 1.5 compatibility helper (checks only); production classification uses
+// SLNetworkRouter isRemoteRouteForAddress:hostUUID:vpnActive:onLinkLAN:.
 - (BOOL)isRemoteRouteForAddress:(nullable NSString *)addressPortString
                        hostUUID:(nullable NSString *)hostUUID
                       vpnActive:(BOOL)vpnActive {

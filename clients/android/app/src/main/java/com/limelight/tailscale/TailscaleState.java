@@ -588,17 +588,6 @@ public final class TailscaleState {
         return cleaned + ANDROID_HOSTNAME_SUFFIX;
     }
 
-    /**
-     * Returns true when {@code hostAddress} points to the local loopback proxy
-     * while an embedded Tailscale target is active.
-     */
-    public static boolean isLoopbackProxyActive(String hostAddress, String activeTargetIp) {
-        if (hostAddress == null || activeTargetIp == null || activeTargetIp.isEmpty()) {
-            return false;
-        }
-        return LOOPBACK_HOST.equals(hostAddress) || "localhost".equalsIgnoreCase(hostAddress);
-    }
-
     public static boolean isLoopbackAddress(String hostAddress) {
         if (hostAddress == null) {
             return false;

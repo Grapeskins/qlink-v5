@@ -526,6 +526,56 @@ int main(int argc, const char *argv[]) {
         assert(p2.waitForDirectCallCount == 0);
         [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"pub" forUUID:@"HOST-UUID-ET"];
 
+        // Unregistered provider bindings are not treated as ready/overlay for target or
+        // loopback resolution (stricter registered-ready gating).
+        SLMeshHostBinding *unregisteredBinding = [[SLMeshHostBinding alloc] initWithProviderId:@"unknownmesh"
+                                                                                       peerIP:@"10.99.0.1"
+                                                                                       peerID:@"unreg"
+                                                                                     hostname:@"Unknown Mesh"
+                                                                                     basePort:47989];
+        [router bindHostUUID:@"UNREG-UUID" binding:unregisteredBinding];
+        assert(![router isOverlayAddress:@"10.99.0.1" forHostUUID:@"UNREG-UUID"]);
+        assert(![router isOverlayAddress:@"10.99.0.1" forHostUUID:nil]);
+        assert([router targetIPForStreamAddress:@"10.99.0.1" hostUUID:@"UNREG-UUID"] == nil);
+        assert([router targetIPForStreamAddress:@"127.0.0.1" hostUUID:@"UNREG-UUID"] == nil);
+        [router removeBindingForHostUUID:@"UNREG-UUID" providerId:@"unknownmesh"];
+
+        // Multi-provider loopback target resolution skips recovering bindings and returns
+        // the first ready provider binding.
+        SLMeshHostBinding *tailscaleLoopBinding = [[SLMeshHostBinding alloc] initWithProviderId:@"tailscale"
+                                                                                         peerIP:@"100.64.1.9"
+                                                                                         peerID:@"ts-multi"
+                                                                                       hostname:@"Multi"
+                                                                                       basePort:47989];
+        SLMeshHostBinding *easyTierLoopBinding = [[SLMeshHostBinding alloc] initWithProviderId:@"easytier"
+                                                                                        peerIP:@"10.126.126.77"
+                                                                                        peerID:@"et-multi"
+                                                                                      hostname:@"Multi"
+                                                                                      basePort:47989];
+        [router bindHostUUID:@"MULTI-UUID" binding:tailscaleLoopBinding];
+        [router bindHostUUID:@"MULTI-UUID" binding:easyTierLoopBinding];
+        [router clearHostRouteForUUID:@"MULTI-UUID"];
+        [router clearActiveTarget];
+        p1.enabled = YES;
+        p1.phase = SLMeshPhaseRecovering;
+        p2.enabled = YES;
+        p2.phase = SLMeshPhaseRunning;
+        assert([[router targetIPForStreamAddress:@"127.0.0.1" hostUUID:@"MULTI-UUID"]
+                isEqualToString:@"10.126.126.77"]);
+        p1.phase = SLMeshPhaseRunning;
+        assert([[router targetIPForStreamAddress:@"127.0.0.1" hostUUID:@"MULTI-UUID"]
+                isEqualToString:@"100.64.1.9"]);
+        p2.enabled = NO;
+        assert([[router targetIPForStreamAddress:@"127.0.0.1" hostUUID:@"MULTI-UUID"]
+                isEqualToString:@"100.64.1.9"]);
+        p1.enabled = NO;
+        assert([router targetIPForStreamAddress:@"127.0.0.1" hostUUID:@"MULTI-UUID"] == nil);
+        p1.enabled = YES;
+        p1.phase = SLMeshPhaseRunning;
+        p2.enabled = YES;
+        p2.phase = SLMeshPhaseRunning;
+        [router removeBindingsForHostUUID:@"MULTI-UUID"];
+
         // 13. Provider-scoped clear preserves another provider's route
         [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"pub" forUUID:@"CROSS-UUID"];
         assert(![router setHostRoute:SLHostRouteMeshDirect
@@ -563,6 +613,13 @@ int main(int argc, const char *argv[]) {
                                        hostUUID:@"SCOPE-B"
                                       vpnActive:NO
                                       onLinkLAN:YES]);
+        // LAN/WAN routes always classify as non-overlay, even with ready bindings/provider hooks.
+        [router setHostRoute:SLHostRouteLAN providerId:@"tailscale" relay:nil forUUID:@"SCOPE-A"];
+        assert(![router isOverlayAddress:@"10.10.0.5" forHostUUID:@"SCOPE-A"]);
+        [router setHostRoute:SLHostRouteWAN providerId:@"tailscale" relay:nil forUUID:@"SCOPE-A"];
+        assert(![router isOverlayAddress:@"10.10.0.5" forHostUUID:@"SCOPE-A"]);
+        [router clearHostRouteForUUID:@"SCOPE-A"];
+        assert([router isOverlayAddress:@"10.10.0.5" forHostUUID:@"SCOPE-A"]);
         p2.overlayAddress = YES;
 
         // 15. Route-less provider state update drives router notification into auto-restore
@@ -605,6 +662,49 @@ int main(int argc, const char *argv[]) {
             assert(restoredBitrates.count == 1 && restoredBitrates.firstObject.integerValue == 18000);
             [NSNotificationCenter.defaultCenter removeObserver:token];
             [ctrl markRestoreSucceeded];
+        }
+
+        // 16. Concurrent provider-scoped iOS route set/clear preserves ownership invariants
+        {
+            dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t idx) {
+                for (int i = 0; i < 500; i++) {
+                    if (idx == 0) {
+                        (void)[router setHostRoute:SLHostRouteMeshDirect
+                                        providerId:@"tailscale"
+                                             relay:nil
+                                           forUUID:@"RACE-IOS"
+                              preservingProviderId:@"tailscale"];
+                    } else {
+                        (void)[router setHostRoute:SLHostRouteMeshRelay
+                                        providerId:@"easytier"
+                                             relay:@"pub"
+                                           forUUID:@"RACE-IOS"
+                              preservingProviderId:@"easytier"];
+                    }
+                }
+            });
+            SLHostRoute raceRoute = [router hostRouteForUUID:@"RACE-IOS"];
+            NSString *raceOwner = [router hostProviderIdForUUID:@"RACE-IOS"];
+            assert(([raceOwner isEqualToString:@"tailscale"] && raceRoute == SLHostRouteMeshDirect) ||
+                   ([raceOwner isEqualToString:@"easytier"] && raceRoute == SLHostRouteMeshRelay));
+
+            [router clearHostRouteForUUID:@"RACE-IOS"];
+            dispatch_apply(2, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(size_t idx) {
+                for (int i = 0; i < 500; i++) {
+                    if (idx == 0) {
+                        (void)[router setHostRoute:SLHostRouteMeshRelay
+                                        providerId:@"easytier"
+                                             relay:@"pub"
+                                           forUUID:@"RACE-CLEAR-IOS"
+                              preservingProviderId:@"easytier"];
+                    } else {
+                        [router clearHostRouteForUUID:@"RACE-CLEAR-IOS" providerId:@"tailscale"];
+                    }
+                }
+            });
+            assert([router hostRouteForUUID:@"RACE-CLEAR-IOS"] == SLHostRouteMeshRelay);
+            assert([[router hostProviderIdForUUID:@"RACE-CLEAR-IOS"] isEqualToString:@"easytier"]);
+            [router clearHostRouteForUUID:@"RACE-CLEAR-IOS"];
         }
 
         [defaults removePersistentDomainForName:suite];

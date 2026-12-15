@@ -123,16 +123,6 @@ public class TailscaleStateTest {
     }
 
     @Test
-    public void detectsLoopbackProxyActiveForMtuSafety() {
-        assertTrue(TailscaleState.isLoopbackProxyActive("127.0.0.1", "100.64.0.2"));
-        assertTrue(TailscaleState.isLoopbackProxyActive("localhost", "100.64.0.2"));
-        assertFalse(TailscaleState.isLoopbackProxyActive("192.168.1.20", "100.64.0.2"));
-        assertFalse(TailscaleState.isLoopbackProxyActive("127.0.0.1", ""));
-        assertFalse(TailscaleState.isLoopbackProxyActive("127.0.0.1", null));
-        assertFalse(TailscaleState.isLoopbackProxyActive(null, "100.64.0.2"));
-    }
-
-    @Test
     public void parsesConnectionModeAndRelayOnStateAndPeers() {
         String json = "{"
                 + "\"phase\":\"running\","

@@ -569,11 +569,11 @@ preservingProviderId:(nullable NSString *)providerIdToPreserve {
 
 - (BOOL)isProviderReadyForId:(nullable NSString *)providerId {
     if (providerId.length == 0) {
-        return YES;
+        return NO;
     }
     id<SLMeshProvider> provider = [self providerForId:providerId];
     if (provider == nil) {
-        return YES;
+        return NO;
     }
     return SLProviderIsReady(provider);
 }
@@ -661,6 +661,10 @@ preservingProviderId:(nullable NSString *)providerIdToPreserve {
 }
 
 - (BOOL)isOverlayAddress:(nullable NSString *)addressPortString forHostUUID:(nullable NSString *)uuid {
+    SLHostRoute route = [self hostRouteForUUID:uuid];
+    if (route == SLHostRouteLAN || route == SLHostRouteWAN) {
+        return NO;
+    }
     NSString *stripped = SLStripPortFromAddress(addressPortString);
     if (stripped.length == 0) {
         return NO;
@@ -705,6 +709,27 @@ preservingProviderId:(nullable NSString *)providerIdToPreserve {
         }
     }
     return NO;
+}
+
+- (NSArray<NSString *> *)orderedBindingProviderIdsForHostUUID:(nullable NSString *)uuid
+                                                      bindings:(NSDictionary<NSString *, SLMeshHostBinding *> *)bindings {
+    NSMutableArray<NSString *> *ordered = [NSMutableArray array];
+    NSString *preferred = [self providerIdForHostUUID:uuid];
+    if (preferred.length > 0 && bindings[preferred] != nil) {
+        [ordered addObject:preferred];
+    }
+    for (id<SLMeshProvider> provider in [self registeredProviders]) {
+        NSString *pid = provider.providerId;
+        if (pid.length > 0 && bindings[pid] != nil && ![ordered containsObject:pid]) {
+            [ordered addObject:pid];
+        }
+    }
+    for (NSString *pid in bindings.allKeys) {
+        if (pid.length > 0 && ![ordered containsObject:pid]) {
+            [ordered addObject:pid];
+        }
+    }
+    return ordered;
 }
 
 - (BOOL)isLoopbackTargetForUUID:(nullable NSString *)uuid {
@@ -793,13 +818,9 @@ preservingProviderId:(nullable NSString *)providerIdToPreserve {
             return activeIP;
         }
         NSDictionary<NSString *, SLMeshHostBinding *> *bindings = [self allBindingsForHostUUID:hostUUID];
-        if (bindings.count > 0) {
-            NSString *providerId = [self providerIdForHostUUID:hostUUID];
-            SLMeshHostBinding *binding = providerId.length > 0 ? bindings[providerId] : nil;
-            if (binding == nil) {
-                binding = bindings.allValues.firstObject;
-            }
-            if (binding.peerIP.length > 0 && [self isProviderReadyForId:binding.providerId]) {
+        for (NSString *pid in [self orderedBindingProviderIdsForHostUUID:hostUUID bindings:bindings]) {
+            SLMeshHostBinding *binding = bindings[pid];
+            if (binding.peerIP.length > 0 && [self isProviderReadyForId:pid]) {
                 return binding.peerIP;
             }
         }
@@ -813,16 +834,8 @@ preservingProviderId:(nullable NSString *)providerIdToPreserve {
         return stripped;
     }
     NSDictionary<NSString *, SLMeshHostBinding *> *bindings = [self allBindingsForHostUUID:hostUUID];
-    NSString *providerId = [self providerIdForHostUUID:hostUUID];
-    NSMutableArray<NSString *> *orderedProviderIds = [NSMutableArray array];
-    if (providerId.length > 0) {
-        [orderedProviderIds addObject:providerId];
-    }
-    for (NSString *pid in bindings.allKeys) {
-        if (![orderedProviderIds containsObject:pid]) {
-            [orderedProviderIds addObject:pid];
-        }
-    }
+    NSArray<NSString *> *orderedProviderIds = [self orderedBindingProviderIdsForHostUUID:hostUUID
+                                                                               bindings:bindings];
     for (NSString *pid in orderedProviderIds) {
         SLMeshHostBinding *binding = bindings[pid];
         if (binding != nil &&

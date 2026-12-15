@@ -506,6 +506,22 @@ public class NetworkRouterTest {
         assertTrue(router.isOverlayAddressForHost(null, "10.10.0.5"));
         assertFalse(NetHelper.isRemoteRoute("10.10.0.5", false, false, false,
                 false, true, null, router.isOverlayAddressForHost("HOST-B", "10.10.0.5")));
+        // LAN/WAN routes always classify as non-overlay.
+        router.setHostRoute("HOST-A", MeshRoute.LAN, "tailscale", "");
+        assertFalse(router.isOverlayAddressForHost("HOST-A", "10.10.0.5"));
+        router.setHostRoute("HOST-A", MeshRoute.WAN, "tailscale", "");
+        assertFalse(router.isOverlayAddressForHost("HOST-A", "10.10.0.5"));
+        router.clearHostRoute("HOST-A");
+        assertTrue(router.isOverlayAddressForHost("HOST-A", "10.10.0.5"));
+
+        // Persistent binding for an unregistered provider is not ready/overlay.
+        router.bindHost("UNREG-HOST", new MeshRoute.HostBinding(
+                "unknownmesh", "10.99.0.1", "unreg", "Unknown", 47989));
+        assertFalse(router.isOverlayAddressForHost("UNREG-HOST", "10.99.0.1"));
+        assertFalse(router.isOverlayAddressForHost(null, "10.99.0.1"));
+        assertEquals("", router.resolveTargetIpForHost("UNREG-HOST", "10.99.0.1"));
+        assertEquals("", router.resolveTargetIpForHost("UNREG-HOST", "127.0.0.1"));
+        router.removeBinding("UNREG-HOST", "unknownmesh");
 
         router.setHostRoute("CROSS-1", MeshRoute.MESH_RELAY, "easytier", "pub");
         router.clearHostRouteForProvider("CROSS-1", "tailscale");
@@ -514,6 +530,63 @@ public class NetworkRouterTest {
         router.clearHostRouteForProvider("CROSS-1", "easytier");
         assertEquals(MeshRoute.NONE, router.getHostRoute("CROSS-1"));
         assertEquals("", router.getHostProviderId("CROSS-1"));
+    }
+
+    @Test
+    public void removeBindingOnlyClearsOwnedRouteAndDoesNotRaceOtherProvider() throws Exception {
+        NetworkRouter router = new NetworkRouter(new InMemoryStorage());
+        List<String> events = new ArrayList<>();
+        FakeProvider tailscale = new FakeProvider("tailscale", 100, events);
+        FakeProvider easyTier = new FakeProvider("easytier", 10, events);
+        router.registerProvider(tailscale);
+        router.registerProvider(easyTier);
+        router.bindHost("BIND-1", new MeshRoute.HostBinding(
+                "tailscale", "100.64.1.9", "ts-1", "Host", 47989));
+        router.bindHost("BIND-1", new MeshRoute.HostBinding(
+                "easytier", "10.126.126.42", "et-1", "Host", 47989));
+        router.setHostRoute("BIND-1", MeshRoute.MESH_RELAY, "tailscale", "hkg");
+
+        // Removing a non-owner binding must not clear the owning provider's route.
+        router.removeBinding("BIND-1", "easytier");
+        assertEquals(MeshRoute.MESH_RELAY, router.getHostRoute("BIND-1"));
+        assertEquals("tailscale", router.getHostProviderId("BIND-1"));
+        router.removeBinding("BIND-1", "tailscale");
+        assertEquals(MeshRoute.NONE, router.getHostRoute("BIND-1"));
+        assertEquals("", router.getHostProviderId("BIND-1"));
+
+        // Concurrent removeBinding(tailscale) vs another provider claiming the route:
+        // the newly claimed easytier route must never be wiped by the stale clear.
+        for (int i = 0; i < 150; i++) {
+            router.setHostRoute("RACE-BIND", MeshRoute.MESH_RELAY, "tailscale", "hkg");
+            CountDownLatch start = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(2);
+            Thread remover = new Thread(() -> {
+                try {
+                    start.await();
+                    router.removeBinding("RACE-BIND", "tailscale");
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    done.countDown();
+                }
+            });
+            Thread claimant = new Thread(() -> {
+                try {
+                    start.await();
+                    router.setHostRoute("RACE-BIND", MeshRoute.MESH_RELAY, "easytier", "pub");
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    done.countDown();
+                }
+            });
+            remover.start();
+            claimant.start();
+            start.countDown();
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals(MeshRoute.MESH_RELAY, router.getHostRoute("RACE-BIND"));
+            assertEquals("easytier", router.getHostProviderId("RACE-BIND"));
+        }
     }
 
     @Test

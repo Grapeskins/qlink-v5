@@ -136,6 +136,51 @@
 }
 @end
 
+@interface DualCheckSyntheticProvider : NSObject
+@property (nonatomic, copy) NSString *providerIdentifier;
+@property (nonatomic, copy) NSString *overlayPrefix;
+@end
+
+@implementation DualCheckSyntheticProvider
+- (instancetype)init {
+    if ((self = [super init])) {
+        _providerIdentifier = @"easytier";
+        _overlayPrefix = @"10.126.";
+    }
+    return self;
+}
+- (NSString *)providerId { return self.providerIdentifier; }
+- (NSString *)displayName { return self.providerIdentifier; }
+- (NSInteger)authType { return 1; }
+- (BOOL)supportsRelay { return YES; }
+- (BOOL)supportsPeerDiscovery { return YES; }
+- (NSInteger)mtuPacketCap { return 1024; }
+- (NSInteger)relayPreferenceRank { return 10; }
+- (BOOL)isAvailable { return YES; }
+- (BOOL)enabled { return YES; }
+- (NSInteger)phase { return 4; }
+- (NSString *)selfIP { return @"10.126.0.1"; }
+- (NSArray *)peers { return @[]; }
+- (void)startIfEnabled {}
+- (void)setEnabled:(BOOL)enabled completion:(void (^)(NSError *))completion { if (completion) completion(nil); }
+- (void)recoverIfNeededWithCompletion:(void (^)(NSError *))completion { if (completion) completion(nil); }
+- (void)refreshPeersWithCompletion:(void (^)(NSError *))completion { if (completion) completion(nil); }
+- (void)warmupPeers:(NSArray<NSString *> *)ips {}
+- (NSString *)waitForDirect:(NSString *)targetIP timeoutMs:(NSInteger)timeoutMs { return @"direct"; }
+- (NSString *)connectionModeForTargetIP:(NSString *)targetIP { return @"relay"; }
+- (BOOL)isOverlayAddress:(NSString *)addressPortString {
+    return self.overlayPrefix.length > 0 && [addressPortString hasPrefix:self.overlayPrefix];
+}
+- (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError **)error {
+    return NO;
+}
+- (void)selectTargetIP:(NSString *)targetIP basePort:(NSInteger)basePort completion:(void (^)(NSString *, NSError *))completion {
+    if (completion) completion(@"127.0.0.1", nil);
+}
+- (void)clearTarget {}
+- (BOOL)isProxiedLoopbackAddress:(NSString *)addressPortString { return NO; }
+@end
+
 @protocol DualCheckTailscaleState <NSObject>
 + (id)stoppedState;
 + (id)stateFromJSONString:(NSString *)jsonString;
@@ -351,6 +396,10 @@ static void CheckRouteSelectionAndTimeouts(id<DualCheckDataManager> dataMan) {
     id<DualCheckNetworkRouter> sharedRouter =
         [(id<DualCheckNetworkRouter>)NSClassFromString(@"SLNetworkRouter") sharedRouter];
     [sharedRouter registerProvider:readyProvider];
+    DualCheckSyntheticProvider *easyTierProvider = [[DualCheckSyntheticProvider alloc] init];
+    easyTierProvider.providerIdentifier = @"easytier";
+    easyTierProvider.overlayPrefix = @"10.126.";
+    [sharedRouter registerProvider:easyTierProvider];
 
     // End-to-end MainFrameViewController.prepareToStreamApp:
     [dataMan saveVideoBitrate:80000 forRemoteRoute:NO];
