@@ -18,7 +18,9 @@
 - (instancetype)initWithArtworkCache:(NSCache *)cache;
 - (void)updateHosts:(NSArray<TemporaryHost *> *)hosts;
 - (void)showHosts;
+- (void)showHostsAnimated:(BOOL)animated;
 - (void)showHost:(TemporaryHost *)host allApps:(BOOL)allApps;
+- (void)showHost:(TemporaryHost *)host allApps:(BOOL)allApps animated:(BOOL)animated;
 - (void)refreshArtwork;
 - (void)setInteractionEnabled:(BOOL)enabled;
 + (TemporaryApp *)desktopApplicationForHost:(TemporaryHost *)host;

@@ -10,6 +10,8 @@
 
 @implementation LoadingFrameViewController {
     BOOL presented;
+    BOOL dismissing;
+    NSMutableArray<void (^)(void)> *dismissCompletions;
 };
 
 - (void)viewDidLoad {
@@ -47,10 +49,20 @@
 
 - (void)dismissLoadingFrame:(void (^)(void))completion {
     if (presented) {
+        if (dismissCompletions == nil) {
+            dismissCompletions = [NSMutableArray array];
+        }
+        if (completion != nil) {
+            [dismissCompletions addObject:[completion copy]];
+        }
+        if (dismissing) {
+            return;
+        }
+        dismissing = YES;
         Log(LOG_I, @"Loading frame hiding start");
         [self dismissViewControllerAnimated:NO completion:^{
             Log(LOG_I, @"Loading frame hiding complete");
-            
+
             // Since presented is set to NO here rather than
             // immediately in dismissLoadingFrame, we may
             // falsely avoid displaying the loading frame if
@@ -65,9 +77,12 @@
             // Home and switching back to Moonlight while in the app grid.
             // It reproduces more easily if the VC transitions are animated.
             self->presented = NO;
-            
-            if (completion) {
-                completion();
+            self->dismissing = NO;
+
+            NSArray<void (^)(void)> *callbacks = [self->dismissCompletions copy];
+            [self->dismissCompletions removeAllObjects];
+            for (void (^callback)(void) in callbacks) {
+                callback();
             }
         }];
     }

@@ -517,22 +517,57 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 }
 @end
 
-@interface DBDeviceDetailController : UICollectionViewController <UICollectionViewDelegateFlowLayout>
+@interface DBDeviceDetailController : UIViewController <UICollectionViewDataSource, UICollectionViewDelegateFlowLayout>
 @property (nonatomic, weak) DeviceBrowserViewController *owner;
 @property (nonatomic, strong) TemporaryHost *host;
 @property (nonatomic, strong) NSCache *cache;
 @property (nonatomic) BOOL allApps;
+@property (nonatomic, readonly) UICollectionView *collectionView;
 - (void)refresh;
 @end
 @implementation DBDeviceDetailController {
-    NSArray<TemporaryApp *> *_apps; NSString *_signature; CGSize _layoutSize;
+    UICollectionView *_collectionView;
+    NSLayoutConstraint *_collectionTop;
+    NSArray<TemporaryApp *> *_apps;
+    NSString *_signature;
+    CGSize _layoutSize;
 }
-- (instancetype)init { UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init]; layout.minimumLineSpacing = 16; layout.minimumInteritemSpacing = 14; layout.sectionInset = UIEdgeInsetsMake(0, 18, 24, 18); if ((self = [super initWithCollectionViewLayout:layout])) _apps = @[]; return self; }
+- (instancetype)init {
+    if ((self = [super initWithNibName:nil bundle:nil])) {
+        _apps = @[];
+    }
+    return self;
+}
+- (UICollectionView *)collectionView {
+    return _collectionView;
+}
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.view.backgroundColor = DBBackground(); self.collectionView.backgroundColor = DBBackground(); self.view.accessibilityIdentifier = @"device-management-detail";
-    self.collectionView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
-    [self.collectionView registerClass:UICollectionViewCell.class forCellWithReuseIdentifier:@"app"];
-    [self.collectionView registerClass:DBDetailHeader.class forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"header"];
+    [super viewDidLoad];
+    self.view.backgroundColor = DBBackground();
+    self.view.accessibilityIdentifier = @"device-management-detail";
+    UICollectionViewFlowLayout *layout = [[UICollectionViewFlowLayout alloc] init];
+    layout.minimumLineSpacing = 16;
+    layout.minimumInteritemSpacing = 14;
+    layout.sectionInset = UIEdgeInsetsMake(0, 18, 24, 18);
+    _collectionView = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:layout];
+    _collectionView.translatesAutoresizingMaskIntoConstraints = NO;
+    _collectionView.backgroundColor = DBBackground();
+    _collectionView.alwaysBounceVertical = YES;
+    _collectionView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    _collectionView.dataSource = self;
+    _collectionView.delegate = self;
+    [_collectionView registerClass:UICollectionViewCell.class forCellWithReuseIdentifier:@"app"];
+    [_collectionView registerClass:DBDetailHeader.class forSupplementaryViewOfKind:UICollectionElementKindSectionHeader withReuseIdentifier:@"header"];
+    [self.view addSubview:_collectionView];
+    _collectionTop = [_collectionView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor
+                                                               constant:DBLandscapeTopInset(self.view)];
+    [NSLayoutConstraint activateConstraints:@[
+        _collectionTop,
+        [_collectionView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [_collectionView.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor],
+        [_collectionView.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor],
+    ]];
+    [self updateSafeAreaInsetsIfNeeded];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:TailscaleManagerDidUpdateStateNotification object:nil];
     [self refresh];
 }
@@ -541,6 +576,18 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 }
 - (void)handleTailscaleUpdate {
     [self refresh];
+}
+- (void)updateSafeAreaInsetsIfNeeded {
+    if (!_collectionView) return;
+    CGFloat top = DBLandscapeTopInset(self.view);
+    if (fabs(_collectionTop.constant - top) > 0.5) {
+        _collectionTop.constant = top;
+    }
+    UIEdgeInsets insets = UIEdgeInsetsMake(0, 0, self.view.safeAreaInsets.bottom, 0);
+    if (!UIEdgeInsetsEqualToEdgeInsets(_collectionView.contentInset, insets)) {
+        _collectionView.contentInset = insets;
+        _collectionView.verticalScrollIndicatorInsets = insets;
+    }
 }
 - (void)refresh {
     if (!self.isViewLoaded) return;
@@ -558,7 +605,22 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     if (![_signature isEqualToString:signature]) { _signature = signature.copy; [self.collectionView reloadData]; }
     for (DBDetailHeader *header in [self.collectionView visibleSupplementaryViewsOfKind:UICollectionElementKindSectionHeader]) [header configure:self.host cache:self.cache allApps:self.allApps];
 }
-- (void)viewDidLayoutSubviews { [super viewDidLayoutSubviews]; if (!CGSizeEqualToSize(_layoutSize, self.collectionView.bounds.size)) { _layoutSize = self.collectionView.bounds.size; [self.collectionView.collectionViewLayout invalidateLayout]; } }
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    [self updateSafeAreaInsetsIfNeeded];
+    if (!CGSizeEqualToSize(_layoutSize, _collectionView.bounds.size)) {
+        _layoutSize = _collectionView.bounds.size;
+        [_collectionView.collectionViewLayout invalidateLayout];
+    }
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self updateSafeAreaInsetsIfNeeded];
+    if (!CGSizeEqualToSize(_layoutSize, _collectionView.bounds.size)) {
+        _layoutSize = _collectionView.bounds.size;
+        [_collectionView.collectionViewLayout invalidateLayout];
+    }
+}
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section { return _apps.count; }
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
     UICollectionViewCell *cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"app" forIndexPath:indexPath]; for (UIView *view in cell.contentView.subviews) [view removeFromSuperview];
@@ -584,40 +646,196 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 }
 @end
 
+@interface DeviceBrowserViewController () <UINavigationControllerDelegate, UIGestureRecognizerDelegate>
+@end
+
 @implementation DeviceBrowserViewController {
-    DBDeviceListController *_list; DBDeviceDetailController *_detail; NSLayoutConstraint *_detailTop;
-    NSCache *_cache; NSArray<TemporaryHost *> *_hosts; NSTimer *_timer;
+    UINavigationController *_nav;
+    DBDeviceListController *_list;
+    DBDeviceDetailController *_detail;
+    NSCache *_cache;
+    NSArray<TemporaryHost *> *_hosts;
+    NSTimer *_timer;
+    BOOL _programmaticPopInProgress;
+    NSUInteger _navigationGeneration;
 }
 - (instancetype)initWithArtworkCache:(NSCache *)cache { if ((self = [super initWithNibName:nil bundle:nil])) { _cache = cache; _hosts = @[]; } return self; }
 - (void)viewDidLoad {
-    [super viewDidLoad]; self.view.backgroundColor = DBBackground();
-    _list = [[DBDeviceListController alloc] init]; _list.owner = self; _list.cache = _cache; _list.hosts = _hosts;
-    [self addChildViewController:_list]; _list.view.frame = self.view.bounds; _list.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; [self.view addSubview:_list.view]; [_list didMoveToParentViewController:self];
+    [super viewDidLoad];
+    self.view.backgroundColor = DBBackground();
+    _list = [[DBDeviceListController alloc] init];
+    _list.owner = self;
+    _list.cache = _cache;
+    _list.hosts = _hosts;
+    _nav = [[UINavigationController alloc] initWithRootViewController:_list];
+    _nav.navigationBarHidden = YES;
+    _nav.delegate = self;
+    [self addChildViewController:_nav];
+    _nav.view.frame = self.view.bounds;
+    _nav.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _nav.view.backgroundColor = DBBackground();
+    [self.view addSubview:_nav.view];
+    [_nav didMoveToParentViewController:self];
+    _nav.interactivePopGestureRecognizer.delegate = self;
+    _nav.interactivePopGestureRecognizer.enabled = YES;
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshArtwork) name:FileTransferManagerDidChange object:nil];
 }
 - (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self refreshArtwork]; [_timer invalidate]; __weak typeof(self) weakSelf = self; _timer = [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) { [weakSelf refreshArtwork]; }]; }
 - (void)viewWillDisappear:(BOOL)animated { [super viewWillDisappear:animated]; [_timer invalidate]; _timer = nil; }
-- (void)dealloc { [_timer invalidate]; [NSNotificationCenter.defaultCenter removeObserver:self]; }
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    CGFloat top = DBLandscapeTopInset(self.view);
-    if (_detailTop && fabs(_detailTop.constant - top) > 0.5) _detailTop.constant = top;
+- (void)dealloc {
+    [_timer invalidate];
+    _nav.delegate = nil;
+    _nav.interactivePopGestureRecognizer.delegate = nil;
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer == _nav.interactivePopGestureRecognizer) {
+        return _nav.viewControllers.count > 1 &&
+               _nav.transitionCoordinator == nil &&
+               self.view.userInteractionEnabled;
+    }
+    return YES;
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    if (gestureRecognizer == _nav.interactivePopGestureRecognizer &&
+        [otherGestureRecognizer.view isKindOfClass:UIScrollView.class] &&
+        [otherGestureRecognizer.view isDescendantOfView:_nav.view]) {
+        UIScrollView *scrollView = (UIScrollView *)otherGestureRecognizer.view;
+        return otherGestureRecognizer == scrollView.panGestureRecognizer;
+    }
+    return NO;
+}
+- (void)navigationController:(UINavigationController *)navigationController
+      willShowViewController:(UIViewController *)viewController
+                    animated:(BOOL)animated {
+    if (navigationController != _nav) return;
+    if (viewController == _list) {
+        [_list refresh];
+    }
+}
+- (void)navigationController:(UINavigationController *)navigationController
+       didShowViewController:(UIViewController *)viewController
+                    animated:(BOOL)animated {
+    if (navigationController != _nav) return;
+    if (viewController == _list) {
+        BOOL wasProgrammatic = _programmaticPopInProgress;
+        BOOL hadDetail = (_detail != nil);
+        _programmaticPopInProgress = NO;
+        _detail = nil;
+        [_list refresh];
+        if (!wasProgrammatic && hadDetail && self.backToHosts) {
+            self.backToHosts();
+        }
+    } else if (viewController == _detail) {
+        _programmaticPopInProgress = NO;
+        [_detail refresh];
+    }
 }
 - (void)updateHosts:(NSArray<TemporaryHost *> *)hosts {
-    _hosts = hosts.copy; _list.hosts = _hosts; [_list refresh];
-    if (_detail) { BOOL found = NO; for (TemporaryHost *host in hosts) if ([host.uuid isEqualToString:_detail.host.uuid]) { _detail.host = host; found = YES; break; }
-        if (!found && self.backToHosts) self.backToHosts(); else [_detail refresh];
+    _hosts = hosts.copy;
+    _list.hosts = _hosts;
+    [_list refresh];
+    if (_detail && !_programmaticPopInProgress) {
+        BOOL found = NO;
+        for (TemporaryHost *host in hosts) {
+            if ([host.uuid isEqualToString:_detail.host.uuid]) {
+                _detail.host = host;
+                found = YES;
+                break;
+            }
+        }
+        if (!found) {
+            if (_nav.transitionCoordinator != nil) {
+                __weak typeof(self) weakSelf = self;
+                [_nav.transitionCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        DeviceBrowserViewController *strongSelf = weakSelf;
+                        if (!strongSelf || !strongSelf->_detail || strongSelf->_programmaticPopInProgress) {
+                            return;
+                        }
+                        BOOL stillPresent = NO;
+                        for (TemporaryHost *host in strongSelf->_hosts) {
+                            if ([host.uuid isEqualToString:strongSelf->_detail.host.uuid]) {
+                                stillPresent = YES;
+                                break;
+                            }
+                        }
+                        if (!stillPresent) {
+                            if (strongSelf.backToHosts) strongSelf.backToHosts();
+                            else [strongSelf showHostsAnimated:YES];
+                        }
+                    });
+                }];
+            } else if (self.backToHosts) {
+                self.backToHosts();
+            } else {
+                [self showHostsAnimated:YES];
+            }
+        } else {
+            [_detail refresh];
+        }
     }
 }
 - (void)showHosts {
-    if (_detail) { [_detail willMoveToParentViewController:nil]; [_detail.view removeFromSuperview]; [_detail removeFromParentViewController]; _detail = nil; _detailTop = nil; }
-    _list.view.hidden = NO; [_list refresh];
+    [self showHostsAnimated:YES];
+}
+- (void)showHostsAnimated:(BOOL)animated {
+    _navigationGeneration++;
+    if (!_nav) {
+        _detail = nil;
+        _programmaticPopInProgress = NO;
+        return;
+    }
+    if (_nav.viewControllers.count > 1) {
+        if (_nav.transitionCoordinator != nil) {
+            NSUInteger generation = _navigationGeneration;
+            __weak typeof(self) weakSelf = self;
+            [_nav.transitionCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    DeviceBrowserViewController *strongSelf = weakSelf;
+                    if (strongSelf && strongSelf->_navigationGeneration == generation) {
+                        [strongSelf showHostsAnimated:animated];
+                    }
+                });
+            }];
+            return;
+        }
+        _programmaticPopInProgress = YES;
+        [_nav popToRootViewControllerAnimated:animated];
+        if (_nav.transitionCoordinator == nil) {
+            _detail = nil;
+            _programmaticPopInProgress = NO;
+            [_list refresh];
+        }
+    } else {
+        if (_nav.transitionCoordinator != nil && !_programmaticPopInProgress && _detail != nil) {
+            NSUInteger generation = _navigationGeneration;
+            __weak typeof(self) weakSelf = self;
+            [_nav.transitionCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    DeviceBrowserViewController *strongSelf = weakSelf;
+                    if (strongSelf && strongSelf->_navigationGeneration == generation && strongSelf->_nav.viewControllers.count > 1) {
+                        [strongSelf showHostsAnimated:animated];
+                    }
+                });
+            }];
+        } else if (_nav.transitionCoordinator == nil) {
+            _detail = nil;
+            _programmaticPopInProgress = NO;
+        }
+        [_list refresh];
+    }
 }
 - (void)showHost:(TemporaryHost *)host allApps:(BOOL)allApps {
-    [self loadViewIfNeeded]; if (_detail && ![_detail.host.uuid isEqualToString:host.uuid]) [self showHosts];
+    [self showHost:host allApps:allApps animated:YES];
+}
+- (void)showHost:(TemporaryHost *)host allApps:(BOOL)allApps animated:(BOOL)animated {
+    if (host == nil) return;
+    [self loadViewIfNeeded];
+    _navigationGeneration++;
     TailscaleManager *tsManager = TailscaleManager.sharedManager;
-    if (host != nil &&
-        tsManager.enabled &&
+    if (tsManager.enabled &&
         tsManager.state.phase == TailscalePhaseRunning &&
         [tsManager hostRouteForUUID:host.uuid] != TailscaleHostRouteLAN) {
         NSArray<NSString *> *ips = [tsManager tailscaleIPsForHosts:@[host]];
@@ -634,19 +852,42 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
             }
         }
     }
-    if (!_detail) {
-        _detail = [[DBDeviceDetailController alloc] init]; _detail.owner = self; _detail.cache = _cache; _detail.host = host; _detail.allApps = allApps;
-        [self addChildViewController:_detail]; _detail.view.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:_detail.view];
-        _detailTop = [_detail.view.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:DBLandscapeTopInset(self.view)];
-        [NSLayoutConstraint activateConstraints:@[_detailTop,
-            [_detail.view.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor],
-            [_detail.view.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor],
-            [_detail.view.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor]]];
-        [_detail didMoveToParentViewController:self];
-    } else { _detail.host = host; _detail.allApps = allApps; [_detail refresh]; }
-    _list.view.hidden = YES;
+    if (_detail != nil &&
+        !_programmaticPopInProgress &&
+        [_detail.host.uuid isEqualToString:host.uuid] &&
+        ([_nav.viewControllers containsObject:_detail] || _nav.transitionCoordinator != nil)) {
+        _detail.host = host;
+        _detail.allApps = allApps;
+        [_detail refresh];
+        return;
+    }
+    if (_nav.transitionCoordinator != nil) {
+        NSUInteger generation = _navigationGeneration;
+        __weak typeof(self) weakSelf = self;
+        [_nav.transitionCoordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                DeviceBrowserViewController *strongSelf = weakSelf;
+                if (strongSelf && strongSelf->_navigationGeneration == generation) {
+                    [strongSelf showHost:host allApps:allApps animated:animated];
+                }
+            });
+        }];
+        return;
+    }
+    DBDeviceDetailController *newDetail = [[DBDeviceDetailController alloc] init];
+    newDetail.owner = self;
+    newDetail.cache = _cache;
+    newDetail.host = host;
+    newDetail.allApps = allApps;
+    _detail = newDetail;
+    _programmaticPopInProgress = NO;
+    if (_nav.viewControllers.count > 1) {
+        [_nav setViewControllers:@[_list, newDetail] animated:animated];
+    } else {
+        [_nav pushViewController:newDetail animated:animated];
+    }
 }
-- (void)refreshArtwork { if (_detail) [_detail refresh]; else [_list refresh]; }
+- (void)refreshArtwork { if (_detail && !_programmaticPopInProgress) [_detail refresh]; else [_list refresh]; }
 - (void)setInteractionEnabled:(BOOL)enabled { self.view.userInteractionEnabled = enabled; }
 + (TemporaryApp *)desktopApplicationForHost:(TemporaryHost *)host {
     NSString *selected = [NSUserDefaults.standardUserDefaults stringForKey:[@"SideLantern.DesktopApp." stringByAppendingString:host.uuid]];
@@ -667,7 +908,7 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 @property (nonatomic) BOOL showInitialDetail;
 @end
 @implementation DBPreviewController
-- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; if (self.showInitialDetail) { self.showInitialDetail = NO; [self showHost:self.previewHost allApps:NO]; } }
+- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; if (self.showInitialDetail) { self.showInitialDetail = NO; [self showHost:self.previewHost allApps:NO animated:NO]; } }
 - (void)hostClicked:(TemporaryHost *)host view:(UIView *)view { [self showHost:host allApps:NO]; }
 - (void)hostLongClicked:(TemporaryHost *)host view:(UIView *)view {
     UIAlertController *menu = [UIAlertController alertControllerWithTitle:host.name message:nil preferredStyle:UIAlertControllerStyleActionSheet];

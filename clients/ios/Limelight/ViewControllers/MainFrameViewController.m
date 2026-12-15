@@ -372,9 +372,13 @@ static NSMutableSet* hostList;
                 [self hideLoadingFrame: nil];
                 return;
             }
-            
-            [self updateAppsForHost:host];
-            [self hideLoadingFrame: nil];
+
+            [self hideLoadingFrame: ^{
+                if (host != self->_selectedHost) {
+                    return;
+                }
+                [self updateAppsForHost:host];
+            }];
         });
     }
     Log(LOG_I, @"Using cached app list: %d", usingCachedAppList);
@@ -413,11 +417,15 @@ static NSMutableSet* hostList;
                     [self hideLoadingFrame: nil];
                     return;
                 }
-                
-                [self updateAppsForHost:host];
-                [self->_appManager stopRetrieving];
-                [self->_appManager retrieveAssetsFromHost:host];
-                [self hideLoadingFrame: nil];
+
+                [self hideLoadingFrame: ^{
+                    if (host != self->_selectedHost) {
+                        return;
+                    }
+                    [self updateAppsForHost:host];
+                    [self->_appManager stopRetrieving];
+                    [self->_appManager retrieveAssetsFromHost:host];
+                }];
             });
         }
     });
