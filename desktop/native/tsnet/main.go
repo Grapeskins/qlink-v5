@@ -28,10 +28,13 @@ const (
 	defaultWarmupPingTimeout  = 3 * time.Second
 	defaultFastBurstDuration  = 3 * time.Second
 	defaultFastBurstInterval  = 400 * time.Millisecond
-	defaultWaitDirectInterval = 150 * time.Millisecond
-	maxWaitDirectTimeoutMs    = 3000
-	maxConcurrentWarmupPings  = 4
-	maxConcurrentWaitDirect   = 8
+	defaultWaitDirectInterval  = 150 * time.Millisecond
+	defaultPeerPortCooldown    = 15 * time.Second
+	defaultPeerPortTimeout     = 1500 * time.Millisecond
+	maxWaitDirectTimeoutMs     = 3000
+	maxConcurrentWarmupPings   = 4
+	maxConcurrentWaitDirect    = 8
+	maxConcurrentPeerPortProbe = 4
 )
 
 type emitter struct {
@@ -79,24 +82,29 @@ type helper struct {
 	fastBurstDuration  time.Duration
 	fastBurstInterval  time.Duration
 	waitDirectInterval time.Duration
+	peerPortCooldown   time.Duration
+	peerPortTimeout    time.Duration
 
 	proxyMu sync.Mutex // Serializes inbound proxy.Start/Close with hosting state transitions; always lock before mu.
 
-	mu             sync.Mutex
-	ctx            context.Context
-	cancel         context.CancelFunc
-	server         tsnetNode
-	lc             statusClient
-	proxy          *PortProxy
-	outbound       *OutboundProxy
-	basePort       int
-	wgPort         uint16
-	hostname       string
-	hostingEnabled bool
-	lastAuth       string
-	lastStatusJSON string
-	lastPeersJSON  string
-	warmupLastPing map[string]time.Time
+	mu                sync.Mutex
+	ctx               context.Context
+	cancel            context.CancelFunc
+	server            tsnetNode
+	lc                statusClient
+	proxy             *PortProxy
+	outbound          *OutboundProxy
+	basePort          int
+	wgPort            uint16
+	hostname          string
+	hostingEnabled    bool
+	lastAuth          string
+	lastStatusJSON    string
+	lastPeersJSON     string
+	peerBasePorts     map[string]int
+	peerPortLastProbe map[string]time.Time
+	peerPortSem       chan struct{}
+	warmupLastPing    map[string]time.Time
 	warmupSem      chan struct{}
 	waitDirectSem  chan struct{}
 	burstCancel    context.CancelFunc
@@ -176,6 +184,9 @@ func (h *helper) start(cmd Command) {
 	h.lastAuth = ""
 	h.lastStatusJSON = ""
 	h.lastPeersJSON = ""
+	h.peerBasePorts = nil
+	h.peerPortLastProbe = nil
+	h.peerPortSem = nil
 	h.warmupLastPing = nil
 	h.warmupSem = nil
 	h.waitDirectSem = nil
@@ -315,6 +326,8 @@ func (h *helper) logout() {
 	hostingEnabled := h.hostingEnabled
 	h.lastAuth = ""
 	h.lastPeersJSON = ""
+	h.peerBasePorts = nil
+	h.peerPortLastProbe = nil
 	h.mu.Unlock()
 
 	if proxy != nil {
@@ -417,12 +430,135 @@ func (h *helper) refreshPeers(forceEmit bool) {
 	h.emitPeersFromStatus(st, forceEmit)
 }
 
-func (h *helper) emitPeersFromStatus(st *ipnstate.Status, forceEmit bool) {
-	peers := extractPeers(st)
-	encoded, _ := json.Marshal(peers)
-	serialized := string(encoded)
+func (h *helper) applyPeerBasePortsLocked(peers []PeerInfo) {
+	if len(h.peerBasePorts) == 0 {
+		return
+	}
+	for i := range peers {
+		if port, ok := h.peerBasePorts[peers[i].IP]; ok && port > 0 {
+			peers[i].BasePort = port
+		}
+	}
+}
+
+func (h *helper) schedulePeerPortDiscovery(peers []PeerInfo, force bool) {
+	cooldown := h.peerPortCooldown
+	if cooldown <= 0 {
+		cooldown = defaultPeerPortCooldown
+	}
+	timeout := h.peerPortTimeout
+	if timeout <= 0 {
+		timeout = defaultPeerPortTimeout
+	}
+	now := time.Now()
 
 	h.mu.Lock()
+	if h.ctx == nil || h.server == nil {
+		h.mu.Unlock()
+		return
+	}
+	if h.peerPortLastProbe == nil {
+		h.peerPortLastProbe = make(map[string]time.Time)
+	}
+	var targets []string
+	for _, peer := range peers {
+		if !peer.Online || !peer.SideLanternHost || peer.IP == "" {
+			continue
+		}
+		if !force {
+			if last, ok := h.peerPortLastProbe[peer.IP]; ok && now.Sub(last) < cooldown {
+				continue
+			}
+		}
+		h.peerPortLastProbe[peer.IP] = now
+		targets = append(targets, peer.IP)
+	}
+	if len(targets) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	if h.peerPortSem == nil {
+		h.peerPortSem = make(chan struct{}, maxConcurrentPeerPortProbe)
+	}
+	ctx := h.ctx
+	srv := h.server
+	sem := h.peerPortSem
+	workers := len(targets)
+	if workers > maxConcurrentPeerPortProbe {
+		workers = maxConcurrentPeerPortProbe
+	}
+	h.watchWG.Add(workers)
+	h.mu.Unlock()
+
+	jobs := make(chan string, len(targets))
+	for _, ip := range targets {
+		jobs <- ip
+	}
+	close(jobs)
+
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer h.watchWG.Done()
+			for ip := range jobs {
+				select {
+				case <-ctx.Done():
+					return
+				case sem <- struct{}{}:
+				}
+				if ctx.Err() != nil {
+					<-sem
+					return
+				}
+				port, err := QueryPeerBasePort(ctx, srv, ip, timeout)
+				<-sem
+				if ctx.Err() != nil {
+					return
+				}
+				if err != nil {
+					if !isActiveDiscoveryRefusal(err) {
+						continue
+					}
+					cleared := false
+					h.mu.Lock()
+					if h.ctx == ctx && h.server == srv && h.peerBasePorts != nil {
+						if _, existed := h.peerBasePorts[ip]; existed {
+							delete(h.peerBasePorts, ip)
+							cleared = true
+						}
+					}
+					h.mu.Unlock()
+					if cleared {
+						h.refreshPeers(false)
+					}
+					continue
+				}
+				changed := false
+				h.mu.Lock()
+				if h.ctx == ctx && h.server == srv {
+					if h.peerBasePorts == nil {
+						h.peerBasePorts = make(map[string]int)
+					}
+					if h.peerBasePorts[ip] != port {
+						h.peerBasePorts[ip] = port
+						changed = true
+					}
+				}
+				h.mu.Unlock()
+				if changed {
+					h.refreshPeers(false)
+				}
+			}
+		}()
+	}
+}
+
+func (h *helper) emitPeersFromStatus(st *ipnstate.Status, forceEmit bool) {
+	peers := extractPeers(st)
+
+	h.mu.Lock()
+	h.applyPeerBasePortsLocked(peers)
+	encoded, _ := json.Marshal(peers)
+	serialized := string(encoded)
 	changed := serialized != h.lastPeersJSON
 	if changed {
 		h.lastPeersJSON = serialized
@@ -432,6 +568,7 @@ func (h *helper) emitPeersFromStatus(st *ipnstate.Status, forceEmit bool) {
 	if forceEmit || changed {
 		h.out.emit(Event{Type: "peers", Peers: &peers})
 	}
+	h.schedulePeerPortDiscovery(peers, forceEmit)
 }
 
 func (h *helper) probeHost(cmd Command) {
@@ -628,8 +765,6 @@ func (h *helper) refreshStatusIfChanged() (*ipnstate.Status, []PeerInfo) {
 	}
 
 	peers := extractPeers(st)
-	peersEncoded, _ := json.Marshal(peers)
-	peersSerialized := string(peersEncoded)
 
 	// Re-check lifecycle and read current hosting/hostname fields after lc.Status() returns
 	// so concurrent set_hosting or stop() calls can never be overwritten by a stale snapshot.
@@ -638,6 +773,9 @@ func (h *helper) refreshStatusIfChanged() (*ipnstate.Status, []PeerInfo) {
 		h.mu.Unlock()
 		return nil, nil
 	}
+	h.applyPeerBasePortsLocked(peers)
+	peersEncoded, _ := json.Marshal(peers)
+	peersSerialized := string(peersEncoded)
 	ev := statusToEvent(st, h.hostname, h.hostingEnabled)
 	ev.WGPort = h.wgPort
 
@@ -1227,6 +1365,8 @@ func (h *helper) stop() {
 	h.lastAuth = ""
 	h.lastStatusJSON = ""
 	h.lastPeersJSON = ""
+	h.peerBasePorts = nil
+	h.peerPortLastProbe = nil
 	h.mu.Unlock()
 
 	if burstCancel != nil {

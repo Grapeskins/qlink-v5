@@ -5,7 +5,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
-async function checkPort(port, udp) {
+async function checkPort(port, udp, base) {
   const socket = udp ? dgram.createSocket('udp4') : net.createServer();
   try {
     await new Promise((resolve, reject) => {
@@ -14,7 +14,14 @@ async function checkPort(port, udp) {
       else socket.listen({port, host: '0.0.0.0', exclusive: true}, resolve);
     });
   } catch (error) {
-    throw new Error(`测试端口 ${port}/${udp ? 'UDP' : 'TCP'} 无法使用（${error.code}）。`);
+    const protocol = udp ? 'UDP' : 'TCP';
+    const wrapped = new Error(`端口 ${port}/${protocol} 已被占用或无法使用（${error.code}）。`);
+    wrapped.code = 'PORT_CONFLICT';
+    wrapped.conflictPort = port;
+    wrapped.conflictProtocol = protocol;
+    wrapped.conflictBasePort = base;
+    wrapped.systemCode = error.code || '';
+    throw wrapped;
   } finally {
     try { socket.close(); } catch (error) {
       if (error.code !== 'ERR_SOCKET_DGRAM_NOT_RUNNING') throw error;
@@ -23,10 +30,10 @@ async function checkPort(port, udp) {
 }
 
 async function ensurePortsAvailable(base) {
-  await checkPort(base + 1, false);
+  await checkPort(base + 1, false, base);
   await Promise.all([
-    ...[-5, 0, 21].map(offset => checkPort(base + offset, false)),
-    ...[9, 10, 11, 13].map(offset => checkPort(base + offset, true))
+    ...[-5, 0, 21].map(offset => checkPort(base + offset, false, base)),
+    ...[9, 10, 11, 13].map(offset => checkPort(base + offset, true, base))
   ]);
 }
 

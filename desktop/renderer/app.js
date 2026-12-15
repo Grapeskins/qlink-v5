@@ -115,6 +115,9 @@ let state;
 let busy = false;
 let streamDirty = false;
 let streamApplied = false;
+let hostPortDirty = false;
+let hostPortSaving = false;
+let hostPortFeedback = { key: '', values: undefined, text: '', isError: false };
 let currentPairing;
 let pairValidationFailed = false;
 let confirmation;
@@ -337,6 +340,25 @@ function renderDevicesDashboard(snapshot) {
     summaryStatus.className = `status-pill${allowRemote ? ' on' : ''}`;
   }
   setText('summary-host-note', t(allowRemote ? 'hostSummaryOn' : 'hostSummaryOff'));
+  const summaryConflict = byId('summary-port-conflict');
+  if (summaryConflict) {
+    const conflict = snapshot.portConflict;
+    summaryConflict.hidden = !conflict;
+    if (conflict) {
+      const suggested = suggestedConflictPort(conflict);
+      setText('summary-port-conflict-text', t('hostPortConflictTitle', {
+        port: conflict.port,
+        protocol: conflict.protocol || 'TCP'
+      }));
+      const switchBtn = byId('summary-port-conflict-switch');
+      if (switchBtn) {
+        switchBtn.textContent = t('hostPortConflictSwitch', { port: suggested });
+        switchBtn.disabled = busy || hostPortSaving;
+      }
+      const settingsBtn = byId('summary-port-conflict-settings');
+      if (settingsBtn) settingsBtn.disabled = busy || hostPortSaving;
+    }
+  }
   const summaryTray = byId('summary-tray-note');
   if (summaryTray) summaryTray.hidden = !allowRemote;
 
@@ -568,13 +590,43 @@ function renderHost(snapshot) {
 
   byId('host-phase').dataset.phase = snapshot.phase;
   setText('host-phase', t(activeSessions.length ? 'streaming' : phaseLabels[snapshot.phase] ?? 'statusUnknown'));
+  const portBadge = byId('host-port-badge');
+  if (portBadge) {
+    const activePort = Number(snapshot.hostPort || 47989);
+    const nonDefault = Number.isInteger(activePort) && activePort !== 47989;
+    portBadge.hidden = !nonDefault;
+    if (nonDefault) portBadge.textContent = t('hostCustomPortBadge', { port: activePort });
+  }
   setText('hostname', snapshot.localDeviceName || snapshot.hostname || 'SideLantern');
   setText('address-value', snapshot.address || '');
   byId('host-address').hidden = !snapshot.address;
   const remoteAddress = snapshot.remoteAccess?.displayAddress || '';
   setText('remote-address-value', remoteAddress);
   byId('host-remote-address').hidden = !remoteAddress;
-  setStatusMessage('host-error', snapshot.error || '');
+  const conflict = snapshot.portConflict;
+  const conflictBanner = byId('host-port-conflict');
+  if (conflictBanner) {
+    conflictBanner.hidden = !conflict;
+    if (conflict) {
+      const suggested = suggestedConflictPort(conflict);
+      setText('host-port-conflict-title', t('hostPortConflictTitle', {
+        port: conflict.port,
+        protocol: conflict.protocol || 'TCP'
+      }));
+      setText('host-port-conflict-detail', t('hostPortConflictDetail', {
+        basePort: conflict.basePort || snapshot.hostPort || 47989,
+        suggested
+      }));
+      const switchBtn = byId('host-port-conflict-switch');
+      if (switchBtn) {
+        switchBtn.textContent = t('hostPortConflictSwitch', { port: suggested });
+        switchBtn.disabled = busy || hostPortSaving;
+      }
+      const settingsBtn = byId('host-port-conflict-settings');
+      if (settingsBtn) settingsBtn.disabled = busy || hostPortSaving;
+    }
+  }
+  setStatusMessage('host-error', conflict ? '' : (snapshot.error || ''));
 
   const trayNote = byId('host-tray-note');
   if (trayNote) trayNote.hidden = !allowRemote;
@@ -863,7 +915,126 @@ function renderPermissions(snapshot) {
   }, [busy, snapshot.phase, [...requestedPermissions]]);
 }
 
+function suggestedConflictPort(conflict) {
+  return Number(conflict?.basePort) === 48989 ? 49989 : 48989;
+}
+
+const RESERVED_HOST_PORTS = new Set([47959, 47980, 47985]);
+
+function parseHostPortInput(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!/^\d+$/.test(trimmed)) return { ok: false, port: null, errorKey: 'hostPortRangeInvalid' };
+  const num = Number(trimmed);
+  if (!Number.isInteger(num) || num < 1029 || num > 65514) {
+    return { ok: false, port: null, errorKey: 'hostPortRangeInvalid' };
+  }
+  if (RESERVED_HOST_PORTS.has(num)) {
+    return { ok: false, port: null, errorKey: 'hostPortReservedDiscovery', errorValues: { port: 47980 } };
+  }
+  return { ok: true, port: num, errorKey: '' };
+}
+
+function setHostPortFeedback(message, { isError = false, key = '', values } = {}) {
+  hostPortFeedback = { key, values, text: message, isError };
+  const target = byId('host-port-feedback');
+  if (!target) return;
+  target.className = isError ? 'inline-message error' : 'inline-message';
+  setStatusMessage('host-port-feedback', key ? t(key, values) : message);
+}
+
+function openHostPortSettings() {
+  showPage('host');
+  showHostTab('settings');
+  byId('host-port')?.focus();
+}
+
+async function applyHostPort(nextPort) {
+  if (!api?.setHostPort || hostPortSaving) return false;
+  hostPortSaving = true;
+  setHostPortFeedback('', { key: 'hostPortSaving', isError: false });
+  render();
+  try {
+    const ok = await run(() => api.setHostPort(nextPort), (message) => {
+      setHostPortFeedback(message, { isError: true });
+    });
+    if (ok) {
+      hostPortDirty = false;
+      setHostPortFeedback('', { key: 'hostPortSaved', values: { port: nextPort }, isError: false });
+    }
+    return ok;
+  } finally {
+    hostPortSaving = false;
+    render();
+  }
+}
+
+function renderHostPort(snapshot) {
+  const input = byId('host-port');
+  const rangeNote = byId('host-port-range');
+  const presetBtn = byId('host-port-preset');
+  const resetBtn = byId('host-port-reset');
+  const saveBtn = byId('host-port-save');
+  if (!input) return;
+
+  const activePort = Number(snapshot.hostPort || 47989);
+  const phase = snapshot.phase || 'stopped';
+  const activeSessions = Array.isArray(snapshot.sessions) ? snapshot.sessions : [];
+  const hasActiveStreams = phase === 'running' && activeSessions.length > 0;
+  const transitioning = phase === 'starting' || phase === 'stopping';
+
+  if (!hostPortDirty) {
+    input.value = String(activePort);
+  }
+  const parsed = parseHostPortInput(input.value);
+  const candidate = parsed.ok ? parsed.port : null;
+  if (rangeNote) {
+    rangeNote.textContent = parsed.ok
+      ? t('hostPortRange', { start: candidate - 5, end: candidate + 21, mgmt: candidate + 1 })
+      : t(parsed.errorKey, parsed.errorValues);
+    rangeNote.className = parsed.ok ? 'port-range-note' : 'port-range-note error-text';
+  }
+
+  const controlsDisabled = busy || hostPortSaving || transitioning || hasActiveStreams;
+  input.disabled = controlsDisabled;
+  if (presetBtn) {
+    presetBtn.hidden = candidate === 48989;
+    presetBtn.disabled = controlsDisabled;
+  }
+  if (resetBtn) {
+    resetBtn.hidden = activePort === 47989 && candidate === 47989;
+    resetBtn.disabled = controlsDisabled;
+  }
+  if (saveBtn) {
+    const unchanged = candidate === activePort && phase !== 'error';
+    saveBtn.disabled = controlsDisabled || candidate === null || unchanged;
+    const labelKey = hostPortSaving
+      ? 'hostPortSaving'
+      : phase === 'error'
+        ? 'hostPortApplyStart'
+        : phase === 'running'
+          ? 'hostPortApplyRestart'
+          : 'hostPortSave';
+    saveBtn.textContent = t(labelKey);
+  }
+
+  const feedbackEl = byId('host-port-feedback');
+  if (feedbackEl) {
+    if (hasActiveStreams) {
+      feedbackEl.className = 'inline-message';
+      setStatusMessage('host-port-feedback', t('hostPortActiveStreamGuard'));
+    } else if (hostPortFeedback.key || hostPortFeedback.text) {
+      feedbackEl.className = hostPortFeedback.isError ? 'inline-message error' : 'inline-message';
+      setStatusMessage('host-port-feedback', hostPortFeedback.key
+        ? t(hostPortFeedback.key, hostPortFeedback.values)
+        : hostPortFeedback.text);
+    } else {
+      setStatusMessage('host-port-feedback', '');
+    }
+  }
+}
+
 function renderStream(snapshot) {
+  renderHostPort(snapshot);
   const active = snapshot.phase === 'running';
   const isMac = snapshot.platform === 'darwin';
   for (const option of Array.from(fields.encoder?.options ?? [])) {
@@ -1636,6 +1807,47 @@ byId('pin-form').addEventListener('submit', async (event) => {
   }), (message) => setStatusMessage('pair-feedback', message));
   if (success && pairDialog.open) pairDialog.close();
 });
+
+byId('host-port')?.addEventListener('input', () => {
+  hostPortDirty = true;
+  if (hostPortFeedback.isError || hostPortFeedback.key === 'hostPortSaved') {
+    setHostPortFeedback('');
+  }
+  if (state) renderHostPort(state);
+});
+byId('host-port-preset')?.addEventListener('click', () => {
+  const input = byId('host-port');
+  if (!input) return;
+  input.value = '48989';
+  hostPortDirty = true;
+  if (state) renderHostPort(state);
+});
+byId('host-port-reset')?.addEventListener('click', () => {
+  const input = byId('host-port');
+  if (!input) return;
+  input.value = '47989';
+  hostPortDirty = true;
+  if (state) renderHostPort(state);
+});
+byId('host-port-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const parsed = parseHostPortInput(byId('host-port')?.value);
+  if (!parsed.ok) {
+    setHostPortFeedback('', { key: parsed.errorKey, values: parsed.errorValues, isError: true });
+    return;
+  }
+  await applyHostPort(parsed.port);
+});
+byId('host-port-conflict-switch')?.addEventListener('click', () => {
+  if (!state?.portConflict) return;
+  void applyHostPort(suggestedConflictPort(state.portConflict));
+});
+byId('host-port-conflict-settings')?.addEventListener('click', openHostPortSettings);
+byId('summary-port-conflict-switch')?.addEventListener('click', () => {
+  if (!state?.portConflict) return;
+  void applyHostPort(suggestedConflictPort(state.portConflict));
+});
+byId('summary-port-conflict-settings')?.addEventListener('click', openHostPortSettings);
 
 function markStreamFormDirty() {
   streamDirty = true;

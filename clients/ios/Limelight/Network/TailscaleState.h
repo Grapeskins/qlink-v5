@@ -80,8 +80,12 @@ typedef void (^TailscaleRelayUpgradeRestoreHandler)(NSInteger targetBitrateKbps)
 @property (nonatomic, copy, readonly) NSString *os;
 @property (nonatomic, readonly) BOOL online;
 @property (nonatomic, readonly) BOOL isSideLantern;
+@property (nonatomic, readonly) NSInteger basePort;
+@property (nonatomic, readonly) BOOL hasDiscoveredBasePort;
 @property (nonatomic, copy, readonly) NSString *connectionMode;
 @property (nonatomic, copy, readonly) NSString *relay;
+
+- (NSInteger)resolvedBasePortWithFallback:(NSInteger)fallbackPort;
 
 - (instancetype)initWithPeerID:(NSString *)peerID
                       hostname:(NSString *)hostname
@@ -92,6 +96,29 @@ typedef void (^TailscaleRelayUpgradeRestoreHandler)(NSInteger targetBitrateKbps)
                  isSideLantern:(BOOL)isSideLantern
                 connectionMode:(NSString *)connectionMode
                          relay:(NSString *)relay;
+
+- (instancetype)initWithPeerID:(NSString *)peerID
+                      hostname:(NSString *)hostname
+                       dnsName:(NSString *)dnsName
+                            ip:(NSString *)ip
+                            os:(NSString *)os
+                        online:(BOOL)online
+                 isSideLantern:(BOOL)isSideLantern
+                connectionMode:(NSString *)connectionMode
+                         relay:(NSString *)relay
+                      basePort:(NSInteger)basePort;
+
+- (instancetype)initWithPeerID:(NSString *)peerID
+                      hostname:(NSString *)hostname
+                       dnsName:(NSString *)dnsName
+                            ip:(NSString *)ip
+                            os:(NSString *)os
+                        online:(BOOL)online
+                 isSideLantern:(BOOL)isSideLantern
+                connectionMode:(NSString *)connectionMode
+                         relay:(NSString *)relay
+                      basePort:(NSInteger)basePort
+         hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort;
 
 - (NSString *)displayName;
 

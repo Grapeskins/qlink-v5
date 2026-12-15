@@ -628,6 +628,7 @@ static NSMutableSet* hostList;
         void (^fetchServerInfoAndEnter)(void) = ^{
 #if !TARGET_OS_TV
             BOOL usingLoopback = TailscaleIsLoopbackAddress(host.activeAddress);
+            NSString *savedActive = usingLoopback ? [host.activeAddress copy] : nil;
             NSString *savedAddress = usingLoopback ? host.address : nil;
             NSString *savedLocal = usingLoopback ? host.localAddress : nil;
             NSString *savedExternal = usingLoopback ? host.externalAddress : nil;
@@ -681,7 +682,7 @@ static NSMutableSet* hostList;
                     if (savedLocal.length > 0) host.localAddress = savedLocal;
                     if (savedExternal.length > 0) host.externalAddress = savedExternal;
                     if (savedIPv6.length > 0) host.ipv6Address = savedIPv6;
-                    host.activeAddress = @"127.0.0.1";
+                    host.activeAddress = savedActive.length > 0 ? savedActive : @"127.0.0.1";
                 }
 #endif
                 host.state = StateOnline;

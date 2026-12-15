@@ -236,6 +236,8 @@ public final class TailscaleState {
         public final String os;
         public final boolean online;
         public final boolean isSideLantern;
+        public final int basePort;
+        public final boolean hasDiscoveredBasePort;
         public final String connectionMode;
         public final String relay;
 
@@ -246,7 +248,7 @@ public final class TailscaleState {
                     String os,
                     boolean online,
                     boolean isSideLantern) {
-            this(id, hostname, dnsName, ip, os, online, isSideLantern, MODE_IDLE, "");
+            this(id, hostname, dnsName, ip, os, online, isSideLantern, MODE_IDLE, "", DEFAULT_BASE_PORT, false);
         }
 
         public Peer(String id,
@@ -258,6 +260,34 @@ public final class TailscaleState {
                     boolean isSideLantern,
                     String connectionMode,
                     String relay) {
+            this(id, hostname, dnsName, ip, os, online, isSideLantern, connectionMode, relay, DEFAULT_BASE_PORT, false);
+        }
+
+        public Peer(String id,
+                    String hostname,
+                    String dnsName,
+                    String ip,
+                    String os,
+                    boolean online,
+                    boolean isSideLantern,
+                    String connectionMode,
+                    String relay,
+                    int basePort) {
+            this(id, hostname, dnsName, ip, os, online, isSideLantern, connectionMode, relay, basePort,
+                    basePort >= 1029 && basePort <= 65514);
+        }
+
+        public Peer(String id,
+                    String hostname,
+                    String dnsName,
+                    String ip,
+                    String os,
+                    boolean online,
+                    boolean isSideLantern,
+                    String connectionMode,
+                    String relay,
+                    int basePort,
+                    boolean hasDiscoveredBasePort) {
             this.id = id != null ? id : "";
             this.hostname = hostname != null ? hostname : "";
             this.dnsName = dnsName != null ? dnsName : "";
@@ -265,9 +295,21 @@ public final class TailscaleState {
             this.os = os != null ? os : "";
             this.online = online;
             this.isSideLantern = isSideLantern;
+            boolean validPort = basePort >= 1029 && basePort <= 65514;
+            this.basePort = validPort ? basePort : DEFAULT_BASE_PORT;
+            this.hasDiscoveredBasePort = hasDiscoveredBasePort && validPort;
             this.connectionMode = (connectionMode != null && !connectionMode.isEmpty())
                     ? connectionMode : MODE_IDLE;
             this.relay = relay != null ? relay : "";
+        }
+
+        public int resolveBasePort(int fallbackBasePort) {
+            if (hasDiscoveredBasePort) {
+                return basePort;
+            }
+            return (fallbackBasePort >= 1029 && fallbackBasePort <= 65514)
+                    ? fallbackBasePort
+                    : DEFAULT_BASE_PORT;
         }
 
         public boolean isDirect() {
@@ -413,6 +455,15 @@ public final class TailscaleState {
                     boolean isSl = p.has("isSideLantern")
                             ? p.optBoolean("isSideLantern", false)
                             : pHostname.toLowerCase(Locale.ROOT).endsWith("-sl-server");
+                    int pBasePort = DEFAULT_BASE_PORT;
+                    boolean hasDiscoveredBasePort = false;
+                    if (p.has("basePort") && !p.isNull("basePort")) {
+                        int rawBasePort = p.optInt("basePort", 0);
+                        if (rawBasePort >= 1029 && rawBasePort <= 65514) {
+                            pBasePort = rawBasePort;
+                            hasDiscoveredBasePort = true;
+                        }
+                    }
                     parsedPeers.add(new Peer(
                             p.optString("id", ""),
                             pHostname,
@@ -422,7 +473,9 @@ public final class TailscaleState {
                             p.optBoolean("online", false),
                             isSl,
                             p.optString("connectionMode", MODE_IDLE),
-                            p.optString("relay", "")
+                            p.optString("relay", ""),
+                            pBasePort,
+                            hasDiscoveredBasePort
                     ));
                 }
             }
@@ -433,6 +486,11 @@ public final class TailscaleState {
         } catch (JSONException e) {
             return stopped();
         }
+    }
+
+    public static int resolvePeerBasePort(Peer peer, PeerBinding binding) {
+        int fallback = (binding != null && binding.basePort > 0) ? binding.basePort : DEFAULT_BASE_PORT;
+        return peer != null ? peer.resolveBasePort(fallback) : fallback;
     }
 
     /**

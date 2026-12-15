@@ -8,7 +8,8 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { promisify } = require('node:util');
 const { createHostController } = require('./lib/host-controller.cjs');
-const { prepareProfile } = require('./lib/profile.cjs');
+const { applyHostPortChange, createSerializedRunner } = require('./lib/host-port.cjs');
+const { prepareProfile, syncProfilePort } = require('./lib/profile.cjs');
 const { ensurePortsAvailable, launchEngine, waitForEngine } = require('./lib/engine.cjs');
 const { createSunshineClient } = require('./lib/sunshine-api.cjs');
 const { createVirtualDisplay } = require('./lib/virtual-display.cjs');
@@ -17,7 +18,13 @@ const { createMacPngConverter, createWindowsPngConverter, ensurePngCover } = req
 const { exportSunshineProfile, restoreSunshineProfile } = require('./lib/migration.cjs');
 const { macosBackupStorage } = require('./lib/macos-backup-storage.cjs');
 const { windowsBackupStorage } = require('./lib/windows-backup-storage.cjs');
-const { languageFromWindows, validatePreferences } = require('./lib/preferences.cjs');
+const {
+  DEFAULT_HOST_PORT,
+  languageFromWindows,
+  resolveActiveHostPort,
+  validateHostPort,
+  validatePreferences
+} = require('./lib/preferences.cjs');
 const { openPermissionSettings } = require('./lib/mac-permission-settings.cjs');
 const { loadOrCreateClientIdentity } = require('./lib/client-identity.cjs');
 const { createClientStore, parseResolution, resolveStreamBitrateKbps } = require('./lib/client-store.cjs');
@@ -31,7 +38,11 @@ const { translate } = require('./renderer/i18n.js');
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
 const installed = app.isPackaged;
-const port = installed ? 47989 : Number(process.env.SIDELANTERN_TEST_PORT ?? 48989);
+let hostPort = resolveActiveHostPort({
+  installed,
+  preferences: null,
+  envTestPort: process.env.SIDELANTERN_TEST_PORT
+});
 const rendererFile = path.join(__dirname, 'renderer', 'index.html');
 const defaultPreferences = {theme: 'system', launchAtLogin: false};
 const smoke = process.argv.includes('--smoke-test');
@@ -126,7 +137,7 @@ const tailscale = (isMac || isWin) && existsSync(tsnetBinary)
   ? createTailscaleController({
       binaryPath: tsnetBinary,
       stateDirectory: path.join(dataDir, 'tailscale'),
-      port,
+      port: hostPort,
       hostname: formatTailscaleHostname(os.hostname()),
       initialHostingEnabled: false,
       openExternal: url => shell.openExternal(url),
@@ -359,7 +370,7 @@ function getMergedRemoteDevices() {
     tailscalePeers: ts.peers || [],
     tailscaleEnabled: ts.enabled && ts.phase === 'running',
     localAddresses,
-    localPort: port
+    localPort: hostPort
   });
 }
 
@@ -368,7 +379,8 @@ function state() {
   const address = localIps[0];
   const ts = tailscale.getState();
   const cs = clientStore.getState();
-  const displayAddress = ts.phase === 'running' && ts.ip ? (installed ? ts.ip : `${ts.ip}:${port}`) : '';
+  const showExplicitPort = hostPort !== DEFAULT_HOST_PORT || !installed;
+  const displayAddress = ts.phase === 'running' && ts.ip ? (showExplicitPort ? `${ts.ip}:${hostPort}` : ts.ip) : '';
   const localDeviceName = os.hostname().replace(/\.local\.?$/i, '') || 'SideLantern';
   return {
     ...host.getState(),
@@ -385,8 +397,10 @@ function state() {
     platform: process.platform,
     hostname: 'SideLantern',
     localDeviceName,
-    address: address ? (installed ? address : `${address}:${port}`) : '',
-    managementPort: port + 1,
+    address: address ? (showExplicitPort ? `${address}:${hostPort}` : address) : '',
+    hostPort,
+    defaultHostPort: DEFAULT_HOST_PORT,
+    managementPort: hostPort + 1,
     version: app.getVersion()
   };
 }
@@ -401,8 +415,8 @@ async function openPrivateHost() {
   if (!isMac && process.platform !== 'win32') throw new Error('当前版本仅支持 Windows 和 macOS。');
   if (!source) throw new Error('请将 SIDELANTERN_ENGINE_DIR 指向用于测试的 Sunshine 程序目录。');
   await ensureEncryption();
-  const profile = await prepareProfile({source, target: privateHost, port, storage, installed});
-  await ensurePortsAvailable(port);
+  const profile = await prepareProfile({source, target: privateHost, port: hostPort, storage, installed});
+  await ensurePortsAvailable(hostPort);
   if (!isMac && !installed) {
     const helperSource = path.join(__dirname, 'native', 'ShutdownHost.cs');
     const compiler = path.join(process.env.SystemRoot || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
@@ -414,11 +428,11 @@ async function openPrivateHost() {
     }
   }
   const engine = !isMac && installed
-    ? await require('./lib/windows-service.cjs').launchServiceEngine({port})
-    : launchEngine(profile, port);
+    ? await require('./lib/windows-service.cjs').launchServiceEngine({port: hostPort})
+    : launchEngine(profile, hostPort);
   try {
     const {client, settings} = await waitForEngine({
-      engine, profile, port, createClient: createSunshineClient, timeout: smoke ? 45000 : undefined
+      engine, profile, port: hostPort, createClient: createSunshineClient, timeout: smoke ? 45000 : undefined
     });
     return {engine, client, settings, outputId: await client.getOutput()};
   } catch (error) {
@@ -508,7 +522,7 @@ async function setAllowRemoteControl(enabled) {
   const next = Boolean(enabled);
   logDesktop(`allowRemoteControl -> ${next}`);
   await clientStore.setAllowRemoteControl(next);
-  await tailscale.setHosting(next, port).catch(() => {});
+  await tailscale.setHosting(next, hostPort).catch(() => {});
   if (next) {
     if (host.getState().phase !== 'running') {
       await host.start();
@@ -535,7 +549,41 @@ async function loadPreferences() {
     if (error.code !== 'ENOENT') console.error('Could not read application preferences:', error.message);
   }
   nativeTheme.themeSource = preferences.theme;
+  hostPort = resolveActiveHostPort({
+    installed,
+    preferences,
+    envTestPort: process.env.SIDELANTERN_TEST_PORT
+  });
 }
+
+const setHostPort = createSerializedRunner(async (rawPort) => {
+  const previousPort = hostPort;
+  const phase = host.getState().phase;
+  await applyHostPortChange({
+    rawPort,
+    currentPort: previousPort,
+    installed,
+    allowRemoteControl: clientStore.getState().allowRemoteControl,
+    host,
+    ensurePortsAvailable,
+    persistPort: nextPort => {
+      logDesktop(`hostPort change requested: ${previousPort} -> ${nextPort} (phase=${phase})`);
+      const saveJob = preferencesWrite.then(() => setPreferences({hostPort: nextPort}));
+      preferencesWrite = saveJob.catch(() => {});
+      return saveJob;
+    },
+    syncConfigPort: nextPort => syncProfilePort(path.join(privateHost, 'config', 'sunshine.conf'), nextPort),
+    updateTailscaleHosting: (enabled, nextPort) => tailscale.setHosting(enabled, nextPort),
+    syncRemoteAccess: syncRemoteAccessToEngine,
+    refreshDisplay,
+    translateError: (key, values) => translate(preferences.language, key, values),
+    onApplied: nextPort => { hostPort = nextPort; }
+  });
+  updateTrayMenu();
+  publish();
+  logDesktop(`hostPort active=${hostPort}`);
+  return state();
+});
 
 async function setPreferences(patch) {
   const updated = validatePreferences({...preferences, ...patch}, preferences.language);
@@ -614,6 +662,7 @@ async function exportLogs() {
     nodeVersion: process.versions.node,
     packaged: installed,
     hostPhase: snapshot.phase,
+    hostPort: snapshot.hostPort,
     allowRemoteControl: snapshot.allowRemoteControl,
     tailscalePhase: snapshot.remoteAccess?.phase || 'stopped',
     tailscaleMode: snapshot.remoteAccess?.connectionMode || '',
@@ -691,7 +740,7 @@ function registerIpc() {
     start: async () => {
       logDesktop('host start requested');
       await clientStore.setAllowRemoteControl(true);
-      await tailscale.setHosting(true, port).catch(() => {});
+      await tailscale.setHosting(true, hostPort).catch(() => {});
       await host.start();
       await syncRemoteAccessToEngine();
       await refreshDisplay(true);
@@ -703,7 +752,7 @@ function registerIpc() {
       logDesktop('host stop requested');
       await clientStore.setAllowRemoteControl(false);
       await host.stop();
-      await tailscale.setHosting(false, port).catch(() => {});
+      await tailscale.setHosting(false, hostPort).catch(() => {});
       await refreshDisplay(true);
       updateTrayMenu();
       logDesktop('host stopped');
@@ -1056,6 +1105,7 @@ function registerIpc() {
       await refreshDisplay(true);
       return state();
     },
+    setHostPort: value => setHostPort(typeof value === 'object' && value !== null ? value.port : value),
     setPreferences: patch => {
       const job = preferencesWrite.then(() => setPreferences(patch));
       preferencesWrite = job.catch(() => {});
@@ -1220,19 +1270,19 @@ function requestsMigration(args) {
 
 async function boot() {
   await fs.mkdir(dataDir, {recursive: true});
-  logDesktop(`startup version=${app.getVersion()} platform=${process.platform} arch=${process.arch} packaged=${installed} port=${port}`);
   if (await migrateProfile()) {
     app.exit(0);
     return;
   }
   await loadPreferences();
+  logDesktop(`startup version=${app.getVersion()} platform=${process.platform} arch=${process.arch} packaged=${installed} port=${hostPort}`);
   const clientState = await clientStore.load();
   await ensureClientIdentity().catch(err => {
     console.error('Client identity init failed:', err.message);
     logDesktop(`client identity init failed: ${err.message}`);
   });
   if (!smoke) {
-    await tailscale.setHosting(clientState.allowRemoteControl, port).catch(() => {});
+    await tailscale.setHosting(clientState.allowRemoteControl, hostPort).catch(() => {});
     await tailscale.load();
     lanDiscovery.start();
     registerPowerMonitor();
@@ -1288,7 +1338,7 @@ async function boot() {
       })()`);
       if (!success) throw new Error('Streaming app changes did not round-trip through the management API.');
     }
-    console.log(`SideLantern smoke passed: renderer release and restore, theme, language, authenticated API, private host on port ${port}.`);
+    console.log(`SideLantern smoke passed: renderer release and restore, theme, language, authenticated API, private host on port ${hostPort}.`);
     if (!process.argv.includes('--smoke-hold')) await requestQuit();
     return;
   }

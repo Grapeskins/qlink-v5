@@ -348,6 +348,54 @@ TailscaleRelayBitratePlan TailscaleResolveRelayBitratePlan(NSInteger userRemoteB
                  isSideLantern:(BOOL)isSideLantern
                 connectionMode:(NSString *)connectionMode
                          relay:(NSString *)relay {
+    return [self initWithPeerID:peerID
+                       hostname:hostname
+                        dnsName:dnsName
+                             ip:ip
+                             os:os
+                         online:online
+                  isSideLantern:isSideLantern
+                 connectionMode:connectionMode
+                          relay:relay
+                       basePort:47989
+          hasDiscoveredBasePort:NO];
+}
+
+- (instancetype)initWithPeerID:(NSString *)peerID
+                      hostname:(NSString *)hostname
+                       dnsName:(NSString *)dnsName
+                            ip:(NSString *)ip
+                            os:(NSString *)os
+                        online:(BOOL)online
+                 isSideLantern:(BOOL)isSideLantern
+                connectionMode:(NSString *)connectionMode
+                         relay:(NSString *)relay
+                      basePort:(NSInteger)basePort {
+    BOOL validPort = (basePort >= 1029 && basePort <= 65514);
+    return [self initWithPeerID:peerID
+                       hostname:hostname
+                        dnsName:dnsName
+                             ip:ip
+                             os:os
+                         online:online
+                  isSideLantern:isSideLantern
+                 connectionMode:connectionMode
+                          relay:relay
+                       basePort:validPort ? basePort : 47989
+          hasDiscoveredBasePort:validPort];
+}
+
+- (instancetype)initWithPeerID:(NSString *)peerID
+                      hostname:(NSString *)hostname
+                       dnsName:(NSString *)dnsName
+                            ip:(NSString *)ip
+                            os:(NSString *)os
+                        online:(BOOL)online
+                 isSideLantern:(BOOL)isSideLantern
+                connectionMode:(NSString *)connectionMode
+                         relay:(NSString *)relay
+                      basePort:(NSInteger)basePort
+         hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort {
     if ((self = [super init])) {
         _peerID = [peerID copy];
         _hostname = [hostname copy];
@@ -356,10 +404,20 @@ TailscaleRelayBitratePlan TailscaleResolveRelayBitratePlan(NSInteger userRemoteB
         _os = [os copy];
         _online = online;
         _isSideLantern = isSideLantern;
+        BOOL validPort = (basePort >= 1029 && basePort <= 65514);
+        _basePort = validPort ? basePort : 47989;
+        _hasDiscoveredBasePort = hasDiscoveredBasePort && validPort;
         _connectionMode = connectionMode.length > 0 ? [connectionMode copy] : @"idle";
         _relay = [relay copy] ?: @"";
     }
     return self;
+}
+
+- (NSInteger)resolvedBasePortWithFallback:(NSInteger)fallbackPort {
+    if (_hasDiscoveredBasePort) {
+        return _basePort;
+    }
+    return (fallbackPort >= 1029 && fallbackPort <= 65514) ? fallbackPort : 47989;
 }
 
 - (NSString *)displayName {
@@ -471,6 +529,16 @@ TailscaleRelayBitratePlan TailscaleResolveRelayBitratePlan(NSInteger userRemoteB
                 peerConnectionMode = @"idle";
             }
             NSString *peerRelay = TailscaleStringField(peerDict, @"relay");
+            id rawBasePort = peerDict[@"basePort"];
+            NSInteger peerBasePort = 47989;
+            BOOL hasDiscoveredBasePort = NO;
+            if ([rawBasePort isKindOfClass:NSNumber.class]) {
+                NSInteger candidatePort = [(NSNumber *)rawBasePort integerValue];
+                if (candidatePort >= 1029 && candidatePort <= 65514) {
+                    peerBasePort = candidatePort;
+                    hasDiscoveredBasePort = YES;
+                }
+            }
             TailscalePeer *peer = [[TailscalePeer alloc] initWithPeerID:TailscaleStringField(peerDict, @"id")
                                                                hostname:peerHost
                                                                 dnsName:TailscaleStringField(peerDict, @"dnsName")
@@ -479,7 +547,9 @@ TailscaleRelayBitratePlan TailscaleResolveRelayBitratePlan(NSInteger userRemoteB
                                                                  online:TailscaleBoolField(peerDict, @"online")
                                                           isSideLantern:isSideLantern
                                                          connectionMode:peerConnectionMode
-                                                                  relay:peerRelay];
+                                                                  relay:peerRelay
+                                                               basePort:peerBasePort
+                                                  hasDiscoveredBasePort:hasDiscoveredBasePort];
             [peers addObject:peer];
         }
     }

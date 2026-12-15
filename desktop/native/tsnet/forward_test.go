@@ -262,7 +262,7 @@ func TestPortProxyBindsConcreteUDPAddresses(t *testing.T) {
 	if err := proxy.Start(ctx, mock, 47989, []string{"100.64.0.10", "100.64.0.10"}); err != nil {
 		t.Fatalf("Start failed: %v", err)
 	}
-	if !slices.Equal(mock.tcpAddrs, []string{":47984", ":47989", ":48010"}) {
+	if !slices.Equal(mock.tcpAddrs, []string{":47984", ":47989", ":48010", ":47980"}) {
 		t.Fatalf("unexpected TCP listeners: %v", mock.tcpAddrs)
 	}
 	if !slices.Equal(mock.udpAddrs, []string{"100.64.0.10:47998", "100.64.0.10:47999", "100.64.0.10:48000"}) {
@@ -281,8 +281,8 @@ func TestPortProxyBindsConcreteUDPAddresses(t *testing.T) {
 	if err := proxy.Start(ctx, mock, 47989, []string{"100.64.0.20"}); err != nil {
 		t.Fatalf("rebind Start failed: %v", err)
 	}
-	if len(mock.udpAddrs) != 6 || mock.closedCount != 6 {
-		t.Fatalf("expected old 6 sockets closed and 3 new UDP sockets opened, got udp=%d closed=%d", len(mock.udpAddrs), mock.closedCount)
+	if len(mock.udpAddrs) != 6 || mock.closedCount != 7 {
+		t.Fatalf("expected old 7 sockets closed and 3 new UDP sockets opened, got udp=%d closed=%d", len(mock.udpAddrs), mock.closedCount)
 	}
 
 	if err := proxy.Close(); err != nil {
@@ -630,4 +630,109 @@ func TestOutboundProxyRewritesEncryptedRTSPSetupServerPorts(t *testing.T) {
 	if !slices.Equal(gotFrames, wantFrames) {
 		t.Fatalf("encrypted RTSP rewrite mismatch:\ngot:  %#v\nwant: %#v", gotFrames, wantFrames)
 	}
+}
+
+type realLoopbackDiscoveryServer struct {
+	mu          sync.Mutex
+	closedCount int
+	discoveryLn net.Listener
+	tcpAddrs    []string
+}
+
+func (s *realLoopbackDiscoveryServer) Listen(network, addr string) (net.Listener, error) {
+	s.mu.Lock()
+	s.tcpAddrs = append(s.tcpAddrs, addr)
+	s.mu.Unlock()
+	if addr == fmt.Sprintf(":%d", DiscoveryPort) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		s.discoveryLn = ln
+		s.mu.Unlock()
+		return ln, nil
+	}
+	return &noopListener{mu: &s.mu, closed: &s.closedCount, ch: make(chan struct{})}, nil
+}
+
+func (s *realLoopbackDiscoveryServer) ListenPacket(network, addr string) (net.PacketConn, error) {
+	return &noopPacketConn{mu: &s.mu, closed: &s.closedCount, ch: make(chan struct{})}, nil
+}
+
+type testDialerFunc func(ctx context.Context, network, address string) (net.Conn, error)
+
+func (f testDialerFunc) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+	return f(ctx, network, address)
+}
+
+func TestPortProxyDiscoveryEndpointAndQuery(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv := &realLoopbackDiscoveryServer{}
+	proxy := &PortProxy{}
+	if err := proxy.Start(ctx, srv, 48989, []string{"100.64.0.10"}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer proxy.Close()
+
+	srv.mu.Lock()
+	discAddr := srv.discoveryLn.Addr().String()
+	srv.mu.Unlock()
+
+	dialer := testDialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address == fmt.Sprintf("100.64.0.10:%d", DiscoveryPort) {
+			return net.DialTimeout("tcp4", discAddr, time.Second)
+		}
+		return nil, fmt.Errorf("unexpected dial %s", address)
+	})
+
+	port, err := QueryPeerBasePort(ctx, dialer, "100.64.0.10", time.Second)
+	if err != nil {
+		t.Fatalf("QueryPeerBasePort failed: %v", err)
+	}
+	if port != 48989 {
+		t.Fatalf("QueryPeerBasePort = %d, want 48989", port)
+	}
+
+	// Colliding basePort (47985 -> HTTPS 47980 == DiscoveryPort) skips discovery cleanly without failing.
+	srv2 := &realLoopbackDiscoveryServer{}
+	if err := proxy.Start(ctx, srv2, 47985, []string{"100.64.0.10"}); err != nil {
+		t.Fatalf("Start with colliding discovery port failed: %v", err)
+	}
+	srv2.mu.Lock()
+	gotAddrs := append([]string(nil), srv2.tcpAddrs...)
+	srv2.mu.Unlock()
+	if !slices.Equal(gotAddrs, []string{":47980", ":47985", ":48006"}) {
+		t.Fatalf("expected only 3 GameStream TCP listeners when colliding with DiscoveryPort, got %v", gotAddrs)
+	}
+	proxy.mu.Lock()
+	hasDisc := proxy.discovery != nil
+	proxy.mu.Unlock()
+	if hasDisc {
+		t.Fatalf("expected discovery server to be nil when basePort-5 == DiscoveryPort")
+	}
+}
+
+func TestPortProxyConcurrentStartAndCloseNoRace(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	proxy := &PortProxy{}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			port := 48989 + idx*40
+			for j := 0; j < 5; j++ {
+				srv := &realLoopbackDiscoveryServer{}
+				_ = proxy.Start(ctx, srv, port, []string{"100.64.0.10"})
+				_ = proxy.Close()
+			}
+		}(i)
+	}
+	wg.Wait()
+	_ = proxy.Close()
 }

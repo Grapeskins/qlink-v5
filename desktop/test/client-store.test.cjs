@@ -111,7 +111,13 @@ test('validates invalid ports and stream settings cleanly', async (t) => {
   const store = createClientStore({ dataDirectory: dir });
   await store.load();
 
-  await assert.rejects(() => store.upsertHost({ name: 'Bad', address: '192.168.1.5', port: 80 }), /1024/);
+  await assert.rejects(() => store.upsertHost({ name: 'Bad', address: '192.168.1.5', port: 80 }), /1029/);
+  await assert.rejects(() => store.upsertHost({ name: 'Bad', address: '192.168.1.5', port: 1028 }), /1029/);
+  await assert.rejects(() => store.upsertHost({ name: 'Bad', address: '192.168.1.5', port: 65515 }), /65514/);
+  const minValid = await store.upsertHost({ name: 'Min', address: '192.168.1.6', port: 1029 });
+  assert.equal(minValid.port, 1029);
+  const maxValid = await store.upsertHost({ name: 'Max', address: '192.168.1.7', port: 65514 });
+  assert.equal(maxValid.port, 65514);
   await assert.rejects(() => store.upsertHost({ name: 'Bad', address: 'bad host/name', port: 47989 }), /有效的 IP/);
   await assert.rejects(() => store.updateStreamSettings({ fps: 999 }), /帧率/);
   await assert.rejects(() => store.updateStreamSettings({ bitrateKbps: 100 }), /码率/);

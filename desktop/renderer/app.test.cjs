@@ -1191,3 +1191,93 @@ test('triggers warmupRemoteDevices on Remote Devices view and surfaces non-block
   assert.equal(renderer.element('action-notice').hidden, true);
   assert.equal(renderer.element('action-message').textContent, '');
 });
+
+test('host port settings supports coexistence presets, live range preview, active-stream guard, and startup port-conflict recovery', async () => {
+  const portCalls = [];
+  const conflictState = getState({
+    phase: 'error',
+    allowRemoteControl: true,
+    hostPort: 47989,
+    address: '192.168.1.42',
+    error: '端口 47989/TCP 已被占用或无法使用（EADDRINUSE）。',
+    portConflict: { port: 47989, protocol: 'TCP', basePort: 47989, systemCode: 'EADDRINUSE' },
+    preferences: { theme: 'system', launchAtLogin: false, language: 'zh-CN' }
+  });
+
+  const renderer = mount(conflictState, undefined, undefined, {
+    async setHostPort(nextPort) {
+      portCalls.push(nextPort);
+      return getState({
+        phase: 'running',
+        allowRemoteControl: true,
+        hostPort: nextPort,
+        address: nextPort === 47989 ? '192.168.1.42' : `192.168.1.42:${nextPort}`,
+        portConflict: null,
+        error: null,
+        sessions: [],
+        preferences: { theme: 'system', launchAtLogin: false, language: 'zh-CN', hostPort: nextPort }
+      });
+    }
+  });
+  await nextTurn();
+
+  // Conflict banners are visible on both Devices host summary and This Host page
+  assert.equal(renderer.element('summary-port-conflict').hidden, false);
+  assert.equal(renderer.element('host-port-conflict').hidden, false);
+  assert.match(renderer.element('host-port-conflict-title').textContent, /47989\/TCP/);
+  assert.match(renderer.element('host-port-conflict-switch').textContent, /48989/);
+  // Plain host-error is suppressed while structured conflict banner is visible
+  assert.equal(renderer.element('host-error').hidden, true);
+
+  // Host port input remains enabled even while host is in error state (outside disabled #stream-fields)
+  assert.equal(renderer.element('stream-fields').disabled, true);
+  assert.equal(renderer.element('host-port').disabled, false);
+  assert.match(renderer.element('host-port-range').textContent, /47984–48010/);
+
+  // Clicking "Change port in Settings" navigates to Host -> Settings
+  renderer.element('host-port-conflict-settings').handlers.get('click')();
+  assert.equal(renderer.sections.find((s) => s.dataset.panel === 'host').hidden, false);
+  assert.equal(renderer.hostSubPanels.find((p) => p.dataset.hostPanel === 'settings').hidden, false);
+
+  // One-click coexistence preset updates input & live range preview
+  renderer.element('host-port-preset').handlers.get('click')();
+  assert.equal(renderer.element('host-port').value, '48989');
+  assert.match(renderer.element('host-port-range').textContent, /48984–49010/);
+
+  // Out-of-range input shows validation error and disables save
+  renderer.element('host-port').value = '80';
+  renderer.element('host-port').handlers.get('input')();
+  assert.equal(renderer.element('host-port-save').disabled, true);
+  assert.match(renderer.element('host-port-range').textContent, /1029.*65514/);
+
+  // Reserved discovery-colliding ports (47959, 47980, 47985) are rejected with clear notice
+  for (const reserved of ['47959', '47980', '47985']) {
+    renderer.element('host-port').value = reserved;
+    renderer.element('host-port').handlers.get('input')();
+    assert.equal(renderer.element('host-port-save').disabled, true);
+    assert.match(renderer.element('host-port-range').textContent, /47980/);
+  }
+
+  // One-click "Switch to 48989 & retry" recovers immediately
+  renderer.element('host-port-conflict-switch').handlers.get('click')();
+  await nextTurn();
+  await nextTurn();
+  assert.deepEqual(portCalls, [48989]);
+  assert.equal(renderer.element('host-port-conflict').hidden, true);
+  assert.equal(renderer.element('summary-port-conflict').hidden, true);
+  assert.equal(renderer.element('host-port-badge').hidden, false);
+  assert.match(renderer.element('host-port-badge').textContent, /48989/);
+  assert.equal(renderer.element('address-value').textContent, '192.168.1.42:48989');
+
+  // Active stream session disables host port editing and shows guard message
+  renderer.publish(getState({
+    phase: 'running',
+    hostPort: 48989,
+    address: '192.168.1.42:48989',
+    sessions: [{ deviceId: 'dev-1', name: 'iPad' }],
+    preferences: { theme: 'system', launchAtLogin: false, language: 'en', hostPort: 48989 }
+  }));
+  assert.equal(renderer.element('host-port').disabled, true);
+  assert.equal(renderer.element('host-port-save').disabled, true);
+  assert.match(renderer.element('host-port-feedback').textContent, /End active streams/i);
+});

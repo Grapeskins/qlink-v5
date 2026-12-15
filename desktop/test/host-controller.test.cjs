@@ -134,3 +134,42 @@ test('refreshes desktop permissions when the engine is stopped', async () => {
   assert.deepEqual(published, ['denied', 'granted']);
   assert.equal(host.getState().phase, 'stopped');
 });
+
+test('preserves structured portConflict on startup failure and clears it on retry or stop', async () => {
+  let attempt = 0;
+  const host = createHostController({
+    async open() {
+      attempt += 1;
+      if (attempt === 1) {
+        const err = new Error('端口 47989/TCP 已被占用或无法使用（EADDRINUSE）。');
+        err.code = 'PORT_CONFLICT';
+        err.conflictPort = 47989;
+        err.conflictProtocol = 'TCP';
+        err.conflictBasePort = 47989;
+        err.systemCode = 'EADDRINUSE';
+        throw err;
+      }
+      return {
+        engine: { exited: new Promise(() => {}), failure: () => 0, stop: async () => {} },
+        client: { getDevices: async () => [], getPairings: async () => [], getSessions: async () => [] },
+        settings: {},
+        outputId: ''
+      };
+    }
+  });
+
+  await assert.rejects(() => host.start(), /47989\/TCP/);
+  assert.equal(host.getState().phase, 'error');
+  assert.deepEqual(host.getState().portConflict, {
+    port: 47989,
+    protocol: 'TCP',
+    basePort: 47989,
+    systemCode: 'EADDRINUSE'
+  });
+
+  await host.start();
+  assert.equal(host.getState().phase, 'running');
+  assert.equal(host.getState().portConflict, null);
+  await host.stop();
+  assert.equal(host.getState().portConflict, null);
+});

@@ -25,6 +25,11 @@ namespace SideLantern.HostService
         {
             int parsed;
             Require(HostProtocol.TryPort("OPEN 47989", out parsed) && parsed == 47989, "valid port");
+            Require(HostProtocol.TryPort("OPEN 48989", out parsed) && parsed == 48989, "valid custom port");
+            Require(HostProtocol.FormatTcpPorts(47989) == "47984,47989,48010", "default tcp ports");
+            Require(HostProtocol.FormatUdpPorts(47989) == "47998-48000,48002", "default udp ports");
+            Require(HostProtocol.FormatTcpPorts(48989) == "48984,48989,49010", "custom tcp ports");
+            Require(HostProtocol.FormatUdpPorts(48989) == "48998-49000,49002", "custom udp ports");
             foreach (string invalid in new[] { "OPEN 65515", "OPEN 1028", "OPEN -1", "OPEN 47989\nSTOP", "OPEN 47989 ", "STOP" })
                 Require(!HostProtocol.TryPort(invalid, out parsed), "rejected port command");
 

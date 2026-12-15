@@ -415,7 +415,28 @@
     connectionFailed: ['Connection failed', '连接失败'],
     desktopProcessError: ['Could not connect to the SideLantern desktop process. Reopen the app.', '无法连接 SideLantern 桌面进程。请重新打开应用。'],
     trayOpen: ['Open SideLantern', '打开 SideLantern'],
-    trayExit: ['Exit and stop streaming', '退出并停止串流']
+    trayExit: ['Exit and stop streaming', '退出并停止串流'],
+    hostPortTitle: ['Host base port', '主机基础端口'],
+    hostPortHelp: ['Default 47989 matches standard Moonlight/Sunshine. Change it (e.g., 48989) to run SideLantern alongside upstream Sunshine or forks.', '默认 47989 兼容原版 Moonlight/Sunshine。如需与原版 Sunshine 或其他分支共存，可改为 48989 等端口。'],
+    hostPortRange: ['Port range: {start}–{end} (management port {mgmt} is local-only).', '占用端口范围：{start}–{end}（管理端口 {mgmt} 仅本机可访问）。'],
+    hostPortRangeInvalid: ['Enter an integer port between 1029 and 65514.', '请输入 1029 到 65514 之间的整数端口。'],
+    hostPortReservedDiscovery: ['Ports 47959, 47980, and 47985 collide with the reserved remote discovery port ({port}). Choose another port.', '端口 47959、47980 和 47985 会与远程发现保留端口（{port}）冲突，请选择其他端口。'],
+    hostPortPresetCoexist: ['Use 48989 (Coexist)', '设为 48989（共存）'],
+    hostPortResetDefault: ['Reset to 47989', '恢复默认 47989'],
+    hostPortApplyRestart: ['Apply & restart', '应用并重启'],
+    hostPortApplyStart: ['Apply & start', '应用并启动'],
+    hostPortSave: ['Save port', '保存端口'],
+    hostPortSaving: ['Applying port change…', '正在应用端口设置…'],
+    hostPortSaved: ['Host port saved ({port}).', '主机端口已更新为 {port}。'],
+    hostPortActiveStreamGuard: ['End active streams before changing the host port.', '请先结束当前串流，再修改主机端口。'],
+    hostPortChangeBusy: ['End active streams before changing the host port.', '请先结束当前串流，再修改主机端口。'],
+    hostPortChangeCheck: ['Could not verify active streams. Stop the service or retry before changing the port.', '无法确认当前是否有活跃串流，请稍后再试或先停止服务。'],
+    hostPortChangeTransition: ['Host service is starting or stopping. Please wait a moment.', '主机服务正在启动或停止中，请稍候再试。'],
+    hostPortConflictTitle: ['Port {port}/{protocol} is already in use', '端口 {port}/{protocol} 已被占用'],
+    hostPortConflictDetail: ['Another Sunshine or streaming host may already be using port {basePort}. Switch SideLantern to port {suggested} to run side-by-side.', '可能有原版 Sunshine 或其他串流服务正在占用端口 {basePort}。可将 SideLantern 切换至端口 {suggested} 实现共存。'],
+    hostPortConflictSwitch: ['Switch to {port} & retry', '切换到 {port} 并重试'],
+    hostPortConflictOpenSettings: ['Change port in Settings', '前往设置修改端口'],
+    hostCustomPortBadge: ['Port {port}', '端口 {port}']
   };
 
   function normalizeLanguage(language) {

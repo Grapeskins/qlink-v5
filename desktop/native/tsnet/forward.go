@@ -8,17 +8,20 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -642,12 +645,29 @@ func (f *UDPForwarder) Close() error {
 	return err
 }
 
-// PortProxy binds and manages all inbound whitelisted GameStream TCP/UDP forwarders.
+// PortProxy binds and manages all inbound whitelisted GameStream TCP/UDP forwarders
+// plus an optional Tailnet-only discovery endpoint advertising the active basePort.
 type PortProxy struct {
-	mu       sync.Mutex
-	boundKey string
-	tcps     []*TCPForwarder
-	udps     []*UDPForwarder
+	mu        sync.Mutex
+	boundKey  string
+	tcps      []*TCPForwarder
+	udps      []*UDPForwarder
+	discovery *http.Server
+	discDone  chan struct{}
+}
+
+type hostDiscoveryInfo struct {
+	BasePort int `json:"basePort"`
+	Version  int `json:"version"`
+}
+
+func containsPort(ports []int, target int) bool {
+	for _, p := range ports {
+		if p == target {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeBindIPs(raw []string) ([]string, error) {
@@ -696,6 +716,16 @@ func (p *PortProxy) Start(ctx context.Context, srv PacketListener, basePort int,
 	}
 
 	cleanup := func() {
+		if p.discovery != nil {
+			disc := p.discovery
+			done := p.discDone
+			p.discovery = nil
+			p.discDone = nil
+			_ = disc.Close()
+			if done != nil {
+				<-done
+			}
+		}
 		for _, f := range p.tcps {
 			_ = f.Close()
 		}
@@ -706,7 +736,7 @@ func (p *PortProxy) Start(ctx context.Context, srv PacketListener, basePort int,
 		p.udps = nil
 		p.boundKey = ""
 	}
-	if len(p.tcps) > 0 || len(p.udps) > 0 {
+	if len(p.tcps) > 0 || len(p.udps) > 0 || p.discovery != nil {
 		cleanup()
 	}
 
@@ -743,6 +773,41 @@ func (p *PortProxy) Start(ctx context.Context, srv PacketListener, basePort int,
 		}
 	}
 
+	if !containsPort(spec.TCP, DiscoveryPort) {
+		if discLn, err := srv.Listen("tcp", fmt.Sprintf(":%d", DiscoveryPort)); err == nil {
+			payload, _ := json.Marshal(hostDiscoveryInfo{BasePort: basePort, Version: 1})
+			payload = append(payload, '\n')
+			mux := http.NewServeMux()
+			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet && r.Method != http.MethodHead {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusOK)
+				if r.Method == http.MethodGet {
+					_, _ = w.Write(payload)
+				}
+			})
+			discSrv := &http.Server{
+				Handler:           mux,
+				ReadHeaderTimeout: 2 * time.Second,
+				WriteTimeout:      2 * time.Second,
+				IdleTimeout:       2 * time.Second,
+			}
+			done := make(chan struct{})
+			p.discovery = discSrv
+			p.discDone = done
+			go func() {
+				defer close(done)
+				_ = discSrv.Serve(discLn)
+			}()
+		} else {
+			log.Printf("tsnet discovery port %d listen skipped: %v", DiscoveryPort, err)
+		}
+	}
+
 	p.boundKey = key
 	return nil
 }
@@ -759,12 +824,24 @@ func (p *PortProxy) Close() error {
 	p.mu.Lock()
 	tcps := p.tcps
 	udps := p.udps
+	disc := p.discovery
+	discDone := p.discDone
 	p.tcps = nil
 	p.udps = nil
+	p.discovery = nil
+	p.discDone = nil
 	p.boundKey = ""
 	p.mu.Unlock()
 
 	var errs []error
+	if disc != nil {
+		if err := disc.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		if discDone != nil {
+			<-discDone
+		}
+	}
 	for _, f := range tcps {
 		if err := f.Close(); err != nil {
 			errs = append(errs, err)
@@ -1413,4 +1490,68 @@ func ProbeTCP(parent context.Context, dialer Dialer, targetIP string, basePort i
 	}
 	_ = conn.Close()
 	return nil
+}
+
+var errDiscoveryInvalidResponse = errors.New("invalid discovery response")
+
+func isActiveDiscoveryRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, errDiscoveryInvalidResponse) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "connection refused")
+}
+
+// QueryPeerBasePort queries a SideLantern Tailscale peer's discovery endpoint (DiscoveryPort)
+// to learn its configured GameStream basePort. Returns an error on older hosts or unreachable peers.
+func QueryPeerBasePort(parent context.Context, dialer Dialer, targetIP string, timeout time.Duration) (int, error) {
+	addr, err := validateTargetIP(targetIP)
+	if err != nil {
+		return 0, err
+	}
+	if dialer == nil {
+		return 0, errors.New("tailscale dialer is not ready")
+	}
+	if timeout <= 0 {
+		timeout = 1500 * time.Millisecond
+	}
+	network := "tcp4"
+	if addr.Is6() {
+		network = "tcp6"
+	}
+	queryCtx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	conn, err := dialer.Dial(queryCtx, network, net.JoinHostPort(addr.String(), strconv.Itoa(DiscoveryPort)))
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	if deadline, ok := queryCtx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	}
+	if _, err := io.WriteString(conn, "GET /info HTTP/1.0\r\nHost: sidelantern\r\nConnection: close\r\n\r\n"); err != nil {
+		return 0, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(conn, 4096))
+	if err != nil {
+		return 0, err
+	}
+	idx := bytes.Index(raw, []byte("\r\n\r\n"))
+	body := raw
+	if idx >= 0 {
+		body = raw[idx+4:]
+	} else if nlIdx := bytes.Index(raw, []byte("\n\n")); nlIdx >= 0 {
+		body = raw[nlIdx+2:]
+	}
+	var info hostDiscoveryInfo
+	if err := json.Unmarshal(bytes.TrimSpace(body), &info); err != nil {
+		return 0, fmt.Errorf("%w: %v", errDiscoveryInvalidResponse, err)
+	}
+	if _, err := AllowedPorts(info.BasePort); err != nil {
+		return 0, fmt.Errorf("%w: %v", errDiscoveryInvalidResponse, err)
+	}
+	return info.BasePort, nil
 }

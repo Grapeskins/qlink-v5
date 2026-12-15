@@ -120,7 +120,10 @@ function mergeRemoteDevices({
       if (!peer || !peer.ip) continue;
       const ipLower = peer.ip.toLowerCase();
       if (selfIps.has(ipLower)) continue;
-      const key = `${ipLower}:${DEFAULT_PORT}`;
+      const peerPort = Number.isInteger(peer.basePort) && peer.basePort >= 1029 && peer.basePort <= 65514
+        ? peer.basePort
+        : DEFAULT_PORT;
+      const key = `${ipLower}:${peerPort}`;
       const alreadySaved = byKey.has(key);
       // Include SideLantern hosts and desktop OS peers (or any peer the user previously saved)
       const osNorm = normalizePlatform(peer.os);
@@ -129,11 +132,11 @@ function mergeRemoteDevices({
 
       const connectionMode = typeof peer.connectionMode === 'string' ? peer.connectionMode : '';
       addOrMerge(key, {
-        id: `ts:${peer.ip}:${DEFAULT_PORT}`,
+        id: `ts:${peer.ip}:${peerPort}`,
         name: cleanPeerName(peer.hostname || peer.dnsName || peer.ip),
         address: peer.ip,
-        port: DEFAULT_PORT,
-        httpsPort: DEFAULT_PORT - 5,
+        port: peerPort,
+        httpsPort: peerPort - 5,
         route: 'tailscale',
         platform: osNorm,
         uniqueId: '',

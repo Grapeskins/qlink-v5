@@ -35,10 +35,16 @@ func TestAllowedPortsWhitelist(t *testing.T) {
 		t.Fatalf("dev management port 48990 must never be exposed")
 	}
 
-	if _, err := AllowedPorts(80); err == nil {
+	if _, err := AllowedPorts(1028); err == nil {
 		t.Fatalf("expected error for low base port")
 	}
-	if _, err := AllowedPorts(65500); err == nil {
+	if _, err := AllowedPorts(1029); err != nil {
+		t.Fatalf("expected min valid base port 1029 to succeed: %v", err)
+	}
+	if _, err := AllowedPorts(65514); err != nil {
+		t.Fatalf("expected max valid base port 65514 to succeed: %v", err)
+	}
+	if _, err := AllowedPorts(65515); err == nil {
 		t.Fatalf("expected error for overflowing base port")
 	}
 }

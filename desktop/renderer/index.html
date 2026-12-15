@@ -150,6 +150,13 @@
                   <button type="button" class="switch" role="switch" id="summary-host-switch" aria-checked="false" aria-label="允许本机被控" data-i18n-label="allowRemoteControl"></button>
                 </div>
                 <p class="aside-note" id="summary-host-note" data-i18n="hostSummaryOff">关闭时其他设备无法连接本机，但你仍可主动连接其他电脑。</p>
+                <div class="port-conflict-inline" id="summary-port-conflict" hidden>
+                  <p class="aside-note error-text" id="summary-port-conflict-text"></p>
+                  <div class="inline-controls">
+                    <button type="button" class="button small primary" id="summary-port-conflict-switch"></button>
+                    <button type="button" class="button small" id="summary-port-conflict-settings" data-i18n="hostPortConflictOpenSettings">前往设置修改端口</button>
+                  </div>
+                </div>
                 <p class="aside-note tray-note" id="summary-tray-note" hidden data-i18n="hostTrayNotice">开启本机被控后，关闭窗口会驻留托盘以保持随时可连。</p>
                 <button type="button" class="text-link quiet-action" id="go-manage-host" data-go="host">
                   <span data-i18n="manageThisHost">管理本机主机</span>
@@ -197,7 +204,10 @@
 
           <div class="host-status">
             <div class="host-copy">
-              <div class="status-label" id="host-phase" data-phase="loading" role="status" data-i18n="loadingStatus">正在读取状态</div>
+              <div class="host-phase-row">
+                <div class="status-label" id="host-phase" data-phase="loading" role="status" data-i18n="loadingStatus">正在读取状态</div>
+                <span class="port-badge" id="host-port-badge" hidden></span>
+              </div>
               <h2 id="hostname">SideLantern</h2>
               <p id="host-address" class="address" hidden><span data-i18n="lanAddress">局域网地址</span><code id="address-value"></code></p>
               <p id="host-remote-address" class="address" hidden><span data-i18n="remoteAddress">远程地址</span><code id="remote-address-value"></code></p>
@@ -213,6 +223,16 @@
             </div>
           </div>
           <p class="host-error notice" id="host-error" role="status" hidden></p>
+          <section class="card port-conflict-banner" id="host-port-conflict" role="alert" hidden>
+            <div class="port-conflict-copy">
+              <strong id="host-port-conflict-title"></strong>
+              <p id="host-port-conflict-detail"></p>
+            </div>
+            <div class="inline-controls">
+              <button type="button" class="button primary" id="host-port-conflict-switch"></button>
+              <button type="button" class="button" id="host-port-conflict-settings" data-i18n="hostPortConflictOpenSettings">前往设置修改端口</button>
+            </div>
+          </section>
 
           <div class="subtabs" role="tablist" aria-label="本机主机子标签">
             <button type="button" class="subtab" role="tab" data-host-tab="overview" aria-selected="true" data-i18n="hostTabOverview">状态与配对</button>
@@ -318,6 +338,26 @@
           </div>
 
           <div data-host-panel="settings" hidden>
+            <section class="card" id="host-port-card" aria-labelledby="host-port-heading">
+              <form id="host-port-form">
+                <div class="setting-row host-port-row">
+                  <div>
+                    <label for="host-port" id="host-port-heading" data-i18n="hostPortTitle">主机基础端口</label>
+                    <p data-i18n="hostPortHelp">默认 47989 兼容原版 Moonlight/Sunshine。如需与原版 Sunshine 或其他分支共存，可改为 48989 等端口。</p>
+                    <p id="host-port-range" class="port-range-note"></p>
+                  </div>
+                  <div class="host-port-controls">
+                    <input id="host-port" name="hostPort" type="number" min="1029" max="65514" step="1" value="47989" required aria-describedby="host-port-range">
+                    <div class="inline-controls">
+                      <button type="button" class="button small" id="host-port-preset" data-i18n="hostPortPresetCoexist">设为 48989（共存）</button>
+                      <button type="button" class="button small" id="host-port-reset" data-i18n="hostPortResetDefault" hidden>恢复默认 47989</button>
+                      <button type="submit" class="button primary small" id="host-port-save" data-i18n="hostPortSave">保存端口</button>
+                    </div>
+                  </div>
+                </div>
+                <p id="host-port-feedback" class="inline-message" role="status" hidden></p>
+              </form>
+            </section>
             <p class="page-intro" data-i18n="streamingSettingsIntro">主屏和虚拟副屏共用此主机编码设置。串流分辨率、帧率和目标码率由客户端控制。</p>
             <form id="stream-form">
               <fieldset id="stream-fields" disabled>
@@ -507,7 +547,7 @@
       </label>
       <label class="field-label">
         <span data-i18n="addDevicePort">端口</span>
-        <input id="add-device-port" name="port" type="number" min="1024" max="65000" value="47989" required>
+        <input id="add-device-port" name="port" type="number" min="1029" max="65514" value="47989" required>
       </label>
       <p class="inline-message error" id="add-device-feedback" role="alert" hidden></p>
       <div class="dialog-actions">

@@ -134,6 +134,33 @@ int main(void) {
         assert(needsLogin.authUrl == nil);
         assert([needsLogin.errorMessage isEqualToString:@"sign in"]);
 
+        // Peer basePort parsing (custom valid port, explicit default 47989, omitted legacy, out-of-range fallback)
+        NSString *customPortJson = @"{\"phase\":\"running\",\"peers\":["
+            @"{\"id\":\"p1\",\"hostname\":\"custom-sl-server\",\"ip\":\"100.64.2.1\",\"online\":true,\"isSideLantern\":true,\"basePort\":48989},"
+            @"{\"id\":\"p2\",\"hostname\":\"legacy-sl-server\",\"ip\":\"100.64.2.2\",\"online\":true,\"isSideLantern\":true},"
+            @"{\"id\":\"p3\",\"hostname\":\"badport-sl-server\",\"ip\":\"100.64.2.3\",\"online\":true,\"isSideLantern\":true,\"basePort\":80},"
+            @"{\"id\":\"p4\",\"hostname\":\"reset-sl-server\",\"ip\":\"100.64.2.4\",\"online\":true,\"isSideLantern\":true,\"basePort\":47989}"
+            @"]}";
+        TailscaleState *customPortState = [TailscaleState stateFromJSONString:customPortJson];
+        assert(customPortState.peers.count == 4);
+        for (TailscalePeer *p in customPortState.peers) {
+            if ([p.peerID isEqualToString:@"p1"]) {
+                assert(p.basePort == 48989 && p.hasDiscoveredBasePort);
+                assert([p resolvedBasePortWithFallback:47989] == 48989);
+            } else if ([p.peerID isEqualToString:@"p2"]) {
+                // Omitted basePort (legacy / tsnet-mobile-v0.3.0) preserves persisted binding
+                assert(p.basePort == 47989 && !p.hasDiscoveredBasePort);
+                assert([p resolvedBasePortWithFallback:48989] == 48989);
+            } else if ([p.peerID isEqualToString:@"p3"]) {
+                assert(p.basePort == 47989 && !p.hasDiscoveredBasePort);
+                assert([p resolvedBasePortWithFallback:48989] == 48989);
+            } else if ([p.peerID isEqualToString:@"p4"]) {
+                // Explicitly advertised 47989 overrides stale 48989 persisted binding
+                assert(p.basePort == 47989 && p.hasDiscoveredBasePort);
+                assert([p resolvedBasePortWithFallback:48989] == 47989);
+            }
+        }
+
         puts("Tailscale state protocol checks passed");
     }
     return 0;

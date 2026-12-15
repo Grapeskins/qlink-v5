@@ -571,11 +571,15 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     if (uuid.length == 0 || peer == nil || peer.ip.length == 0) {
         return;
     }
+    NSDictionary<NSString *, id> *existing = [self persistedBindingForHostUUID:uuid];
+    id existingPortVal = existing[@"basePort"];
+    NSInteger existingPort = [existingPortVal isKindOfClass:NSNumber.class] ? [(NSNumber *)existingPortVal integerValue] : 0;
+    NSInteger resolvedPort = [peer resolvedBasePortWithFallback:existingPort];
     [self bindHostUUID:uuid
          toTailscaleIP:peer.ip
                 peerID:peer.peerID
               hostname:peer.hostname
-              basePort:TailscaleDefaultBasePort];
+              basePort:resolvedPort];
 }
 
 - (void)bindHostUUID:(NSString *)uuid
@@ -1157,13 +1161,14 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
 - (void)selectPeer:(TailscalePeer *)peer completion:(void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion {
     NSString *peerIP = [peer.ip copy];
     NSString *peerName = [peer.displayName copy];
+    NSInteger peerBasePort = (peer.basePort >= 1029 && peer.basePort <= 65514) ? peer.basePort : TailscaleDefaultBasePort;
     dispatch_async(_queue, ^{
         NSError *error = nil;
         NSString *loopback = nil;
 #if SIDELANTERN_HAS_TSNET
         SLTsnetTsnetmobileClient *client = [self ensureClientLocked:&error];
         if (client != nil && peerIP.length > 0) {
-            if ([client setTarget:peerIP basePort:(long)TailscaleDefaultBasePort error:&error]) {
+            if ([client setTarget:peerIP basePort:(long)peerBasePort error:&error]) {
                 @synchronized(self) {
                     if (![self->_activeTargetIP isEqualToString:peerIP]) {
                         self->_activeTargetUuid = nil;
@@ -1173,7 +1178,9 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                     self->_lastActiveTargetIP = peerIP;
                     [self->_defaults setObject:peerIP forKey:kTailscaleLastTargetIPDefaultsKey];
                 }
-                loopback = @"127.0.0.1";
+                loopback = (peerBasePort != TailscaleDefaultBasePort)
+                    ? [NSString stringWithFormat:@"127.0.0.1:%ld", (long)peerBasePort]
+                    : @"127.0.0.1";
                 [self publishState:[TailscaleState stateFromJSONString:[client getStateJSON]]];
             }
         }

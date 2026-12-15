@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('sideLantern', {
   revealAppInFinder: () => invoke('revealAppInFinder'),
   startAppDrag: () => ipcRenderer.send('side-lantern:startAppDrag'),
   saveSettings: value => invoke('saveSettings', value),
+  setHostPort: value => invoke('setHostPort', value),
   applyVirtualDisplay: value => invoke('applyVirtualDisplay', value),
   setRemoteAccessEnabled: value => invoke('setRemoteAccessEnabled', value),
   loginRemoteAccess: () => invoke('loginRemoteAccess'),

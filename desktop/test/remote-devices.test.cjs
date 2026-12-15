@@ -87,3 +87,25 @@ test('mergeRemoteDevices propagates directIpFamily for Tailscale peers including
   assert.equal(lanMerged[0].connectionMode, '');
   assert.equal(lanMerged[0].directIpFamily, '');
 });
+
+test('mergeRemoteDevices uses advertised custom basePort for Tailscale peers and falls back to 47989', () => {
+  const merged = mergeRemoteDevices({
+    localAddresses: ['192.168.1.36', '100.64.0.10'],
+    localPort: 48989,
+    tailscaleEnabled: true,
+    tailscalePeers: [
+      { id: 'p-custom', hostname: 'studio-pc-sl-server', ip: '100.64.0.21', os: 'windows', online: true, sideLanternHost: true, basePort: 48989, connectionMode: 'direct' },
+      { id: 'p-legacy', hostname: 'mac-mini-sl-server', ip: '100.64.0.22', os: 'macos', online: true, sideLanternHost: true, connectionMode: 'relay' }
+    ]
+  });
+
+  const custom = merged.find(d => d.address === '100.64.0.21');
+  assert.equal(custom.id, 'ts:100.64.0.21:48989');
+  assert.equal(custom.port, 48989);
+  assert.equal(custom.httpsPort, 48984);
+
+  const legacy = merged.find(d => d.address === '100.64.0.22');
+  assert.equal(legacy.id, 'ts:100.64.0.22:47989');
+  assert.equal(legacy.port, 47989);
+  assert.equal(legacy.httpsPort, 47984);
+});

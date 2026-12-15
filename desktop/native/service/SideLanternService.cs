@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -18,6 +19,9 @@ namespace SideLantern.HostService
     internal sealed class SideLanternService : ServiceBase
     {
         internal const string Name = "SideLanternService";
+        private const string FirewallGroup = "SideLantern Windows Host";
+        private const string TcpFirewallRule = "SideLantern-Host-In-TCP";
+        private const string UdpFirewallRule = "SideLantern-Host-In-UDP";
         private const uint InvalidEngineExit = 1067;
         private static readonly string InstallDirectory = Path.GetDirectoryName(Path.GetDirectoryName(typeof(SideLanternService).Assembly.Location));
         private static readonly string ServiceBinary = Path.Combine(InstallDirectory, "resources", Name + ".exe");
@@ -194,6 +198,8 @@ namespace SideLantern.HostService
                 "nvenc_opengl_vulkan_on_dxgi=disabled"
             };
 
+            SyncFirewallRules(port);
+
             using (var job = Native.CreateKillOnCloseJob())
             using (var engine = Native.Launch(engineToken, EngineBinary, args, environment, Native.Suspended | Native.NoWindow))
             {
@@ -223,6 +229,42 @@ namespace SideLantern.HostService
                 if (Native.WaitForSingleObject(engine.Process, 3500) != 0) code = InvalidEngineExit;
                 Log("Engine exited (" + code.ToString(CultureInfo.InvariantCulture) + ").");
                 Send(pipe, "EXIT " + code.ToString(CultureInfo.InvariantCulture));
+            }
+        }
+
+        private static void SyncFirewallRules(int port)
+        {
+            try
+            {
+                string tcpPorts = HostProtocol.FormatTcpPorts(port);
+                string udpPorts = HostProtocol.FormatUdpPorts(port);
+                Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2", false);
+                if (policyType == null) return;
+                dynamic policy = Activator.CreateInstance(policyType);
+                dynamic rules = policy.Rules;
+                foreach (dynamic rule in (IEnumerable)rules)
+                {
+                    string ruleName = rule.Name as string;
+                    string appName = rule.ApplicationName as string;
+                    string grouping = rule.Grouping as string;
+                    if (!String.Equals(appName, EngineBinary, StringComparison.OrdinalIgnoreCase) ||
+                        !String.Equals(grouping, FirewallGroup, StringComparison.Ordinal))
+                        continue;
+                    if (String.Equals(ruleName, TcpFirewallRule, StringComparison.OrdinalIgnoreCase) &&
+                        !String.Equals(rule.LocalPorts as string, tcpPorts, StringComparison.Ordinal))
+                    {
+                        rule.LocalPorts = tcpPorts;
+                    }
+                    else if (String.Equals(ruleName, UdpFirewallRule, StringComparison.OrdinalIgnoreCase) &&
+                        !String.Equals(rule.LocalPorts as string, udpPorts, StringComparison.Ordinal))
+                    {
+                        rule.LocalPorts = udpPorts;
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                Log("Firewall rule sync skipped for port " + port.ToString(CultureInfo.InvariantCulture) + ": " + error.Message);
             }
         }
 

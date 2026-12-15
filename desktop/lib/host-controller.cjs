@@ -10,7 +10,7 @@ const defaultSettings = {
 
 function createHostController({open, onChange = () => {}, resolvePermissions = permissions => permissions}) {
   let state = {
-    phase: 'stopped', error: null, devices: [], pairings: [], legacyPairing: false,
+    phase: 'stopped', error: null, portConflict: null, devices: [], pairings: [], legacyPairing: false,
     sessions: null, permissions: null, settings: defaultSettings, outputId: ''
   };
   let current = null;
@@ -59,20 +59,28 @@ function createHostController({open, onChange = () => {}, resolvePermissions = p
   async function start() {
     if (state.phase === 'running') return state;
     if (current) throw new Error('上一个测试引擎仍在退出。');
-    update({phase: 'starting', error: null});
+    update({phase: 'starting', error: null, portConflict: null});
     try {
       const session = await open();
       current = session;
       session.engine.exited.then(() => {
         if (current !== session || state.phase === 'stopping') return;
         current = null;
-        update({phase: 'error', pairings: [], sessions: null, permissions: null, legacyPairing: false,
-          error: `测试串流引擎意外停止（${session.engine.failure()}）。请查看日志。`});
+        update({phase: 'error', portConflict: null, pairings: [], sessions: null, permissions: null, legacyPairing: false,
+          error: `串流引擎意外停止（${session.engine.failure()}）。请查看日志。`});
       });
-      update({phase: 'running', settings: session.settings, outputId: session.outputId ?? ''});
+      update({phase: 'running', portConflict: null, settings: session.settings, outputId: session.outputId ?? ''});
       return await refresh();
     } catch (error) {
-      update({phase: 'error', error: error.message});
+      const portConflict = error?.code === 'PORT_CONFLICT'
+        ? {
+            port: error.conflictPort,
+            protocol: error.conflictProtocol,
+            basePort: error.conflictBasePort,
+            systemCode: error.systemCode || ''
+          }
+        : null;
+      update({phase: 'error', error: error.message, portConflict});
       throw error;
     }
   }
@@ -80,16 +88,16 @@ function createHostController({open, onChange = () => {}, resolvePermissions = p
   async function stop() {
     const session = current;
     if (session) {
-      update({phase: 'stopping', error: null, pairings: [], sessions: null, permissions: null, legacyPairing: false});
+      update({phase: 'stopping', error: null, portConflict: null, pairings: [], sessions: null, permissions: null, legacyPairing: false});
       try {
         await session.engine.stop();
       } catch (error) {
-        update({phase: 'error', error: error.message});
+        update({phase: 'error', error: error.message, portConflict: null});
         throw error;
       }
     }
     current = null;
-    update({phase: 'stopped', error: null, pairings: [], sessions: null, permissions: null, legacyPairing: false});
+    update({phase: 'stopped', error: null, portConflict: null, pairings: [], sessions: null, permissions: null, legacyPairing: false});
     return state;
   }
 

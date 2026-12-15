@@ -372,7 +372,7 @@ func TestHelperBidirectionalCommands(t *testing.T) {
 	if !h.outbound.Active() {
 		t.Fatalf("expected outbound proxy to remain active when enabling hosting")
 	}
-	if !slices.Equal(node.tcpAddrs, []string{":47984", ":47989", ":48010"}) {
+	if !slices.Equal(node.tcpAddrs, []string{":47984", ":47989", ":48010", ":47980"}) {
 		t.Fatalf("unexpected inbound TCP listeners: %v", node.tcpAddrs)
 	}
 

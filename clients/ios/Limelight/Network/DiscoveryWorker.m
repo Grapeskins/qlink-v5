@@ -196,18 +196,24 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
                     NSString *savedLocal = _host.localAddress;
                     NSString *savedExternal = _host.externalAddress;
                     NSString *savedIPv6 = _host.ipv6Address;
-                    ServerInfoResponse *serverInfoResp = [self requestInfoAtAddress:@"127.0.0.1" cert:_host.serverCert];
+                    NSInteger targetBasePort = tsManager.state.targetBasePort > 0
+                        ? tsManager.state.targetBasePort
+                        : (peer.basePort > 0 ? peer.basePort : TailscaleDefaultBasePort);
+                    NSString *loopbackAddr = targetBasePort != TailscaleDefaultBasePort
+                        ? [NSString stringWithFormat:@"127.0.0.1:%ld", (long)targetBasePort]
+                        : @"127.0.0.1";
+                    ServerInfoResponse *serverInfoResp = [self requestInfoAtAddress:loopbackAddr cert:_host.serverCert];
                     if (self.cancelled) {
                         return;
                     }
                     if ([self checkResponse:serverInfoResp]) {
-                        _host.activeAddress = @"127.0.0.1";
+                        _host.activeAddress = loopbackAddr;
                         [serverInfoResp populateHost:_host];
                         if (savedAddress.length > 0) _host.address = savedAddress;
                         if (savedLocal.length > 0) _host.localAddress = savedLocal;
                         if (savedExternal.length > 0) _host.externalAddress = savedExternal;
                         if (savedIPv6.length > 0) _host.ipv6Address = savedIPv6;
-                        _host.activeAddress = @"127.0.0.1";
+                        _host.activeAddress = loopbackAddr;
                         _host.state = StateOnline;
                         [tsManager bindHostUUID:_host.uuid toPeer:peer];
                         [tsManager setActiveTargetUuid:_host.uuid];
@@ -217,12 +223,10 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
                     }
                     // Real 127.0.0.1 probe failed: never fake StateOnline; fall through to WAN/Offline.
                 } else {
-                    NSInteger basePort = TailscaleDefaultBasePort;
                     NSDictionary<NSString *, id> *binding = [tsManager persistedBindingForHostUUID:_host.uuid];
                     id portVal = binding[@"basePort"];
-                    if ([portVal isKindOfClass:NSNumber.class] && [(NSNumber *)portVal integerValue] > 0) {
-                        basePort = [(NSNumber *)portVal integerValue];
-                    }
+                    NSInteger persistedPort = [portVal isKindOfClass:NSNumber.class] ? [(NSNumber *)portVal integerValue] : 0;
+                    NSInteger basePort = [peer resolvedBasePortWithFallback:persistedPort];
                     BOOL reachable = [tsManager probeHostIP:peer.ip basePort:basePort timeoutMs:2500 error:nil];
                     if (self.cancelled) {
                         return;

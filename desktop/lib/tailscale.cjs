@@ -58,6 +58,7 @@ function createTailscaleController({
 }) {
   const configFile = path.join(stateDirectory, 'config.json');
   const available = typeof binaryPath === 'string' && binaryPath.length > 0;
+  let currentPort = Number.isInteger(port) && port >= 1029 && port <= 65514 ? port : 47989;
   let explicitHostingConfigured = typeof initialHostingEnabled === 'boolean';
   let desiredHostingEnabled = explicitHostingConfigured ? initialHostingEnabled : true;
 
@@ -155,6 +156,8 @@ function createTailscaleController({
 
   function normalizePeer(peer) {
     const connectionMode = typeof peer?.connectionMode === 'string' ? peer.connectionMode : '';
+    const rawBasePort = Number(peer?.basePort);
+    const basePort = Number.isInteger(rawBasePort) && rawBasePort >= 1029 && rawBasePort <= 65514 ? rawBasePort : 0;
     return {
       id: typeof peer?.id === 'string' ? peer.id : '',
       hostname: typeof peer?.hostname === 'string' ? peer.hostname : '',
@@ -163,6 +166,7 @@ function createTailscaleController({
       os: typeof peer?.os === 'string' ? peer.os : '',
       online: Boolean(peer?.online),
       sideLanternHost: Boolean(peer?.sideLanternHost),
+      basePort,
       connectionMode,
       directIpFamily: connectionMode === 'direct' ? normalizeDirectIpFamily(peer?.directIpFamily) : '',
       relay: typeof peer?.relay === 'string' ? peer.relay : ''
@@ -360,7 +364,7 @@ function createTailscaleController({
     stdoutBuffer = '';
     lastOpenedAuthUrl = '';
 
-    emitLog(`[lifecycle] starting tsnet helper hostname=${hostname} basePort=${port} hosting=${desiredHostingEnabled}`);
+    emitLog(`[lifecycle] starting tsnet helper hostname=${hostname} basePort=${currentPort} hosting=${desiredHostingEnabled}`);
     const proc = spawn(binaryPath, [], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true
@@ -420,7 +424,7 @@ function createTailscaleController({
     });
 
     update({ phase: 'starting', error: null });
-    const startCmd = { type: 'start', stateDir: stateDirectory, hostname, basePort: port };
+    const startCmd = { type: 'start', stateDir: stateDirectory, hostname, basePort: currentPort };
     if (explicitHostingConfigured) {
       startCmd.hostingEnabled = desiredHostingEnabled;
     }
@@ -510,10 +514,13 @@ function createTailscaleController({
     setHosting: (enabled, overrideBasePort) => schedule(async () => {
       explicitHostingConfigured = true;
       desiredHostingEnabled = Boolean(enabled);
+      if (Number.isInteger(overrideBasePort) && overrideBasePort >= 1029 && overrideBasePort <= 65514) {
+        currentPort = overrideBasePort;
+      }
       update({ hostingEnabled: desiredHostingEnabled });
       if (child) {
         const payload = { type: 'set_hosting', enabled: desiredHostingEnabled };
-        if (Number.isInteger(overrideBasePort) && overrideBasePort > 0) {
+        if (Number.isInteger(overrideBasePort) && overrideBasePort >= 1029 && overrideBasePort <= 65514) {
           payload.basePort = overrideBasePort;
         }
         sendCommand(payload);

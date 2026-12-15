@@ -134,8 +134,8 @@ function normalizeHostEntry(raw) {
   const port = raw.port === undefined || raw.port === null || raw.port === ''
     ? DEFAULT_HOST_PORT
     : Number(raw.port);
-  if (!Number.isInteger(port) || port < 1024 || port > 65000) {
-    throw new Error('端口必须在 1024 到 65000 之间。');
+  if (!Number.isInteger(port) || port < 1029 || port > 65514) {
+    throw new Error('端口必须在 1029 到 65514 之间。');
   }
   const httpsPort = Number.isInteger(raw.httpsPort) && raw.httpsPort >= 1 && raw.httpsPort <= 65535
     ? raw.httpsPort

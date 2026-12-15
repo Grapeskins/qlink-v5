@@ -586,3 +586,55 @@ test('createTailscaleController supports warmupPeers and waitForDirect with old-
   proc.emit('exit', 0, null);
   await teardownPromise;
 });
+
+test('createTailscaleController persists updated host basePort across restarts and normalizes peer basePort', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sl-ts-port-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const spawned = [];
+  const controller = createTailscaleController({
+    binaryPath: '/fake/tsnet',
+    stateDirectory: dir,
+    port: 47989,
+    hostname: 'mac-sl-server',
+    spawn: () => {
+      const p = new FakeHelperProcess();
+      spawned.push(p);
+      return p;
+    }
+  });
+
+  await controller.setEnabled(true);
+  assert.equal(spawned[0].commands[0].basePort, 47989);
+
+  // Update hosting port to 48989
+  await controller.setHosting(true, 48989);
+  const hostCmd = spawned[0].commands.at(-1);
+  assert.equal(hostCmd.type, 'set_hosting');
+  assert.equal(hostCmd.basePort, 48989);
+
+  // Peer event carries custom basePort and clamps invalid values to 0
+  spawned[0].emitEvent({
+    type: 'peers',
+    peers: [
+      { id: 'p1', hostname: 'studio-sl-server', ip: '100.64.0.21', os: 'windows', online: true, sideLanternHost: true, basePort: 48989 },
+      { id: 'p2', hostname: 'legacy-sl-server', ip: '100.64.0.22', os: 'macos', online: true, sideLanternHost: true, basePort: 80 }
+    ]
+  });
+  assert.equal(controller.getState().peers[0].basePort, 48989);
+  assert.equal(controller.getState().peers[1].basePort, 0);
+
+  // Disabling and re-enabling Tailscale starts the new helper with the updated port 48989
+  const stopPromise = controller.setEnabled(false);
+  await new Promise((r) => setImmediate(r));
+  spawned[0].emit('exit', 0, null);
+  await stopPromise;
+
+  await controller.setEnabled(true);
+  assert.equal(spawned[1].commands[0].basePort, 48989);
+
+  const teardownPromise = controller.teardown();
+  await new Promise((r) => setImmediate(r));
+  spawned[1].emit('exit', 0, null);
+  await teardownPromise;
+});

@@ -14,6 +14,16 @@ namespace SideLantern.HostService
                 && port >= 1029 && port <= 65514;
         }
 
+        internal static string FormatTcpPorts(int port)
+        {
+            return String.Format(CultureInfo.InvariantCulture, "{0},{1},{2}", port - 5, port, port + 21);
+        }
+
+        internal static string FormatUdpPorts(int port)
+        {
+            return String.Format(CultureInfo.InvariantCulture, "{0}-{1},{2}", port + 9, port + 11, port + 13);
+        }
+
         internal static string Quote(string value)
         {
             var result = new StringBuilder("\"");

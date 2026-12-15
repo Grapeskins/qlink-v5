@@ -10,7 +10,13 @@ import (
 )
 
 // DefaultBasePort is the standard GameStream HTTP base port.
-const DefaultBasePort = 47989
+const (
+	DefaultBasePort = 47989
+	MinBasePort     = 1029
+	MaxBasePort     = 65514
+	// DiscoveryPort is the Tailnet-only TCP port serving a SideLantern host's active basePort.
+	DiscoveryPort = 47980
+)
 
 // EventListener receives JSON-encoded state snapshots whenever Tailscale or forwarder state changes.
 type EventListener interface {
@@ -26,6 +32,7 @@ type Peer struct {
 	OS             string `json:"os"`
 	Online         bool   `json:"online"`
 	IsSideLantern  bool   `json:"isSideLantern"`
+	BasePort       int    `json:"basePort,omitempty"`
 	ConnectionMode string `json:"connectionMode"`
 	DirectIPFamily string `json:"directIpFamily,omitempty"`
 	Relay          string `json:"relay"`
@@ -68,8 +75,8 @@ type PortSpec struct {
 
 // AllowedPorts computes the 6 GameStream ports for basePort.
 func AllowedPorts(basePort int) (PortSpec, error) {
-	if basePort < 1024 || basePort > 65000 {
-		return PortSpec{}, fmt.Errorf("basePort %d out of valid range [1024, 65000]", basePort)
+	if basePort < MinBasePort || basePort > MaxBasePort {
+		return PortSpec{}, fmt.Errorf("basePort %d out of valid range [%d, %d]", basePort, MinBasePort, MaxBasePort)
 	}
 	return PortSpec{
 		TCP: []int{basePort - 5, basePort, basePort + 21},

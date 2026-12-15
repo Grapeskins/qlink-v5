@@ -7,7 +7,7 @@ const { createServer } = require('node:net');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { prepareProfile } = require('../lib/profile.cjs');
+const { prepareProfile, syncProfilePort } = require('../lib/profile.cjs');
 const { engineArguments, ensurePortsAvailable } = require('../lib/engine.cjs');
 
 const storage = {
@@ -190,6 +190,43 @@ test('port preflight rejects an existing local management listener without closi
   listener.listen(0, '0.0.0.0');
   await once(listener, 'listening');
   const occupied = listener.address().port;
-  await assert.rejects(ensurePortsAvailable(occupied - 1), new RegExp(`${occupied}/TCP`));
+  await assert.rejects(
+    ensurePortsAvailable(occupied - 1),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === occupied &&
+      error.conflictProtocol === 'TCP' &&
+      error.conflictBasePort === occupied - 1 &&
+      new RegExp(`${occupied}/TCP`).test(error.message)
+  );
   assert.equal(listener.listening, true);
+});
+
+test('prepareProfile accepts custom installed host ports and syncProfilePort updates sunshine.conf cleanly', async t => {
+  const temp = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'side-lantern-custom-port-')));
+  t.after(() => fs.rm(temp, {recursive: true, force: true}));
+  const source = path.join(temp, 'source');
+  const target = path.join(temp, 'installed');
+  await fs.mkdir(source);
+  await fs.writeFile(path.join(source, 'sunshine.exe'), 'engine');
+
+  const profile = await prepareProfile({source, target, port: 48989, storage, installed: true, platform: 'win32'});
+  assert.match(await fs.readFile(profile.config, 'utf8'), /^port = 48989$/m);
+
+  // Changing port on an existing profile preserves other settings and deduplicates multiple port directives
+  await fs.appendFile(profile.config, 'encoder = nvenc\nport = 47989\n  port = 46000\n');
+  const changed = await syncProfilePort(profile.config, 49989);
+  assert.equal(changed, true);
+  const updatedConf = await fs.readFile(profile.config, 'utf8');
+  assert.equal(updatedConf.match(/^[ \t]*port[ \t]*=/gm)?.length, 1);
+  assert.match(updatedConf, /^port = 49989$/m);
+  assert.match(updatedConf, /^encoder = nvenc$/m);
+  assert.equal(await syncProfilePort(profile.config, 49989), false);
+
+  // Re-running prepareProfile with a different port syncs sunshine.conf
+  await prepareProfile({source, target, port: 47989, storage, installed: true, platform: 'win32'});
+  assert.match(await fs.readFile(profile.config, 'utf8'), /^port = 47989$/m);
+
+  // Out-of-range installed port is rejected
+  await assert.rejects(prepareProfile({source, target, port: 1028, storage, installed: true, platform: 'win32'}), /1029/);
+  await assert.rejects(prepareProfile({source, target, port: 65515, storage, installed: true, platform: 'win32'}), /65514/);
 });

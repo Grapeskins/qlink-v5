@@ -427,8 +427,9 @@ public final class TailscaleDialog {
                 if (manager.isNeedsRecovery() || !manager.getState().isRunning()) {
                     manager.recoverIfNeededBlocking();
                 }
-                manager.setTargetBlocking(peer.ip, TailscaleState.DEFAULT_BASE_PORT);
-                connected = managerBinder.connectViaLoopbackProxy(TailscaleState.DEFAULT_BASE_PORT);
+                int basePort = peer.basePort > 0 ? peer.basePort : TailscaleState.DEFAULT_BASE_PORT;
+                manager.setTargetBlocking(peer.ip, basePort);
+                connected = managerBinder.connectViaLoopbackProxy(basePort);
                 if (connected != null && connected.uuid != null) {
                     manager.bindHostUuid(connected.uuid, peer);
                     manager.setActiveTargetUuid(connected.uuid, peer.ip);

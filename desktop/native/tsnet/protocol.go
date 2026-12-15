@@ -9,7 +9,13 @@ import (
 )
 
 // DefaultBasePort is the standard GameStream HTTP base port.
-const DefaultBasePort = 47989
+const (
+	DefaultBasePort = 47989
+	MinBasePort     = 1029
+	MaxBasePort     = 65514
+	// DiscoveryPort is a Tailnet-only read-only TCP port serving the host's active GameStream basePort.
+	DiscoveryPort = 47980
+)
 
 // DefaultWGPortStart and DefaultWGPortEnd define the compact non-official WireGuard UDP
 // listen port range used by side-lantern-tsnet (avoiding official Tailscale's 41641 and
@@ -51,6 +57,7 @@ type PeerInfo struct {
 	OS              string `json:"os"`
 	Online          bool   `json:"online"`
 	SideLanternHost bool   `json:"sideLanternHost"`
+	BasePort        int    `json:"basePort,omitempty"`
 	ConnectionMode  string `json:"connectionMode,omitempty"`
 	DirectIPFamily  string `json:"directIpFamily,omitempty"`
 	Relay           string `json:"relay,omitempty"`
@@ -126,8 +133,8 @@ type PortSpec struct {
 // AllowedPorts computes the strict 6-port GameStream whitelist for the given base port.
 // Management port (base + 1) is never exposed.
 func AllowedPorts(basePort int) (PortSpec, error) {
-	if basePort < 1024 || basePort > 65000 {
-		return PortSpec{}, fmt.Errorf("basePort %d out of valid range [1024, 65000]", basePort)
+	if basePort < MinBasePort || basePort > MaxBasePort {
+		return PortSpec{}, fmt.Errorf("basePort %d out of valid range [%d, %d]", basePort, MinBasePort, MaxBasePort)
 	}
 	return PortSpec{
 		TCP: []int{basePort - 5, basePort, basePort + 21},

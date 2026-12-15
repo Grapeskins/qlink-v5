@@ -39,6 +39,52 @@ async function migrateDefaultHostname(config) {
   }
 }
 
+async function syncProfilePort(config, port) {
+  if (!Number.isInteger(port) || port < 1029 || port > 65514) {
+    throw new RangeError('主机端口必须是 1029 到 65514 之间的整数。');
+  }
+  let current;
+  try {
+    current = await fs.readFile(config, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  const lineEnding = current.includes('\r\n') ? '\r\n' : '\n';
+  const portLinePattern = /^[ \t]*port[ \t]*=.*$/;
+  const hasTrailingNewline = current.endsWith('\n');
+  const rawLines = current.split(/\r?\n/);
+  if (hasTrailingNewline) rawLines.pop();
+
+  let replacedFirst = false;
+  const nextLines = [];
+  for (const line of rawLines) {
+    if (portLinePattern.test(line)) {
+      if (!replacedFirst) {
+        nextLines.push(`port = ${port}`);
+        replacedFirst = true;
+      }
+      // Drop any duplicate subsequent port directives.
+      continue;
+    }
+    nextLines.push(line);
+  }
+  if (!replacedFirst) {
+    nextLines.push(`port = ${port}`);
+  }
+  const updated = nextLines.join(lineEnding) + (hasTrailingNewline || !replacedFirst ? lineEnding : '');
+  if (updated === current) return false;
+
+  const temporaryFile = `${config}.${randomBytes(8).toString('hex')}.tmp`;
+  await fs.writeFile(temporaryFile, updated, {flag: 'wx', mode: 0o600});
+  try {
+    await fs.rename(temporaryFile, config);
+  } finally {
+    await fs.rm(temporaryFile, {force: true});
+  }
+  return true;
+}
+
 async function resolveMacEngine(sourceDirectory) {
   const layouts = [
     {executable: path.join('Contents', 'MacOS', 'Sunshine'), assets: path.join('Contents', 'Resources', 'assets')},
@@ -60,8 +106,10 @@ async function resolveMacEngine(sourceDirectory) {
 }
 
 async function prepareProfile({source, target, port, storage, installed = false, platform = process.platform}) {
-  if (installed ? port !== 47989 : !Number.isInteger(port) || port < 1029 || port > 65514 || Math.abs(port - 47989) < 32) {
-    throw new Error('测试实例需要一组与 Sunshine 默认端口独立的端口。');
+  if (!Number.isInteger(port) || port < 1029 || port > 65514 || (!installed && Math.abs(port - 47989) < 32)) {
+    throw new Error(installed
+      ? '主机端口必须是 1029 到 65514 之间的整数。'
+      : '测试实例需要一组与 Sunshine 默认端口独立的端口。');
   }
   const sourceDirectory = await fs.realpath(path.resolve(source));
   const root = await resolveDirectory(path.resolve(target));
@@ -143,10 +191,11 @@ async function prepareProfile({source, target, port, storage, installed = false,
   ];
   await createIfMissing(config, initialConfig.join('\n'));
   await migrateDefaultHostname(config);
+  await syncProfilePort(config, port);
   return {
     root, executable, workingDirectory, configDirectory, config, credentials, certificate,
     logDirectory, consoleLog, terminationHelper, username, password
   };
 }
 
-module.exports = {prepareProfile, migrateDefaultHostname};
+module.exports = {prepareProfile, migrateDefaultHostname, syncProfilePort};

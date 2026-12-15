@@ -858,9 +858,7 @@ public class ComputerManagerService extends Service {
 
             @Override
             public boolean probeTailscalePeer(TailscaleState.Peer peer) {
-                int basePort = (binding != null && binding.basePort > 0)
-                        ? binding.basePort
-                        : TailscaleState.DEFAULT_BASE_PORT;
+                int basePort = TailscaleState.resolvePeerBasePort(peer, binding);
                 return ts.probeHostBlocking(peer.ip, basePort, TAILSCALE_PROBE_TIMEOUT_MS);
             }
 
