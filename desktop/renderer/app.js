@@ -186,6 +186,15 @@ function setText(id, text) {
   if (target && target.textContent !== text) target.textContent = text;
 }
 
+function setTip(id, key) {
+  const target = byId(id);
+  if (!target) return;
+  target.dataset.i18nTip = key;
+  const tipText = t(key);
+  target.setAttribute('data-tooltip', tipText);
+  target.setAttribute('aria-label', tipText);
+}
+
 function setStatusMessage(id, message) {
   const target = byId(id);
   if (!target) return;
@@ -1066,7 +1075,7 @@ function renderStream(snapshot) {
   byId('source-virtual').hidden = !virtual;
   byId('source-configured').hidden = !configured;
   source.disabled = !idle || busy || !active || (!virtual && !configured);
-  setText('source-note', t(idle ? 'sourceNextConnection' : 'sourceAfterStream'));
+  setTip('source-note', idle ? 'sourceNextConnection' : 'sourceAfterStream');
   byId('stream-fields').disabled = !active || busy || !snapshot.settings;
   byId('save-settings').disabled = !active || busy || !streamDirty;
   if (!streamDirty && snapshot.settings) {
@@ -1083,7 +1092,7 @@ function renderStream(snapshot) {
     source.value = configured ? 'configured' : snapshot.outputId ? 'virtual' : 'primary';
   }
   const activePreset = fields.encodingQualityPreset?.value || snapshot.settings?.encodingQualityPreset || 'auto';
-  setText('encoding-quality-preset-note', t(QUALITY_PRESET_DESCS[activePreset] ?? 'encodingQualityPresetAutoDesc'));
+  setTip('encoding-quality-preset-note', QUALITY_PRESET_DESCS[activePreset] ?? 'encodingQualityPresetAutoDesc');
   setText('stream-feedback', t(!active ? 'startServiceForSettings' : streamDirty ? 'settingsDirty'
     : streamApplied ? 'settingsApplied' : 'settingsApplyOnSave'));
 }
