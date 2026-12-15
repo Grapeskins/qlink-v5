@@ -1528,6 +1528,16 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
 }
 
 - (void)clearTarget {
+    @synchronized(self) {
+        _activeTargetIP = nil;
+        _activeTargetName = nil;
+        _activeTargetUuid = nil;
+        _lastActiveTargetIP = nil;
+        _lastActiveTargetUuid = nil;
+        [_defaults removeObjectForKey:kTailscaleLastTargetIPDefaultsKey];
+        [_defaults removeObjectForKey:kTailscaleLastTargetUuidDefaultsKey];
+    }
+    [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
     dispatch_async(_queue, ^{
 #if SIDELANTERN_HAS_TSNET
         if (self->_client != nil) {
@@ -1535,16 +1545,6 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
             [self publishState:[TailscaleState stateFromJSONString:[self->_client getStateJSON]]];
         }
 #endif
-        @synchronized(self) {
-            self->_activeTargetIP = nil;
-            self->_activeTargetName = nil;
-            self->_activeTargetUuid = nil;
-            self->_lastActiveTargetIP = nil;
-            self->_lastActiveTargetUuid = nil;
-            [self->_defaults removeObjectForKey:kTailscaleLastTargetIPDefaultsKey];
-            [self->_defaults removeObjectForKey:kTailscaleLastTargetUuidDefaultsKey];
-        }
-        [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
     });
 }
 

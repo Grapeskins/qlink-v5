@@ -32,9 +32,10 @@
         host.httpsPort = 47984;
     }
     
-    // We might get an IPv4 loopback address if we're using GS IPv6 Forwarder
+    // We might get an IPv4 loopback address if we're using GS IPv6 Forwarder,
+    // or a link-local 169.254.0.0/16 address from a virtual/unconfigured adapter.
     NSString *lanAddr = [[self getStringTag:TAG_LOCAL_IP] trim];
-    if (![lanAddr hasPrefix:@"127."]) {
+    if (lanAddr.length > 0 && ![lanAddr hasPrefix:@"127."] && ![Utils isLinkLocalIPv4Address:lanAddr]) {
         unsigned short localPort;
         
         // If we reached this host through this port, store our port there

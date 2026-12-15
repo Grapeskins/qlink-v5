@@ -236,7 +236,9 @@ public class TailscaleStateTest {
         assertTrue(TailscaleState.isLanAddress("10.0.0.12"));
         assertTrue(TailscaleState.isLanAddress("172.16.0.5"));
         assertTrue(TailscaleState.isLanAddress("172.31.255.1"));
-        assertTrue(TailscaleState.isLanAddress("169.254.10.2"));
+        assertFalse(TailscaleState.isLanAddress("169.254.10.2"));
+        assertTrue(TailscaleState.isLinkLocalIpv4Address("169.254.10.2"));
+        assertFalse(TailscaleState.isLinkLocalIpv4Address("192.168.1.50"));
         assertTrue(TailscaleState.isLanAddress("fe80::1"));
         assertTrue(TailscaleState.isLanAddress("MacBook.local"));
         assertTrue(TailscaleState.isLanAddress("workstation"));

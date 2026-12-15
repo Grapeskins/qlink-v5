@@ -801,20 +801,35 @@ public class ComputerManagerService extends Service {
                 }
             }
         }
-        final ComputerDetails.AddressTuple lanLocal = (details.localAddress != null
-                && !TailscaleState.isLoopbackAddress(details.localAddress.address)
-                && !knownTailscaleIps.contains(details.localAddress.address))
+        final boolean vpnActive = NetHelper.isActiveNetworkVpn(this);
+        final boolean localIsKnownTailscale = details.localAddress != null
+                && knownTailscaleIps.contains(details.localAddress.address);
+        final boolean localOnLink = details.localAddress != null
+                && (!vpnActive || NetHelper.isOnLinkLocalAddress(this, details.localAddress.address));
+        final boolean localIsLan = isLanLocalProbeCandidate(
+                details.localAddress != null ? details.localAddress.address : null,
+                localIsKnownTailscale,
+                vpnActive,
+                localOnLink);
+        final ComputerDetails.AddressTuple lanLocal = localIsLan ? details.localAddress : null;
+        final ComputerDetails.AddressTuple wanLocal = (!localIsLan && isOffLinkVpnFallbackCandidate(
+                details.localAddress != null ? details.localAddress.address : null,
+                localIsKnownTailscale))
                 ? details.localAddress : null;
-        final boolean manualIsLoopback = details.manualAddress != null
-                && TailscaleState.isLoopbackAddress(details.manualAddress.address);
+
         final boolean manualIsKnownTailscale = details.manualAddress != null
                 && knownTailscaleIps.contains(details.manualAddress.address);
-        final boolean manualIsLan = details.manualAddress != null
-                && !manualIsLoopback
-                && !manualIsKnownTailscale
-                && TailscaleState.isLanAddress(details.manualAddress.address);
+        final boolean manualOnLink = details.manualAddress != null
+                && (!vpnActive || NetHelper.isOnLinkLocalAddress(this, details.manualAddress.address));
+        final boolean manualIsLan = isLanManualProbeCandidate(
+                details.manualAddress != null ? details.manualAddress.address : null,
+                manualIsKnownTailscale,
+                vpnActive,
+                manualOnLink);
         final ComputerDetails.AddressTuple lanManual = manualIsLan ? details.manualAddress : null;
-        final ComputerDetails.AddressTuple wanManual = (!manualIsLan && !manualIsLoopback && !manualIsKnownTailscale)
+        final ComputerDetails.AddressTuple wanManual = (!manualIsLan && isOffLinkVpnFallbackCandidate(
+                details.manualAddress != null ? details.manualAddress.address : null,
+                manualIsKnownTailscale))
                 ? details.manualAddress : null;
 
         final ComputerDetails[] polledHolder = new ComputerDetails[1];
@@ -865,7 +880,7 @@ public class ComputerManagerService extends Service {
             @Override
             public boolean probeWan() throws InterruptedException {
                 ComputerDetails polled = pollAddressesInOrder(
-                        details, wanManual, details.remoteAddress, details.ipv6Address);
+                        details, wanLocal, wanManual, details.remoteAddress, details.ipv6Address);
                 if (polled != null) {
                     polledHolder[0] = polled;
                     return true;
@@ -919,6 +934,54 @@ public class ComputerManagerService extends Service {
 
     private boolean pollComputer(ComputerDetails details) throws InterruptedException {
         return pollComputerWithStatus(details) == PollOutcome.ONLINE;
+    }
+
+    /**
+     * Pure Java guard determining whether a host's persisted {@code localAddress} may be
+     * probed as a LAN candidate. Excludes loopback, known Tailscale peer IPs, link-local
+     * {@code 169.254.0.0/16}, and off-link addresses while a system VPN is active.
+     */
+    public static boolean isLanLocalProbeCandidate(String address,
+                                                   boolean knownTailscaleIp,
+                                                   boolean vpnActive,
+                                                   boolean onLinkLocal) {
+        if (address == null || address.trim().isEmpty()) {
+            return false;
+        }
+        if (knownTailscaleIp
+                || TailscaleState.isLoopbackAddress(address)
+                || TailscaleState.isLinkLocalIpv4Address(address)) {
+            return false;
+        }
+        return !vpnActive || onLinkLocal;
+    }
+
+    /**
+     * Pure Java guard determining whether a host's {@code manualAddress} may be probed as a
+     * LAN candidate. Excludes loopback, known Tailscale peer IPs, link-local
+     * {@code 169.254.0.0/16}, non-LAN addresses, and off-link private IPs while a VPN is active.
+     */
+    public static boolean isLanManualProbeCandidate(String address,
+                                                    boolean knownTailscaleIp,
+                                                    boolean vpnActive,
+                                                    boolean onLinkLocal) {
+        if (!isLanLocalProbeCandidate(address, knownTailscaleIp, vpnActive, onLinkLocal)) {
+            return false;
+        }
+        return TailscaleState.isLanAddress(address);
+    }
+
+    /**
+     * Returns true when a non-LAN candidate may still be probed in the WAN fallback stage
+     * (excluding empty, loopback, known Tailscale peer IPs, and 169.254.0.0/16 link-local).
+     */
+    public static boolean isOffLinkVpnFallbackCandidate(String address, boolean knownTailscaleIp) {
+        if (address == null || address.trim().isEmpty()) {
+            return false;
+        }
+        return !knownTailscaleIp
+                && !TailscaleState.isLoopbackAddress(address)
+                && !TailscaleState.isLinkLocalIpv4Address(address);
     }
 
     @Override

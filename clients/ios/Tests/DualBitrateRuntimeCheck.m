@@ -61,6 +61,10 @@
 - (void)bindHostUUID:(NSString *)uuid binding:(id)binding;
 - (void)removeBindingForHostUUID:(NSString *)uuid providerId:(NSString *)providerId;
 - (NSString *)connectionModeForHostUUID:(NSString *)uuid targetIP:(NSString *)targetIP;
+- (BOOL)isRemoteRouteForAddress:(NSString *)addressPortString
+                       hostUUID:(NSString *)hostUUID
+                      vpnActive:(BOOL)vpnActive
+                      onLinkLAN:(BOOL)onLinkLAN;
 @end
 
 @protocol DualCheckRelayUpgradeController <NSObject>
@@ -238,7 +242,28 @@
 @protocol DualCheckUtils <NSObject>
 + (BOOL)isActiveNetworkVPN;
 + (BOOL)isTailscaleCGNATAddress:(NSString *)addressPort;
++ (BOOL)isLinkLocalIPv4Address:(NSString *)addressPort;
 + (BOOL)isAddressOnLocalEnInterface:(NSString *)addressPort;
+@end
+
+@protocol DualCheckTemporaryHost <NSObject>
+- (void)propagateChangesToParent:(id)parentHost;
+@end
+
+@interface DualCheckFakeParentHost : NSObject
+@property (nonatomic, copy) NSString *address;
+@property (nonatomic, copy) NSString *externalAddress;
+@property (nonatomic, copy) NSString *localAddress;
+@property (nonatomic, copy) NSString *ipv6Address;
+@property (nonatomic, copy) NSString *mac;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, copy) NSString *uuid;
+@property (nonatomic) int serverCodecModeSupport;
+@property (nonatomic, strong) NSData *serverCert;
+@property (nonatomic, strong) NSNumber *pairState;
+@end
+
+@implementation DualCheckFakeParentHost
 @end
 
 static void Require(BOOL condition, NSString *message) {
@@ -322,8 +347,13 @@ static void CheckRouteSelectionAndTimeouts(id<DualCheckDataManager> dataMan) {
     Require(![utilsCls isTailscaleCGNATAddress:@"100.63.255.255"], @"Below CGNAT range falsely classified as CGNAT");
     Require(![utilsCls isTailscaleCGNATAddress:@"100.128.0.1"], @"Above CGNAT range falsely classified as CGNAT");
 
-    // Verify getifaddrs() on-link en* helper never treats CGNAT, loopback, Tailscale IPv6, or WAN as on-link
+    Require([utilsCls isLinkLocalIPv4Address:@"169.254.0.1:47989"], @"Link-local IPv4 with port not detected");
+    Require([utilsCls isLinkLocalIPv4Address:@"169.254.254.254"], @"Upper link-local boundary not detected");
+    Require(![utilsCls isLinkLocalIPv4Address:@"192.168.1.50:47989"], @"Private LAN address falsely classified as link-local");
+
+    // Verify getifaddrs() on-link en* helper never treats CGNAT, link-local, loopback, Tailscale IPv6, or WAN as on-link
     Require(![utilsCls isAddressOnLocalEnInterface:@"100.64.1.9:47989"], @"CGNAT must never be on-link LAN");
+    Require(![utilsCls isAddressOnLocalEnInterface:@"169.254.10.20:47989"], @"Link-local 169.254.0.0/16 must never be on-link LAN");
     Require(![utilsCls isAddressOnLocalEnInterface:@"127.0.0.1:47989"], @"Loopback must never be on-link LAN");
     Require(![utilsCls isAddressOnLocalEnInterface:@"[fd7a:115c:a1e0::1]:47989"], @"Tailscale IPv6 ULA must never be on-link LAN");
     Require(![utilsCls isAddressOnLocalEnInterface:@"203.0.113.55:47989"], @"TEST-NET-3 WAN must not be on-link LAN");
@@ -382,6 +412,38 @@ static void CheckRouteSelectionAndTimeouts(id<DualCheckDataManager> dataMan) {
                 @"Clearing Tailscale route did not clear SLNetworkRouter route");
         Require([router hostProviderIdForUUID:@"u-sync"] == nil,
                 @"Clearing Tailscale route did not clear SLNetworkRouter providerId");
+
+        // Stale LAN route must not override 5G+VPN off-link private IP or CGNAT
+        [mgr setHostRoute:1 relay:nil forUUID:@"u-stale-lan"];
+        Require([router isRemoteRouteForAddress:@"192.168.1.50:47989" hostUUID:@"u-stale-lan" vpnActive:YES onLinkLAN:NO],
+                @"5G+VPN off-link private IP must override stale LAN route");
+        Require([router isRemoteRouteForAddress:@"100.64.1.9:47989" hostUUID:@"u-stale-lan" vpnActive:NO onLinkLAN:NO],
+                @"CGNAT address must override stale LAN route");
+        Require(![router isRemoteRouteForAddress:@"192.168.1.50:47989" hostUUID:@"u-stale-lan" vpnActive:YES onLinkLAN:YES],
+                @"Split-tunnel on-link LAN must stay LAN");
+        [mgr clearHostRouteForUUID:@"u-stale-lan"];
+
+        // TemporaryHost.propagateChangesToParent: protects persisted localAddress from 169.254.x.x
+        // and protects paired pairState from unauthenticated (serverCert == nil) probes.
+        DualCheckFakeParentHost *parentHost = [[DualCheckFakeParentHost alloc] init];
+        parentHost.uuid = @"u-protect";
+        parentHost.name = @"Studio";
+        parentHost.localAddress = @"192.168.1.50:47989";
+        parentHost.serverCert = [@"pinned-cert" dataUsingEncoding:NSUTF8StringEncoding];
+        parentHost.pairState = @(2); // PairStatePaired
+
+        id<DualCheckTemporaryHost> unauthProbe = [NSClassFromString(@"TemporaryHost") new];
+        [(id)unauthProbe setValue:@"u-protect" forKey:@"uuid"];
+        [(id)unauthProbe setValue:@"Studio" forKey:@"name"];
+        [(id)unauthProbe setValue:@"169.254.22.10:47989" forKey:@"localAddress"];
+        [(id)unauthProbe setValue:nil forKey:@"serverCert"];
+        [(id)unauthProbe setValue:@(1) forKey:@"pairState"]; // PairStateUnpaired
+        [unauthProbe propagateChangesToParent:parentHost];
+
+        Require([parentHost.localAddress isEqualToString:@"192.168.1.50:47989"],
+                @"Link-local 169.254.x.x must not overwrite persisted localAddress");
+        Require([parentHost.pairState intValue] == 2,
+                @"Unauthenticated probe (serverCert == nil) must not overwrite paired pairState");
     } @finally {
         [suiteDefaults removePersistentDomainForName:suite];
     }

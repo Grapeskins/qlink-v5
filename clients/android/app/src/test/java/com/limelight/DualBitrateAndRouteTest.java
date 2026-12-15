@@ -2,6 +2,7 @@ package com.limelight;
 
 import android.content.SharedPreferences;
 
+import com.limelight.computers.ComputerManagerService;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.network.MeshRoute;
 import com.limelight.utils.NetHelper;
@@ -205,10 +206,56 @@ public class DualBitrateAndRouteTest {
         assertFalse(magicDnsOnLink);
         assertTrue(NetHelper.isRemoteRoute("gaming-pc", false, false, false, true, magicDnsOnLink));
 
-        // Tailscale IPs and default /0 routes never match as on-link LAN
+        // Tailscale IPs, link-local 169.254.0.0/16, and default /0 routes never match as on-link LAN
         assertFalse(NetHelper.isOnLinkLocalAddress("100.64.0.2", homeSubnets, true));
         assertFalse(NetHelper.isOnLinkLocalAddress("fd7a:115c:a1e0::1", homeSubnets, true));
+        assertFalse(NetHelper.isOnLinkLocalAddress("169.254.22.10", homeSubnets, true));
         assertFalse(NetHelper.prefixMatches(homeWifiV4, new byte[]{0, 0, 0, 0}, 0));
+    }
+
+    @Test
+    public void staleLanRouteDoesNotOverrideOverlayOrOffLinkVpnAndLinkLocalIsExcluded() {
+        // Stale MeshRoute.LAN must NEVER override 5G+VPN off-link private IP, Tailscale IP, or provider overlay
+        assertTrue(NetHelper.isRemoteRoute("192.168.1.50", false, false, false,
+                true, false, MeshRoute.LAN, false));
+        assertTrue(NetHelper.isRemoteRoute("100.64.1.9", false, false, false,
+                false, false, MeshRoute.LAN, false));
+        assertTrue(NetHelper.isRemoteRoute("fd7a:115c:a1e0::1", false, false, false,
+                false, false, MeshRoute.LAN, false));
+        assertTrue(NetHelper.isRemoteRoute("10.126.126.42", false, false, false,
+                false, true, MeshRoute.LAN, true));
+
+        // Split-tunnel VPN on home Wi-Fi (onLinkLocalNetwork == true) with real LAN route stays LAN
+        assertFalse(NetHelper.isRemoteRoute("192.168.1.50", false, false, false,
+                true, true, MeshRoute.LAN, false));
+
+        // Link-local 169.254.0.0/16 is excluded from LAN classification
+        assertTrue(NetHelper.isRemoteRoute("169.254.22.10", false, false, false,
+                false, false, null, false));
+    }
+
+    @Test
+    public void computerManagerLanCandidateGuardsExcludeLinkLocalAndOffLinkVpn() {
+        // Link-local 169.254.0.0/16 is rejected for both LAN local/manual and WAN fallback
+        assertFalse(ComputerManagerService.isLanLocalProbeCandidate("169.254.22.10", false, false, true));
+        assertFalse(ComputerManagerService.isLanManualProbeCandidate("169.254.22.10", false, false, true));
+        assertFalse(ComputerManagerService.isOffLinkVpnFallbackCandidate("169.254.22.10", false));
+
+        // 5G + VPN (vpnActive == true, onLinkLocal == false): private IPs are NOT LAN candidates,
+        // but remain eligible for WAN fallback after Tailscale if needed.
+        assertFalse(ComputerManagerService.isLanLocalProbeCandidate("192.168.1.50", false, true, false));
+        assertFalse(ComputerManagerService.isLanManualProbeCandidate("192.168.1.50", false, true, false));
+        assertTrue(ComputerManagerService.isOffLinkVpnFallbackCandidate("192.168.1.50", false));
+
+        // Split-tunnel VPN on home Wi-Fi (vpnActive == true, onLinkLocal == true): LAN probing allowed.
+        assertTrue(ComputerManagerService.isLanLocalProbeCandidate("192.168.1.50", false, true, true));
+        assertTrue(ComputerManagerService.isLanManualProbeCandidate("192.168.1.50", false, true, true));
+
+        // Without VPN: private IPs are LAN candidates; known Tailscale / loopback remain excluded.
+        assertTrue(ComputerManagerService.isLanLocalProbeCandidate("192.168.1.50", false, false, false));
+        assertTrue(ComputerManagerService.isLanManualProbeCandidate("192.168.1.50", false, false, false));
+        assertFalse(ComputerManagerService.isLanLocalProbeCandidate("100.64.1.9", true, false, false));
+        assertFalse(ComputerManagerService.isLanLocalProbeCandidate("127.0.0.1", false, false, false));
     }
 
     private static final class InMemorySharedPreferences implements SharedPreferences {

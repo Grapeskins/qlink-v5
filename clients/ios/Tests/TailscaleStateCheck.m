@@ -33,11 +33,12 @@ int main(void) {
         assert(!TailscaleIsCGNATAddress(@"127.0.0.1:47989"));
         assert(!TailscaleIsCGNATAddress(nil));
 
-        // Private LAN detection (excludes loopback and 100.64.0.0/10 CGNAT)
+        // Private LAN detection (excludes loopback, link-local 169.254.0.0/16, and 100.64.0.0/10 CGNAT)
         assert(TailscaleIsPrivateLANAddress(@"192.168.1.10:47989"));
         assert(TailscaleIsPrivateLANAddress(@"10.0.0.5"));
         assert(TailscaleIsPrivateLANAddress(@"172.16.0.1:47989"));
-        assert(TailscaleIsPrivateLANAddress(@"169.254.1.2"));
+        assert(!TailscaleIsPrivateLANAddress(@"169.254.1.2"));
+        assert(!TailscaleIsPrivateLANAddress(@"169.254.254.254:47989"));
         assert(TailscaleIsPrivateLANAddress(@"mac-studio.local:47989"));
         assert(!TailscaleIsPrivateLANAddress(@"127.0.0.1"));
         assert(!TailscaleIsPrivateLANAddress(@"127.0.0.1:47989"));

@@ -10,6 +10,8 @@
 
 @interface DiscoveryWorker : NSOperation
 
+@property (nonatomic) BOOL skipPersistence;
+
 - (id) initWithHost:(TemporaryHost*)host uniqueId:(NSString*)uniqueId;
 - (void) discoverHost;
 - (TemporaryHost*) getHost;

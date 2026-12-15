@@ -98,6 +98,7 @@ void LogTag(LogLevel level, NSString *tag, NSString *fmt, ...) {}
 @property (nonatomic, copy, nullable) NSString *stubActiveTargetUuid;
 @property (nonatomic, copy) NSSet<NSString *> *reachableProbeIPs;
 @property (nonatomic, strong) NSMutableArray<NSString *> *probedHostIPs;
+@property (nonatomic) NSUInteger clearTargetCallCount;
 @end
 
 @implementation FakeTailscaleManager
@@ -113,6 +114,12 @@ void LogTag(LogLevel level, NSString *tag, NSString *fmt, ...) {}
 - (BOOL)needsRecovery { return self.stubNeedsRecovery; }
 - (NSString *)activeTargetIP { return self.stubActiveTargetIP; }
 - (NSString *)activeTargetUuid { return self.stubActiveTargetUuid; }
+- (void)clearTarget {
+    self.clearTargetCallCount++;
+    self.stubActiveTargetIP = nil;
+    self.stubActiveTargetUuid = nil;
+    [super clearTarget];
+}
 - (BOOL)isProxyingHostUUID:(NSString *)uuid {
     return uuid.length > 0 &&
            self.stubActiveTargetIP.length > 0 &&
@@ -129,6 +136,8 @@ void LogTag(LogLevel level, NSString *tag, NSString *fmt, ...) {}
 
 @interface DiscoveryWorker (TestingOverrides)
 - (TailscaleManager *)tailscaleManager;
+- (BOOL)isActiveNetworkVPN;
+- (BOOL)isAddressOnLocalEnInterface:(NSString *)address;
 - (ServerInfoResponse *)requestInfoAtAddress:(NSString *)address cert:(NSData *)cert;
 - (void)persistHostUpdate;
 @end
@@ -138,6 +147,8 @@ void LogTag(LogLevel level, NSString *tag, NSString *fmt, ...) {}
 @property (nonatomic, copy) NSDictionary<NSString *, FakeServerInfoResponse *> *responsesByAddress;
 @property (nonatomic, strong) NSMutableArray<NSString *> *requestedAddresses;
 @property (nonatomic) NSUInteger persistCount;
+@property (nonatomic) BOOL stubVpnActive;
+@property (nonatomic, copy) NSSet<NSString *> *stubOnLinkAddresses;
 @end
 
 @implementation TestableDiscoveryWorker
@@ -145,11 +156,18 @@ void LogTag(LogLevel level, NSString *tag, NSString *fmt, ...) {}
     if ((self = [super initWithHost:host uniqueId:@"test-client"])) {
         _injectedTailscaleManager = manager;
         _requestedAddresses = [NSMutableArray array];
+        _stubOnLinkAddresses = [NSSet set];
     }
     return self;
 }
 - (TailscaleManager *)tailscaleManager {
     return self.injectedTailscaleManager;
+}
+- (BOOL)isActiveNetworkVPN {
+    return self.stubVpnActive;
+}
+- (BOOL)isAddressOnLocalEnInterface:(NSString *)address {
+    return [self.stubOnLinkAddresses containsObject:address ?: @""];
 }
 - (ServerInfoResponse *)requestInfoAtAddress:(NSString *)address cert:(NSData *)cert {
     [self.requestedAddresses addObject:address ?: @""];
@@ -160,6 +178,9 @@ void LogTag(LogLevel level, NSString *tag, NSString *fmt, ...) {}
     return fail;
 }
 - (void)persistHostUpdate {
+    if (self.skipPersistence) {
+        return;
+    }
     self.persistCount++;
 }
 @end
@@ -272,6 +293,9 @@ int main(void) {
             assert(host.state == StateOnline);
             assert([host.activeAddress isEqualToString:@"192.168.1.50:47989"]);
             assert([mgr hostRouteForUUID:@"uuid-a"] == TailscaleHostRouteLAN);
+            assert(mgr.clearTargetCallCount == 1);
+            assert(mgr.activeTargetIP == nil);
+            assert(mgr.activeTargetUuid == nil);
             assert(![worker.requestedAddresses containsObject:@"127.0.0.1"]);
             assert(![worker.requestedAddresses containsObject:@"100.64.1.9"]);
         }
@@ -467,6 +491,67 @@ int main(void) {
             [mgr clearHostRouteForUUID:@"uuid-a"];
             assert([SLNetworkRouter.sharedRouter hostRouteForUUID:@"uuid-a"] == SLHostRouteNone);
             assert([SLNetworkRouter.sharedRouter hostProviderIdForUUID:@"uuid-a"] == nil);
+        }
+
+        // 9. Link-local 169.254.0.0/16 is excluded from LAN probing; 5G+VPN off-link private IP routes via Tailscale/WAN, not LAN; skipPersistence guards CoreData.
+        {
+            FakeTailscaleManager *mgr = [[FakeTailscaleManager alloc] initWithUserDefaults:defaults];
+            mgr.stubEnabled = YES;
+            mgr.reachableProbeIPs = [NSSet setWithObject:@"100.64.1.9"];
+            [mgr publishState:RunningStateWithPeers(@"", @"", @"")];
+            [mgr bindHostUUID:@"uuid-ll" toTailscaleIP:@"100.64.1.9" peerID:@"peer-a" hostname:@"studio-sl-server" basePort:47989];
+
+            TemporaryHost *host = [[TemporaryHost alloc] init];
+            host.uuid = @"uuid-ll";
+            host.name = @"Studio";
+            host.localAddress = @"169.254.22.10:47989";
+            host.address = @"169.254.22.10:47989";
+
+            TestableDiscoveryWorker *worker = [[TestableDiscoveryWorker alloc] initWithHost:host manager:mgr];
+            worker.responsesByAddress = @{@"169.254.22.10:47989": OKResponse(@"uuid-ll")};
+            [worker discoverHost];
+
+            assert(![worker.requestedAddresses containsObject:@"169.254.22.10:47989"]);
+            assert(host.state == StateOnline);
+            assert([mgr hostRouteForUUID:@"uuid-ll"] == TailscaleHostRouteTailscaleRelay);
+
+            // 5G + VPN with off-link private IP must NOT probe as LAN; routes via Tailscale instead.
+            TemporaryHost *vpnHost = [[TemporaryHost alloc] init];
+            vpnHost.uuid = @"uuid-ll";
+            vpnHost.name = @"Studio";
+            vpnHost.localAddress = @"192.168.1.50:47989";
+
+            TestableDiscoveryWorker *vpnWorker = [[TestableDiscoveryWorker alloc] initWithHost:vpnHost manager:mgr];
+            vpnWorker.stubVpnActive = YES;
+            vpnWorker.stubOnLinkAddresses = [NSSet set]; // off-link
+            vpnWorker.responsesByAddress = @{@"192.168.1.50:47989": OKResponse(@"uuid-ll")};
+            [vpnWorker discoverHost];
+
+            assert(![vpnWorker.requestedAddresses containsObject:@"192.168.1.50:47989"]);
+            assert([mgr hostRouteForUUID:@"uuid-ll"] == TailscaleHostRouteTailscaleRelay);
+
+            // 5G + VPN with Tailscale disabled falls back to WAN (never LAN) for off-link private IP.
+            mgr.stubEnabled = NO;
+            TestableDiscoveryWorker *vpnWanWorker = [[TestableDiscoveryWorker alloc] initWithHost:vpnHost manager:mgr];
+            vpnWanWorker.stubVpnActive = YES;
+            vpnWanWorker.stubOnLinkAddresses = [NSSet set];
+            vpnWanWorker.responsesByAddress = @{@"192.168.1.50:47989": OKResponse(@"uuid-ll")};
+            [vpnWanWorker discoverHost];
+
+            assert(vpnHost.state == StateOnline);
+            assert([mgr hostRouteForUUID:@"uuid-ll"] == TailscaleHostRouteWAN);
+
+            // Split-tunnel VPN with on-link private IP keeps LAN route.
+            TestableDiscoveryWorker *splitWorker = [[TestableDiscoveryWorker alloc] initWithHost:vpnHost manager:mgr];
+            splitWorker.stubVpnActive = YES;
+            splitWorker.stubOnLinkAddresses = [NSSet setWithObject:@"192.168.1.50:47989"];
+            splitWorker.responsesByAddress = @{@"192.168.1.50:47989": OKResponse(@"uuid-ll")};
+            splitWorker.skipPersistence = YES;
+            [splitWorker discoverHost];
+
+            assert(vpnHost.state == StateOnline);
+            assert([mgr hostRouteForUUID:@"uuid-ll"] == TailscaleHostRouteLAN);
+            assert(splitWorker.persistCount == 0);
         }
 
         [defaults removePersistentDomainForName:suiteName];

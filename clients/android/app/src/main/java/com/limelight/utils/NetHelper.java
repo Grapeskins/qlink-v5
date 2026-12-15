@@ -136,7 +136,9 @@ public class NetHelper {
             return false;
         }
         String trimmed = stripBracketsAndScope(hostAddress.trim()).toLowerCase(Locale.ROOT);
-        if (trimmed.isEmpty() || TailscaleState.isTailscaleIp(trimmed)) {
+        if (trimmed.isEmpty()
+                || TailscaleState.isTailscaleIp(trimmed)
+                || TailscaleState.isLinkLocalIpv4Address(trimmed)) {
             return false;
         }
         if (trimmed.endsWith(".local")) {
@@ -310,6 +312,15 @@ public class NetHelper {
         if (loopbackHost) {
             return false;
         }
+        if (providerOverlayAddress) {
+            return true;
+        }
+        if (TailscaleState.isTailscaleIp(trimmedHost)) {
+            return true;
+        }
+        if (activeVpn && !onLinkLocalNetwork) {
+            return true;
+        }
         if (normalizedRoute == MeshRoute.LAN) {
             return false;
         }
@@ -318,14 +329,8 @@ public class NetHelper {
                 || normalizedRoute == MeshRoute.WAN) {
             return true;
         }
-        if (providerOverlayAddress) {
-            return true;
-        }
-        if (TailscaleState.isTailscaleIp(trimmedHost)) {
-            return true;
-        }
         if (TailscaleState.isLanAddress(trimmedHost)) {
-            return activeVpn && !onLinkLocalNetwork;
+            return false;
         }
         return true;
     }

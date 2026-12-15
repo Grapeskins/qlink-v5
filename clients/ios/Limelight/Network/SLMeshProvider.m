@@ -74,7 +74,6 @@ BOOL SLIsPrivateLANAddressString(NSString * _Nullable addressPortString) {
         if ((ip & 0xFF000000) == 0x0A000000) return YES;
         if ((ip & 0xFFF00000) == 0xAC100000) return YES;
         if ((ip & 0xFFFF0000) == 0xC0A80000) return YES;
-        if ((ip & 0xFFFF0000) == 0xA9FE0000) return YES;
     }
     return NO;
 }
