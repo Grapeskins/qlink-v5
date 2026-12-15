@@ -525,10 +525,10 @@ code { font-size: .94em; overflow-wrap: anywhere; }
 .settings-section-subtitle { margin-top: 3px; color: var(--muted); font-size: 13px; }
 .host-settings-section .setting-row > div > label,
 .host-settings-section .setting-label { font-size: 14px; }
-.host-port-row { align-items: flex-start; padding-bottom: 0; border-bottom: 0; }
+.setting-row.host-port-row { align-items: flex-start; padding-bottom: 0; border-bottom: 0; }
 .host-port-controls { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
 .host-port-controls input { width: 112px; }
-.settings-section-actions { margin-top: 14px; }
+.form-actions.settings-section-actions { margin-top: 14px; }
 .port-range-note { margin-top: 4px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 fieldset { border: 0; min-width: 0; padding: 0; margin: 0; }
 .setting-row { min-width: 0; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--stroke); }
