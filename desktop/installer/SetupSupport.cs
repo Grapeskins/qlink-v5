@@ -38,6 +38,84 @@ internal static class SetupSupport
     [DllImport("wtsapi32.dll")]
     private static extern void WTSFreeMemory(IntPtr buffer);
 
+    private const uint ProcessQueryInformation = 0x0400;
+    private const uint TokenAssignPrimary = 0x0001;
+    private const uint TokenDuplicate = 0x0002;
+    private const uint TokenQuery = 0x0008;
+    private const uint TokenAdjustDefault = 0x0080;
+    private const uint TokenAdjustSessionId = 0x0100;
+    private const int SecurityImpersonation = 2;
+    private const int TokenPrimary = 1;
+    private const uint CreateUnicodeEnvironment = 0x00000400;
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfo
+    {
+        public int cb;
+        public string lpReserved;
+        public string lpDesktop;
+        public string lpTitle;
+        public int dwX;
+        public int dwY;
+        public int dwXSize;
+        public int dwYSize;
+        public int dwXCountChars;
+        public int dwYCountChars;
+        public int dwFillAttribute;
+        public int dwFlags;
+        public short wShowWindow;
+        public short cbReserved2;
+        public IntPtr lpReserved2;
+        public IntPtr hStdInput;
+        public IntPtr hStdOutput;
+        public IntPtr hStdError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation
+    {
+        public IntPtr hProcess;
+        public IntPtr hThread;
+        public uint dwProcessId;
+        public uint dwThreadId;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetShellWindow();
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint desiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DuplicateTokenEx(IntPtr existingToken, uint desiredAccess, IntPtr tokenAttributes,
+        int impersonationLevel, int tokenType, out IntPtr newToken);
+
+    [DllImport("userenv.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateEnvironmentBlock(out IntPtr environment, IntPtr token, [MarshalAs(UnmanagedType.Bool)] bool inherit);
+
+    [DllImport("userenv.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyEnvironmentBlock(IntPtr environment);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateProcessWithTokenW(IntPtr token, uint logonFlags, string applicationName,
+        StringBuilder commandLine, uint creationFlags, IntPtr environment, string currentDirectory,
+        ref StartupInfo startupInfo, out ProcessInformation processInformation);
+
     private static string SessionValue(int session, int infoClass)
     {
         IntPtr buffer;
@@ -436,6 +514,52 @@ internal static class SetupSupport
         }
     }
 
+    private static void LaunchApp()
+    {
+        VerifyPackage(true);
+        IntPtr shellWindow = GetShellWindow();
+        if (shellWindow == IntPtr.Zero)
+            throw new InvalidOperationException("No active desktop shell was found to launch SideLantern.");
+        uint shellPid;
+        GetWindowThreadProcessId(shellWindow, out shellPid);
+        if (shellPid == 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+
+        IntPtr shellProcess = IntPtr.Zero;
+        IntPtr shellToken = IntPtr.Zero;
+        IntPtr primaryToken = IntPtr.Zero;
+        IntPtr environment = IntPtr.Zero;
+        var processInfo = new ProcessInformation();
+        try
+        {
+            shellProcess = OpenProcess(ProcessQueryInformation, false, shellPid);
+            if (shellProcess == IntPtr.Zero)
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!OpenProcessToken(shellProcess, TokenDuplicate | TokenQuery, out shellToken))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            uint access = TokenQuery | TokenAssignPrimary | TokenDuplicate | TokenAdjustDefault | TokenAdjustSessionId;
+            if (!DuplicateTokenEx(shellToken, access, IntPtr.Zero, SecurityImpersonation, TokenPrimary, out primaryToken))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (!CreateEnvironmentBlock(out environment, primaryToken, false))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+
+            var startup = new StartupInfo { cb = Marshal.SizeOf(typeof(StartupInfo)) };
+            var commandLine = new StringBuilder(Quote(AppPath));
+            if (!CreateProcessWithTokenW(primaryToken, 0, AppPath, commandLine, CreateUnicodeEnvironment,
+                environment, InstallPath, ref startup, out processInfo))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        finally
+        {
+            if (processInfo.hThread != IntPtr.Zero) CloseHandle(processInfo.hThread);
+            if (processInfo.hProcess != IntPtr.Zero) CloseHandle(processInfo.hProcess);
+            if (environment != IntPtr.Zero) DestroyEnvironmentBlock(environment);
+            if (primaryToken != IntPtr.Zero) CloseHandle(primaryToken);
+            if (shellToken != IntPtr.Zero) CloseHandle(shellToken);
+            if (shellProcess != IntPtr.Zero) CloseHandle(shellProcess);
+        }
+    }
+
     private static int Main(string[] args)
     {
         try
@@ -449,6 +573,7 @@ internal static class SetupSupport
             {
                 case "install": Install(); return 0;
                 case "uninstall": Uninstall(); return 0;
+                case "launch-app": LaunchApp(); return 0;
                 case "vigem-status": return ViGemBusStatus();
                 case "vigem": return InstallViGemBus();
                 case "vdd-status": return InstallVirtualDisplay.Status();

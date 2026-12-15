@@ -47,7 +47,28 @@ internal static class ProtectedInstallPath
         return full;
     }
 
-    private static void CheckDirectory(string path, bool protectContents)
+    private static void CheckParentDirectory(string path, bool requireExisting)
+    {
+        FileAttributes attributes;
+        try
+        {
+            attributes = File.GetAttributes(path);
+        }
+        catch (FileNotFoundException)
+        {
+            if (requireExisting) throw;
+            return;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            if (requireExisting) throw;
+            return;
+        }
+        if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+            throw new IOException("Installation paths cannot use junctions, links, or mount points.");
+    }
+
+    private static void CheckDirectory(string path)
     {
         var attributes = File.GetAttributes(path);
         if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
@@ -55,30 +76,38 @@ internal static class ProtectedInstallPath
 
         var security = Directory.GetAccessControl(path, AccessControlSections.Access | AccessControlSections.Owner);
         if (!Trusted((SecurityIdentifier)security.GetOwner(typeof(SecurityIdentifier))))
-            throw new IOException("A parent folder is owned by a regular user. Choose a system-protected location such as Program Files.");
-        var forbidden = (uint)(protectContents ? RedirectRights | FileSystemRights.Write : RedirectRights) | GenericWriteOrAll;
+            throw new IOException("The installation folder must be owned by an administrator or system account.");
+        var forbidden = (uint)(RedirectRights | FileSystemRights.Write) | GenericWriteOrAll;
         foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
         {
             if (rule.AccessControlType == AccessControlType.Allow && (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
                 !Trusted((SecurityIdentifier)rule.IdentityReference) && (unchecked((uint)rule.FileSystemRights) & forbidden) != 0)
-                throw new IOException("A regular user can modify this location. Choose a system-protected folder such as Program Files.");
+                throw new IOException("A regular user can modify this installation folder.");
         }
     }
 
-    private static void CheckParents(string path)
+    private static void CheckParents(string path, bool requireExisting)
     {
         for (string parent = Path.GetDirectoryName(path); !String.IsNullOrEmpty(parent); parent = Path.GetDirectoryName(parent))
-            CheckDirectory(parent, false);
+            CheckParentDirectory(parent, requireExisting);
     }
 
     internal static string ValidateNew(string path)
     {
         string full = LocalPath(path);
-        CheckParents(full);
-        try { File.GetAttributes(full); }
+        CheckParents(full, false);
+        FileAttributes attributes;
+        try { attributes = File.GetAttributes(full); }
         catch (FileNotFoundException) { return full; }
         catch (DirectoryNotFoundException) { return full; }
-        throw new IOException("Choose a new folder. To upgrade, uninstall SideLantern first. User settings are kept.");
+        if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+            throw new IOException("Choose a new or empty installation folder. Junctions, links, and existing files cannot be used.");
+        using (var entries = Directory.EnumerateFileSystemEntries(full).GetEnumerator())
+        {
+            if (entries.MoveNext())
+                throw new IOException("Choose a new or empty folder. To upgrade an existing SideLantern installation, run Setup against its registered folder.");
+        }
+        return full;
     }
 
     internal static void Create(string path)
@@ -90,14 +119,20 @@ internal static class ProtectedInstallPath
         foreach (var account in new[] {Administrators, SystemAccount, Users})
             security.AddAccessRule(new FileSystemAccessRule(account, account.Equals(Users) ? FileSystemRights.ReadAndExecute : FileSystemRights.FullControl,
                 InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-        Directory.CreateDirectory(full, security);
+        string parent = Path.GetDirectoryName(full);
+        if (!String.IsNullOrEmpty(parent) && !Directory.Exists(parent))
+            Directory.CreateDirectory(parent);
+        if (Directory.Exists(full))
+            Directory.SetAccessControl(full, security);
+        else
+            Directory.CreateDirectory(full, security);
         Verify(full);
     }
 
     internal static void Verify(string path)
     {
         string full = LocalPath(path);
-        CheckParents(full);
-        CheckDirectory(full, true);
+        CheckParents(full, true);
+        CheckDirectory(full);
     }
 }
