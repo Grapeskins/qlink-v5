@@ -8,11 +8,13 @@ const nsiPath = path.join(desktopDir, 'installer', 'SideLantern.nsi');
 const setupSupportPath = path.join(desktopDir, 'installer', 'SetupSupport.cs');
 const protectedPathFile = path.join(desktopDir, 'native', 'ProtectedInstallPath.cs');
 const installVddPath = path.join(desktopDir, 'installer', 'InstallVirtualDisplay.cs');
+const buildScriptPath = path.join(desktopDir, 'installer', 'build.ps1');
 
 const nsi = fs.readFileSync(nsiPath, 'utf8');
 const setupSupport = fs.readFileSync(setupSupportPath, 'utf8');
 const protectedPath = fs.readFileSync(protectedPathFile, 'utf8');
 const installVdd = fs.readFileSync(installVddPath, 'utf8');
+const buildScript = fs.readFileSync(buildScriptPath, 'utf8');
 
 test('NSIS installer supports custom directory selection and safe in-place upgrades', () => {
   assert.match(nsi, /^Unicode true$/m);
@@ -143,4 +145,62 @@ test('MttVDD default C:\\VirtualDisplayDriver lossless preset provisioning remai
   assert.match(installVdd, /ProvisionDefaultConfig\(/);
   assert.match(installVdd, /ProtectedInstallPath\.ValidateNew\(path\)/);
   assert.match(installVdd, /ProtectedInstallPath\.Verify\(/);
+});
+
+test('SetupSupport provisions narrow desktop LAN discovery firewall rules and removes them on uninstall', () => {
+  assert.match(setupSupport, /private const string DesktopMdnsRule = "SideLantern-Desktop-In-UDP-5353";/);
+  assert.match(setupSupport, /private const string DesktopMdnsBlockRule = "SideLantern-Desktop-Block-Public-UDP-5353";/);
+  assert.match(setupSupport, /private const string MdnsUdpPort = "5353";/);
+  assert.match(setupSupport, /private const int PrivateDomainProfiles = 0x00000003;/);
+  assert.match(setupSupport, /private const int PublicProfile = 0x00000004;/);
+
+  const allowFn = setupSupport.match(/private static void AddDesktopMdnsRule\(dynamic rules, string appPath\)[\s\S]*?\n    \}/);
+  const blockFn = setupSupport.match(/private static void AddDesktopMdnsBlockRule\(dynamic rules, string appPath\)[\s\S]*?\n    \}/);
+  const scopedFn = setupSupport.match(/private static void AddScopedAppRule\(dynamic rules, string name, string appPath, int protocol, string ports,[\s\S]*?\n    \}/);
+  assert.ok(allowFn && blockFn && scopedFn, 'Desktop LAN discovery firewall helpers must exist');
+  assert.match(allowFn[0], /AddScopedAppRule\(rules, DesktopMdnsRule, appPath, 17, MdnsUdpPort, PrivateDomainProfiles, ActionAllow,\s*"LocalSubnet",/);
+  assert.match(blockFn[0], /AddScopedAppRule\(rules, DesktopMdnsBlockRule, appPath, 17, MdnsUdpPort, PublicProfile, ActionBlock,\s*"\*",/);
+  assert.match(scopedFn[0], /rule\.ApplicationName = appPath;/);
+  assert.match(scopedFn[0], /rule\.Protocol = protocol;/);
+  assert.match(scopedFn[0], /rule\.LocalPorts = ports;/);
+  assert.match(scopedFn[0], /rule\.RemoteAddresses = remoteAddresses;/);
+  assert.match(scopedFn[0], /rule\.Direction = 1;/);
+  assert.match(scopedFn[0], /rule\.Action = action;/);
+  assert.match(scopedFn[0], /rule\.Profiles = profiles;/);
+  assert.match(scopedFn[0], /rule\.Enabled = true;/);
+
+  const installFn = setupSupport.match(/private static void Install\(\)[\s\S]*?\n    \}/);
+  assert.ok(installFn, 'Install method must exist in SetupSupport.cs');
+  assert.match(installFn[0], /bool hasDesktopMdnsRule = VerifyAppRule\(rules, DesktopMdnsRule, AppPath, isUpgrade\);/);
+  assert.match(installFn[0], /bool hasDesktopMdnsBlockRule = VerifyAppRule\(rules, DesktopMdnsBlockRule, AppPath, isUpgrade\);/);
+  assert.match(installFn[0], /if \(!hasDesktopMdnsRule\)\s*\{\s*AddDesktopMdnsRule\(rules, AppPath\);\s*createdDesktopMdns = true;\s*\}/);
+  assert.match(installFn[0], /if \(!hasDesktopMdnsBlockRule\)\s*\{\s*AddDesktopMdnsBlockRule\(rules, AppPath\);\s*createdDesktopMdnsBlock = true;\s*\}/);
+  assert.match(installFn[0], /if \(createdDesktopMdnsBlock\) rolledBack &= TryCleanup\(\(\) => rules\.Remove\(DesktopMdnsBlockRule\)\);/);
+  assert.match(installFn[0], /if \(createdDesktopMdns\) rolledBack &= TryCleanup\(\(\) => rules\.Remove\(DesktopMdnsRule\)\);/);
+
+  const uninstallFn = setupSupport.match(/private static void Uninstall\(\)[\s\S]*?\n    \}/);
+  assert.ok(uninstallFn, 'Uninstall method must exist in SetupSupport.cs');
+  assert.match(uninstallFn[0], /bool hasDesktopMdnsRule = VerifyAppRule\(rules, DesktopMdnsRule, AppPath, true\);/);
+  assert.match(uninstallFn[0], /bool hasDesktopMdnsBlockRule = VerifyAppRule\(rules, DesktopMdnsBlockRule, AppPath, true\);/);
+  assert.match(uninstallFn[0], /if \(hasDesktopMdnsRule\) rules\.Remove\(DesktopMdnsRule\);/);
+  assert.match(uninstallFn[0], /if \(hasDesktopMdnsBlockRule\) rules\.Remove\(DesktopMdnsBlockRule\);/);
+
+  // Existing streaming and tsnet rules keep their all-profile allow behavior.
+  assert.match(setupSupport, /AddScopedAppRule\(rules, name, appPath, protocol, ports, AllNetworkProfiles, ActionAllow, "\*",/);
+});
+
+test('Windows desktop executable branding replaces Electron version metadata before packaging', () => {
+  const rcedit = buildScript.match(/& \$ResourceEditor \$appExecutable[\s\S]*?if \(\$LASTEXITCODE -ne 0\)/);
+  assert.ok(rcedit, 'rcedit invocation must exist in build.ps1');
+  assert.match(rcedit[0], /--set-icon \$appIcon/);
+  assert.match(rcedit[0], /--set-version-string 'ProductName' 'SideLantern'/);
+  assert.match(rcedit[0], /--set-version-string 'FileDescription' 'SideLantern'/);
+  assert.match(rcedit[0], /--set-version-string 'CompanyName' 'SideLantern'/);
+  assert.match(rcedit[0], /--set-version-string 'OriginalFilename' 'SideLantern\.exe'/);
+  assert.doesNotMatch(rcedit[0], /GitHub/);
+  assert.match(buildScript, /\$branding = \(Get-Item -LiteralPath \$appExecutable\)\.VersionInfo/);
+  assert.match(buildScript, /\$branding\.ProductName -ne 'SideLantern'/);
+  assert.match(buildScript, /\$branding\.FileDescription -ne 'SideLantern'/);
+  assert.match(buildScript, /\$branding\.CompanyName -ne 'SideLantern'/);
+  assert.match(buildScript, /\$branding\.OriginalFilename -ne 'SideLantern\.exe'/);
 });

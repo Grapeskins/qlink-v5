@@ -49,6 +49,7 @@ Embedded Tailscale allows remote streaming across the public Internet without ex
   - Prefer **Full Cone NAT (NAT1)** on the home router if configurable.
 - **Firewall Rules**:
   - The Windows installer automatically creates an inbound allow rule (`SideLantern-Tsnet-In-UDP`) for `side-lantern-tsnet.exe` on **`UDP 41642–41649`**. If you use third-party antivirus/firewalls or an enterprise firewall, allow `UDP 41642–41649` accordingly.
+  - For local LAN host discovery, the Windows installer creates `SideLantern-Desktop-In-UDP-5353` for `SideLantern.exe` (`UDP 5353`) on Domain/Private profiles from the local subnet only, plus an explicit Public-profile block rule so Windows does not show a first-launch firewall alert while keeping LAN discovery disabled on untrusted Public networks.
 - **Account, Warmup & Link Status Badges**:
   - Both host and client must be signed into the same Tailnet (or permitted via Tailscale ACLs). New connections may briefly start over DERP and upgrade to `DIRECT` within a few seconds once hole punching completes.
   - The desktop UI displays live link status badges—**`Direct (IPv6)`**, **`Direct (IPv4)`**, or **`DERP Relay`**—so you can tell immediately whether the stream punched through over IPv6, IPv4, or fell back to a DERP relay.
