@@ -305,3 +305,47 @@ TEST(NetworkEncryptionModeTest, HandlesTailscaleOpportunisticAndMandatoryEncrypt
   EXPECT_EQ(net::encryption_mode_for_address(ts_v6), config::ENCRYPTION_MODE_NEVER);
   EXPECT_EQ(net::encryption_mode_for_address(public_v4), config::ENCRYPTION_MODE_NEVER);
 }
+
+/**
+ * @brief Verify dynamic overlay CIDR/IP registration and classification via is_encrypted_overlay_address().
+ */
+TEST(NetworkEncryptionModeTest, ClassifiesDynamicEncryptedOverlayCidrsAndAddresses) {
+  namespace ip = boost::asio::ip;
+
+  const auto original_stream = config::stream;
+  const auto cleanup = util::fail_guard([original_stream]() {
+    net::set_overlay_networks({});
+    config::stream = original_stream;
+  });
+
+  EXPECT_TRUE(net::is_valid_ip_or_cidr("10.126.126.1"));
+  EXPECT_TRUE(net::is_valid_ip_or_cidr("10.126.126.0/24"));
+  EXPECT_TRUE(net::is_valid_ip_or_cidr("fd12:3456:789a::/48"));
+  EXPECT_FALSE(net::is_valid_ip_or_cidr(""));
+  EXPECT_FALSE(net::is_valid_ip_or_cidr("not-an-ip"));
+  EXPECT_FALSE(net::is_valid_ip_or_cidr("10.126.126.0/33"));
+
+  // Built-in Tailscale ranges always match even with no dynamic overlay networks registered.
+  EXPECT_TRUE(net::is_encrypted_overlay_address(ip::make_address("100.64.0.10")));
+  EXPECT_FALSE(net::is_encrypted_overlay_address(ip::make_address("10.126.126.5")));
+  EXPECT_FALSE(net::is_encrypted_overlay_address(ip::make_address("fd12:3456:789a::42")));
+
+  net::set_overlay_networks({"10.126.126.0/24", "198.18.0.5", "fd12:3456:789a::/48"});
+
+  EXPECT_TRUE(net::is_encrypted_overlay_address(ip::make_address("10.126.126.1")));
+  EXPECT_TRUE(net::is_encrypted_overlay_address(ip::make_address("10.126.126.254")));
+  EXPECT_TRUE(net::is_encrypted_overlay_address(ip::make_address("::ffff:10.126.126.42")));
+  EXPECT_FALSE(net::is_encrypted_overlay_address(ip::make_address("10.126.127.1")));
+  EXPECT_TRUE(net::is_encrypted_overlay_address(ip::make_address("198.18.0.5")));
+  EXPECT_FALSE(net::is_encrypted_overlay_address(ip::make_address("198.18.0.6")));
+  EXPECT_TRUE(net::is_encrypted_overlay_address(ip::make_address("fd12:3456:789a::42")));
+  EXPECT_FALSE(net::is_encrypted_overlay_address(ip::make_address("fd12:3456:789b::42")));
+
+  config::stream.lan_encryption_mode = config::ENCRYPTION_MODE_NEVER;
+  config::stream.wan_encryption_mode = config::ENCRYPTION_MODE_OPPORTUNISTIC;
+  EXPECT_EQ(net::encryption_mode_for_address(ip::make_address("198.18.0.5")), config::ENCRYPTION_MODE_NEVER);
+  EXPECT_EQ(net::encryption_mode_for_address(ip::make_address("198.18.0.6")), config::ENCRYPTION_MODE_OPPORTUNISTIC);
+
+  config::stream.wan_encryption_mode = config::ENCRYPTION_MODE_MANDATORY;
+  EXPECT_EQ(net::encryption_mode_for_address(ip::make_address("198.18.0.5")), config::ENCRYPTION_MODE_MANDATORY);
+}

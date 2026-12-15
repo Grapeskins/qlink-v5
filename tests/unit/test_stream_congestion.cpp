@@ -265,12 +265,12 @@ TEST(VideoPacingPlanTest, PacesHighBitrateLanStreamsAndClampsAtCeiling) {
  * @brief Verify direct Gigabit LAN stays at 800 Mbps zero-latency pacing while WAN, external Tailscale, and embedded tsnet loopback use smooth micro-batching.
  */
 TEST(VideoPacingPlanTest, RouteClassifierSeparatesDirectLanFromWanTailscaleAndLoopbackTsnet) {
-  // 1. Direct non-Tailscale LAN (192.168.x.x / 10.x.x.x / 172.16.x.x): unconstrained 800 Mbps pacing
+  // 1. Direct non-overlay LAN (192.168.x.x / 10.x.x.x / 172.16.x.x): unconstrained 800 Mbps pacing
   const bool lan_tight = stream::should_use_tight_video_pacing(
     /*is_wan_peer=*/false,
     /*is_loopback_peer=*/false,
-    /*is_tailscale_peer=*/false,
-    /*via_tailscale_proxy=*/false,
+    /*is_overlay_peer=*/false,
+    /*via_overlay_proxy=*/false,
     /*packetsize=*/1392,
     /*effective_bitrate_kbps=*/100000
   );

@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <algorithm>
+#include <mutex>
 #include <sstream>
 
 // local includes
@@ -193,6 +194,82 @@ namespace net {
     return ec ? config::sunshine.bind_address : addr_to_url_escaped_string(bind_address);
   }
 
+  namespace {
+    struct overlay_networks_state_t {
+      std::mutex mutex;
+      std::vector<ip::network_v4> v4;
+      std::vector<ip::network_v6> v6;
+    };
+
+    overlay_networks_state_t &overlay_networks_state() {
+      static overlay_networks_state_t state;
+      return state;
+    }
+
+    bool parse_ip_or_cidr(std::string_view value, std::vector<ip::network_v4> &v4_out, std::vector<ip::network_v6> &v6_out) {
+      if (value.empty()) {
+        return false;
+      }
+
+      boost::system::error_code ec;
+      if (value.find('/') != std::string_view::npos) {
+        const auto net4 = ip::make_network_v4(value, ec);
+        if (!ec) {
+          v4_out.push_back(net4.canonical());
+          return true;
+        }
+        ec.clear();
+        const auto net6 = ip::make_network_v6(value, ec);
+        if (!ec) {
+          v6_out.push_back(net6.canonical());
+          return true;
+        }
+        return false;
+      }
+
+      const auto addr = ip::make_address(value, ec);
+      if (ec) {
+        return false;
+      }
+      const auto normalized = normalize_address(addr);
+      if (normalized.is_v4()) {
+        v4_out.emplace_back(normalized.to_v4(), 32);
+      } else {
+        v6_out.emplace_back(normalized.to_v6(), 128);
+      }
+      return true;
+    }
+
+    bool ipv4_in_network(const ip::address_v4 &addr, const ip::network_v4 &network) {
+      const auto prefix = network.prefix_length();
+      if (prefix == 0) {
+        return true;
+      }
+      const std::uint32_t mask = prefix == 32 ? 0xFFFFFFFFU : (~0U << (32 - prefix));
+      return (addr.to_uint() & mask) == (network.network().to_uint() & mask);
+    }
+
+    bool ipv6_in_network(const ip::address_v6 &addr, const ip::network_v6 &network) {
+      const auto prefix = network.prefix_length();
+      const auto addr_bytes = addr.to_bytes();
+      const auto net_bytes = network.network().to_bytes();
+      const std::size_t full_bytes = prefix / 8;
+      const unsigned int rem_bits = prefix % 8;
+      for (std::size_t i = 0; i < full_bytes; ++i) {
+        if (addr_bytes[i] != net_bytes[i]) {
+          return false;
+        }
+      }
+      if (rem_bits > 0) {
+        const auto mask = static_cast<std::uint8_t>(0xFFU << (8 - rem_bits));
+        if ((addr_bytes[full_bytes] & mask) != (net_bytes[full_bytes] & mask)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }  // namespace
+
   bool is_tailscale_address(boost::asio::ip::address address) {
     const auto normalized = normalize_address(address);
     if (normalized.is_v4()) {
@@ -208,12 +285,51 @@ namespace net {
            bytes[4] == 0xA1U && bytes[5] == 0xE0U;
   }
 
-  int encryption_mode_for_address(boost::asio::ip::address address) {
+  bool is_valid_ip_or_cidr(std::string_view value) {
+    std::vector<ip::network_v4> v4;
+    std::vector<ip::network_v6> v6;
+    return parse_ip_or_cidr(value, v4, v6);
+  }
+
+  void set_overlay_networks(const std::vector<std::string> &networks) {
+    std::vector<ip::network_v4> parsed_v4;
+    std::vector<ip::network_v6> parsed_v6;
+    for (const auto &entry : networks) {
+      parse_ip_or_cidr(entry, parsed_v4, parsed_v6);
+    }
+    auto &state = overlay_networks_state();
+    std::lock_guard lock {state.mutex};
+    state.v4 = std::move(parsed_v4);
+    state.v6 = std::move(parsed_v6);
+  }
+
+  bool is_encrypted_overlay_address(boost::asio::ip::address address) {
     const auto normalized = normalize_address(address);
     if (is_tailscale_address(normalized)) {
-      // Tailscale already encrypts traffic with WireGuard. Avoid redundant double AES-GCM
-      // video encryption when WAN encryption is opportunistic, while strictly honoring
-      // mandatory encryption when the host administrator requires app-layer encryption.
+      return true;
+    }
+
+    auto &state = overlay_networks_state();
+    std::lock_guard lock {state.mutex};
+    if (normalized.is_v4()) {
+      const auto v4_addr = normalized.to_v4();
+      return std::ranges::any_of(state.v4, [&](const ip::network_v4 &net) {
+        return ipv4_in_network(v4_addr, net);
+      });
+    }
+
+    const auto v6_addr = normalized.to_v6();
+    return std::ranges::any_of(state.v6, [&](const ip::network_v6 &net) {
+      return ipv6_in_network(v6_addr, net);
+    });
+  }
+
+  int encryption_mode_for_address(boost::asio::ip::address address) {
+    const auto normalized = normalize_address(address);
+    if (is_encrypted_overlay_address(normalized)) {
+      // Encrypted overlays (Tailscale WireGuard, EasyTier, etc.) already encrypt transport traffic.
+      // Avoid redundant double AES-GCM video encryption when WAN encryption is opportunistic,
+      // while strictly honoring mandatory encryption when the host administrator requires app-layer encryption.
       if (config::stream.wan_encryption_mode == config::ENCRYPTION_MODE_OPPORTUNISTIC) {
         return config::stream.lan_encryption_mode;
       }

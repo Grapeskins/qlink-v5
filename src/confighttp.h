@@ -135,14 +135,14 @@ namespace confighttp {
   void setVirtualDisplay(const resp_https_t &response, const req_https_t &request);
 
   /**
-   * @brief Query the runtime Tailscale remote-access addresses registered with the host.
+   * @brief Query the runtime remote-access overlay addresses registered with the host.
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
    */
   void getRemoteAccess(const resp_https_t &response, const req_https_t &request);
 
   /**
-   * @brief Register or clear runtime Tailscale remote-access addresses on the host.
+   * @brief Register or clear runtime remote-access overlay addresses on the host.
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
    */

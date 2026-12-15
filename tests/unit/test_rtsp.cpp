@@ -186,13 +186,17 @@ TEST(RtspDescribeTest, SurroundParamsCompensateClientRotationForEveryStreamConfi
   }
 }
 
-TEST(RtspPacketsizeTest, ClampsTailscaleToMtuSafeCeilingWithoutLoweringSmallerLimits) {
+TEST(RtspPacketsizeTest, ClampsOverlayToMtuSafeCeilingWithoutLoweringSmallerLimits) {
+  using rtsp_stream::DEFAULT_OVERLAY_MAX_PACKETSIZE;
   using rtsp_stream::TAILSCALE_MAX_PACKETSIZE;
   using rtsp_stream::test_support::clamp_packetsize;
 
+  EXPECT_EQ(TAILSCALE_MAX_PACKETSIZE, DEFAULT_OVERLAY_MAX_PACKETSIZE);
   EXPECT_EQ(clamp_packetsize(1392, 0, false), 1392);
-  EXPECT_EQ(clamp_packetsize(1392, 0, true), TAILSCALE_MAX_PACKETSIZE);
+  EXPECT_EQ(clamp_packetsize(1392, 0, true), DEFAULT_OVERLAY_MAX_PACKETSIZE);
   EXPECT_EQ(clamp_packetsize(1024, 0, true), 1024);
   EXPECT_EQ(clamp_packetsize(1392, 1000, true), 1000);
-  EXPECT_EQ(clamp_packetsize(1392, 1300, true), TAILSCALE_MAX_PACKETSIZE);
+  EXPECT_EQ(clamp_packetsize(1392, 1300, true), DEFAULT_OVERLAY_MAX_PACKETSIZE);
+  EXPECT_EQ(clamp_packetsize(1392, 0, true, 1200), 1200);
+  EXPECT_EQ(clamp_packetsize(1392, 0, true, 0), DEFAULT_OVERLAY_MAX_PACKETSIZE);
 }

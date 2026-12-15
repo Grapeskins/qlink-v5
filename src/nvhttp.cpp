@@ -153,13 +153,13 @@ namespace nvhttp {
     }
 
     /**
-     * @brief Return the registered Tailscale IPv4 when a loopback request targets the Tailscale host.
+     * @brief Return the matching registered overlay endpoint when a loopback request targets an overlay host.
      *
      * @param local_addr Local socket endpoint address that accepted the connection.
      * @param headers HTTP request headers.
-     * @return Registered Tailscale IPv4 when proxied from Tailscale; otherwise empty.
+     * @return Matched overlay endpoint when proxied from a registered overlay; otherwise empty.
      */
-    std::optional<std::string> resolve_tailscale_host(
+    std::optional<overlay_endpoint_t> resolve_overlay_host(
       const boost::asio::ip::address &local_addr,
       const SimpleWeb::CaseInsensitiveMultimap &headers
     ) {
@@ -177,11 +177,22 @@ namespace nvhttp {
 
       std::lock_guard lock {remote_access_mutex()};
       const auto &state = remote_access_state();
-      if (state.tailscale_ip.empty()) {
-        return std::nullopt;
+      for (const auto &ep : state.overlays) {
+        if (ep.ip.empty()) {
+          continue;
+        }
+        if (host == ep.ip || (!ep.dns_name.empty() && host == ep.dns_name)) {
+          return ep;
+        }
       }
-      if (host == state.tailscale_ip || (!state.magic_dns.empty() && host == state.magic_dns)) {
-        return state.tailscale_ip;
+      if (!state.tailscale_ip.empty() && (host == state.tailscale_ip || (!state.magic_dns.empty() && host == state.magic_dns))) {
+        return overlay_endpoint_t {
+          .provider = "tailscale",
+          .ip = state.tailscale_ip,
+          .dns_name = state.magic_dns,
+          .cidr = {},
+          .max_packetsize = rtsp_stream::DEFAULT_OVERLAY_MAX_PACKETSIZE,
+        };
       }
       return std::nullopt;
     }
@@ -1532,8 +1543,8 @@ namespace nvhttp {
     // have that implemented. For now, we will emulate the behavior of GFE+GS-IPv6-Forwarder,
     // which returns 127.0.0.1 as LocalIP for IPv6 connections. Moonlight clients with IPv6
     // support know to ignore this bogus address.
-    if (const auto ts_ip = resolve_tailscale_host(local_endpoint.address(), request->header)) {
-      tree.put("root.LocalIP", *ts_ip);
+    if (const auto overlay = resolve_overlay_host(local_endpoint.address(), request->header)) {
+      tree.put("root.LocalIP", overlay->ip);
     } else if (local_endpoint.address().is_v6() && !local_endpoint.address().to_v6().is_v4_mapped()) {
       tree.put("root.LocalIP", "127.0.0.1");
     } else {
@@ -1894,9 +1905,10 @@ namespace nvhttp {
 
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args, client);
-    const auto ts_ip = resolve_tailscale_host(request->local_endpoint().address(), request->header);
-    if (ts_ip) {
-      launch_session->via_tailscale = true;
+    const auto overlay = resolve_overlay_host(request->local_endpoint().address(), request->header);
+    if (overlay) {
+      launch_session->via_overlay = true;
+      launch_session->overlay_max_packetsize = overlay->max_packetsize;
     }
 
     wake_display_for_stream();
@@ -1953,7 +1965,7 @@ namespace nvhttp {
       std::format(
         "{}{}:{}",
         launch_session->rtsp_url_scheme,
-        ts_ip ? *ts_ip : net::addr_to_url_escaped_string(request->local_endpoint().address()),
+        overlay ? overlay->ip : net::addr_to_url_escaped_string(request->local_endpoint().address()),
         static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
       )
     );
@@ -2022,9 +2034,10 @@ namespace nvhttp {
       host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     }
     const auto launch_session = make_launch_session(host_audio, args, client);
-    const auto ts_ip = resolve_tailscale_host(request->local_endpoint().address(), request->header);
-    if (ts_ip) {
-      launch_session->via_tailscale = true;
+    const auto overlay = resolve_overlay_host(request->local_endpoint().address(), request->header);
+    if (overlay) {
+      launch_session->via_overlay = true;
+      launch_session->overlay_max_packetsize = overlay->max_packetsize;
     }
 
     wake_display_for_stream();
@@ -2068,7 +2081,7 @@ namespace nvhttp {
       std::format(
         "{}{}:{}",
         launch_session->rtsp_url_scheme,
-        ts_ip ? *ts_ip : net::addr_to_url_escaped_string(request->local_endpoint().address()),
+        overlay ? overlay->ip : net::addr_to_url_escaped_string(request->local_endpoint().address()),
         static_cast<int>(net::map_port(rtsp_stream::RTSP_SETUP_PORT))
       )
     );
@@ -2496,6 +2509,44 @@ namespace nvhttp {
 
   void set_remote_access(remote_access_config_t config) {
     config.magic_dns = normalize_host(config.magic_dns);
+    for (auto &ep : config.overlays) {
+      ep.dns_name = normalize_host(ep.dns_name);
+      if (ep.max_packetsize <= 0) {
+        ep.max_packetsize = rtsp_stream::DEFAULT_OVERLAY_MAX_PACKETSIZE;
+      }
+    }
+
+    auto ts_it = std::ranges::find_if(config.overlays, [](const overlay_endpoint_t &ep) {
+      return ep.provider == "tailscale";
+    });
+    if (ts_it == config.overlays.end() && !config.tailscale_ip.empty()) {
+      config.overlays.push_back(overlay_endpoint_t {
+        .provider = "tailscale",
+        .ip = config.tailscale_ip,
+        .dns_name = config.magic_dns,
+        .cidr = {},
+        .max_packetsize = rtsp_stream::DEFAULT_OVERLAY_MAX_PACKETSIZE,
+      });
+    } else if (ts_it != config.overlays.end()) {
+      if (config.tailscale_ip.empty()) {
+        config.tailscale_ip = ts_it->ip;
+      }
+      if (config.magic_dns.empty()) {
+        config.magic_dns = ts_it->dns_name;
+      }
+    }
+
+    std::vector<std::string> overlay_networks;
+    for (const auto &ep : config.overlays) {
+      if (!ep.cidr.empty()) {
+        overlay_networks.push_back(ep.cidr);
+      }
+      if (!ep.ip.empty()) {
+        overlay_networks.push_back(ep.ip);
+      }
+    }
+    net::set_overlay_networks(overlay_networks);
+
     std::lock_guard lock {remote_access_mutex()};
     remote_access_state() = std::move(config);
   }

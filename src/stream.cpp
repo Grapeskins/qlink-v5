@@ -523,7 +523,7 @@ namespace stream {
       int lowseq;  ///< Next base sequence number for video RTP packets.
       udp::endpoint peer;  ///< Client UDP endpoint for the video channel.
       net::net_e peer_scope {net::net_e::WAN};  ///< Cached network scope of the video peer set once `recv_ping` completes.
-      bool is_tailscale_peer {false};  ///< Whether the video peer address falls in Tailscale's CGNAT or ULA ranges.
+      bool is_overlay_peer {false};  ///< Whether the video peer address falls in an encrypted overlay range.
 
       std::optional<crypto::cipher::gcm_t> cipher;  ///< Optional AES-GCM cipher for encrypted video packets.
       std::uint64_t gcm_iv_counter;  ///< Counter incorporated into video AES-GCM initialization vectors.
@@ -569,7 +569,7 @@ namespace stream {
     } control;  ///< Runtime state for the encrypted GameStream control channel.
 
     std::shared_ptr<congestion_controller_t> congestion;  ///< Per-session adaptive FEC and lightweight ABR controller.
-    bool via_tailscale {false};  ///< True when the session was launched through the embedded `tsnet` proxy.
+    bool via_overlay {false};  ///< True when the session was launched through an embedded mesh overlay proxy.
 
     std::uint32_t launch_session_id;  ///< RTSP launch-session ID associated with this stream.
     std::string client_cert;  ///< PEM certificate for the paired client owning the stream.
@@ -1804,8 +1804,8 @@ namespace stream {
         const bool tight_pacing = should_use_tight_video_pacing(
           session->video.peer_scope == net::net_e::WAN,
           session->video.peer_scope == net::net_e::PC,
-          session->video.is_tailscale_peer,
-          session->via_tailscale,
+          session->video.is_overlay_peer,
+          session->via_overlay,
           session->config.packetsize,
           pacing_bitrate_kbps
         );
@@ -2443,7 +2443,7 @@ namespace stream {
     // Enable local prioritization and QoS tagging on video traffic if requested by the client
     auto address = session->video.peer.address();
     session->video.peer_scope = net::from_address(address.to_string());
-    session->video.is_tailscale_peer = net::is_tailscale_address(address);
+    session->video.is_overlay_peer = net::is_encrypted_overlay_address(address);
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, config::stream.dscp_tagging && session->config.videoQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Video"sv;
@@ -2642,7 +2642,7 @@ namespace stream {
       session->input_session_id = launch_session.client_cert.empty() ? launch_session.unique_id : launch_session.client_cert;
 
       session->config = config;
-      session->via_tailscale = launch_session.via_tailscale;
+      session->via_overlay = launch_session.via_overlay;
       session->congestion = std::make_shared<congestion_controller_t>(
         session->config.monitor.bitrate,
         config::video.max_bitrate

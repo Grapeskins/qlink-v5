@@ -39,16 +39,16 @@ namespace stream {
   /**
    * @brief Determine whether a video stream should use tight bitrate-aware micro-batch pacing.
    *
-   * Direct non-Tailscale LAN peers retain 800 Mbps zero-latency pacing, whereas WAN peers,
-   * external Tailscale peers (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`), and embedded `tsnet`
-   * loopback proxy sessions (`via_tailscale_proxy` or loopback peers with remote packet size
-   * <= 1024 B or WAN-tier bitrate <= 50 Mbps) use tight 1.45x micro-batch pacing to avoid
-   * residential ONT, router, and cellular queue micro-burst drops.
+   * Direct non-overlay LAN peers retain 800 Mbps zero-latency pacing, whereas WAN peers,
+   * external encrypted-overlay peers (e.g. Tailscale `100.64.0.0/10`, `fd7a:115c:a1e0::/48`,
+   * or registered overlay CIDRs), and embedded mesh loopback proxy sessions (`via_overlay_proxy`
+   * or loopback peers with remote packet size <= 1024 B or WAN-tier bitrate <= 50 Mbps) use tight
+   * 1.45x micro-batch pacing to avoid residential ONT, router, and cellular queue micro-burst drops.
    *
    * @param is_wan_peer True when the peer address is classified as public WAN (`net::WAN`).
    * @param is_loopback_peer True when the peer address is loopback (`net::PC`, e.g. `127.0.0.1` / `::1`).
-   * @param is_tailscale_peer True when the peer address belongs to Tailscale's CGNAT or ULA ranges.
-   * @param via_tailscale_proxy True when the session was launched through the embedded `tsnet` proxy.
+   * @param is_overlay_peer True when the peer address belongs to an encrypted mesh overlay range.
+   * @param via_overlay_proxy True when the session was launched through an embedded mesh overlay proxy.
    * @param packetsize Negotiated video payload packet size in bytes.
    * @param effective_bitrate_kbps Effective video encoder bitrate in kilobits per second.
    * @return True to enable tight bitrate-aware micro-batch pacing; false to use 800 Mbps LAN pacing.
@@ -56,12 +56,12 @@ namespace stream {
   constexpr bool should_use_tight_video_pacing(
     bool is_wan_peer,
     bool is_loopback_peer,
-    bool is_tailscale_peer,
-    bool via_tailscale_proxy,
+    bool is_overlay_peer,
+    bool via_overlay_proxy,
     int packetsize,
     int effective_bitrate_kbps
   ) {
-    if (via_tailscale_proxy || is_tailscale_peer || is_wan_peer) {
+    if (via_overlay_proxy || is_overlay_peer || is_wan_peer) {
       return true;
     }
     if (is_loopback_peer) {
@@ -75,11 +75,11 @@ namespace stream {
   /**
    * @brief Compute an intra-frame UDP packet pacing plan for one video frame.
    *
-   * When `tight_pacing` is true (WAN, Tailscale, or embedded `tsnet` remote streams), scales UDP
+   * When `tight_pacing` is true (WAN, encrypted overlay, or embedded mesh remote streams), scales UDP
    * packet emission smoothly with the active video bitrate and FEC overhead while enforcing a
    * frame-deadline floor (65% of one frame interval) so large keyframes never build inter-frame
    * backlog, and tightens `send_batch_size` proportionally into smooth micro-batches.
-   * When `tight_pacing` is false (direct non-Tailscale Gigabit LAN), preserves 800 Mbps pacing
+   * When `tight_pacing` is false (direct non-overlay Gigabit LAN), preserves 800 Mbps pacing
    * and full send batches to avoid adding intra-frame latency.
    *
    * @param effective_bitrate_kbps Active video encoder bitrate in kilobits per second.
@@ -87,7 +87,7 @@ namespace stream {
    * @param framerate Active stream frame rate in frames per second.
    * @param blocksize Wire block size per shard in bytes (payload + RTP header).
    * @param frame_shards_count Total data and FEC shards to transmit for this frame.
-   * @param tight_pacing True for WAN/Tailscale/tsnet bitrate-aware pacing; false for 800 Mbps LAN pacing.
+   * @param tight_pacing True for WAN/overlay bitrate-aware pacing; false for 800 Mbps LAN pacing.
    * @return Pacing rate, per-packet interval, and micro-batch parameters for this frame.
    */
   inline video_pacing_plan_t compute_video_pacing_plan(

@@ -74,24 +74,36 @@ namespace nvhttp {
   constexpr auto PAIRING_SESSION_TIMEOUT = std::chrono::minutes {5};
 
   /**
-   * @brief Runtime configuration for embedded Tailscale remote-access advertising.
+   * @brief Single registered mesh overlay endpoint exposed by the host.
    */
-  struct remote_access_config_t {
-    std::string tailscale_ip;  ///< Tailscale IPv4 address advertised to proxied Tailscale clients.
-    std::string magic_dns;  ///< Optional Tailscale MagicDNS hostname.
+  struct overlay_endpoint_t {
+    std::string provider;  ///< Provider identifier (e.g. "tailscale", "easytier").
+    std::string ip;  ///< Overlay virtual IP address advertised to proxied clients.
+    std::string dns_name;  ///< Optional overlay DNS hostname (e.g. MagicDNS).
+    std::string cidr;  ///< Optional overlay subnet CIDR (e.g. "10.126.126.0/24").
+    int max_packetsize = 1168;  ///< Maximum video RTP packet size in bytes for this overlay.
   };
 
   /**
-   * @brief Update the runtime Tailscale addresses recognized for proxied GameStream requests.
+   * @brief Runtime configuration for embedded mesh overlay remote-access advertising.
+   */
+  struct remote_access_config_t {
+    std::string tailscale_ip;  ///< Legacy Tailscale IPv4 address advertised to proxied Tailscale clients.
+    std::string magic_dns;  ///< Optional legacy Tailscale MagicDNS hostname.
+    std::vector<overlay_endpoint_t> overlays;  ///< Registered overlay endpoints across all active providers.
+  };
+
+  /**
+   * @brief Update the runtime overlay addresses recognized for proxied GameStream requests.
    *
-   * @param config Tailscale IPv4 and MagicDNS configuration, or empty strings to clear.
+   * @param config Overlay endpoints and/or legacy Tailscale IPv4 and MagicDNS configuration, or empty to clear.
    */
   void set_remote_access(remote_access_config_t config);
 
   /**
-   * @brief Read the currently registered runtime Tailscale configuration.
+   * @brief Read the currently registered runtime remote-access overlay configuration.
    *
-   * @return Current Tailscale remote-access configuration.
+   * @return Current remote-access overlay configuration.
    */
   remote_access_config_t get_remote_access();
 

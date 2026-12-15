@@ -273,7 +273,14 @@ TEST_F(ClientAuthorizationTest, InterleavedHttpsRequestsUseTheirOwnPairedIdentit
     clear_ticket.disable();
     EXPECT_TRUE(lifetime.expired());
 
-    nvhttp::set_remote_access({"100.64.0.10", "macbook.tailnet.ts.net"});
+    nvhttp::set_remote_access({
+      "100.64.0.10",
+      "macbook.tailnet.ts.net",
+      {
+        {.provider = "tailscale", .ip = "100.64.0.10", .dns_name = "macbook.tailnet.ts.net", .cidr = {}, .max_packetsize = 1168},
+        {.provider = "easytier", .ip = "10.126.126.1", .dns_name = "macbook.easytier.local", .cidr = "10.126.126.0/24", .max_packetsize = 1200},
+      },
+    });
     auto clear_remote_access = util::fail_guard([] {
       nvhttp::set_remote_access({});
     });
@@ -311,21 +318,31 @@ TEST_F(ClientAuthorizationTest, InterleavedHttpsRequestsUseTheirOwnPairedIdentit
     auto ts_ip_ticket = rtsp_stream::test_support::pending_launch();
     ASSERT_TRUE(ts_ip_ticket) << by_ip;
     EXPECT_NE(by_ip.find("100.64.0.10:"), std::string::npos);
-    EXPECT_TRUE(ts_ip_ticket->via_tailscale);
+    EXPECT_TRUE(ts_ip_ticket->via_overlay);
+    EXPECT_EQ(ts_ip_ticket->overlay_max_packetsize, 1168);
     rtsp_stream::launch_session_clear(ts_ip_ticket->id);
 
     const auto by_dns = request_with_host("MACBOOK.tailnet.ts.net.:47984");
     auto ts_dns_ticket = rtsp_stream::test_support::pending_launch();
     ASSERT_TRUE(ts_dns_ticket) << by_dns;
     EXPECT_NE(by_dns.find("100.64.0.10:"), std::string::npos);
-    EXPECT_TRUE(ts_dns_ticket->via_tailscale);
+    EXPECT_TRUE(ts_dns_ticket->via_overlay);
+    EXPECT_EQ(ts_dns_ticket->overlay_max_packetsize, 1168);
     rtsp_stream::launch_session_clear(ts_dns_ticket->id);
+
+    const auto by_custom_overlay = request_with_host("10.126.126.1:47984");
+    auto custom_overlay_ticket = rtsp_stream::test_support::pending_launch();
+    ASSERT_TRUE(custom_overlay_ticket) << by_custom_overlay;
+    EXPECT_NE(by_custom_overlay.find("10.126.126.1:"), std::string::npos);
+    EXPECT_TRUE(custom_overlay_ticket->via_overlay);
+    EXPECT_EQ(custom_overlay_ticket->overlay_max_packetsize, 1200);
+    rtsp_stream::launch_session_clear(custom_overlay_ticket->id);
 
     const auto by_local = request_with_host("127.0.0.1:47984");
     auto local_ticket = rtsp_stream::test_support::pending_launch();
     ASSERT_TRUE(local_ticket) << by_local;
     EXPECT_NE(by_local.find("127.0.0.1:"), std::string::npos);
-    EXPECT_FALSE(local_ticket->via_tailscale);
+    EXPECT_FALSE(local_ticket->via_overlay);
     rtsp_stream::launch_session_clear(local_ticket->id);
   }
   EXPECT_EQ(request_mode("/sidelantern/v1/stream-modes", "first").first, "401 Unauthorized");

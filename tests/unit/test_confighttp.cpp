@@ -2358,16 +2358,69 @@ TEST_F(ConfigHttpTest, RemoteAccessEndpointsValidateAndUpdateState) {
   EXPECT_EQ(updated.at("status"), true);
   EXPECT_EQ(updated.at("tailscaleIp"), "100.64.0.12");
   EXPECT_EQ(updated.at("magicDns"), "macbook.tailnet.ts.net");
+  ASSERT_EQ(updated.at("overlays").size(), 1U);
+  EXPECT_EQ(updated.at("overlays")[0].at("provider"), "tailscale");
+  EXPECT_EQ(updated.at("overlays")[0].at("ip"), "100.64.0.12");
 
   const auto get_resp = client->request("GET", "/api/remote-access", "", headers);
   ASSERT_EQ(get_resp->status_code, "200 OK");
   EXPECT_EQ(nlohmann::json::parse(get_resp->content.string()), updated);
+
+  // Multi-overlay payload registers custom providers and preserves tailscaleIp compatibility.
+  const auto multi_payload = nlohmann::json {
+    {
+      "overlays",
+      nlohmann::json::array({
+        {
+          {"provider", "tailscale"},
+          {"ip", "100.64.0.15"},
+          {"dnsName", "host.tailnet.ts.net"},
+          {"maxPacketSize", 1168},
+        },
+        {
+          {"provider", "easytier"},
+          {"ip", "10.126.126.1"},
+          {"cidr", "10.126.126.0/24"},
+          {"maxPacketSize", 1200},
+        },
+      }),
+    },
+  };
+  const auto multi_post = client->request("POST", "/api/remote-access", multi_payload.dump(), headers);
+  ASSERT_EQ(multi_post->status_code, "200 OK");
+  const auto multi_json = nlohmann::json::parse(multi_post->content.string());
+  EXPECT_EQ(multi_json.at("tailscaleIp"), "100.64.0.15");
+  EXPECT_EQ(multi_json.at("magicDns"), "host.tailnet.ts.net");
+  ASSERT_EQ(multi_json.at("overlays").size(), 2U);
+  EXPECT_EQ(multi_json.at("overlays")[1].at("provider"), "easytier");
+  EXPECT_EQ(multi_json.at("overlays")[1].at("cidr"), "10.126.126.0/24");
+  EXPECT_EQ(multi_json.at("overlays")[1].at("maxPacketSize"), 1200);
+  EXPECT_TRUE(net::is_encrypted_overlay_address(boost::asio::ip::make_address("10.126.126.9")));
+
+  // Invalid overlay entries are rejected with 400.
+  const auto bad_cidr = client->request(
+    "POST",
+    "/api/remote-access",
+    nlohmann::json {{"overlays", nlohmann::json::array({{{"provider", "easytier"}, {"ip", "10.126.126.1"}, {"cidr", "bad/cidr"}}})}}.dump(),
+    headers
+  );
+  EXPECT_EQ(bad_cidr->status_code, "400 Bad Request");
+
+  const auto bad_mtu = client->request(
+    "POST",
+    "/api/remote-access",
+    nlohmann::json {{"overlays", nlohmann::json::array({{{"provider", "easytier"}, {"ip", "10.126.126.1"}, {"maxPacketSize", 100}}})}}.dump(),
+    headers
+  );
+  EXPECT_EQ(bad_mtu->status_code, "400 Bad Request");
 
   const auto cleared = client->request("POST", "/api/remote-access", "{}", headers);
   ASSERT_EQ(cleared->status_code, "200 OK");
   const auto cleared_json = nlohmann::json::parse(cleared->content.string());
   EXPECT_EQ(cleared_json.at("tailscaleIp"), "");
   EXPECT_EQ(cleared_json.at("magicDns"), "");
+  EXPECT_TRUE(cleared_json.at("overlays").empty());
+  EXPECT_FALSE(net::is_encrypted_overlay_address(boost::asio::ip::make_address("10.126.126.9")));
 }
 
 /**
