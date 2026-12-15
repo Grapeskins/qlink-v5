@@ -1698,7 +1698,11 @@ namespace nvhttp {
       if (!request.mode) {
         return true;
       }
-      ticket.display_claim = display_device::prepare_stream_display(*request.mode, request.display);
+      ticket.display_claim = display_device::prepare_stream_display(
+        *request.mode,
+        request.display,
+        display_device::stream_request_mode_t {ticket.width, ticket.height, ticket.fps}
+      );
       const auto capture_output = ticket.display_claim ? display_device::map_output_name(request.display.device_id) : std::string {};
       if (capture_output.empty() || video::probe_encoders(capture_output)) {
         reject_stream_mode(tree, 503, "display_preparation_failed");

@@ -710,7 +710,9 @@ namespace video {
       }
 
       auto result = device->encode_frame(frame_index, force_idr);
-      force_idr = false;
+      if (!result.dropped) {
+        force_idr = false;
+      }
       return result;
     }
 
@@ -2314,10 +2316,13 @@ namespace video {
    * @param packets Output queue that receives the encoded packet.
    * @param channel_data Stream session that receives the encoded packet.
    * @param frame_timestamp Capture timestamp associated with the encoded frame.
-   * @return 0 when packets are queued; nonzero when VideoToolbox encoding fails.
+   * @return 0 when packets are queued; 1 when VideoToolbox dropped the frame via rate control; negative on fatal encoder failure.
    */
   int encode_vt(int64_t frame_nr, vt_encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
     auto encoded_frame = session.encode_frame(frame_nr);
+    if (encoded_frame.dropped) {
+      return 1;
+    }
     if (encoded_frame.data.empty()) {
       BOOST_LOG(error) << "VideoToolbox returned empty packet";
       return -1;
@@ -2343,7 +2348,7 @@ namespace video {
    * @param packets Packets queued or emitted by the stream.
    * @param channel_data Channel data.
    * @param frame_timestamp Frame timestamp.
-   * @return 0 when the frame is encoded and queued; nonzero on encoder failure.
+   * @return 0 when the frame is encoded and queued; 1 when benignly dropped by encoder rate control; negative on fatal encoder failure.
    */
   int encode(int64_t frame_nr, encode_session_t &session, safe::mail_raw_t::queue_t<packet_t> &packets, stream::session_t *channel_data, std::optional<std::chrono::steady_clock::time_point> frame_timestamp) {
     if (auto avcodec_session = dynamic_cast<avcodec_encode_session_t *>(&session)) {
@@ -2832,6 +2837,7 @@ namespace video {
    * @param reinit_event Signal raised while the encoder/display is reinitializing.
    * @param encoder Selected encoder.
    * @param channel_data Stream session carried with each encoded packet.
+   * @param last_image Last real captured image preserved across `encode_run` restarts to avoid blank-frame flashes.
    */
   void encode_run(
     int &frame_nr,  // Store progress of the frame number
@@ -2842,7 +2848,8 @@ namespace video {
     std::unique_ptr<platf::encode_device_t> encode_device,
     safe::signal_t &reinit_event,
     const encoder_t &encoder,
-    stream::session_t *channel_data
+    stream::session_t *channel_data,
+    std::shared_ptr<platf::img_t> &last_image
   ) {
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
@@ -2881,11 +2888,11 @@ namespace video {
     auto idr_events = mail->event<bool>(mail::idr);
     auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
 
-    std::shared_ptr<platf::img_t> last_image;
     const auto prime_encoder = [&](encode_session_t &candidate) {
-      if (last_image) {
-        return !candidate.convert(*last_image);
+      if (last_image && last_image->width > 0 && last_image->height > 0 && !candidate.convert(*last_image)) {
+        return true;
       }
+      last_image.reset();
       // Prepare a frame for the first deadline, including when the desktop is idle.
       auto dummy_img = disp->alloc_img();
       return dummy_img && !disp->dummy_img(dummy_img.get()) && !candidate.convert(*dummy_img);
@@ -2961,9 +2968,7 @@ namespace video {
             BOOST_LOG(error) << "Could not convert image"sv;
             return;
           }
-          if (config.manual_settings) {
-            last_image = std::move(img);
-          }
+          last_image = std::move(img);
         } else if (!images->running()) {
           break;
         }
@@ -2983,18 +2988,51 @@ namespace video {
         break;
       }
 
-      if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
+      const auto encode_result = encode(frame_nr, *session, packets, channel_data, frame_timestamp);
+      if (encode_result < 0) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         return;
       }
 
-      session->request_normal_frame();
+      if (encode_result == 0) {
+        ++frame_nr;
+        session->request_normal_frame();
+      }
 
       // While streaming check to see if the mouse is present and enable Mouse Keys to force the cursor to appear
       // This is useful for KVM switch scenarios where mouse may disappear during streaming
       platf::enable_mouse_keys();
     }
   }
+
+#ifdef SUNSHINE_TESTS
+  namespace test_support {
+    void run_encode_loop(
+      int &frame_nr,
+      safe::mail_t mail,
+      img_event_t images,
+      config_t config,
+      std::shared_ptr<platf::display_t> disp,
+      std::unique_ptr<platf::encode_device_t> encode_device,
+      safe::signal_t &reinit_event,
+      const encoder_t &encoder,
+      std::shared_ptr<platf::img_t> &last_image
+    ) {
+      encode_run(
+        frame_nr,
+        std::move(mail),
+        std::move(images),
+        std::move(config),
+        std::move(disp),
+        std::move(encode_device),
+        reinit_event,
+        encoder,
+        nullptr,
+        last_image
+      );
+    }
+  }  // namespace test_support
+#endif
 
   input::touch_port_t make_port(platf::display_t *display, const config_t &config) {
     float wd = display->width;
@@ -3273,14 +3311,18 @@ namespace video {
             frame_timestamp = captured_image->frame_timestamp;
           }
 
-          if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp)) {
+          const auto encode_result = encode(ctx->frame_nr, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp);
+          if (encode_result < 0) {
             BOOST_LOG(error) << "Could not encode video packet"sv;
             ctx->shutdown_event->raise(true);
 
             continue;
           }
 
-          pos->session->request_normal_frame();
+          if (encode_result == 0) {
+            ++ctx->frame_nr;
+            pos->session->request_normal_frame();
+          }
 
           ++pos;
         })
@@ -3377,6 +3419,11 @@ namespace video {
     }
 
     int frame_nr = 1;
+    std::shared_ptr<platf::img_t> last_image;
+    const platf::display_t *last_display = nullptr;
+    int last_image_dynamic_range = config.dynamicRange;
+    int last_image_display_width = 0;
+    int last_image_display_height = 0;
 
     auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
     auto hdr_event = mail->event<hdr_info_t>(mail::hdr);
@@ -3387,6 +3434,8 @@ namespace video {
     while (!shutdown_event->peek() && images->running()) {
       // Wait for the main capture event when the display is being reinitialized
       if (ref->reinit_event.peek()) {
+        last_image.reset();
+        last_display = nullptr;
         std::this_thread::sleep_for(20ms);
         continue;
       }
@@ -3395,6 +3444,8 @@ namespace video {
       {
         auto display_lock = ref->display_wp.lock();
         if (ref->display_wp->expired()) {
+          last_image.reset();
+          last_display = nullptr;
           continue;
         }
 
@@ -3432,6 +3483,19 @@ namespace video {
       }
       hdr_event->raise(std::move(hdr_info));
 
+      if (
+        display.get() != last_display ||
+        last_image_dynamic_range != config.dynamicRange ||
+        last_image_display_width != display->width ||
+        last_image_display_height != display->height
+      ) {
+        last_image.reset();
+        last_display = display.get();
+        last_image_dynamic_range = config.dynamicRange;
+        last_image_display_width = display->width;
+        last_image_display_height = display->height;
+      }
+
       encode_run(
         frame_nr,
         mail,
@@ -3441,7 +3505,8 @@ namespace video {
         std::move(encode_device),
         ref->reinit_event,
         *ref->encoder_p,
-        channel_data
+        channel_data,
+        last_image
       );
     }
   }
@@ -3522,8 +3587,14 @@ namespace video {
     session->request_idr_frame();
 
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
+    int dropped_probe_frames = 0;
+    constexpr int max_probe_drops = 5;
     while (!packets->peek()) {
-      if (encode(1, *session, packets, nullptr, {})) {
+      const auto encode_result = encode(1, *session, packets, nullptr, {});
+      if (encode_result < 0) {
+        return -1;
+      }
+      if (encode_result > 0 && ++dropped_probe_frames > max_probe_drops) {
         return -1;
       }
     }

@@ -62,6 +62,8 @@ namespace platf::macos::virtual_display {
   using namespace std::literals;
 
   namespace {
+    constexpr unsigned int MIN_VIRTUAL_WIDTH = 640;
+    constexpr unsigned int MIN_VIRTUAL_HEIGHT = 480;
     constexpr unsigned int MAX_VIRTUAL_WIDTH = 3840;
     constexpr unsigned int MAX_VIRTUAL_HEIGHT = 2160;
     constexpr unsigned int MIN_VIRTUAL_REFRESH = 30;
@@ -108,8 +110,9 @@ namespace platf::macos::virtual_display {
     }
 
     bool valid_mode(const mode_t &mode) {
-      return mode.width >= 640 && mode.width <= MAX_VIRTUAL_WIDTH &&
-             mode.height >= 480 && mode.height <= MAX_VIRTUAL_HEIGHT &&
+      return mode.width >= MIN_VIRTUAL_WIDTH && mode.width <= MAX_VIRTUAL_WIDTH &&
+             mode.height >= MIN_VIRTUAL_HEIGHT && mode.height <= MAX_VIRTUAL_HEIGHT &&
+             (mode.width % 2U) == 0U && (mode.height % 2U) == 0U &&
              mode.refresh_rate >= MIN_VIRTUAL_REFRESH && mode.refresh_rate <= MAX_VIRTUAL_REFRESH;
     }
 
@@ -138,7 +141,7 @@ namespace platf::macos::virtual_display {
 
     CGVirtualDisplaySettings *build_settings(const runtime_classes_t &classes, const mode_t &primary_mode) {
       NSMutableArray<CGVirtualDisplayMode *> *mode_list = [[NSMutableArray alloc] init];
-      auto add_mode = [&](const mode_t &candidate) {
+      for (const auto &candidate : ordered_modes_for_primary(primary_mode)) {
         CGVirtualDisplayMode *item = [[classes.mode alloc]
           initWithWidth:candidate.width
                  height:candidate.height
@@ -147,16 +150,12 @@ namespace platf::macos::virtual_display {
           [mode_list addObject:item];
           [item release];
         }
-      };
-
-      add_mode(primary_mode);
-      for (const auto &preset : supported_modes()) {
-        if (preset != primary_mode) {
-          add_mode(preset);
-        }
       }
 
       CGVirtualDisplaySettings *settings = [[classes.settings alloc] init];
+      // Keep hiDPI disabled so CGVirtualDisplayMode dimensions map 1:1 to physical pixels
+      // (up to maxPixelsWide x maxPixelsHigh) and ScreenCaptureKit captures crisp full-res frames
+      // for 4K, ultrawide (3440x1440), and 16:10 (2560x1600) modes without half-res downscaling.
       settings.hiDPI = 0;
       settings.modes = mode_list;
       [mode_list release];
@@ -240,11 +239,57 @@ namespace platf::macos::virtual_display {
       {2388, 1668, 120},
       {2560, 1440, 60},
       {2560, 1440, 120},
+      {2560, 1600, 60},
+      {2560, 1600, 120},
       {2732, 2048, 60},
       {2732, 2048, 120},
+      {3440, 1440, 60},
+      {3440, 1440, 120},
       {3840, 2160, 60},
+      {3840, 2160, 120},
     };
     return presets;
+  }
+
+  std::optional<mode_t> sanitize_requested_mode(int width, int height, int refresh_rate) {
+    if (width <= 0 || height <= 0) {
+      return std::nullopt;
+    }
+
+    const unsigned int even_width = static_cast<unsigned int>(width) & ~1U;
+    const unsigned int even_height = static_cast<unsigned int>(height) & ~1U;
+    const unsigned int clamped_refresh = refresh_rate > 0 ?
+                                           std::clamp(static_cast<unsigned int>(refresh_rate), MIN_VIRTUAL_REFRESH, MAX_VIRTUAL_REFRESH) :
+                                           DEFAULT_MODE.refresh_rate;
+
+    const mode_t candidate {even_width, even_height, clamped_refresh};
+    if (!valid_mode(candidate)) {
+      return std::nullopt;
+    }
+    return candidate;
+  }
+
+  mode_t resolve_extend_mode(int width, int height, int refresh_rate, std::optional<mode_t> preferred_mode) {
+    if (const auto sanitized = sanitize_requested_mode(width, height, refresh_rate)) {
+      return *sanitized;
+    }
+    if (preferred_mode && valid_mode(*preferred_mode)) {
+      return *preferred_mode;
+    }
+    return DEFAULT_MODE;
+  }
+
+  std::vector<mode_t> ordered_modes_for_primary(const mode_t &primary_mode) {
+    std::vector<mode_t> ordered;
+    const auto &presets = supported_modes();
+    ordered.reserve(presets.size() + 1);
+    ordered.push_back(primary_mode);
+    for (const auto &preset : presets) {
+      if (preset != primary_mode) {
+        ordered.push_back(preset);
+      }
+    }
+    return ordered;
   }
 
   status_t status() {

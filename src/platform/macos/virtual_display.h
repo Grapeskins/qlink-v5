@@ -49,6 +49,44 @@ namespace platf::macos::virtual_display {
   [[nodiscard]] const std::vector<mode_t> &supported_modes();
 
   /**
+   * @brief Sanitize client-requested stream geometry into a valid `CGVirtualDisplay` mode.
+   *
+   * Positive odd dimensions are rounded down to even pixels. Refresh rates outside the
+   * supported range are clamped (or defaulted to `DEFAULT_MODE.refresh_rate` when non-positive).
+   * Returns `std::nullopt` when width or height is non-positive or outside `CGVirtualDisplay` bounds.
+   *
+   * @param width Client-requested stream width in pixels.
+   * @param height Client-requested stream height in pixels.
+   * @param refresh_rate Client-requested stream frame rate in Hz.
+   * @return Sanitized virtual display mode, or `std::nullopt` when dimensions are invalid.
+   */
+  [[nodiscard]] std::optional<mode_t> sanitize_requested_mode(int width, int height, int refresh_rate);
+
+  /**
+   * @brief Resolve the target virtual display mode for a macOS `extend` stream.
+   *
+   * Prefers the sanitized client-requested geometry, falling back to a valid saved preference
+   * and finally `DEFAULT_MODE`.
+   *
+   * @param width Client-requested stream width in pixels.
+   * @param height Client-requested stream height in pixels.
+   * @param refresh_rate Client-requested stream frame rate in Hz.
+   * @param preferred_mode Optional saved preference mode to use when client geometry is invalid.
+   * @return Valid virtual display mode to apply.
+   */
+  [[nodiscard]] mode_t resolve_extend_mode(int width, int height, int refresh_rate, std::optional<mode_t> preferred_mode = std::nullopt);
+
+  /**
+   * @brief Build the ordered mode list applied to `CGVirtualDisplaySettings` for a primary mode.
+   *
+   * Places `primary_mode` first and appends all remaining unique presets from `supported_modes()`.
+   *
+   * @param primary_mode Mode that must be placed first in the settings mode list.
+   * @return Deduplicated mode list starting with `primary_mode`.
+   */
+  [[nodiscard]] std::vector<mode_t> ordered_modes_for_primary(const mode_t &primary_mode);
+
+  /**
    * @brief Read the current virtual display status and supported modes.
    * @return Snapshot of availability, attachment state, active ID, and modes.
    */
