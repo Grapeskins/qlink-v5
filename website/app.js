@@ -2,6 +2,9 @@
   const release = window.SIDELANTERN_RELEASE;
   if (!release) return;
 
+  const prefersReducedMotion =
+    window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
   const I18N = {
     zh: {
       pageTitle: "SideLantern — 低延迟远程桌面、游戏串流与无线副屏",
@@ -21,6 +24,11 @@
       heroMeta1: "兼容原版 Moonlight",
       heroMeta2: "4K 高刷 · 10-bit HDR10 · AV1 硬解",
       heroMeta3: "内置用户态 Tailscale 远程直连",
+      topoHostTitle: "Windows / macOS 主机",
+      topoHostSub: "原生硬编 · 虚拟扩展屏 · 锁屏唤醒",
+      topoBadge: "LAN / P2P 加密直连",
+      topoClientTitle: "全端低延迟接收",
+      topoClientSub: "macOS · Windows · iOS / iPadOS · Android",
       sc1Route: "外出 / 5G 远程",
       sc1Title: "电脑留家里，随时远程连回去",
       sc1Desc: "四端内置用户态 Tailscale，免公网 IPv4 即可优先尝试 P2P 直连，自动按局域网/远程切换两套码率。",
@@ -61,7 +69,7 @@
       eyebrowDownload: "四端下载",
       downloadTitle: "选择你的设备，几分钟开始串流",
       downloadDesc: "当前最新预发布版本：{version}（{date}）。开源免费，四端互通。",
-      recTag: "当前设备推荐",
+      recTag: "当前推荐",
       btnDownload: "下载安装包",
       btnTestflight: "通过 TestFlight 安装",
       matrixColFeature: "功能支持一览",
@@ -122,6 +130,11 @@
       heroMeta1: "Moonlight-compatible",
       heroMeta2: "4K High-Refresh · 10-bit HDR10 · AV1",
       heroMeta3: "Built-in user-space Tailscale P2P",
+      topoHostTitle: "Windows / macOS Host",
+      topoHostSub: "Hardware Encode · Virtual Display · Wake & Unlock",
+      topoBadge: "Encrypted LAN / P2P",
+      topoClientTitle: "Low-Latency Clients",
+      topoClientSub: "macOS · Windows · iOS / iPadOS · Android",
       sc1Route: "Remote / 5G",
       sc1Title: "Leave your workstation at home, stream anywhere",
       sc1Desc: "Built-in user-space Tailscale across all four platforms establishes P2P links without public IPv4 and switches LAN/remote bitrates automatically.",
@@ -217,6 +230,12 @@
     return null;
   }
 
+  function isDarkMode() {
+    if (currentTheme === "dark") return true;
+    if (currentTheme === "light") return false;
+    return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+
   const detectedPlatform = detectPlatform();
   let currentLang = localStorage.getItem("sl_lang") || ((navigator.language || "zh").toLowerCase().startsWith("zh") ? "zh" : "en");
   let currentTheme = localStorage.getItem("sl_theme") || "system";
@@ -231,13 +250,11 @@
       root.removeAttribute("data-theme");
       localStorage.removeItem("sl_theme");
     }
-    const isDark =
-      theme === "dark" ||
-      (theme === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    const dark = isDarkMode();
     const btn = document.getElementById("theme-toggle");
     if (btn) {
-      btn.setAttribute("aria-label", isDark ? "Switch to light theme" : "Switch to dark theme");
-      btn.querySelector("use").setAttribute("href", isDark ? "#i-sun" : "#i-moon");
+      btn.setAttribute("aria-label", dark ? "Switch to light theme" : "Switch to dark theme");
+      btn.querySelector("use").setAttribute("href", dark ? "#i-sun" : "#i-moon");
     }
   }
 
@@ -251,6 +268,50 @@
     return text;
   }
 
+  function attachGlowCards(root) {
+    if (prefersReducedMotion || window.matchMedia("(hover: none)").matches) return;
+    (root || document).querySelectorAll(".glow-card").forEach((card) => {
+      if (card.dataset.glowBound) return;
+      card.dataset.glowBound = "1";
+      card.addEventListener("pointermove", (e) => {
+        const rect = card.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        card.style.setProperty("--mx", x + "px");
+        card.style.setProperty("--my", y + "px");
+        const rx = ((y / rect.height) - 0.5) * -5;
+        const ry = ((x / rect.width) - 0.5) * 5;
+        card.style.transform = `perspective(900px) rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg) translateY(-3px)`;
+      });
+      card.addEventListener("pointerleave", () => {
+        card.style.transform = "";
+      });
+    });
+  }
+
+  let revealObserver = null;
+  function observeReveals(root) {
+    const items = (root || document).querySelectorAll(".reveal:not(.is-visible)");
+    if (prefersReducedMotion || !("IntersectionObserver" in window)) {
+      items.forEach((el) => el.classList.add("is-visible"));
+      return;
+    }
+    if (!revealObserver) {
+      revealObserver = new IntersectionObserver(
+        (entries) => {
+          entries.forEach((entry) => {
+            if (entry.isIntersecting) {
+              entry.target.classList.add("is-visible");
+              revealObserver.unobserve(entry.target);
+            }
+          });
+        },
+        { threshold: 0.12, rootMargin: "0px 0px -36px 0px" }
+      );
+    }
+    items.forEach((el) => revealObserver.observe(el));
+  }
+
   function renderDownloads() {
     const order = ["macos", "windows", "ios", "android"];
     const iconMap = {
@@ -261,7 +322,7 @@
     };
     const grid = document.getElementById("download-grid");
     grid.innerHTML = order
-      .map((key) => {
+      .map((key, idx) => {
         const p = release.platforms[key];
         const isRec = detectedPlatform === key;
         const badge = currentLang === "zh" ? p.badgeZh : p.badgeEn;
@@ -274,7 +335,7 @@
             }</a>`
           : "";
         return `
-      <article class="download-card${isRec ? " recommended" : ""}">
+      <article class="download-card glow-card reveal${isRec ? " recommended" : ""}" style="--delay:${idx * 70}ms">
         ${isRec ? `<span class="rec-tag">${t("recTag")}</span>` : ""}
         <div class="dl-head">
           <div class="dl-icon"><svg class="icon" aria-hidden="true"><use href="${iconMap[key]}"/></svg></div>
@@ -298,6 +359,8 @@
       </article>`;
       })
       .join("");
+    attachGlowCards(grid);
+    observeReveals(grid);
   }
 
   function renderMatrix() {
@@ -363,17 +426,205 @@
     renderMatrix();
   }
 
+  /* Interactive Lantern Mesh Canvas */
+  function initLanternCanvas() {
+    if (prefersReducedMotion) return;
+    const canvas = document.getElementById("lantern-canvas");
+    const hero = document.querySelector(".hero");
+    if (!canvas || !hero) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    let width = 0;
+    let height = 0;
+    let dpr = 1;
+    let nodes = [];
+    let pulses = [];
+    let pointer = { x: -9999, y: -9999, active: false };
+    let running = true;
+    let rafId = 0;
+
+    function resize() {
+      const rect = hero.getBoundingClientRect();
+      width = Math.max(1, Math.floor(rect.width));
+      height = Math.max(1, Math.floor(rect.height));
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      const targetCount = Math.max(18, Math.min(44, Math.floor((width * height) / 26000)));
+      if (nodes.length !== targetCount) {
+        nodes = Array.from({ length: targetCount }, (_, i) => ({
+          x: Math.random() * width,
+          y: Math.random() * height,
+          vx: (Math.random() - 0.5) * 0.34,
+          vy: (Math.random() - 0.5) * 0.34,
+          r: i % 4 === 0 ? 2.6 : 1.7,
+          lantern: i % 4 === 0,
+          phase: Math.random() * Math.PI * 2
+        }));
+      }
+    }
+
+    hero.addEventListener("pointermove", (e) => {
+      const rect = hero.getBoundingClientRect();
+      pointer.x = e.clientX - rect.left;
+      pointer.y = e.clientY - rect.top;
+      pointer.active = true;
+    });
+    hero.addEventListener("pointerleave", () => {
+      pointer.active = false;
+    });
+
+    if ("IntersectionObserver" in window) {
+      new IntersectionObserver((entries) => {
+        running = entries[0].isIntersecting;
+        if (running && !rafId) rafId = requestAnimationFrame(frame);
+      }).observe(hero);
+    }
+
+    window.addEventListener("resize", resize, { passive: true });
+    resize();
+
+    function frame(now) {
+      if (!running) {
+        rafId = 0;
+        return;
+      }
+      ctx.clearRect(0, 0, width, height);
+      const dark = isDarkMode();
+      const accentRGB = dark ? "155, 213, 173" : "32, 98, 71";
+      const lanternRGB = dark ? "255, 226, 158" : "216, 150, 38";
+      const linkDist = width < 700 ? 120 : 168;
+
+      if (pointer.active) {
+        const g = ctx.createRadialGradient(pointer.x, pointer.y, 0, pointer.x, pointer.y, 210);
+        g.addColorStop(0, `rgba(${lanternRGB}, ${dark ? 0.13 : 0.11})`);
+        g.addColorStop(0.5, `rgba(${accentRGB}, ${dark ? 0.06 : 0.05})`);
+        g.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, width, height);
+      }
+
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        n.x += n.vx;
+        n.y += n.vy;
+        if (n.x < -10) n.x = width + 10;
+        if (n.x > width + 10) n.x = -10;
+        if (n.y < -10) n.y = height + 10;
+        if (n.y > height + 10) n.y = -10;
+
+        if (pointer.active) {
+          const dx = pointer.x - n.x;
+          const dy = pointer.y - n.y;
+          const d = Math.hypot(dx, dy);
+          if (d > 24 && d < 190) {
+            n.x += (dx / d) * 0.22;
+            n.y += (dy / d) * 0.22;
+          }
+        }
+      }
+
+      for (let i = 0; i < nodes.length; i++) {
+        const a = nodes[i];
+        for (let j = i + 1; j < nodes.length; j++) {
+          const b = nodes[j];
+          const dx = a.x - b.x;
+          const dy = a.y - b.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < linkDist) {
+            const alpha = (1 - dist / linkDist) * (dark ? 0.22 : 0.16);
+            ctx.strokeStyle = `rgba(${accentRGB}, ${alpha.toFixed(3)})`;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(a.x, a.y);
+            ctx.lineTo(b.x, b.y);
+            ctx.stroke();
+
+            if (pulses.length < 7 && Math.random() < 0.0012) {
+              pulses.push({ a, b, t: 0, speed: 0.014 + Math.random() * 0.014, gold: a.lantern || b.lantern });
+            }
+          }
+        }
+      }
+
+      for (let i = pulses.length - 1; i >= 0; i--) {
+        const p = pulses[i];
+        p.t += p.speed;
+        if (p.t >= 1) {
+          pulses.splice(i, 1);
+          continue;
+        }
+        const px = p.a.x + (p.b.x - p.a.x) * p.t;
+        const py = p.a.y + (p.b.y - p.a.y) * p.t;
+        const rgb = p.gold ? lanternRGB : accentRGB;
+        ctx.fillStyle = `rgba(${rgb}, ${dark ? 0.92 : 0.8})`;
+        ctx.beginPath();
+        ctx.arc(px, py, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        const glow = 0.55 + 0.45 * Math.sin(now * 0.002 + n.phase);
+        const rgb = n.lantern ? lanternRGB : accentRGB;
+        if (n.lantern) {
+          ctx.fillStyle = `rgba(${lanternRGB}, ${(glow * (dark ? 0.2 : 0.18)).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, n.r * 3.4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = `rgba(${rgb}, ${(0.45 + glow * 0.45).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      rafId = requestAnimationFrame(frame);
+    }
+
+    rafId = requestAnimationFrame(frame);
+  }
+
+  /* Scroll Progress Bar & Active Nav Link */
+  function initScrollEffects() {
+    const bar = document.getElementById("scroll-progress");
+    const navLinks = Array.from(document.querySelectorAll(".header-nav a[href^='#']"));
+    const sections = navLinks
+      .map((a) => ({ a, el: document.querySelector(a.getAttribute("href")) }))
+      .filter((item) => item.el);
+
+    function onScroll() {
+      const max = document.documentElement.scrollHeight - window.innerHeight;
+      const ratio = max > 0 ? Math.min(1, Math.max(0, window.scrollY / max)) : 0;
+      if (bar) bar.style.transform = `scaleX(${ratio.toFixed(4)})`;
+
+      const marker = window.scrollY + 140;
+      let active = null;
+      for (const s of sections) {
+        if (s.el.offsetTop <= marker) active = s.a;
+      }
+      navLinks.forEach((a) => a.classList.toggle("active", a === active));
+    }
+
+    window.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+  }
+
   document.getElementById("lang-toggle").addEventListener("click", () => {
     applyLanguage(currentLang === "zh" ? "en" : "zh");
   });
 
   document.getElementById("theme-toggle").addEventListener("click", () => {
-    const isDark =
-      currentTheme === "dark" ||
-      (currentTheme === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
-    applyTheme(isDark ? "light" : "dark");
+    applyTheme(isDarkMode() ? "light" : "dark");
   });
 
   applyTheme(currentTheme);
   applyLanguage(currentLang);
+  attachGlowCards(document);
+  observeReveals(document);
+  initLanternCanvas();
+  initScrollEffects();
 })();
