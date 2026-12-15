@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SideLantern</title>
+  <link rel="stylesheet" href="pairing-popup.css">
+</head>
+<body>
+  <main class="popup-shell">
+    <header class="popup-header">
+      <div class="popup-brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <h1 id="popup-heading">收到配对请求</h1>
+      </div>
+      <div class="queue-nav" id="queue-nav" hidden>
+        <button type="button" class="icon-btn" id="queue-prev" aria-label="上一条请求">‹</button>
+        <span class="queue-count" id="queue-count">1 / 1</span>
+        <button type="button" class="icon-btn" id="queue-next" aria-label="下一条请求">›</button>
+      </div>
+    </header>
+
+    <section class="device-card" aria-live="polite">
+      <div class="device-row">
+        <strong class="device-name" id="device-name">Moonlight 设备</strong>
+        <span class="source-badge" id="source-badge" data-source="lan">局域网</span>
+      </div>
+      <div class="device-meta">
+        <span class="countdown" id="countdown" hidden></span>
+      </div>
+    </section>
+
+    <form id="popup-form" class="popup-form" novalidate>
+      <label class="pin-field" for="pin-input">
+        <span class="pin-label" id="pin-label">四位配对码</span>
+        <input
+          id="pin-input"
+          name="pin"
+          type="text"
+          inputmode="numeric"
+          autocomplete="off"
+          maxlength="4"
+          pattern="[0-9]{4}"
+          placeholder="0000"
+          required
+        >
+      </label>
+
+      <p class="feedback" id="feedback" role="status" hidden></p>
+
+      <div class="popup-actions">
+        <button type="button" class="btn ghost" id="later-btn">稍后处理</button>
+        <div class="primary-actions">
+          <button type="button" class="btn danger" id="reject-btn">拒绝</button>
+          <button type="submit" class="btn primary" id="pair-btn">确认配对</button>
+        </div>
+      </div>
+    </form>
+  </main>
+
+  <script src="i18n.js"></script>
+  <script src="pairing-popup.js"></script>
+</body>
+</html>

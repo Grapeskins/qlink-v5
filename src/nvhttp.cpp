@@ -163,7 +163,7 @@ namespace nvhttp {
       const boost::asio::ip::address &local_addr,
       const SimpleWeb::CaseInsensitiveMultimap &headers
     ) {
-      if (!local_addr.is_loopback()) {
+      if (!net::normalize_address(local_addr).is_loopback()) {
         return std::nullopt;
       }
       const auto [host_begin, host_end] = headers.equal_range("Host");
@@ -232,6 +232,28 @@ namespace nvhttp {
     ) {
       const auto host = overlay ? format_url_host(overlay->ip) : net::addr_to_url_escaped_string(local_address);
       return std::format("{}{}:{}", scheme, host, port);
+    }
+
+    /**
+     * @brief Classify a pairing request as arriving over a mesh overlay, including its provider identifier.
+     *
+     * @param local_address Local socket endpoint address that accepted the pairing request.
+     * @param headers HTTP request headers.
+     * @param remote_address Remote peer address that initiated the pairing request.
+     * @return Overlay flag paired with the recognized provider identifier (empty when unknown).
+     */
+    std::pair<bool, std::string> pairing_overlay_metadata(
+      const boost::asio::ip::address &local_address,
+      const SimpleWeb::CaseInsensitiveMultimap &headers,
+      const boost::asio::ip::address &remote_address
+    ) {
+      if (const auto overlay = resolve_overlay_host(local_address, headers)) {
+        return {true, overlay->provider};
+      }
+      if (net::is_encrypted_overlay_address(remote_address)) {
+        return {true, net::is_tailscale_address(remote_address) ? "tailscale" : ""};
+      }
+      return {false, {}};
     }
   }  // namespace
 
@@ -965,7 +987,8 @@ namespace nvhttp {
 
   std::vector<pending_pairing_t> get_pending_pairings() {
     std::scoped_lock lock {map_id_sess_mutex()};
-    expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    expire_pair_sessions_unlocked(now);
 
     std::vector<const pair_session_t *> pending_sessions;
     pending_sessions.reserve(map_id_sess.size());
@@ -981,10 +1004,14 @@ namespace nvhttp {
     std::vector<pending_pairing_t> result;
     result.reserve(pending_sessions.size());
     for (const auto *sess : pending_sessions) {
+      const auto remaining_ms = sess->async_insert_pin.expires_at > now ? std::chrono::duration_cast<std::chrono::milliseconds>(sess->async_insert_pin.expires_at - now).count() : int64_t {0};
       result.push_back({
         .id = sess->async_insert_pin.id,
         .name = sess->async_insert_pin.device_name,
         .address = sess->async_insert_pin.address,
+        .expires_in_ms = std::max<int64_t>(0, remaining_ms),
+        .via_overlay = sess->async_insert_pin.via_overlay,
+        .overlay_provider = sess->async_insert_pin.overlay_provider,
       });
     }
     return result;
@@ -1304,7 +1331,15 @@ namespace nvhttp {
       fresh_sess.client.cert = util::from_hex_vec(get_arg(args, "clientcert"), true);
       fresh_sess.async_insert_pin.salt = get_arg(args, "salt");
       fresh_sess.async_insert_pin.device_name = get_arg(args, "devicename");
-      fresh_sess.async_insert_pin.address = net::addr_to_normalized_string(request->remote_endpoint().address());
+      const auto remote_address = request->remote_endpoint().address();
+      fresh_sess.async_insert_pin.address = net::addr_to_normalized_string(remote_address);
+      const auto [via_overlay, overlay_provider] = pairing_overlay_metadata(
+        request->local_endpoint().address(),
+        request->header,
+        remote_address
+      );
+      fresh_sess.async_insert_pin.via_overlay = via_overlay;
+      fresh_sess.async_insert_pin.overlay_provider = overlay_provider;
       if (!pin_stdin) {
         fresh_sess.async_insert_pin.response = response;
       }
@@ -2553,6 +2588,36 @@ namespace nvhttp {
       int port
     ) {
       return format_rtsp_session_url_impl(scheme, overlay, local_address, port);
+    }
+
+    /**
+     * @brief Resolve an overlay endpoint from a loopback request's Host header for regression tests.
+     *
+     * @param local_address Local socket endpoint address that accepted the request.
+     * @param headers HTTP request headers.
+     * @return Matched overlay endpoint, or empty when the request does not target one.
+     */
+    std::optional<overlay_endpoint_t> resolve_overlay_host(
+      const boost::asio::ip::address &local_address,
+      const SimpleWeb::CaseInsensitiveMultimap &headers
+    ) {
+      return nvhttp::resolve_overlay_host(local_address, headers);
+    }
+
+    /**
+     * @brief Classify pairing overlay metadata for regression tests.
+     *
+     * @param local_address Local socket endpoint address that accepted the pairing request.
+     * @param headers HTTP request headers.
+     * @param remote_address Remote peer address that initiated the pairing request.
+     * @return Overlay flag paired with the recognized provider identifier.
+     */
+    std::pair<bool, std::string> pairing_overlay_metadata(
+      const boost::asio::ip::address &local_address,
+      const SimpleWeb::CaseInsensitiveMultimap &headers,
+      const boost::asio::ip::address &remote_address
+    ) {
+      return nvhttp::pairing_overlay_metadata(local_address, headers, remote_address);
     }
   }  // namespace test_support
 #endif

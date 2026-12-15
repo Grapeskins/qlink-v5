@@ -74,7 +74,17 @@ function validatePreferences(value, defaultLanguage) {
     }
     result.hostPort = value.hostPort;
   }
+  if (value.pairingPopupEnabled !== undefined) {
+    if (typeof value.pairingPopupEnabled !== 'boolean') {
+      throw new Error('无效的应用设置。');
+    }
+    result.pairingPopupEnabled = value.pairingPopupEnabled;
+  }
   return result;
+}
+
+function resolvePairingPopupEnabled(preferences = null) {
+  return preferences?.pairingPopupEnabled !== false;
 }
 
 module.exports = {
@@ -90,5 +100,6 @@ module.exports = {
   resolveActiveHostPort,
   languageFromSystem: languageFromWindows,
   languageFromWindows,
-  validatePreferences
+  validatePreferences,
+  resolvePairingPopupEnabled
 };

@@ -35,6 +35,7 @@
           <button type="button" class="nav-button" data-page="host">
             <svg class="icon" aria-hidden="true"><use href="#i-laptop"/></svg>
             <span data-i18n="thisHost">本机主机</span>
+            <span class="nav-badge" id="host-pairing-badge" hidden></span>
           </button>
           <button type="button" class="nav-button" data-page="client-settings">
             <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>
@@ -422,6 +423,15 @@
                 </div>
               </fieldset>
             </form>
+            <section class="card settings-card" aria-labelledby="pairing-popup-setting-heading">
+              <div class="setting-row">
+                <div>
+                  <label for="host-pairing-popup-toggle" id="pairing-popup-setting-heading" data-i18n="pairingPopupSettingTitle">配对请求弹窗</label>
+                  <p data-i18n="pairingPopupSettingHelp">开启后，即使 SideLantern 驻留托盘也会弹出紧凑的置顶配对小窗；关闭后仅通过系统通知与托盘提醒。</p>
+                </div>
+                <label class="switch-label"><input type="checkbox" id="host-pairing-popup-toggle" checked><span data-i18n="pairingPopupSettingLabel">收到配对请求时弹出置顶小窗</span></label>
+              </div>
+            </section>
           </div>
         </section>
 
@@ -622,12 +632,27 @@
 
   <dialog id="pair-dialog" aria-labelledby="pin-heading">
     <form id="pin-form">
-      <h2 id="pin-heading" data-i18n="moonlightPairing">设备配对</h2>
+      <div class="pair-dialog-header">
+        <h2 id="pin-heading" data-i18n="moonlightPairing">设备配对</h2>
+        <div class="pair-queue-nav" id="pair-queue-nav" hidden>
+          <button type="button" class="button small" id="pair-queue-prev" aria-label="上一条请求">‹</button>
+          <span class="pair-queue-count" id="pair-queue-count">1 / 1</span>
+          <button type="button" class="button small" id="pair-queue-next" aria-label="下一条请求">›</button>
+        </div>
+      </div>
+      <div class="pair-dialog-meta" id="pair-dialog-meta" hidden>
+        <span class="pair-source-badge" id="pair-source-badge" data-source="lan"></span>
+        <span class="pair-countdown" id="pair-countdown" hidden></span>
+      </div>
       <p class="dialog-detail" id="pair-detail"></p>
       <label class="field-label"><span data-i18n="deviceName">设备名称</span><input id="pair-name" name="name" type="text" maxlength="64" required></label>
       <label class="field-label"><span data-i18n="pairingCode">四位配对码</span><input id="pair-pin" name="pin" type="text" inputmode="numeric" autocomplete="off" pattern="[0-9]{4}" maxlength="4" required placeholder="0000"></label>
       <p class="inline-message error" id="pair-feedback" role="alert" hidden></p>
-      <div class="dialog-actions"><button type="button" class="button" data-close data-i18n="back">返回</button><button type="submit" class="button primary" id="approve-pin" data-i18n="confirmPairing">确认配对</button></div>
+      <div class="dialog-actions">
+        <button type="button" class="button" data-close data-i18n="pairingPopupLater">稍后处理</button>
+        <button type="button" class="button destructive" id="reject-pin" hidden data-i18n="pairingPopupReject">拒绝</button>
+        <button type="submit" class="button primary" id="approve-pin" data-i18n="confirmPairing">确认配对</button>
+      </div>
     </form>
   </dialog>
 

@@ -437,7 +437,34 @@
     hostPortConflictDetail: ['Another Sunshine or streaming host may already be using port {basePort}. Switch SideLantern to port {suggested} to run side-by-side.', '可能有原版 Sunshine 或其他串流服务正在占用端口 {basePort}。可将 SideLantern 切换至端口 {suggested} 实现共存。'],
     hostPortConflictSwitch: ['Switch to {port} & retry', '切换到 {port} 并重试'],
     hostPortConflictOpenSettings: ['Change port in Settings', '前往设置修改端口'],
-    hostCustomPortBadge: ['Port {port}', '端口 {port}']
+    hostCustomPortBadge: ['Port {port}', '端口 {port}'],
+    pairingPopupTitle: ['Pairing request', '配对请求'],
+    pairingPopupHeading: ['Incoming pairing request', '收到配对请求'],
+    pairingPopupLater: ['Later', '稍后处理'],
+    pairingPopupReject: ['Reject', '拒绝'],
+    pairingPopupPair: ['Pair', '确认配对'],
+    pairingPopupVerifying: ['Verifying PIN…', '正在验证 PIN…'],
+    pairingPopupSuccess: ['Paired successfully.', '配对成功。'],
+    pairingPopupWrongPin: ['PIN did not match or timed out. Please start pairing again on the client.', 'PIN 不匹配或配对超时，请在客户端重新发起配对。'],
+    pairingPopupExpired: ['This pairing request expired or was already handled.', '该配对请求已过期或已被处理。'],
+    pairingPopupPinPlaceholder: ['4-digit PIN', '4 位配对码'],
+    pairingPopupQueue: ['{current} / {total}', '{current} / {total}'],
+    pairingPopupPrev: ['Previous request', '上一条请求'],
+    pairingPopupNext: ['Next request', '下一条请求'],
+    pairingSourceTailscale: ['Tailscale Remote', 'Tailscale 远程'],
+    pairingSourceProvider: ['{provider} Remote', '{provider} 远程'],
+    pairingSourceOverlay: ['Mesh Remote', '组网远程'],
+    pairingSourceLan: ['LAN · {address}', '局域网 · {address}'],
+    pairingSourceLocal: ['Local network', '本地网络'],
+    pairingRemaining: ['Expires in {time}', '剩余 {time}'],
+    pairingNotificationTitle: ['SideLantern Pairing Request', 'SideLantern 配对请求'],
+    pairingNotificationBody: ['{device} ({source}) wants to pair. Click to enter PIN.', '{device}（{source}）请求配对，点击输入 PIN。'],
+    pairingNotificationBodyMultiple: ['{device} and {count} pending pairing requests. Click to review.', '{device} 等 {count} 个待处理配对请求，点击查看。'],
+    trayPairingTooltip: ['SideLantern · {count} pairing request(s)', 'SideLantern · {count} 个待处理配对请求'],
+    trayPairingItem: ['Pair: {device} ({source})', '配对请求：{device}（{source}）'],
+    pairingPopupSettingTitle: ['Pairing request prompt', '配对请求弹窗'],
+    pairingPopupSettingLabel: ['Pop up floating window on incoming pairing requests', '收到配对请求时弹出置顶小窗'],
+    pairingPopupSettingHelp: ['When enabled, a compact floating PIN prompt appears even when SideLantern is in the tray. When disabled, only system notifications and tray badges are shown.', '开启后，即使 SideLantern 驻留托盘也会弹出紧凑的置顶配对小窗；关闭后仅通过系统通知与托盘提醒。']
   };
 
   function normalizeLanguage(language) {
@@ -452,7 +479,66 @@
     );
   }
 
-  const i18n = { normalizeLanguage, translate };
+  const providerDisplayNames = {
+    tailscale: 'Tailscale',
+    easytier: 'EasyTier',
+    headscale: 'Headscale',
+    zerotier: 'ZeroTier',
+    direct_ipv6: 'Direct IPv6'
+  };
+
+  function normalizeProviderId(providerId) {
+    return typeof providerId === 'string' ? providerId.trim().toLowerCase() : '';
+  }
+
+  function providerDisplayName(providerId) {
+    const id = normalizeProviderId(providerId);
+    return Object.hasOwn(providerDisplayNames, id) ? providerDisplayNames[id] : '';
+  }
+
+  function isLoopbackAddress(address) {
+    const value = typeof address === 'string' ? address.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1') : '';
+    if (!value) return false;
+    if (value === 'localhost' || value === '::1' || value === '0:0:0:0:0:0:0:1') return true;
+    const ipv4 = value.startsWith('::ffff:') ? value.slice(7) : value;
+    return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ipv4);
+  }
+
+  function formatPairingSource(pairing, language) {
+    if (pairing?.viaOverlay) {
+      const providerId = normalizeProviderId(pairing.overlayProvider);
+      const displayName = providerDisplayName(providerId);
+      if (displayName) {
+        return {
+          kind: providerId,
+          label: providerId === 'tailscale'
+            ? translate(language, 'pairingSourceTailscale')
+            : translate(language, 'pairingSourceProvider', { provider: displayName }),
+          showAddress: false
+        };
+      }
+      return {
+        kind: 'overlay',
+        label: translate(language, 'pairingSourceOverlay'),
+        showAddress: false
+      };
+    }
+    const address = typeof pairing?.address === 'string' ? pairing.address.trim() : '';
+    if (address && !isLoopbackAddress(address)) {
+      return {
+        kind: 'lan',
+        label: translate(language, 'pairingSourceLan', { address }),
+        showAddress: true
+      };
+    }
+    return {
+      kind: 'lan',
+      label: translate(language, 'pairingSourceLocal'),
+      showAddress: false
+    };
+  }
+
+  const i18n = { normalizeLanguage, translate, providerDisplayName, isLoopbackAddress, formatPairingSource };
   if (typeof module === 'object' && module.exports) module.exports = i18n;
   else window.sideLanternI18n = i18n;
 })();

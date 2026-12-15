@@ -1362,3 +1362,180 @@ test('launch stream modal omits unavailable display modes, falls back preferred 
   assert.equal(renderer.element('launch-stream-mode-note').hidden, false);
   assert.match(renderer.element('launch-stream-mode-note').textContent, /没有可用的显示模式/);
 });
+
+test('host pairing UX shows nav badge, Tailscale source, reject action, prompt auto-open, and popup toggle', async () => {
+  let promptListener = null;
+  const savedPrefs = [];
+  const cancelledIds = [];
+  const pTs = {
+    id: '0123456789abcdef0123456789abcdef',
+    name: 'Remote iPad',
+    address: '127.0.0.1',
+    expiresInMs: 240000,
+    viaOverlay: true,
+    overlayProvider: 'tailscale'
+  };
+  let current = getState({
+    phase: 'running',
+    pairings: [pTs],
+    preferences: { theme: 'system', launchAtLogin: false, language: 'zh-CN', pairingPopupEnabled: true }
+  });
+
+  const renderer = mount(
+    current,
+    undefined,
+    async (patch) => {
+      savedPrefs.push(patch);
+      current = { ...current, preferences: { ...current.preferences, ...patch } };
+      return current;
+    },
+    {
+      cancelPairing: async (id) => {
+        cancelledIds.push(id);
+        current = { ...current, pairings: current.pairings.filter((p) => p.id !== id) };
+        return current;
+      },
+      onOpenPairingPrompt: (cb) => {
+        promptListener = cb;
+        return () => { promptListener = null; };
+      }
+    }
+  );
+  await nextTurn();
+  await nextTurn();
+
+  // Nav badge displays pending count
+  assert.equal(renderer.element('host-pairing-badge').hidden, false);
+  assert.equal(renderer.element('host-pairing-badge').textContent, '1');
+
+  // Auto-open IPC opens #pair-dialog with Tailscale badge and countdown
+  assert.ok(promptListener);
+  promptListener({ pairingId: pTs.id, forceFocus: false });
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.equal(renderer.element('pair-source-badge').textContent, 'Tailscale 远程');
+  assert.equal(renderer.element('pair-source-badge').dataset.source, 'tailscale');
+  assert.equal(renderer.element('pair-countdown').hidden, false);
+  assert.equal(renderer.element('reject-pin').hidden, false);
+
+  // Reject inside modal cancels pairing and closes dialog
+  await renderer.element('reject-pin').handlers.get('click')();
+  await nextTurn();
+  assert.deepEqual(cancelledIds, [pTs.id]);
+  assert.equal(renderer.element('pair-dialog').open, false);
+  assert.equal(renderer.element('host-pairing-badge').hidden, true);
+
+  // Host Settings toggle updates pairingPopupEnabled preference
+  const toggle = renderer.element('host-pairing-popup-toggle');
+  assert.equal(toggle.checked, true);
+  toggle.checked = false;
+  toggle.handlers.get('change')({ target: toggle });
+  await nextTurn();
+  assert.equal(savedPrefs.length, 1);
+  assert.equal(savedPrefs[0].pairingPopupEnabled, false);
+});
+
+test('pairing dialog renders provider-aware badges and never shows loopback addresses', async () => {
+  let promptListener = null;
+  const preferences = { theme: 'system', launchAtLogin: false, language: 'zh-CN', pairingPopupEnabled: false };
+  const easytier = {
+    id: '0123456789abcdef0123456789abcdef',
+    name: 'Office PC',
+    address: '127.0.0.1',
+    expiresInMs: 240000,
+    viaOverlay: true,
+    overlayProvider: 'easytier'
+  };
+  const stateFor = (pairings) => getState({ phase: 'running', pairings, preferences });
+  const renderer = mount(stateFor([easytier]), undefined, undefined, {
+    onOpenPairingPrompt: (cb) => {
+      promptListener = cb;
+      return () => { promptListener = null; };
+    }
+  });
+  await nextTurn();
+  await nextTurn();
+
+  promptListener({ pairingId: easytier.id, forceFocus: true });
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.equal(renderer.element('pair-source-badge').textContent, 'EasyTier 远程');
+  assert.equal(renderer.element('pair-source-badge').dataset.source, 'easytier');
+  assert.doesNotMatch(renderer.element('pair-detail').textContent, /127\.0\.0\.1/);
+
+  renderer.publish(stateFor([{ ...easytier, overlayProvider: 'unknown-provider' }]));
+  await nextTurn();
+  assert.equal(renderer.element('pair-source-badge').textContent, '组网远程');
+  assert.equal(renderer.element('pair-source-badge').dataset.source, 'overlay');
+  assert.doesNotMatch(renderer.element('pair-detail').textContent, /127\.0\.0\.1/);
+
+  renderer.publish(stateFor([{ ...easytier, viaOverlay: false, overlayProvider: '' }]));
+  await nextTurn();
+  assert.equal(renderer.element('pair-source-badge').textContent, '本地网络');
+  assert.equal(renderer.element('pair-source-badge').dataset.source, 'lan');
+  assert.doesNotMatch(renderer.element('pair-detail').textContent, /127\.0\.0\.1/);
+});
+
+test('main pairing prompt buffers before initial getState, avoids stacking over open dialogs, keeps wrong-PIN disabled, and localizes queue labels', async () => {
+  let promptListener = null;
+  let resolveInitial;
+  const p1 = {
+    id: '0123456789abcdef0123456789abcdef',
+    name: 'iPad',
+    address: '192.168.1.20',
+    expiresInMs: 240000,
+    viaOverlay: false,
+    overlayProvider: ''
+  };
+  const p2 = {
+    id: 'fedcba9876543210fedcba9876543210',
+    name: 'MacBook',
+    address: '127.0.0.1',
+    expiresInMs: 290000,
+    viaOverlay: true,
+    overlayProvider: 'tailscale'
+  };
+  const initial = getState({
+    phase: 'running',
+    pairings: [p1, p2],
+    preferences: { theme: 'system', launchAtLogin: false, language: 'en', pairingPopupEnabled: false }
+  });
+
+  const renderer = mount(
+    initial,
+    async () => { throw new Error('PIN mismatch'); },
+    undefined,
+    {
+      getState: () => new Promise((resolve) => { resolveInitial = () => resolve(initial); }),
+      onOpenPairingPrompt: (cb) => {
+        promptListener = cb;
+        return () => { promptListener = null; };
+      }
+    }
+  );
+
+  // Prompt arrives BEFORE initial getState resolves -> buffered until getState settles
+  assert.ok(promptListener);
+  promptListener({ pairingId: p2.id, forceFocus: true });
+  assert.equal(Boolean(renderer.element('pair-dialog').open), false);
+
+  resolveInitial();
+  await nextTurn();
+  await nextTurn();
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.equal(renderer.element('pair-name').value, 'MacBook');
+  assert.equal(renderer.element('pair-queue-prev').attributes.get('aria-label'), 'Previous request');
+  assert.equal(renderer.element('pair-queue-next').attributes.get('aria-label'), 'Next request');
+
+  // Wrong PIN keeps form disabled even before next poll removes p2 from state.pairings
+  renderer.element('pair-pin').value = '9999';
+  await renderer.element('pin-form').handlers.get('submit')({ preventDefault() {} });
+  await nextTurn();
+  assert.equal(renderer.element('pair-pin').disabled, true);
+  assert.equal(renderer.element('approve-pin').disabled, true);
+  assert.match(renderer.element('pair-feedback').textContent, /PIN did not match/i);
+
+  // Close pair-dialog and open preferences-dialog: non-forced prompt must NOT stack over open modal
+  renderer.element('pair-dialog').close();
+  renderer.element('preferences-dialog').showModal();
+  promptListener({ pairingId: p1.id, forceFocus: false });
+  assert.equal(Boolean(renderer.element('pair-dialog').open), false);
+});
