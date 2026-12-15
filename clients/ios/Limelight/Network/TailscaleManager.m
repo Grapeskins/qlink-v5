@@ -72,6 +72,8 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     NSDate *_directGraceUntil;
     dispatch_block_t _graceExpiryBlock;
     NSUInteger _graceGeneration;
+    uint64_t _targetGeneration;
+    BOOL _targetCleared;
     NSDate *_lastFallbackWarmupAt;
     BOOL _enabled;
     BOOL _isRecovering;
@@ -884,10 +886,12 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
             _state = newState;
         }
         if (newState.targetIp.length > 0) {
-            _activeTargetIP = [newState.targetIp copy];
-            _lastActiveTargetIP = [newState.targetIp copy];
-            [_defaults setObject:_lastActiveTargetIP forKey:kTailscaleLastTargetIPDefaultsKey];
-        } else if (!_isRecovering && (newState.phase == TailscalePhaseStopped || newState.phase == TailscalePhaseNeedsLogin)) {
+            if (!_targetCleared) {
+                _activeTargetIP = [newState.targetIp copy];
+                _lastActiveTargetIP = [newState.targetIp copy];
+                [_defaults setObject:_lastActiveTargetIP forKey:kTailscaleLastTargetIPDefaultsKey];
+            }
+        } else if (!_isRecovering) {
             _activeTargetIP = nil;
             _activeTargetName = nil;
             _activeTargetUuid = nil;
@@ -1218,29 +1222,46 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     NSString *peerIP = [peer.ip copy];
     NSString *peerName = [peer.displayName copy];
     NSInteger peerBasePort = (peer.basePort >= 1029 && peer.basePort <= 65514) ? peer.basePort : TailscaleDefaultBasePort;
+    uint64_t generation = 0;
+    @synchronized(self) {
+        generation = ++_targetGeneration;
+        _targetCleared = NO;
+    }
     dispatch_async(_queue, ^{
         NSError *error = nil;
         NSString *loopback = nil;
 #if SIDELANTERN_HAS_TSNET
         SLTsnetTsnetmobileClient *client = [self ensureClientLocked:&error];
         if (client != nil && peerIP.length > 0) {
-            if ([client setTarget:peerIP basePort:(long)peerBasePort error:&error]) {
+            BOOL stillCurrent = NO;
+            @synchronized(self) {
+                stillCurrent = (self->_targetGeneration == generation);
+            }
+            if (stillCurrent && [client setTarget:peerIP basePort:(long)peerBasePort error:&error]) {
+                BOOL committed = NO;
                 @synchronized(self) {
-                    if (![self->_activeTargetIP isEqualToString:peerIP]) {
-                        self->_activeTargetUuid = nil;
+                    if (self->_targetGeneration == generation) {
+                        if (![self->_activeTargetIP isEqualToString:peerIP]) {
+                            self->_activeTargetUuid = nil;
+                        }
+                        self->_activeTargetIP = peerIP;
+                        self->_activeTargetName = peerName;
+                        self->_lastActiveTargetIP = peerIP;
+                        self->_targetCleared = NO;
+                        [self->_defaults setObject:peerIP forKey:kTailscaleLastTargetIPDefaultsKey];
+                        committed = YES;
                     }
-                    self->_activeTargetIP = peerIP;
-                    self->_activeTargetName = peerName;
-                    self->_lastActiveTargetIP = peerIP;
-                    [self->_defaults setObject:peerIP forKey:kTailscaleLastTargetIPDefaultsKey];
                 }
-                loopback = (peerBasePort != TailscaleDefaultBasePort)
-                    ? [NSString stringWithFormat:@"127.0.0.1:%ld", (long)peerBasePort]
-                    : @"127.0.0.1";
-                [self publishState:[TailscaleState stateFromJSONString:[client getStateJSON]]];
+                if (committed) {
+                    loopback = (peerBasePort != TailscaleDefaultBasePort)
+                        ? [NSString stringWithFormat:@"127.0.0.1:%ld", (long)peerBasePort]
+                        : @"127.0.0.1";
+                    [self publishState:[TailscaleState stateFromJSONString:[client getStateJSON]]];
+                }
             }
         }
 #else
+        (void)generation;
         error = [NSError errorWithDomain:@"SideLantern.Tailscale"
                                     code:501
                                 userInfo:@{NSLocalizedDescriptionKey: @"Embedded Tailscale framework is not bundled in this build."}];
@@ -1255,6 +1276,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     NSString *savedTargetIP = nil;
     NSString *savedTargetUuid = nil;
     NSInteger savedBasePort = TailscaleDefaultBasePort;
+    uint64_t recoveryTargetGeneration = 0;
     TailscaleState *recoveringState = nil;
 
     @synchronized(self) {
@@ -1291,6 +1313,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         }
         savedTargetIP = _activeTargetIP.length > 0 ? [_activeTargetIP copy] : [_lastActiveTargetIP copy];
         savedTargetUuid = _activeTargetUuid.length > 0 ? [_activeTargetUuid copy] : [_lastActiveTargetUuid copy];
+        recoveryTargetGeneration = _targetGeneration;
         if (savedTargetUuid.length > 0) {
             NSDictionary<NSString *, id> *binding = _hostBindings[savedTargetUuid];
             id portVal = binding[@"basePort"];
@@ -1322,7 +1345,13 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                     [client stop:nil];
                     [client start:&error];
                     if (error == nil && savedTargetIP.length > 0) {
-                        [client setTarget:savedTargetIP basePort:(long)savedBasePort error:&error];
+                        BOOL shouldRestoreTarget = NO;
+                        @synchronized(self) {
+                            shouldRestoreTarget = (self->_targetGeneration == recoveryTargetGeneration && !self->_targetCleared);
+                        }
+                        if (shouldRestoreTarget) {
+                            [client setTarget:savedTargetIP basePort:(long)savedBasePort error:&error];
+                        }
                     }
                 }
             } else {
@@ -1330,7 +1359,13 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                 [client stop:nil];
                 [client start:&error];
                 if (error == nil && savedTargetIP.length > 0) {
-                    [client setTarget:savedTargetIP basePort:(long)savedBasePort error:&error];
+                    BOOL shouldRestoreTarget = NO;
+                    @synchronized(self) {
+                        shouldRestoreTarget = (self->_targetGeneration == recoveryTargetGeneration && !self->_targetCleared);
+                    }
+                    if (shouldRestoreTarget) {
+                        [client setTarget:savedTargetIP basePort:(long)savedBasePort error:&error];
+                    }
                 }
             }
 
@@ -1345,8 +1380,12 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
             }
             if (error == nil && freshState.phase == TailscalePhaseRunning &&
                 savedTargetIP.length > 0 && freshState.targetIp.length == 0) {
+                BOOL shouldRestoreTarget = NO;
+                @synchronized(self) {
+                    shouldRestoreTarget = (self->_targetGeneration == recoveryTargetGeneration && !self->_targetCleared);
+                }
                 NSError *targetError = nil;
-                if ([client setTarget:savedTargetIP basePort:(long)savedBasePort error:&targetError]) {
+                if (shouldRestoreTarget && [client setTarget:savedTargetIP basePort:(long)savedBasePort error:&targetError]) {
                     freshState = [TailscaleState stateFromJSONString:[client getStateJSON]];
                 } else if (targetError != nil) {
                     error = targetError;
@@ -1528,7 +1567,10 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
 }
 
 - (void)clearTarget {
+    uint64_t generation = 0;
     @synchronized(self) {
+        generation = ++_targetGeneration;
+        _targetCleared = YES;
         _activeTargetIP = nil;
         _activeTargetName = nil;
         _activeTargetUuid = nil;
@@ -1539,10 +1581,39 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     }
     [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
     dispatch_async(_queue, ^{
+        BOOL stillCurrent = NO;
+        @synchronized(self) {
+            stillCurrent = (self->_targetGeneration == generation);
+        }
+        if (!stillCurrent) {
+            return;
+        }
 #if SIDELANTERN_HAS_TSNET
+        TailscaleState *updatedState = nil;
         if (self->_client != nil) {
             [self->_client setTarget:@"" basePort:(long)TailscaleDefaultBasePort error:nil];
-            [self publishState:[TailscaleState stateFromJSONString:[self->_client getStateJSON]]];
+            updatedState = [TailscaleState stateFromJSONString:[self->_client getStateJSON]];
+        }
+#endif
+        BOOL shouldClearRouter = NO;
+        @synchronized(self) {
+            if (self->_targetGeneration == generation) {
+                self->_activeTargetIP = nil;
+                self->_activeTargetName = nil;
+                self->_activeTargetUuid = nil;
+                self->_lastActiveTargetIP = nil;
+                self->_lastActiveTargetUuid = nil;
+                [self->_defaults removeObjectForKey:kTailscaleLastTargetIPDefaultsKey];
+                [self->_defaults removeObjectForKey:kTailscaleLastTargetUuidDefaultsKey];
+                shouldClearRouter = YES;
+            }
+        }
+        if (shouldClearRouter) {
+            [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
+        }
+#if SIDELANTERN_HAS_TSNET
+        if (updatedState != nil && shouldClearRouter) {
+            [self publishState:updatedState];
         }
 #endif
     });

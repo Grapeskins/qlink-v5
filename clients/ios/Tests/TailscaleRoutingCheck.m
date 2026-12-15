@@ -554,6 +554,32 @@ int main(void) {
             assert(splitWorker.persistCount == 0);
         }
 
+        // 10. clearTarget prevents stale publishState: from resurrecting activeTargetIP / router target,
+        // and publishState: with empty targetIp while Running clears activeTargetIP.
+        {
+            TailscaleManager *realMgr = [[TailscaleManager alloc] initWithUserDefaults:defaults enableSystemObservers:NO];
+            [realMgr publishState:RunningStateWithPeers(@"100.64.1.9", @"direct", @"")];
+            [realMgr setActiveTargetUuid:@"uuid-a"];
+            assert([realMgr.activeTargetIP isEqualToString:@"100.64.1.9"]);
+            assert([SLNetworkRouter.sharedRouter.activeTargetIP isEqualToString:@"100.64.1.9"]);
+
+            // Empty targetIp while Running clears activeTargetIP
+            [realMgr publishState:RunningStateWithPeers(@"", @"idle", @"")];
+            assert(realMgr.activeTargetIP == nil);
+            assert(SLNetworkRouter.sharedRouter.activeTargetIP == nil);
+
+            // Re-establish target, then clearTarget -> stale publishState: with old targetIp must NOT resurrect it
+            [realMgr publishState:RunningStateWithPeers(@"100.64.1.9", @"direct", @"")];
+            [realMgr setActiveTargetUuid:@"uuid-a"];
+            assert([realMgr.activeTargetIP isEqualToString:@"100.64.1.9"]);
+            [realMgr clearTarget];
+            assert(realMgr.activeTargetIP == nil);
+            assert(SLNetworkRouter.sharedRouter.activeTargetIP == nil);
+            [realMgr publishState:RunningStateWithPeers(@"100.64.1.9", @"direct", @"")];
+            assert(realMgr.activeTargetIP == nil);
+            assert(SLNetworkRouter.sharedRouter.activeTargetIP == nil);
+        }
+
         [defaults removePersistentDomainForName:suiteName];
         puts("Tailscale routing and lifecycle checks passed");
     }
