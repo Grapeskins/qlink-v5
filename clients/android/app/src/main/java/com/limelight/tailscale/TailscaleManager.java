@@ -867,6 +867,23 @@ public final class TailscaleManager {
     }
 
     /**
+     * Releases the active 127.0.0.1 loopback proxy target so another mesh provider can bind it.
+     */
+    public void clearTarget() {
+        synchronized (clientLock) {
+            if (client != null) {
+                try {
+                    client.setTarget("", 0);
+                    publishState(TailscaleState.parse(client.getStateJSON()));
+                } catch (Exception e) {
+                    LimeLog.warning("Tailscale clearTarget failed: " + e.getMessage());
+                }
+            }
+            clearTargetMetadata(false);
+        }
+    }
+
+    /**
      * Probes a remote Tailnet host directly via tsnet without modifying the active
      * 127.0.0.1 loopback proxy target.
      */
