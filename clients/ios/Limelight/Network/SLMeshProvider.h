@@ -1,0 +1,152 @@
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, SLMeshAuthType) {
+    SLMeshAuthTypeNone = 0,
+    SLMeshAuthTypeOAuth,
+    SLMeshAuthTypeLANEnroll,
+    SLMeshAuthTypeSharedSecret,
+};
+
+typedef NS_ENUM(NSInteger, SLMeshPhase) {
+    SLMeshPhaseStopped = 0,
+    SLMeshPhaseStarting,
+    SLMeshPhaseRecovering,
+    SLMeshPhaseNeedsAuth,
+    SLMeshPhaseRunning,
+    SLMeshPhaseError,
+};
+
+typedef NS_ENUM(NSInteger, SLHostRoute) {
+    SLHostRouteNone = 0,
+    SLHostRouteLAN,
+    SLHostRouteMeshDirect,
+    SLHostRouteMeshRelay,
+    SLHostRouteWAN,
+};
+
+FOUNDATION_EXPORT NSInteger const SLMeshDefaultBasePort;
+FOUNDATION_EXPORT NSInteger const SLMeshDefaultMtuPacketCap;
+
+@interface SLMeshPeer : NSObject
+
+@property (nonatomic, copy, readonly) NSString *providerId;
+@property (nonatomic, copy, readonly) NSString *peerID;
+@property (nonatomic, copy, readonly) NSString *hostname;
+@property (nonatomic, copy, readonly) NSString *dnsName;
+@property (nonatomic, copy, readonly) NSString *ip;
+@property (nonatomic, copy, readonly) NSString *os;
+@property (nonatomic, readonly) BOOL online;
+@property (nonatomic, readonly) BOOL isSideLantern;
+@property (nonatomic, readonly) NSInteger basePort;
+@property (nonatomic, readonly) BOOL hasDiscoveredBasePort;
+@property (nonatomic, copy, readonly) NSString *connectionMode;
+@property (nonatomic, copy, readonly) NSString *relay;
+@property (nonatomic, readonly) NSInteger rttMs;
+
+- (instancetype)initWithProviderId:(NSString *)providerId
+                            peerID:(NSString *)peerID
+                          hostname:(NSString *)hostname
+                           dnsName:(NSString *)dnsName
+                                ip:(NSString *)ip
+                                os:(NSString *)os
+                            online:(BOOL)online
+                     isSideLantern:(BOOL)isSideLantern
+                          basePort:(NSInteger)basePort
+             hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort
+                    connectionMode:(NSString *)connectionMode
+                             relay:(NSString *)relay
+                             rttMs:(NSInteger)rttMs;
+
+- (NSInteger)resolvedBasePortWithFallback:(NSInteger)fallbackPort;
+
+@end
+
+@interface SLMeshHostBinding : NSObject
+
+@property (nonatomic, copy, readonly) NSString *providerId;
+@property (nonatomic, copy, readonly) NSString *peerIP;
+@property (nonatomic, copy, readonly) NSString *peerID;
+@property (nonatomic, copy, readonly) NSString *hostname;
+@property (nonatomic, readonly) NSInteger basePort;
+
+- (instancetype)initWithProviderId:(NSString *)providerId
+                            peerIP:(NSString *)peerIP
+                            peerID:(nullable NSString *)peerID
+                          hostname:(nullable NSString *)hostname
+                          basePort:(NSInteger)basePort;
+
+- (NSDictionary<NSString *, id> *)toDictionary;
++ (nullable instancetype)fromDictionary:(NSDictionary<NSString *, id> *)dict providerId:(NSString *)providerId;
+
+@end
+
+@interface SLMeshRouteCandidate : NSObject
+
+@property (nonatomic, copy, readonly) NSString *providerId;
+@property (nonatomic, strong, readonly, nullable) SLMeshPeer *peer;
+@property (nonatomic, readonly) BOOL online;
+@property (nonatomic, copy, readonly) NSString *connectionMode;
+@property (nonatomic, copy, readonly) NSString *relay;
+@property (nonatomic, readonly) NSInteger rttMs;
+@property (nonatomic, readonly) NSInteger relayPreferenceRank;
+
+- (instancetype)initWithProviderId:(NSString *)providerId
+                              peer:(nullable SLMeshPeer *)peer
+                            online:(BOOL)online
+                    connectionMode:(nullable NSString *)connectionMode
+                             relay:(nullable NSString *)relay
+                             rttMs:(NSInteger)rttMs
+               relayPreferenceRank:(NSInteger)relayPreferenceRank;
+
+@end
+
+@interface SLMeshRouteDecision : NSObject
+
+@property (nonatomic, readonly) SLHostRoute route;
+@property (nonatomic, copy, readonly, nullable) NSString *providerId;
+@property (nonatomic, copy, readonly) NSString *connectionMode;
+@property (nonatomic, copy, readonly, nullable) NSString *relay;
+@property (nonatomic, strong, readonly, nullable) SLMeshPeer *peer;
+
+- (instancetype)initWithRoute:(SLHostRoute)route
+                   providerId:(nullable NSString *)providerId
+               connectionMode:(nullable NSString *)connectionMode
+                        relay:(nullable NSString *)relay
+                         peer:(nullable SLMeshPeer *)peer;
+
+@end
+
+@protocol SLMeshProvider <NSObject>
+
+@property (nonatomic, copy, readonly) NSString *providerId;
+@property (nonatomic, copy, readonly) NSString *displayName;
+@property (nonatomic, readonly) SLMeshAuthType authType;
+@property (nonatomic, readonly) BOOL supportsRelay;
+@property (nonatomic, readonly) BOOL supportsPeerDiscovery;
+@property (nonatomic, readonly) NSInteger mtuPacketCap;
+@property (nonatomic, readonly) NSInteger relayPreferenceRank;
+
+@property (nonatomic, readonly) BOOL isAvailable;
+@property (nonatomic, readonly) BOOL enabled;
+@property (nonatomic, readonly) SLMeshPhase phase;
+@property (nonatomic, copy, readonly) NSString *selfIP;
+@property (nonatomic, copy, readonly) NSArray<SLMeshPeer *> *peers;
+
+- (void)startIfEnabled;
+- (void)setEnabled:(BOOL)enabled completion:(nullable void (^)(NSError * _Nullable error))completion;
+- (void)recoverIfNeededWithCompletion:(nullable void (^)(NSError * _Nullable error))completion;
+- (void)refreshPeersWithCompletion:(nullable void (^)(NSError * _Nullable error))completion;
+- (void)warmupPeers:(NSArray<NSString *> *)ips;
+- (NSString *)waitForDirect:(NSString *)targetIP timeoutMs:(NSInteger)timeoutMs;
+- (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError * _Nullable * _Nullable)error;
+- (void)selectTargetIP:(NSString *)targetIP
+              basePort:(NSInteger)basePort
+            completion:(void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion;
+- (void)clearTarget;
+- (BOOL)isProxiedLoopbackAddress:(nullable NSString *)addressPortString;
+
+@end
+
+NS_ASSUME_NONNULL_END

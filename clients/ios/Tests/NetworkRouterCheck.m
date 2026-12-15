@@ -1,0 +1,192 @@
+#import <Foundation/Foundation.h>
+#import "SLMeshProvider.h"
+#import "SLNetworkRouter.h"
+
+@interface FakeMeshProvider : NSObject <SLMeshProvider>
+@property (nonatomic, copy) NSString *providerId;
+@property (nonatomic, copy) NSString *displayName;
+@property (nonatomic) SLMeshAuthType authType;
+@property (nonatomic) BOOL supportsRelay;
+@property (nonatomic) BOOL supportsPeerDiscovery;
+@property (nonatomic) NSInteger mtuPacketCap;
+@property (nonatomic) NSInteger relayPreferenceRank;
+@property (nonatomic) BOOL isAvailable;
+@property (nonatomic) BOOL enabled;
+@property (nonatomic) SLMeshPhase phase;
+@property (nonatomic, copy) NSString *selfIP;
+@property (nonatomic, copy) NSArray<SLMeshPeer *> *peers;
+@property (nonatomic, strong) NSMutableArray<NSString *> *events;
+@end
+
+@implementation FakeMeshProvider
+- (instancetype)initWithId:(NSString *)pid rank:(NSInteger)rank events:(NSMutableArray<NSString *> *)events {
+    if ((self = [super init])) {
+        _providerId = [pid copy];
+        _displayName = [pid copy];
+        _authType = SLMeshAuthTypeOAuth;
+        _supportsRelay = YES;
+        _supportsPeerDiscovery = YES;
+        _mtuPacketCap = SLMeshDefaultMtuPacketCap;
+        _relayPreferenceRank = rank;
+        _isAvailable = YES;
+        _enabled = YES;
+        _phase = SLMeshPhaseRunning;
+        _selfIP = @"100.64.0.1";
+        _peers = @[];
+        _events = events;
+    }
+    return self;
+}
+- (void)startIfEnabled {}
+- (void)setEnabled:(BOOL)enabled completion:(void (^)(NSError * _Nullable))completion { if (completion) completion(nil); }
+- (void)recoverIfNeededWithCompletion:(void (^)(NSError * _Nullable))completion { if (completion) completion(nil); }
+- (void)refreshPeersWithCompletion:(void (^)(NSError * _Nullable))completion { if (completion) completion(nil); }
+- (void)warmupPeers:(NSArray<NSString *> *)ips {}
+- (NSString *)waitForDirect:(NSString *)targetIP timeoutMs:(NSInteger)timeoutMs { return @"direct"; }
+- (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError * _Nullable __autoreleasing *)error { return YES; }
+- (void)selectTargetIP:(NSString *)targetIP basePort:(NSInteger)basePort completion:(void (^)(NSString * _Nullable, NSError * _Nullable))completion {
+    [_events addObject:[NSString stringWithFormat:@"%@:select:%@:%ld", _providerId, targetIP, (long)basePort]];
+    if (completion) completion(@"127.0.0.1", nil);
+}
+- (void)clearTarget {
+    [_events addObject:[NSString stringWithFormat:@"%@:clear", _providerId]];
+}
+- (BOOL)isProxiedLoopbackAddress:(NSString *)addressPortString { return NO; }
+@end
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        // 1. Route arbitration priority: LAN > Mesh Direct > Mesh Relay > WAN > Offline
+        SLMeshRouteCandidate *tsRelay = [[SLMeshRouteCandidate alloc] initWithProviderId:@"tailscale"
+                                                                                    peer:nil
+                                                                                  online:YES
+                                                                          connectionMode:@"relay"
+                                                                                   relay:@"hkg"
+                                                                                   rttMs:80
+                                                                     relayPreferenceRank:100];
+        SLMeshRouteCandidate *etDirect = [[SLMeshRouteCandidate alloc] initWithProviderId:@"easytier"
+                                                                                     peer:nil
+                                                                                   online:YES
+                                                                           connectionMode:@"direct"
+                                                                                    relay:nil
+                                                                                    rttMs:22
+                                                                      relayPreferenceRank:10];
+        SLMeshRouteCandidate *tsDirectSlow = [[SLMeshRouteCandidate alloc] initWithProviderId:@"tailscale"
+                                                                                         peer:nil
+                                                                                       online:YES
+                                                                               connectionMode:@"direct"
+                                                                                        relay:nil
+                                                                                        rttMs:45
+                                                                          relayPreferenceRank:100];
+        SLMeshRouteCandidate *etRelay = [[SLMeshRouteCandidate alloc] initWithProviderId:@"easytier"
+                                                                                    peer:nil
+                                                                                  online:YES
+                                                                          connectionMode:@"relay"
+                                                                                   relay:@"pub"
+                                                                                   rttMs:120
+                                                                     relayPreferenceRank:10];
+
+        SLMeshRouteDecision *lanDecision = [SLNetworkRouter arbitrateRouteWithLANReachable:YES
+                                                                                candidates:@[etDirect]
+                                                                              wanReachable:YES
+                                                                            lastProviderId:nil];
+        assert(lanDecision.route == SLHostRouteLAN);
+
+        SLMeshRouteDecision *directBeatsRelay = [SLNetworkRouter arbitrateRouteWithLANReachable:NO
+                                                                                     candidates:@[tsRelay, etDirect]
+                                                                                   wanReachable:YES
+                                                                                 lastProviderId:@"tailscale"];
+        assert(directBeatsRelay.route == SLHostRouteMeshDirect);
+        assert([directBeatsRelay.providerId isEqualToString:@"easytier"]);
+
+        SLMeshRouteDecision *rttTieBreak = [SLNetworkRouter arbitrateRouteWithLANReachable:NO
+                                                                                candidates:@[tsDirectSlow, etDirect]
+                                                                              wanReachable:NO
+                                                                            lastProviderId:@"tailscale"];
+        assert(rttTieBreak.route == SLHostRouteMeshDirect);
+        assert([rttTieBreak.providerId isEqualToString:@"easytier"]);
+
+        SLMeshRouteDecision *relayRankTieBreak = [SLNetworkRouter arbitrateRouteWithLANReachable:NO
+                                                                                      candidates:@[etRelay, tsRelay]
+                                                                                    wanReachable:NO
+                                                                                  lastProviderId:nil];
+        assert(relayRankTieBreak.route == SLHostRouteMeshRelay);
+        assert([relayRankTieBreak.providerId isEqualToString:@"tailscale"]);
+        assert([relayRankTieBreak.relay isEqualToString:@"hkg"]);
+
+        SLMeshRouteDecision *wanDecision = [SLNetworkRouter arbitrateRouteWithLANReachable:NO
+                                                                                candidates:@[]
+                                                                              wanReachable:YES
+                                                                            lastProviderId:nil];
+        assert(wanDecision.route == SLHostRouteWAN);
+
+        SLMeshRouteDecision *offlineDecision = [SLNetworkRouter arbitrateRouteWithLANReachable:NO
+                                                                                    candidates:@[]
+                                                                                  wanReachable:NO
+                                                                                lastProviderId:nil];
+        assert(offlineDecision.route == SLHostRouteNone);
+
+        // 2. Legacy V1 Tailscale bindings migrate cleanly into V2 provider-keyed store without data loss
+        NSString *suite = [NSString stringWithFormat:@"sl.netrouter.test.%@", NSUUID.UUID.UUIDString];
+        NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        [defaults setObject:@{
+            @"HOST-UUID-1": @{
+                @"ip": @"100.64.0.10",
+                @"peerId": @"node-1",
+                @"hostname": @"Studio-sl-server",
+                @"basePort": @(48989),
+            }
+        } forKey:SLLegacyTailscaleHostBindingsDefaultsKey];
+
+        SLNetworkRouter *router = [[SLNetworkRouter alloc] initWithUserDefaults:defaults];
+        SLMeshHostBinding *migrated = [router bindingForHostUUID:@"HOST-UUID-1" providerId:@"tailscale"];
+        assert(migrated != nil);
+        assert([migrated.peerIP isEqualToString:@"100.64.0.10"]);
+        assert([migrated.peerID isEqualToString:@"node-1"]);
+        assert(migrated.basePort == 48989);
+
+        // Add second provider binding for the same host UUID and verify reload preserves both
+        SLMeshHostBinding *etBinding = [[SLMeshHostBinding alloc] initWithProviderId:@"easytier"
+                                                                              peerIP:@"10.126.126.1"
+                                                                              peerID:@"et-1"
+                                                                            hostname:@"Studio"
+                                                                            basePort:47989];
+        [router bindHostUUID:@"HOST-UUID-1" binding:etBinding];
+
+        SLNetworkRouter *reloaded = [[SLNetworkRouter alloc] initWithUserDefaults:defaults];
+        assert([reloaded allBindingsForHostUUID:@"HOST-UUID-1"].count == 2);
+        assert([[reloaded bindingForHostUUID:@"HOST-UUID-1" providerId:@"tailscale"].peerIP isEqualToString:@"100.64.0.10"]);
+        assert([[reloaded bindingForHostUUID:@"HOST-UUID-1" providerId:@"easytier"].peerIP isEqualToString:@"10.126.126.1"]);
+
+        // 3. Single loopback slot switching clears previous provider before binding next provider
+        NSMutableArray<NSString *> *events = [NSMutableArray array];
+        FakeMeshProvider *p1 = [[FakeMeshProvider alloc] initWithId:@"tailscale" rank:100 events:events];
+        FakeMeshProvider *p2 = [[FakeMeshProvider alloc] initWithId:@"easytier" rank:10 events:events];
+        [router registerProvider:p1];
+        [router registerProvider:p2];
+
+        __block NSString *loop1 = nil;
+        [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"tailscale" targetIP:@"100.64.0.10" basePort:48989 completion:^(NSString *addr, NSError *err) {
+            assert(err == nil);
+            loop1 = addr;
+        }];
+        assert([loop1 isEqualToString:@"127.0.0.1"]);
+        assert([router.activeProviderId isEqualToString:@"tailscale"]);
+
+        __block NSString *loop2 = nil;
+        [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"easytier" targetIP:@"10.126.126.1" basePort:47989 completion:^(NSString *addr, NSError *err) {
+            assert(err == nil);
+            loop2 = addr;
+        }];
+        assert([loop2 isEqualToString:@"127.0.0.1"]);
+        assert([router.activeProviderId isEqualToString:@"easytier"]);
+        assert(events.count == 3);
+        assert([events[0] isEqualToString:@"tailscale:select:100.64.0.10:48989"]);
+        assert([events[1] isEqualToString:@"tailscale:clear"]);
+        assert([events[2] isEqualToString:@"easytier:select:10.126.126.1:47989"]);
+
+        [defaults removePersistentDomainForName:suite];
+        NSLog(@"NetworkRouterCheck passed!");
+    }
+    return 0;
+}

@@ -1,0 +1,52 @@
+#import <Foundation/Foundation.h>
+#import "SLMeshProvider.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+FOUNDATION_EXPORT NSString *const SLNetworkHostBindingsV2DefaultsKey;
+FOUNDATION_EXPORT NSString *const SLLegacyTailscaleHostBindingsDefaultsKey;
+
+@interface SLNetworkRouter : NSObject
+
+@property (nonatomic, copy, readonly, nullable) NSString *activeProviderId;
+@property (nonatomic, copy, readonly, nullable) NSString *activeTargetUUID;
+@property (nonatomic, copy, readonly, nullable) NSString *activeTargetIP;
+
++ (instancetype)sharedRouter;
+- (instancetype)initWithUserDefaults:(NSUserDefaults *)userDefaults;
+
+- (void)registerProvider:(id<SLMeshProvider>)provider;
+- (nullable id<SLMeshProvider>)providerForId:(nullable NSString *)providerId;
+- (NSArray<id<SLMeshProvider>> *)registeredProviders;
+
++ (SLMeshRouteDecision *)arbitrateRouteWithLANReachable:(BOOL)lanReachable
+                                             candidates:(NSArray<SLMeshRouteCandidate *> *)candidates
+                                           wanReachable:(BOOL)wanReachable
+                                         lastProviderId:(nullable NSString *)lastProviderId;
+
+- (void)bindHostUUID:(NSString *)uuid binding:(SLMeshHostBinding *)binding;
+- (nullable SLMeshHostBinding *)bindingForHostUUID:(nullable NSString *)uuid providerId:(NSString *)providerId;
+- (NSDictionary<NSString *, SLMeshHostBinding *> *)allBindingsForHostUUID:(nullable NSString *)uuid;
+- (void)removeBindingsForHostUUID:(nullable NSString *)uuid;
+- (void)removeBindingForHostUUID:(nullable NSString *)uuid providerId:(NSString *)providerId;
+
+- (SLHostRoute)hostRouteForUUID:(nullable NSString *)uuid;
+- (nullable NSString *)hostProviderIdForUUID:(nullable NSString *)uuid;
+- (nullable NSString *)hostRelayForUUID:(nullable NSString *)uuid;
+- (void)setHostRoute:(SLHostRoute)route
+          providerId:(nullable NSString *)providerId
+               relay:(nullable NSString *)relay
+             forUUID:(nullable NSString *)uuid;
+- (void)clearHostRouteForUUID:(nullable NSString *)uuid;
+
+- (void)selectTargetForHostUUID:(nullable NSString *)hostUUID
+                     providerId:(NSString *)providerId
+                       targetIP:(NSString *)targetIP
+                       basePort:(NSInteger)basePort
+                     completion:(void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion;
+- (void)clearActiveTarget;
+- (BOOL)isAnyProviderProxyingLoopbackAddress:(nullable NSString *)addressPortString;
+
+@end
+
+NS_ASSUME_NONNULL_END

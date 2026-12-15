@@ -28,6 +28,8 @@
 #import "ConnectionHelper.h"
 
 #if !TARGET_OS_TV
+#import "SLNetworkRouter.h"
+#import "SLTailscaleProvider.h"
 #import "StreamModesResponse.h"
 #import "SideLanternNavigationController.h"
 #import "SettingsViewController.h"
@@ -323,7 +325,8 @@ static NSMutableSet* hostList;
     };
     _deviceBrowser.openRemoteAccess = ^{ [weakSelf openRemoteAccess]; };
     _deviceBrowser.backToHosts = ^{ [weakSelf showHostSelectionView]; };
-    [TailscaleManager.sharedManager startIfEnabled];
+    [SLNetworkRouter.sharedRouter registerProvider:SLTailscaleProvider.sharedProvider];
+    [SLTailscaleProvider.sharedProvider startIfEnabled];
     _deviceBrowser.didManageApps = ^{ MainFrameViewController *controller = weakSelf; if (controller) controller->_showHiddenApps = NO; };
     _deviceBrowser.supportsFiles = ^BOOL(TemporaryHost *host) {
         if (host.state != StateOnline || host.pairState != PairStatePaired || !host.serverCert || !host.activeAddress) return NO;
