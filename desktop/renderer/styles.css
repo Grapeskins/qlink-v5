@@ -522,6 +522,7 @@ code { font-size: .94em; overflow-wrap: anywhere; }
   border-bottom: 1px solid var(--stroke);
 }
 .settings-section-header h2 { font-size: 16px; font-weight: 670; letter-spacing: -.01em; }
+.settings-section-subtitle { margin-top: 3px; color: var(--muted); font-size: 13px; }
 .host-settings-section .setting-row > div > label,
 .host-settings-section .setting-title > label,
 .host-settings-section .setting-label { font-size: 14px; }

@@ -251,7 +251,7 @@ test('changing language immediately translates the existing page and preserves d
   renderer.element('language').value = 'en';
   const change = renderer.element('language').handlers.get('change')();
   assert.equal(renderer.document.documentElement.lang, 'en');
-  assert.equal(renderer.element('breadcrumb').textContent, 'This host / Host settings');
+  assert.equal(renderer.element('breadcrumb').textContent, 'Host settings / Engine settings');
   assert.equal(renderer.staticLabel.textContent, 'App settings');
   assert.equal(renderer.element('host-phase').textContent, 'Service running');
   assert.equal(renderer.hostSubPanels.find(panel => panel.dataset.hostPanel === 'settings').hidden, false);
@@ -1099,15 +1099,14 @@ test('host settings renders and saves encodingQualityPreset and adaptiveStreamin
   const fields = renderer.element('stream-form').elements;
   assert.equal(fields.encodingQualityPreset.value, 'balanced');
   assert.equal(fields.adaptiveStreaming.checked, false);
-  assert.match(renderer.element('encoding-quality-preset-note').attributes.get('data-tooltip'), /兼顾低延迟/);
-  assert.match(renderer.element('encoding-quality-preset-note').attributes.get('aria-label'), /兼顾低延迟/);
-  assert.match(renderer.element('source-note').attributes.get('data-tooltip'), /串流结束后|下次连接/);
+  assert.match(renderer.element('encoding-quality-preset-note').textContent, /兼顾低延迟/);
+  assert.match(renderer.element('source-note').textContent, /串流结束后|下次连接/);
 
-  // Changing preset updates tooltip immediately and submits both new fields
+  // Changing preset updates description immediately and submits both new fields
   fields.encodingQualityPreset.value = 'high_quality';
   fields.adaptiveStreaming.checked = true;
   renderer.element('stream-form').handlers.get('change')();
-  assert.match(renderer.element('encoding-quality-preset-note').attributes.get('data-tooltip'), /低码率公网/);
+  assert.match(renderer.element('encoding-quality-preset-note').textContent, /低码率公网/);
 
   await renderer.element('stream-form').handlers.get('submit')(submit);
   await nextTurn();
@@ -1115,14 +1114,13 @@ test('host settings renders and saves encodingQualityPreset and adaptiveStreamin
   assert.equal(saved[0].encodingQualityPreset, 'high_quality');
   assert.equal(saved[0].adaptiveStreaming, true);
 
-  // Switching locale translates preset tooltip to English
+  // Switching locale translates preset description to English
   renderer.publish(getState({
     preferences: { theme: 'system', launchAtLogin: false, language: 'en' },
     settings: { ...base.settings, encodingQualityPreset: 'low_latency', adaptiveStreaming: true }
   }));
   assert.equal(fields.encodingQualityPreset.value, 'low_latency');
-  assert.match(renderer.element('encoding-quality-preset-note').attributes.get('data-tooltip'), /Lowest encoding overhead/);
-  assert.match(renderer.element('encoding-quality-preset-note').attributes.get('aria-label'), /Lowest encoding overhead/);
+  assert.match(renderer.element('encoding-quality-preset-note').textContent, /Lowest encoding overhead/);
 });
 
 test('triggers warmupRemoteDevices on Remote Devices view and surfaces non-blocking relay bitrate notice in zh-CN and en', async () => {
@@ -1443,12 +1441,14 @@ test('host pairing UX shows nav badge, Tailscale source, reject action, prompt a
   const hostSettingsMarkup = markup.match(/<div data-host-panel="settings"[\s\S]*?<\/div>\s*<\/section>/)[0];
   assert.ok(prefsMarkup.indexOf('id="launch-login"') < prefsMarkup.indexOf('id="pairing-popup-enabled"'));
   assert.ok(prefsMarkup.indexOf('id="pairing-popup-enabled"') < prefsMarkup.indexOf('id="view-logs"'));
-  assert.match(prefsMarkup, /data-i18n-tip="pairingPopupSettingHelp"/);
-  assert.doesNotMatch(prefsMarkup, /<p[^>]*data-i18n="(?:appliesImmediately|launchAtLoginHelp|pairingPopupSettingHelp)"/);
+  assert.match(prefsMarkup, /data-i18n-tip="pairingPopupSettingTip"/);
+  assert.match(prefsMarkup, /<p[^>]*data-i18n="pairingPopupSettingHelp"/);
   assert.doesNotMatch(hostSettingsMarkup, /pairing-popup/);
-  assert.match(hostSettingsMarkup, /id="host-port-card"[\s\S]*?class="settings-section-header"[\s\S]*?data-i18n-tip="hostPortSectionIntro"/);
-  assert.match(hostSettingsMarkup, /id="host-encoding-card"[\s\S]*?class="settings-section-header"[\s\S]*?data-i18n-tip="streamingSettingsIntro"/);
-  assert.doesNotMatch(hostSettingsMarkup, /<p[^>]*data-i18n="(?:hostPortHelp|defaultSource|encoderHelp|bitrateHelp|videoFormatHelp|adaptiveStreamingHelp)"/);
+  assert.match(hostSettingsMarkup, /id="host-port-card"[\s\S]*?class="settings-section-subtitle"[^>]*data-i18n="hostPortSectionIntro"/);
+  assert.match(hostSettingsMarkup, /id="host-encoding-card"[\s\S]*?class="settings-section-subtitle"[^>]*data-i18n="streamingSettingsIntro"/);
+  for (const tipKey of ['hostPortTip', 'hostSourceTip', 'encoderTip', 'encodingQualityPresetTip', 'bitrateTip', 'videoFormatTip', 'adaptiveStreamingTip']) {
+    assert.match(hostSettingsMarkup, new RegExp(`data-i18n-tip="${tipKey}"`));
+  }
 
   renderer.element('open-preferences').handlers.get('click')();
   const toggle = renderer.element('pairing-popup-enabled');
