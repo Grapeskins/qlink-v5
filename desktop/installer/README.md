@@ -61,10 +61,19 @@ configuration untouched.
   demand-start `SideLanternService` and grants that account service start and
   status access. Setup leaves the service stopped, so SideLantern can start it
   under its own lifetime management at first launch.
-- Choose a new folder on a fixed NTFS drive. Setup checks the parent folders for
-  ownership, permissions and redirection because the service runs as LocalSystem.
-  Program Files is the default protected location. A different drive is accepted
-  if its folder chain also passes these checks.
+- Choose a new or empty folder on a fixed local NTFS drive (outside
+  `C:\Windows`). `%ProgramFiles%\SideLantern` is the default, and custom folders
+  on other drives (such as `D:\SideLantern` or `D:\Apps\SideLantern`) are
+  accepted as long as no path segment uses junctions, links, or mount points.
+  Setup locks down the installation directory's own ACLs (`Administrators` and
+  `SYSTEM` full control, `Users` read-and-execute) so regular users cannot
+  modify the installed binaries.
+- The Finish page includes a **Launch SideLantern** checkbox (checked by
+  default). When selected, Setup launches `SideLantern.exe` de-elevated under
+  the interactive desktop shell user's token and environment via
+  `SetupSupport.exe launch-app` so `SideLanternService` accepts the connection.
+  Silent installs (`/S`) and installs requiring a reboot do not auto-launch
+  the app.
 - Setup allows inbound LAN and Internet traffic to the SideLantern engine on
   TCP 47984, 47989, 48010 and UDP 47998–48000, 48002 across Windows network
   profiles. Pairing is still required for streaming. The management port 47990

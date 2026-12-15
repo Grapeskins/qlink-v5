@@ -21,17 +21,23 @@ Var InstallMutex
 Var SetupHelper
 Var IsUpgrade
 Var ExistingInstallDir
+Var DirectoryPageText
 !define UNINSTALL_KEY "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SideLantern"
 !define SETUP_KEY "SOFTWARE\SideLantern"
 !define MUI_CUSTOMFUNCTION_ABORT CleanSetupHelper
 !define MUI_ICON "${APP_ICON}"
 !define MUI_UNICON "${APP_ICON}"
 
-!define MUI_DIRECTORYPAGE_TEXT_TOP "Choose a new folder in a protected location on a fixed NTFS drive. Windows system services require a directory that regular users cannot replace."
+!define MUI_DIRECTORYPAGE_TEXT_TOP "$DirectoryPageText"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW DirectoryPageShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE VerifyDirectory
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_TEXT "Launch SideLantern"
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchSideLantern
+!insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
@@ -57,6 +63,13 @@ Var ExistingInstallDir
   WriteRegDWORD HKLM "${UNINSTALL_KEY}" "NoRepair" 1
 !macroend
 
+Function DirectoryPageShow
+  ${If} $IsUpgrade == "1"
+    EnableWindow $mui.DirectoryPage.Directory 0
+    EnableWindow $mui.DirectoryPage.BrowseButton 0
+  ${EndIf}
+FunctionEnd
+
 Function VerifyDirectory
   ${If} $IsUpgrade == "1"
     nsExec::ExecToStack '"$SetupHelper" validate-upgrade-dir "$INSTDIR"'
@@ -68,6 +81,16 @@ Function VerifyDirectory
   ${If} $0 != 0
     MessageBox MB_OK|MB_ICONEXCLAMATION "$1"
     Abort
+  ${EndIf}
+FunctionEnd
+
+Function LaunchSideLantern
+  ${IfNot} ${Silent}
+    nsExec::Exec '"$INSTDIR\resources\SetupSupport.exe" launch-app'
+    Pop $0
+    ${If} $0 != 0
+      MessageBox MB_OK|MB_ICONEXCLAMATION "SideLantern was installed, but could not be launched automatically. Launch it from the Start Menu." /SD IDOK
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -217,12 +240,12 @@ Function .onInit
     StrCpy $IsUpgrade "1"
     StrCpy $ExistingInstallDir $1
     StrCpy $INSTDIR $1
+    StrCpy $DirectoryPageText "An existing SideLantern installation was found and will be updated in place. Uninstall SideLantern first to move it to a different folder (user settings are kept)."
   ${ElseIf} $0 != ""
     MessageBox MB_OK|MB_ICONSTOP "An existing SideLantern installation was found. Exit and uninstall it before continuing. User settings are kept." /SD IDOK
     Abort
-  ${ElseIf} ${FileExists} "$INSTDIR"
-    MessageBox MB_OK|MB_ICONSTOP "The folder $INSTDIR already exists. Uninstall the previous SideLantern copy or remove the folder, then run Setup again. User settings are kept." /SD IDOK
-    Abort
+  ${Else}
+    StrCpy $DirectoryPageText "Choose a new or empty folder on a fixed local NTFS drive to install SideLantern."
   ${EndIf}
   ; Keep elevated preflight code under the system-protected directory.
   System::Call 'kernel32::GetTempFileNameW(w "$PROGRAMFILES64", w "SLN", i 0, w .r0) i .r1'
@@ -232,7 +255,7 @@ Function .onInit
   ${EndIf}
   StrCpy $SetupHelper $0
   ClearErrors
-  File /oname=$SetupHelper "${PAYLOAD}\resources\SetupSupport.exe"
+  File "/oname=$SetupHelper" "${PAYLOAD}\resources\SetupSupport.exe"
   ${If} ${Errors}
     Delete "$SetupHelper"
     Abort "Setup could not extract its protected preflight helper."
