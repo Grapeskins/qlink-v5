@@ -469,12 +469,14 @@ function createSunshineClient({ port, username, password, certificate }) {
       if (!hasRemoteAccessEndpoint) return null;
       const tailscaleIp = payload?.tailscaleIp ?? '';
       const magicDns = payload?.magicDns ?? '';
+      const overlays = Array.isArray(payload?.overlays) ? payload.overlays : undefined;
       if (typeof tailscaleIp !== 'string' || typeof magicDns !== 'string') {
         throw new TypeError('远程访问配置参数无效。');
       }
+      const body = overlays ? { tailscaleIp, magicDns, overlays } : { tailscaleIp, magicDns };
       let result;
       try {
-        result = await write('/api/remote-access', 'POST', { tailscaleIp, magicDns });
+        result = await write('/api/remote-access', 'POST', body);
       } catch (error) {
         if (!(error instanceof SunshineResponseError) || error.statusCode !== 404) throw error;
         hasRemoteAccessEndpoint = false;
@@ -484,6 +486,7 @@ function createSunshineClient({ port, username, password, certificate }) {
       return {
         tailscaleIp: typeof result.tailscaleIp === 'string' ? result.tailscaleIp : '',
         magicDns: typeof result.magicDns === 'string' ? result.magicDns : '',
+        ...(Array.isArray(result.overlays) ? { overlays: result.overlays } : {}),
       };
     },
   };

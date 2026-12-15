@@ -20,7 +20,15 @@ const VALID_CODECS = ['auto', 'h264', 'hevc', 'av1'];
 const VALID_DISPLAY_MODES = ['primary', 'secondary', 'extend'];
 const VALID_MOUSE_MODES = ['relative', 'absolute'];
 const VALID_WINDOW_MODES = ['windowed', 'fullscreen'];
-const VALID_ROUTES = ['lan', 'tailscale', 'manual'];
+const VALID_ROUTES = ['lan', 'tailscale', 'remote', 'manual'];
+
+function isOverlayRoute(route) {
+  const normalized = typeof route === 'string' ? route.trim().toLowerCase() : '';
+  return normalized === 'tailscale' ||
+    normalized === 'remote' ||
+    normalized === 'overlay' ||
+    normalized.startsWith('mesh:');
+}
 
 const DEFAULT_STREAM_SETTINGS = Object.freeze({
   resolution: '2560x1440',
@@ -115,7 +123,7 @@ function validateStreamSettings(input, base = DEFAULT_STREAM_SETTINGS) {
 
 function resolveStreamBitrateKbps(streamSettings, route) {
   const settings = streamSettings || DEFAULT_STREAM_SETTINGS;
-  if (route === 'tailscale') {
+  if (isOverlayRoute(route)) {
     return Number.isFinite(settings.remoteBitrateKbps)
       ? settings.remoteBitrateKbps
       : DEFAULT_STREAM_SETTINGS.remoteBitrateKbps;
@@ -141,7 +149,15 @@ function normalizeHostEntry(raw) {
     ? raw.httpsPort
     : port - 5;
   const name = (typeof raw.name === 'string' ? raw.name.trim() : '').slice(0, 64) || address;
-  const route = VALID_ROUTES.includes(raw.route) ? raw.route : 'manual';
+  const rawRoute = typeof raw.route === 'string' ? raw.route.trim().toLowerCase() : '';
+  const route = VALID_ROUTES.includes(rawRoute)
+    ? rawRoute
+    : (rawRoute.startsWith('mesh:') || rawRoute === 'overlay' ? 'remote' : 'manual');
+  const providerId = typeof raw.providerId === 'string' && raw.providerId.trim()
+    ? raw.providerId.trim().toLowerCase()
+    : (route === 'tailscale'
+        ? 'tailscale'
+        : (rawRoute.startsWith('mesh:') ? rawRoute.slice('mesh:'.length) : ''));
   const id = typeof raw.id === 'string' && raw.id.trim()
     ? raw.id.trim()
     : `host:${crypto.randomBytes(6).toString('hex')}`;
@@ -153,6 +169,7 @@ function normalizeHostEntry(raw) {
     port,
     httpsPort,
     route,
+    providerId,
     uniqueId: typeof raw.uniqueId === 'string' ? raw.uniqueId.trim() : '',
     platform: typeof raw.platform === 'string' ? raw.platform.trim().toLowerCase() : '',
     paired: Boolean(raw.paired),
@@ -386,6 +403,7 @@ module.exports = {
   DEFAULT_STREAM_SETTINGS,
   PRESET_RESOLUTIONS,
   createClientStore,
+  isOverlayRoute,
   normalizeHostEntry,
   parseAndValidateResolution,
   parseResolution,

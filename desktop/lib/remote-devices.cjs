@@ -1,3 +1,5 @@
+const { arbitrateRoute, ROUTE_MESH_DIRECT } = require('./network-router.cjs');
+
 const DEFAULT_PORT = 47989;
 
 function normalizePlatform(raw) {
@@ -23,63 +25,180 @@ function normalizeDirectIpFamily(raw) {
   return lower === 'ipv4' || lower === 'ipv6' ? lower : '';
 }
 
+function isOverlayRoute(route) {
+  const normalized = String(route || '').trim().toLowerCase();
+  return normalized === 'tailscale' ||
+    normalized === 'remote' ||
+    normalized === 'overlay' ||
+    normalized.startsWith('mesh:');
+}
+
+function routeForProvider(providerId) {
+  return providerId === 'tailscale' ? 'tailscale' : 'remote';
+}
+
+function peerDeviceId(providerId, ip, port) {
+  if (providerId === 'tailscale') return `ts:${ip}:${port}`;
+  return `mesh:${providerId}:${ip}:${port}`;
+}
+
 /**
- * Merges saved/manual/paired remote hosts, LAN-discovered mDNS hosts, and Tailscale peers
+ * Merges saved/manual/paired remote hosts, LAN-discovered mDNS hosts, and mesh provider peers
  * into a unified, deduplicated list for the Remote Devices view.
+ *
+ * Deduplicates across LAN and multiple providers by `uniqueId` when available, falling back to
+ * `${address}:${port}`, and arbitrates routes with priority: LAN > Mesh Direct > Mesh Relay > Manual.
  */
 function mergeRemoteDevices({
   savedHosts = [],
   lanHosts = [],
+  providerPeers = null,
   tailscalePeers = [],
   tailscaleEnabled = false,
   localAddresses = [],
   localPort = DEFAULT_PORT
 } = {}) {
-  const selfIps = new Set(localAddresses.map(ip => String(ip || '').toLowerCase()).filter(Boolean));
-  const byKey = new Map();
+  const selfIps = new Set(localAddresses.map((ip) => String(ip || '').toLowerCase()).filter(Boolean));
+  const byAddrKey = new Map();
+  const byUniqueId = new Map();
   const ordered = [];
 
-  const addOrMerge = (key, entry) => {
-    const existing = byKey.get(key);
+  const indexEntry = (entry, addrKey) => {
+    if (addrKey) byAddrKey.set(addrKey, entry);
+    if (entry.uniqueId) {
+      byUniqueId.set(entry.uniqueId.toLowerCase(), entry);
+    }
+  };
+
+  const findExisting = (addrKey, uniqueId) => {
+    if (uniqueId) {
+      const byUid = byUniqueId.get(uniqueId.toLowerCase());
+      if (byUid) return byUid;
+    }
+    if (addrKey) {
+      return byAddrKey.get(addrKey) || null;
+    }
+    return null;
+  };
+
+  const registerOverlayCandidate = (entry, candidate) => {
+    if (!candidate) return;
+    if (!entry._overlayCandidates) entry._overlayCandidates = [];
+    const existingIdx = entry._overlayCandidates.findIndex(
+      (c) => c.providerId === candidate.providerId && c.address.toLowerCase() === candidate.address.toLowerCase() && c.port === candidate.port
+    );
+    if (existingIdx >= 0) {
+      entry._overlayCandidates[existingIdx] = { ...entry._overlayCandidates[existingIdx], ...candidate };
+    } else {
+      entry._overlayCandidates.push(candidate);
+    }
+  };
+
+  const applyBestRoute = (entry) => {
+    const candidates = entry._overlayCandidates || [];
+    if (entry._lanReachable || entry.route === 'lan') {
+      entry.route = 'lan';
+      entry.providerId = '';
+      entry.connectionMode = '';
+      entry.directIpFamily = '';
+      if (entry._lanEndpoint) {
+        entry.address = entry._lanEndpoint.address;
+        entry.port = entry._lanEndpoint.port;
+        entry.httpsPort = entry._lanEndpoint.httpsPort;
+      }
+      return;
+    }
+
+    if (candidates.length > 0) {
+      const decision = arbitrateRoute({
+        lanReachable: false,
+        candidates,
+        wanReachable: false,
+        lastProviderId: entry.providerId || ''
+      });
+      if (decision.candidate) {
+        const winner = decision.candidate;
+        entry.route = routeForProvider(winner.providerId);
+        entry.providerId = winner.providerId;
+        entry.address = winner.address;
+        entry.port = winner.port;
+        entry.httpsPort = winner.httpsPort;
+        entry.connectionMode = decision.route === ROUTE_MESH_DIRECT ? 'direct' : (winner.connectionMode || '');
+        entry.directIpFamily = entry.connectionMode === 'direct' ? normalizeDirectIpFamily(winner.directIpFamily) : '';
+        if (winner.dnsName) entry.dnsName = winner.dnsName;
+        entry.online = true;
+      }
+    }
+  };
+
+  const addOrMerge = (addrKey, entry, overlayCandidate = null) => {
+    const existing = findExisting(addrKey, entry.uniqueId);
     if (!existing) {
-      byKey.set(key, entry);
+      if (entry.route === 'lan' && entry.online) {
+        entry._lanReachable = true;
+        entry._lanEndpoint = { address: entry.address, port: entry.port, httpsPort: entry.httpsPort };
+      }
+      if (overlayCandidate) {
+        registerOverlayCandidate(entry, overlayCandidate);
+      }
+      indexEntry(entry, addrKey);
       ordered.push(entry);
       return;
     }
+
     existing.online = existing.online || entry.online;
     existing.paired = existing.paired || entry.paired;
     existing.manual = existing.manual || entry.manual;
     if (!existing.platform && entry.platform) existing.platform = entry.platform;
-    if (!existing.uniqueId && entry.uniqueId) existing.uniqueId = entry.uniqueId;
+    if (!existing.uniqueId && entry.uniqueId) {
+      existing.uniqueId = entry.uniqueId;
+    }
     if (!existing.dnsName && entry.dnsName) existing.dnsName = entry.dnsName;
     if (entry.sideLanternHost) existing.sideLanternHost = true;
-    if (entry.route === 'lan' && existing.route === 'manual') existing.route = 'lan';
-    if (entry.route === 'tailscale' && existing.route === 'manual') existing.route = 'tailscale';
-    if (existing.route !== 'lan') {
+    if (entry.route === 'lan' && entry.online) {
+      existing._lanReachable = true;
+      existing._lanEndpoint = { address: entry.address, port: entry.port, httpsPort: entry.httpsPort };
+    }
+    if (overlayCandidate) {
+      registerOverlayCandidate(existing, overlayCandidate);
+    } else if (entry.route === 'lan' && existing.route === 'manual') {
+      existing.route = 'lan';
+    } else if (isOverlayRoute(entry.route) && existing.route === 'manual') {
+      existing.route = entry.route;
+      if (entry.providerId) existing.providerId = entry.providerId;
+    }
+    if (existing.route !== 'lan' && !overlayCandidate) {
       if (!existing.connectionMode && entry.connectionMode) existing.connectionMode = entry.connectionMode;
       if (existing.connectionMode === 'direct' && !existing.directIpFamily && entry.directIpFamily) {
         existing.directIpFamily = entry.directIpFamily;
       }
     }
     if (entry.lastConnectedAt > existing.lastConnectedAt) existing.lastConnectedAt = entry.lastConnectedAt;
+    indexEntry(existing, addrKey);
+    applyBestRoute(existing);
   };
 
   // 1. Saved / paired / manual hosts (preserve canonical ID and paired status)
   for (const host of savedHosts) {
     const port = Number(host.port || DEFAULT_PORT);
     const key = `${String(host.address || '').toLowerCase()}:${port}`;
+    const route = host.route || 'manual';
+    const providerId = typeof host.providerId === 'string' && host.providerId
+      ? host.providerId
+      : (route === 'tailscale' ? 'tailscale' : '');
     addOrMerge(key, {
       id: host.id,
       name: host.name || host.address,
       address: host.address,
       port,
       httpsPort: Number(host.httpsPort || port - 5),
-      route: host.route || 'manual',
+      route,
+      providerId,
       platform: normalizePlatform(host.platform),
       uniqueId: host.uniqueId || '',
       paired: Boolean(host.paired),
       manual: Boolean(host.manual),
-      online: host.route === 'manual' ? true : false,
+      online: route === 'manual' ? true : false,
       sideLanternHost: false,
       connectionMode: '',
       directIpFamily: '',
@@ -101,6 +220,7 @@ function mergeRemoteDevices({
       port,
       httpsPort: port - 5,
       route: 'lan',
+      providerId: '',
       platform: normalizePlatform(host.txt?.platform),
       uniqueId: host.txt?.uniqueid || '',
       paired: false,
@@ -114,9 +234,23 @@ function mergeRemoteDevices({
     });
   }
 
-  // 3. Tailscale peers (show SideLantern hosts and any saved peer; keep all desktop/server peers accessible)
-  if (tailscaleEnabled) {
-    for (const peer of tailscalePeers) {
+  // 3. Mesh provider peers (supports multi-provider array or legacy tailscalePeers/tailscaleEnabled)
+  const groups = Array.isArray(providerPeers)
+    ? providerPeers
+    : [{
+        providerId: 'tailscale',
+        enabled: Boolean(tailscaleEnabled),
+        relayPreferenceRank: 100,
+        peers: tailscalePeers
+      }];
+
+  for (const group of groups) {
+    if (!group || !group.enabled) continue;
+    const providerId = String(group.providerId || 'tailscale');
+    const relayPreferenceRank = Number.isFinite(group.relayPreferenceRank) ? group.relayPreferenceRank : 0;
+    const peers = Array.isArray(group.peers) ? group.peers : [];
+
+    for (const peer of peers) {
       if (!peer || !peer.ip) continue;
       const ipLower = peer.ip.toLowerCase();
       if (selfIps.has(ipLower)) continue;
@@ -124,35 +258,57 @@ function mergeRemoteDevices({
         ? peer.basePort
         : DEFAULT_PORT;
       const key = `${ipLower}:${peerPort}`;
-      const alreadySaved = byKey.has(key);
-      // Include SideLantern hosts and desktop OS peers (or any peer the user previously saved)
+      const peerUniqueId = typeof peer.uniqueId === 'string' ? peer.uniqueId.trim() : '';
+      const alreadySaved = Boolean(findExisting(key, peerUniqueId));
       const osNorm = normalizePlatform(peer.os);
       const isDesktopPeer = osNorm === 'macos' || osNorm === 'windows' || osNorm === 'linux';
       if (!peer.sideLanternHost && !alreadySaved && !isDesktopPeer) continue;
 
       const connectionMode = typeof peer.connectionMode === 'string' ? peer.connectionMode : '';
+      const directIpFamily = connectionMode === 'direct' ? normalizeDirectIpFamily(peer.directIpFamily) : '';
+      const candidate = {
+        providerId,
+        address: peer.ip,
+        port: peerPort,
+        httpsPort: peerPort - 5,
+        online: Boolean(peer.online),
+        connectionMode,
+        directIpFamily,
+        dnsName: peer.dnsName || '',
+        rttMs: Number.isFinite(peer.rttMs) ? peer.rttMs : 0,
+        relayPreferenceRank
+      };
+
       addOrMerge(key, {
-        id: `ts:${peer.ip}:${peerPort}`,
+        id: peerDeviceId(providerId, peer.ip, peerPort),
         name: cleanPeerName(peer.hostname || peer.dnsName || peer.ip),
         address: peer.ip,
         port: peerPort,
         httpsPort: peerPort - 5,
-        route: 'tailscale',
+        route: routeForProvider(providerId),
+        providerId,
         platform: osNorm,
-        uniqueId: '',
+        uniqueId: peerUniqueId,
         paired: false,
         manual: false,
         online: Boolean(peer.online),
         sideLanternHost: Boolean(peer.sideLanternHost),
         connectionMode,
-        directIpFamily: connectionMode === 'direct' ? normalizeDirectIpFamily(peer.directIpFamily) : '',
+        directIpFamily,
         dnsName: peer.dnsName || '',
         lastConnectedAt: 0
-      });
+      }, candidate);
     }
   }
 
-  // Sort: online first, paired first, SideLantern hosts first, recent first, then name
+  // Strip internal arbitration scratch fields before returning
+  for (const entry of ordered) {
+    delete entry._overlayCandidates;
+    delete entry._lanReachable;
+    delete entry._lanEndpoint;
+  }
+
+  // Sort: online first, paired first, recent first, SideLantern hosts first, then name
   ordered.sort((a, b) => {
     if (a.online !== b.online) return a.online ? -1 : 1;
     if (a.paired !== b.paired) return a.paired ? -1 : 1;
@@ -167,5 +323,6 @@ function mergeRemoteDevices({
 module.exports = {
   mergeRemoteDevices,
   normalizePlatform,
-  cleanPeerName
+  cleanPeerName,
+  isOverlayRoute
 };

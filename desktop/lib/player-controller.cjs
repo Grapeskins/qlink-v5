@@ -42,10 +42,18 @@ function isRfc1918LanAddress(address) {
   return false;
 }
 
+function isOverlayRoute(route) {
+  const normalized = String(route || '').trim().toLowerCase();
+  return normalized === 'tailscale' ||
+    normalized === 'remote' ||
+    normalized === 'overlay' ||
+    normalized.startsWith('mesh:');
+}
+
 function resolvePacketSize({ route = '', hostAddress = '', packetSize = 0 } = {}) {
   const normalizedRoute = String(route || '').trim().toLowerCase();
   let isRemote;
-  if (normalizedRoute === 'tailscale' || normalizedRoute === 'remote') {
+  if (isOverlayRoute(normalizedRoute)) {
     isRemote = true;
   } else if (normalizedRoute === 'lan' || normalizedRoute === 'local') {
     isRemote = false;
@@ -72,10 +80,10 @@ async function resolveLaunchNetworkPlan({
   directWaitTimeoutMs = DIRECT_WAIT_TIMEOUT_MS
 } = {}) {
   const normalizedRoute = typeof route === 'string' ? route.trim().toLowerCase() : '';
-  const isTailscale = normalizedRoute === 'tailscale';
+  const isOverlay = isOverlayRoute(normalizedRoute);
   let connectionMode = typeof initialConnectionMode === 'string' ? initialConnectionMode.trim().toLowerCase() : '';
 
-  if (isTailscale && connectionMode !== 'direct' && typeof waitForDirect === 'function' && targetIp) {
+  if (isOverlay && connectionMode !== 'direct' && typeof waitForDirect === 'function' && targetIp) {
     try {
       const result = await waitForDirect(targetIp, directWaitTimeoutMs);
       if (typeof result === 'string' && result.trim()) {
@@ -88,12 +96,12 @@ async function resolveLaunchNetworkPlan({
     }
   }
 
-  const relayMode = isTailscale && connectionMode === 'relay';
+  const relayMode = isOverlay && connectionMode === 'relay';
   const effectiveBitrateKbps = relayMode
     ? Math.min(configuredBitrateKbps, RELAY_SAFE_BITRATE_KBPS)
     : configuredBitrateKbps;
   const relayBitrateCapped = relayMode && effectiveBitrateKbps < configuredBitrateKbps;
-  const resolvedRoute = isTailscale ? 'tailscale' : (normalizedRoute || 'auto');
+  const resolvedRoute = normalizedRoute || 'auto';
 
   return {
     route: resolvedRoute,
@@ -425,6 +433,7 @@ module.exports = {
   RELAY_SAFE_BITRATE_KBPS,
   REMOTE_PACKET_SIZE,
   createPlayerController,
+  isOverlayRoute,
   resolveLaunchNetworkPlan,
   resolvePacketSize
 };

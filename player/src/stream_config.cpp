@@ -147,7 +147,7 @@ namespace sidelantern::player {
       }
     );
 
-    if (route == "tailscale" || route == "remote") {
+    if (route == "tailscale" || route == "remote" || route == "overlay" || route.rfind("mesh:", 0) == 0) {
       return true;
     }
     if (route == "lan" || route == "local") {
