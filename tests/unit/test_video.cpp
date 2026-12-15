@@ -8,6 +8,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -1082,4 +1083,357 @@ TEST(ManualVideoReconfigureTest, ReturnsFalseWhenNoPendingChange) {
   config.manual_settings = std::make_shared<video::manual_video_settings_t>(video::video_settings_t {1920, 1080, 60, 20000});
   EXPECT_FALSE(video::test_support::apply_manual_video_change(session, config, noop_build, noop_prime, noop_release, noop_rebuild, requested_idr));
   EXPECT_FALSE(requested_idr);
+}
+
+namespace {
+  /**
+   * @brief Minimal image fixture tracking whether an image is a real capture or dummy frame.
+   */
+  struct vt_test_img_t final: platf::img_t {
+    int tag = 0;  ///< Nonzero for real captured frames; 0 for dummy_img frames.
+  };
+
+  /**
+   * @brief Minimal display stub counting dummy_img() allocations and priming calls.
+   */
+  class vt_test_display_t final: public platf::display_t {
+  public:
+    vt_test_display_t() {
+      width = 1920;
+      height = 1080;
+    }
+
+    platf::capture_e capture(const push_captured_image_cb_t &, const pull_free_image_cb_t &, bool *) override {
+      return platf::capture_e::ok;
+    }
+
+    std::shared_ptr<platf::img_t> alloc_img() override {
+      auto img = std::make_shared<vt_test_img_t>();
+      img->width = width;
+      img->height = height;
+      return img;
+    }
+
+    int dummy_img(platf::img_t *img) override {
+      ++dummy_img_calls;
+      if (auto *typed = dynamic_cast<vt_test_img_t *>(img)) {
+        typed->tag = 0;
+      }
+      return 0;
+    }
+
+    int dummy_img_calls = 0;  ///< Number of times dummy_img() was invoked to synthesize a blank frame.
+  };
+
+  /**
+   * @brief Scripted VideoToolbox encode device used to test encode_run drop and restart behavior.
+   */
+  class scripted_vt_encode_device_t final: public platf::vt_encode_device_t {
+  public:
+    /**
+     * @brief Record of one encode_frame() invocation observed by the device.
+     */
+    struct call_record_t {
+      uint64_t frame_index = 0;  ///< Frame index passed by encode_run.
+      bool force_idr = false;  ///< Whether an IDR frame was requested.
+      int image_tag = -1;  ///< Tag of the most recently converted image.
+    };
+
+    /**
+     * @brief Scripted response returned by encode_frame().
+     */
+    struct scripted_result_t {
+      bool dropped = false;  ///< Return a rate-controller dropped frame.
+      bool fatal_error = false;  ///< Return an empty non-dropped frame (fatal error).
+      bool request_shutdown_after = false;  ///< Raise shutdown_event after returning this frame.
+    };
+
+    scripted_vt_encode_device_t(
+      std::vector<scripted_result_t> script_in,
+      safe::mail_raw_t::event_t<bool> shutdown_in,
+      std::vector<call_record_t> &calls_out_in,
+      std::function<void(int)> on_convert_in = nullptr,
+      bool fail_nonzero_tag_convert_in = false
+    ):
+        script(std::move(script_in)),
+        shutdown_event(std::move(shutdown_in)),
+        calls_out(calls_out_in),
+        on_convert(std::move(on_convert_in)),
+        fail_nonzero_tag_convert(fail_nonzero_tag_convert_in) {}
+
+    bool init_encoder(const video::config_t &, const video::sunshine_colorspace_t &) override {
+      return true;
+    }
+
+    int convert(platf::img_t &img) override {
+      int tag = -1;
+      if (const auto *typed = dynamic_cast<const vt_test_img_t *>(&img)) {
+        tag = typed->tag;
+      }
+      if (fail_nonzero_tag_convert && tag != 0) {
+        return -1;
+      }
+      last_converted_tag = tag;
+      if (on_convert) {
+        on_convert(tag);
+      }
+      return 0;
+    }
+
+    platf::vt_encoded_frame encode_frame(uint64_t frame_index, bool force_idr) override {
+      calls_out.push_back({frame_index, force_idr, last_converted_tag});
+      scripted_result_t action {};
+      if (step < script.size()) {
+        action = script[step++];
+      } else {
+        action.request_shutdown_after = true;
+      }
+      if (action.request_shutdown_after && shutdown_event) {
+        shutdown_event->raise(true);
+      }
+      if (action.fatal_error) {
+        return {};
+      }
+      if (action.dropped) {
+        platf::vt_encoded_frame dropped_frame;
+        dropped_frame.frame_index = frame_index;
+        dropped_frame.dropped = true;
+        return dropped_frame;
+      }
+      platf::vt_encoded_frame encoded;
+      encoded.data = {0x00, 0x00, 0x00, 0x01, 0x26, 0x01};
+      encoded.frame_index = frame_index;
+      encoded.idr = force_idr;
+      return encoded;
+    }
+
+  private:
+    std::vector<scripted_result_t> script;  ///< Scripted per-call outcomes.
+    std::size_t step = 0;  ///< Next script index.
+    safe::mail_raw_t::event_t<bool> shutdown_event;  ///< Shutdown event triggered when the script ends.
+    std::vector<call_record_t> &calls_out;  ///< Caller-owned sink recording encode_frame() invocations.
+    std::function<void(int)> on_convert;  ///< Optional observer invoked on convert().
+    bool fail_nonzero_tag_convert = false;  ///< Whether convert() should reject real (non-dummy) images.
+    int last_converted_tag = -1;  ///< Tag of the last image passed to convert().
+  };
+
+  /**
+   * @brief Drain any leftover packets from the global video packet queue before/after a test.
+   */
+  void drain_video_packets() {
+    auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
+    while (packets->peek()) {
+      (void) packets->pop(0ms);
+    }
+  }
+}  // namespace
+
+TEST(VideoToolboxEncodeLoopTest, DroppedFramePreservesFrameNumberSessionAndPendingIdr) {
+  drain_video_packets();
+  auto cleanup = util::fail_guard([] {
+    drain_video_packets();
+  });
+
+  auto mail = std::make_shared<safe::mail_raw_t>();
+  auto shutdown_event = mail->event<bool>(mail::shutdown);
+  auto idr_events = mail->event<bool>(mail::idr);
+  auto packets = mail::man->queue<video::packet_t>(mail::video_packets);
+  auto images = std::make_shared<video::img_event_t::element_type>();
+  auto disp = std::make_shared<vt_test_display_t>();
+  safe::signal_t reinit_event;
+
+  // Attempt 0 drops while IDR is requested; Attempt 1 retries with frame_nr=1 and preserved IDR=true;
+  // Attempt 2 encodes normally with frame_nr=2 and IDR=false.
+  std::vector<scripted_vt_encode_device_t::call_record_t> calls;
+  auto device = std::make_unique<scripted_vt_encode_device_t>(
+    std::vector<scripted_vt_encode_device_t::scripted_result_t> {
+      {.dropped = true, .fatal_error = false, .request_shutdown_after = false},
+      {.dropped = false, .fatal_error = false, .request_shutdown_after = false},
+      {.dropped = false, .fatal_error = false, .request_shutdown_after = true},
+    },
+    shutdown_event,
+    calls
+  );
+  idr_events->raise(true);
+
+  video::config_t config {};
+  config.width = 1920;
+  config.height = 1080;
+  config.framerate = 60;
+  config.bitrate = 10000;
+  config.videoFormat = 1;
+
+  int frame_nr = 1;
+  std::shared_ptr<platf::img_t> last_image;
+  video::encoder_t encoder {};
+  encoder.name = "videotoolbox_test";
+  encoder.flags = 0;
+
+  // Push one real image so pop() doesn't wait for max_frametime on the first non-IDR iteration.
+  auto real_img = std::make_shared<vt_test_img_t>();
+  real_img->width = 1920;
+  real_img->height = 1080;
+  real_img->tag = 42;
+  images->raise(real_img);
+
+  video::test_support::run_encode_loop(
+    frame_nr,
+    mail,
+    images,
+    config,
+    disp,
+    std::move(device),
+    reinit_event,
+    encoder,
+    last_image
+  );
+
+  ASSERT_EQ(calls.size(), 3u);
+  EXPECT_EQ(calls[0].frame_index, 1u);
+  EXPECT_TRUE(calls[0].force_idr);
+  EXPECT_EQ(calls[1].frame_index, 1u);
+  EXPECT_TRUE(calls[1].force_idr);
+  EXPECT_EQ(calls[2].frame_index, 2u);
+  EXPECT_FALSE(calls[2].force_idr);
+  EXPECT_EQ(frame_nr, 3);
+
+  std::vector<video::packet_t> emitted;
+  while (packets->peek()) {
+    emitted.push_back(packets->pop(0ms));
+  }
+  ASSERT_EQ(emitted.size(), 2u);
+  EXPECT_EQ(emitted[0]->frame_index(), 1);
+  EXPECT_TRUE(emitted[0]->is_idr());
+  EXPECT_EQ(emitted[1]->frame_index(), 2);
+  EXPECT_FALSE(emitted[1]->is_idr());
+}
+
+TEST(VideoToolboxEncodeLoopTest, PreservesLastImageAcrossRestartsAvoidsBlackDummyPrime) {
+  drain_video_packets();
+  auto cleanup = util::fail_guard([] {
+    drain_video_packets();
+  });
+
+  auto mail = std::make_shared<safe::mail_raw_t>();
+  auto shutdown_event = mail->event<bool>(mail::shutdown);
+  auto images = std::make_shared<video::img_event_t::element_type>();
+  auto disp = std::make_shared<vt_test_display_t>();
+  safe::signal_t reinit_event;
+
+  video::config_t config {};
+  config.width = 1920;
+  config.height = 1080;
+  config.framerate = 60;
+  config.bitrate = 10000;
+  config.videoFormat = 1;
+  // Explicitly verify preservation works without manual_settings enabled.
+  config.manual_settings = nullptr;
+
+  video::encoder_t encoder {};
+  encoder.name = "videotoolbox_test";
+  encoder.flags = 0;
+
+  int frame_nr = 1;
+  std::shared_ptr<platf::img_t> last_image;
+
+  // Run 1: capture real frame (tag=77), then encounter a fatal encode error to force encode_run() exit.
+  auto real_img = std::make_shared<vt_test_img_t>();
+  real_img->width = 1920;
+  real_img->height = 1080;
+  real_img->tag = 77;
+  images->raise(real_img);
+
+  std::vector<scripted_vt_encode_device_t::call_record_t> run1_calls;
+  auto device1 = std::make_unique<scripted_vt_encode_device_t>(
+    std::vector<scripted_vt_encode_device_t::scripted_result_t> {
+      {.dropped = false, .fatal_error = true, .request_shutdown_after = false},
+    },
+    shutdown_event,
+    run1_calls
+  );
+
+  video::test_support::run_encode_loop(
+    frame_nr,
+    mail,
+    images,
+    config,
+    disp,
+    std::move(device1),
+    reinit_event,
+    encoder,
+    last_image
+  );
+
+  EXPECT_EQ(disp->dummy_img_calls, 1);  // Only for initial prime before any real frame arrived.
+  ASSERT_NE(last_image, nullptr);
+  EXPECT_EQ(frame_nr, 1);  // Fatal error did not advance frame_nr.
+
+  // Run 2: restart encode_run() with preserved last_image and an immediate IDR request (no new image queued).
+  // Must prime with last_image (tag=77) and NOT call disp->dummy_img() again!
+  std::vector<int> run2_converted_tags;
+  std::vector<scripted_vt_encode_device_t::call_record_t> run2_calls;
+  auto device2 = std::make_unique<scripted_vt_encode_device_t>(
+    std::vector<scripted_vt_encode_device_t::scripted_result_t> {
+      {.dropped = false, .fatal_error = false, .request_shutdown_after = true},
+    },
+    shutdown_event,
+    run2_calls,
+    [&](int tag) {
+      run2_converted_tags.push_back(tag);
+    }
+  );
+  auto idr2 = mail->event<bool>(mail::idr);
+  idr2->raise(true);
+
+  video::test_support::run_encode_loop(
+    frame_nr,
+    mail,
+    images,
+    config,
+    disp,
+    std::move(device2),
+    reinit_event,
+    encoder,
+    last_image
+  );
+
+  EXPECT_EQ(disp->dummy_img_calls, 1);
+  ASSERT_EQ(run2_converted_tags.size(), 1u);
+  EXPECT_EQ(run2_converted_tags[0], 77);
+  ASSERT_EQ(run2_calls.size(), 1u);
+  EXPECT_EQ(run2_calls[0].image_tag, 77);
+  EXPECT_TRUE(run2_calls[0].force_idr);
+
+  // Run 3: if last_image is incompatible (convert() fails), prime_encoder falls back to dummy_img().
+  auto mail3 = std::make_shared<safe::mail_raw_t>();
+  auto shutdown3 = mail3->event<bool>(mail::shutdown);
+  auto idr3 = mail3->event<bool>(mail::idr);
+  idr3->raise(true);
+  std::vector<scripted_vt_encode_device_t::call_record_t> run3_calls;
+  auto device3 = std::make_unique<scripted_vt_encode_device_t>(
+    std::vector<scripted_vt_encode_device_t::scripted_result_t> {
+      {.dropped = false, .fatal_error = false, .request_shutdown_after = true},
+    },
+    shutdown3,
+    run3_calls,
+    nullptr,
+    /*fail_nonzero_tag_convert_in=*/true
+  );
+
+  video::test_support::run_encode_loop(
+    frame_nr,
+    mail3,
+    images,
+    config,
+    disp,
+    std::move(device3),
+    reinit_event,
+    encoder,
+    last_image
+  );
+
+  EXPECT_EQ(disp->dummy_img_calls, 2);
+  EXPECT_EQ(last_image, nullptr);
+  ASSERT_EQ(run3_calls.size(), 1u);
+  EXPECT_EQ(run3_calls[0].image_tag, 0);
 }

@@ -440,4 +440,118 @@ TEST(VTEncoder, FailedInitDoesNotMutateCaptureConfig) {
   EXPECT_FALSE(device->init_encoder(config, colorspace));
   EXPECT_FALSE(capture_configured);
 }
+
+TEST(VTEncoder, LowLatencyDropTrackerIgnoresSingleAndSpacedDrops) {
+  platf::vt::low_latency_drop_tracker_t tracker;
+  EXPECT_FALSE(tracker.should_fallback());
+  EXPECT_EQ(tracker.recent_drops(), 0u);
+
+  EXPECT_FALSE(tracker.record(false));
+  EXPECT_FALSE(tracker.record(true));
+  EXPECT_EQ(tracker.recent_drops(), 1u);
+  EXPECT_EQ(tracker.consecutive_drops, 1u);
+  EXPECT_FALSE(tracker.should_fallback());
+
+  for (int i = 0; i < 14; ++i) {
+    EXPECT_FALSE(tracker.record(false));
+  }
+  EXPECT_EQ(tracker.recent_drops(), 1u);
+  EXPECT_EQ(tracker.consecutive_drops, 0u);
+
+  // Pushing one more non-dropped frame shifts the old drop out of the 15-frame window.
+  EXPECT_FALSE(tracker.record(false));
+  EXPECT_EQ(tracker.recent_drops(), 0u);
+
+  // Two drops within the window still do not trigger fallback.
+  EXPECT_FALSE(tracker.record(true));
+  EXPECT_FALSE(tracker.record(false));
+  EXPECT_FALSE(tracker.record(true));
+  EXPECT_EQ(tracker.recent_drops(), 2u);
+  EXPECT_FALSE(tracker.should_fallback());
+}
+
+TEST(VTEncoder, LowLatencyDropTrackerTriggersFallbackOnConsecutiveOrFrequentDrops) {
+  platf::vt::low_latency_drop_tracker_t consecutive;
+  EXPECT_FALSE(consecutive.record(true));
+  EXPECT_FALSE(consecutive.record(true));
+  EXPECT_TRUE(consecutive.record(true));
+  EXPECT_EQ(consecutive.consecutive_drops, 3u);
+  EXPECT_TRUE(consecutive.should_fallback());
+  consecutive.reset();
+  EXPECT_FALSE(consecutive.should_fallback());
+  EXPECT_EQ(consecutive.recent_drops(), 0u);
+  EXPECT_EQ(consecutive.consecutive_drops, 0u);
+
+  platf::vt::low_latency_drop_tracker_t spaced;
+  EXPECT_FALSE(spaced.record(true));
+  EXPECT_FALSE(spaced.record(false));
+  EXPECT_FALSE(spaced.record(false));
+  EXPECT_FALSE(spaced.record(true));
+  EXPECT_FALSE(spaced.record(false));
+  EXPECT_TRUE(spaced.record(true));
+  EXPECT_EQ(spaced.recent_drops(), 3u);
+  EXPECT_TRUE(spaced.should_fallback());
+}
+
+TEST(VTEncoder, HevcLowBitrateHighResolutionEncodesWithoutFatalErrors) {
+  struct case_t {
+    int width;  ///< Target stream width in pixels.
+    int height;  ///< Target stream height in pixels.
+    int bitrate_kbps;  ///< Target bitrate in kbps.
+  };
+
+  const std::vector<case_t> cases {
+    {3840, 2160, 10000},
+    {3840, 2160, 15000},
+    {3840, 2160, 18000},
+    {3440, 1440, 6000},
+  };
+
+  const video::sunshine_colorspace_t colorspace {video::colorspace_e::rec709, false, 8};
+
+  for (const auto &tc : cases) {
+    auto device = platf::vt::make_encode_device(platf::pix_fmt_e::nv12, nullptr, nullptr);
+    ASSERT_NE(device, nullptr);
+
+    video::config_t config {};
+    config.width = tc.width;
+    config.height = tc.height;
+    config.framerate = 60;
+    config.bitrate = tc.bitrate_kbps;
+    config.videoFormat = 1;  // HEVC
+
+    if (!device->init_encoder(config, colorspace)) {
+      GTEST_SKIP() << "Hardware VideoToolbox HEVC encoder unavailable in this environment";
+    }
+
+    auto frame_img = make_nv12_av_img(tc.width, tc.height);
+    ASSERT_EQ(device->convert(*frame_img), 0);
+
+    int encoded_count = 0;
+    int dropped_count = 0;
+    uint64_t next_frame_index = 1;
+    bool need_idr = true;
+
+    for (int attempt = 0; attempt < 10; ++attempt) {
+      const auto out = device->encode_frame(next_frame_index, need_idr);
+      if (out.dropped) {
+        EXPECT_TRUE(out.data.empty());
+        ++dropped_count;
+        continue;
+      }
+      ASSERT_FALSE(out.data.empty()) << "Fatal empty packet at " << tc.width << "x" << tc.height
+                                     << " @ " << tc.bitrate_kbps << " kbps (attempt " << attempt << ")";
+      EXPECT_EQ(out.frame_index, next_frame_index);
+      if (need_idr) {
+        EXPECT_TRUE(out.idr);
+        need_idr = false;
+      }
+      ++encoded_count;
+      ++next_frame_index;
+    }
+
+    EXPECT_GE(encoded_count, 7) << "Too few frames encoded at " << tc.width << "x" << tc.height
+                                << " @ " << tc.bitrate_kbps << " kbps (dropped=" << dropped_count << ")";
+  }
+}
 #endif

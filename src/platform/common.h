@@ -692,6 +692,7 @@ namespace platf {
     std::vector<uint8_t> data;  ///< Annex-B elementary stream for exactly one frame.
     uint64_t frame_index = 0;  ///< Frame index the data corresponds to.
     bool idr = false;  ///< Whether the frame is an IDR frame.
+    bool dropped = false;  ///< Whether VideoToolbox dropped the frame via rate control (not a fatal encoder error).
   };
 
   /**
@@ -712,7 +713,7 @@ namespace platf {
      *
      * @param frame_index Frame index to associate with the encoded output.
      * @param force_idr Whether the frame must be encoded as an IDR frame.
-     * @return Encoded frame, or one with empty data on failure.
+     * @return Encoded frame; `dropped == true` indicates a benign rate-controller drop (empty `data`), while `data.empty() && !dropped` indicates a fatal error.
      */
     virtual vt_encoded_frame encode_frame(uint64_t frame_index, bool force_idr) = 0;
   };

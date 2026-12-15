@@ -1281,3 +1281,84 @@ test('host port settings supports coexistence presets, live range preview, activ
   assert.equal(renderer.element('host-port-save').disabled, true);
   assert.match(renderer.element('host-port-feedback').textContent, /End active streams/i);
 });
+
+test('launch stream modal omits unavailable display modes, falls back preferred mode, and handles zero available modes', async () => {
+  const host = { id: 'host-mac', name: 'MacBook-Pro', address: '192.168.1.50', paired: true, online: true, source: 'lan', lastConnectedAt: 100 };
+  const base = getState({
+    remoteDevices: [host],
+    clientSettings: {
+      width: 2560,
+      height: 1440,
+      fps: 60,
+      bitrateKbps: 20000,
+      codec: 'auto',
+      hdr: false,
+      audioMode: 'stereo',
+      windowMode: 'windowed',
+      displayMode: 'secondary',
+      mouseMode: 'relative'
+    }
+  });
+
+  let nextDetails = {
+    apps: [{ id: 100, title: 'Desktop' }],
+    streamModes: {
+      supported: true,
+      modes: [
+        { id: 'primary', available: true, reason: '' },
+        { id: 'secondary', available: false, reason: 'unsupported_platform' },
+        { id: 'extend', available: true, reason: '' }
+      ]
+    }
+  };
+
+  const renderer = mount(base, undefined, undefined, {
+    async getRemoteHostDetails() {
+      return nextDetails;
+    }
+  });
+  await nextTurn();
+
+  // Case 1: macOS host where secondary is unavailable -> only primary and extend are rendered,
+  // and preferredMode ('secondary') falls back to first available ('primary').
+  renderer.element('recent-apps').handlers.get('click')();
+  await nextTurn();
+  const modeSelect = renderer.element('launch-stream-mode');
+  const submitBtn = renderer.element('launch-stream-submit');
+  assert.deepEqual(modeSelect.children.map(o => o.value), ['primary', 'extend']);
+  assert.equal(modeSelect.value, 'primary');
+  assert.equal(modeSelect.disabled, false);
+  assert.equal(submitBtn.disabled, false);
+  assert.equal(renderer.element('launch-stream-mode-note').hidden, true);
+
+  // Case 2: preferredMode ('extend') is available -> selects 'extend'.
+  renderer.publish({
+    ...base,
+    clientSettings: { ...base.clientSettings, displayMode: 'extend' }
+  });
+  renderer.element('recent-apps').handlers.get('click')();
+  await nextTurn();
+  assert.deepEqual(modeSelect.children.map(o => o.value), ['primary', 'extend']);
+  assert.equal(modeSelect.value, 'extend');
+
+  // Case 3: all modes unavailable -> empty disabled select, disabled submit, and clear status note.
+  nextDetails = {
+    apps: [{ id: 100, title: 'Desktop' }],
+    streamModes: {
+      supported: true,
+      modes: [
+        { id: 'primary', available: false, reason: 'primary_display_unavailable' },
+        { id: 'secondary', available: false, reason: 'unsupported_platform' },
+        { id: 'extend', available: false, reason: 'secondary_display_unavailable' }
+      ]
+    }
+  };
+  renderer.element('recent-apps').handlers.get('click')();
+  await nextTurn();
+  assert.deepEqual(modeSelect.children.map(o => o.value), []);
+  assert.equal(modeSelect.value, '');
+  assert.equal(modeSelect.disabled, true);
+  assert.equal(submitBtn.disabled, true);
+  assert.equal(renderer.element('launch-stream-mode-note').hidden, false);
+  assert.match(renderer.element('launch-stream-mode-note').textContent, /没有可用的显示模式/);
+});

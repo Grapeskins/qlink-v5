@@ -1416,27 +1416,33 @@ async function openLaunchDialog(device) {
       opt.textContent = app.title;
       appSelect.append(opt);
     }
-    const modes = details.streamModes?.modes || [{ id: 'primary', available: true }];
-    for (const mode of modes) {
+    const unsupportedStreamModes = details.streamModes?.supported === false;
+    const rawModes = unsupportedStreamModes
+      ? [{ id: 'primary', available: true }]
+      : (details.streamModes?.modes || [{ id: 'primary', available: true }]);
+    const availableModes = rawModes.filter(m => m.available);
+    for (const mode of availableModes) {
       const opt = ui.createElement('option');
       opt.value = mode.id;
       opt.textContent = t(DISPLAY_MODE_LABELS[mode.id] ?? mode.id);
-      opt.disabled = !mode.available;
       modeSelect.append(opt);
     }
     const preferredMode = state?.clientSettings?.displayMode || 'primary';
-    if (modes.some(m => m.id === preferredMode && m.available)) {
+    if (availableModes.some(m => m.id === preferredMode)) {
       modeSelect.value = preferredMode;
+    } else if (availableModes.length > 0) {
+      modeSelect.value = availableModes[0].id;
     } else {
-      const firstAvail = modes.find(m => m.available);
-      if (firstAvail) modeSelect.value = firstAvail.id;
+      modeSelect.value = '';
     }
-    if (details.streamModes?.supported === false) {
+    if (unsupportedStreamModes) {
       setStatusMessage('launch-stream-mode-note', t('displayModeFallbackNote'));
+    } else if (availableModes.length === 0) {
+      setStatusMessage('launch-stream-mode-note', t('displayModeNoneAvailable'));
     }
     appSelect.disabled = apps.length === 0;
-    modeSelect.disabled = false;
-    submitBtn.disabled = apps.length === 0;
+    modeSelect.disabled = availableModes.length === 0;
+    submitBtn.disabled = apps.length === 0 || availableModes.length === 0;
   } catch (error) {
     setText('launch-stream-status', '');
     setStatusMessage('launch-stream-error', errorText(error));

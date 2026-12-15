@@ -189,12 +189,24 @@ namespace display_device {
    */
   [[nodiscard]] stream_display_t select_stream_display(stream_mode_e mode, const EnumeratedDeviceList &devices, std::string_view configured_output, const StringSet &virtual_targets = {});
 
+  /** @brief Client-requested stream geometry used when sizing temporary virtual displays. */
+  struct stream_request_mode_t {
+    int width {0};  ///< Client-requested stream width in pixels.
+    int height {0};  ///< Client-requested stream height in pixels.
+    int fps {0};  ///< Client-requested stream frame rate in Hz.
+  };
+
   /** @brief Claim the capture source and apply any temporary display changes required by the mode.
    * @param mode Requested display mode.
    * @param target Selected display identity.
+   * @param requested_mode Optional client-requested stream geometry for sizing an `extend` virtual display.
    * @return Lifetime guard, or null when the layout could not be prepared.
    */
-  [[nodiscard]] std::shared_ptr<platf::deinit_t> prepare_stream_display(stream_mode_e mode, const stream_display_t &target);
+  [[nodiscard]] std::shared_ptr<platf::deinit_t> prepare_stream_display(
+    stream_mode_e mode,
+    const stream_display_t &target,
+    std::optional<stream_request_mode_t> requested_mode = std::nullopt
+  );
 
   /** @brief Report whether an explicit display request still holds the capture claim.
    * @return True while its launch ticket or stream is alive.

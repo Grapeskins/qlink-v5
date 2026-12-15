@@ -122,6 +122,31 @@ namespace video {
       std::vector<std::string> &display_names,
       int &current_display_index
     );
+
+    /**
+     * @brief Run the production `encode_run` loop with injected display, encoder device, and preserved image state.
+     *
+     * @param frame_nr Monotonic frame counter updated only when a packet is emitted.
+     * @param mail Session mail bus.
+     * @param images Captured image queue.
+     * @param config Stream configuration.
+     * @param disp Display capture backend.
+     * @param encode_device Platform encode device.
+     * @param reinit_event Signal raised when reinitialization is requested.
+     * @param encoder Encoder descriptor.
+     * @param last_image Preserved last captured image shared across `encode_run` restarts.
+     */
+    void run_encode_loop(
+      int &frame_nr,
+      safe::mail_t mail,
+      std::shared_ptr<safe::event_t<std::shared_ptr<platf::img_t>>> images,
+      config_t config,
+      std::shared_ptr<platf::display_t> disp,
+      std::unique_ptr<platf::encode_device_t> encode_device,
+      safe::signal_t &reinit_event,
+      const encoder_t &encoder,
+      std::shared_ptr<platf::img_t> &last_image
+    );
   }  // namespace test_support
 #endif
 

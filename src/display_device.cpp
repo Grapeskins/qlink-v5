@@ -1717,10 +1717,19 @@ namespace display_device {
       bool restore_layout {false};  ///< Whether applying the temporary layout was attempted.
       bool remember_resolution {false};  ///< Whether a virtual desktop resolution is tracked for this capture.
       bool destroy_macos_virtual_display {false};  ///< Whether a temporary macOS virtual display should be removed on release.
+#ifdef __APPLE__
+      std::optional<platf::macos::virtual_display::mode_t> restore_macos_virtual_display_mode;  ///< Previous mode to restore when an existing macOS virtual display was resized for the stream.
+#endif
 
       /** @brief Restore the display configuration before allowing another launch. */
       ~stream_display_claim_t() override {
-        if (restore_layout || remember_resolution || destroy_macos_virtual_display) {
+        const bool has_macos_restore =
+#ifdef __APPLE__
+          restore_macos_virtual_display_mode.has_value();
+#else
+          false;
+#endif
+        if (restore_layout || remember_resolution || destroy_macos_virtual_display || has_macos_restore) {
           std::lock_guard lock {DD_DATA.mutex};
           if (restore_layout) {
             revert_configuration_unlocked(revert_option_e::try_indefinitely);
@@ -1730,6 +1739,13 @@ namespace display_device {
 #ifdef __APPLE__
           if (destroy_macos_virtual_display) {
             platf::macos::virtual_display::disable();
+          } else if (restore_macos_virtual_display_mode && platf::macos::virtual_display::active_display_id()) {
+            if (!platf::macos::virtual_display::enable(*restore_macos_virtual_display_mode)) {
+              BOOST_LOG(warning) << "Could not restore macOS virtual display mode to "
+                                 << restore_macos_virtual_display_mode->width << 'x'
+                                 << restore_macos_virtual_display_mode->height << '@'
+                                 << restore_macos_virtual_display_mode->refresh_rate << "Hz.";
+            }
           }
 #endif
         }
@@ -2149,7 +2165,11 @@ namespace display_device {
 #endif
   }
 
-  std::shared_ptr<platf::deinit_t> prepare_stream_display(stream_mode_e mode, const stream_display_t &target) {
+  std::shared_ptr<platf::deinit_t> prepare_stream_display(
+    stream_mode_e mode,
+    const stream_display_t &target,
+    [[maybe_unused]] std::optional<stream_request_mode_t> requested_mode
+  ) {
     if (target.device_id.empty() || explicit_capture_claimed.exchange(true)) {
       return {};
     }
@@ -2164,14 +2184,35 @@ namespace display_device {
       if (mode != stream_mode_e::extend) {
         return {};
       }
+      const auto client_mode = requested_mode ?
+                                 platf::macos::virtual_display::sanitize_requested_mode(requested_mode->width, requested_mode->height, requested_mode->fps) :
+                                 std::nullopt;
       auto active_id = platf::macos::virtual_display::active_display_id();
       if (!active_id) {
-        std::optional<Resolution> preferred;
+        std::optional<platf::macos::virtual_display::mode_t> preferred_mode;
         if (!DD_DATA.virtual_resolution_file.empty()) {
-          preferred = load_virtual_resolution(DD_DATA.virtual_resolution_file, target.device_id);
+          if (const auto preferred = load_virtual_resolution(DD_DATA.virtual_resolution_file, target.device_id)) {
+            preferred_mode = platf::macos::virtual_display::mode_t {
+              preferred->m_width,
+              preferred->m_height,
+              platf::macos::virtual_display::DEFAULT_MODE.refresh_rate
+            };
+          }
         }
-        const auto requested_mode = preferred ? platf::macos::virtual_display::mode_t {preferred->m_width, preferred->m_height, platf::macos::virtual_display::DEFAULT_MODE.refresh_rate} : platf::macos::virtual_display::DEFAULT_MODE;
-        if (!platf::macos::virtual_display::enable(requested_mode) && (!preferred || !platf::macos::virtual_display::enable(platf::macos::virtual_display::DEFAULT_MODE))) {
+        const auto target_mode = platf::macos::virtual_display::resolve_extend_mode(
+          requested_mode ? requested_mode->width : 0,
+          requested_mode ? requested_mode->height : 0,
+          requested_mode ? requested_mode->fps : 0,
+          preferred_mode
+        );
+        bool enabled = platf::macos::virtual_display::enable(target_mode);
+        if (!enabled && preferred_mode && *preferred_mode != target_mode) {
+          enabled = platf::macos::virtual_display::enable(*preferred_mode);
+        }
+        if (!enabled && target_mode != platf::macos::virtual_display::DEFAULT_MODE) {
+          enabled = platf::macos::virtual_display::enable(platf::macos::virtual_display::DEFAULT_MODE);
+        }
+        if (!enabled) {
           return {};
         }
         active_id = platf::macos::virtual_display::active_display_id();
@@ -2199,8 +2240,19 @@ namespace display_device {
           }
         }
         claim->destroy_macos_virtual_display = true;
+      } else if (client_mode) {
+        const auto previous_mode = platf::macos::virtual_display::status().current_mode;
+        if (!previous_mode || *previous_mode != *client_mode) {
+          if (platf::macos::virtual_display::enable(*client_mode)) {
+            claim->restore_macos_virtual_display_mode = previous_mode;
+          } else {
+            BOOST_LOG(warning) << "Could not resize active macOS virtual display to client mode "
+                               << client_mode->width << 'x' << client_mode->height << '@'
+                               << client_mode->refresh_rate << "Hz; keeping existing mode.";
+          }
+        }
       }
-      if (!DD_DATA.virtual_resolution_file.empty()) {
+      if (!DD_DATA.virtual_resolution_file.empty() && !claim->restore_macos_virtual_display_mode.has_value()) {
         if (const auto current_mode = platf::macos::virtual_display::status().current_mode) {
           DD_DATA.virtual_resolution = virtual_resolution_observation_t {
             target.device_id,

@@ -5,6 +5,8 @@
 #pragma once
 
 // standard includes
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -77,6 +79,64 @@ namespace platf::vt {
    * @return Frame rate to set as `kVTCompressionPropertyKey_ExpectedFrameRate`.
    */
   int expected_frame_rate(CMVideoCodecType codec, int width, int height, int framerate);
+
+  /**
+   * @brief Sliding-window tracker for rate-controller frame drops under low-latency mode.
+   *
+   * Triggers a fallback to standard rate control when drops repeat frequently (at least
+   * `FALLBACK_DROP_THRESHOLD` drops within the most recent `WINDOW_SIZE` encode attempts,
+   * which also covers `FALLBACK_DROP_THRESHOLD` consecutive drops).
+   */
+  struct low_latency_drop_tracker_t {
+    static constexpr std::size_t WINDOW_SIZE = 15;  ///< Number of recent encode attempts tracked in the sliding window.
+    static constexpr std::size_t FALLBACK_DROP_THRESHOLD = 3;  ///< Drops in the window required to trigger standard-rate-control fallback.
+
+    /**
+     * @brief Record the outcome of one encode attempt.
+     *
+     * @param dropped True when VideoToolbox set `kVTEncodeInfo_FrameDropped`.
+     * @return True when the drop threshold has been reached and fallback should trigger.
+     */
+    bool record(bool dropped) {
+      constexpr uint32_t window_mask_limit = (1u << WINDOW_SIZE) - 1u;
+      window_mask = ((window_mask << 1u) | (dropped ? 1u : 0u)) & window_mask_limit;
+      if (dropped) {
+        ++consecutive_drops;
+      } else {
+        consecutive_drops = 0;
+      }
+      return should_fallback();
+    }
+
+    /**
+     * @brief Report how many drops occurred inside the current sliding window.
+     *
+     * @return Number of dropped frames in the last `WINDOW_SIZE` attempts.
+     */
+    [[nodiscard]] std::size_t recent_drops() const {
+      return static_cast<std::size_t>(std::popcount(window_mask));
+    }
+
+    /**
+     * @brief Report whether the tracker has reached the fallback threshold.
+     *
+     * @return True when recent drops are at or above `FALLBACK_DROP_THRESHOLD`.
+     */
+    [[nodiscard]] bool should_fallback() const {
+      return recent_drops() >= FALLBACK_DROP_THRESHOLD;
+    }
+
+    /**
+     * @brief Clear all tracked drop history (for example after switching rate control modes).
+     */
+    void reset() {
+      window_mask = 0;
+      consecutive_drops = 0;
+    }
+
+    uint32_t window_mask = 0;  ///< Bitmask of the last `WINDOW_SIZE` frame outcomes (1 = dropped).
+    std::size_t consecutive_drops = 0;  ///< Current streak of consecutive dropped frames.
+  };
 
   /**
    * @brief Create a native VideoToolbox encode device bound to the capture display.
