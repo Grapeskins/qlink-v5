@@ -37,7 +37,7 @@ const { createPlayerController, resolveLaunchNetworkPlan } = require('./lib/play
 const { createDiagnosticsLog } = require('./lib/diagnostics-log.cjs');
 const { mergeRemoteDevices } = require('./lib/remote-devices.cjs');
 const gamestream = require('./lib/gamestream-client.cjs');
-const { translate } = require('./renderer/i18n.js');
+const { translate, formatPairingSource: resolvePairingSource } = require('./renderer/i18n.js');
 
 const isMac = process.platform === 'darwin';
 const isWin = process.platform === 'win32';
@@ -1232,9 +1232,7 @@ function registerIpc() {
 }
 
 function formatPairingSource(pairing, language = preferences.language) {
-  if (pairing?.viaTailscale) return translate(language, 'pairingSourceTailscale');
-  if (pairing?.address) return translate(language, 'pairingSourceLan', { address: pairing.address });
-  return translate(language, 'pairingSourceLocal');
+  return resolvePairingSource(pairing, language).label;
 }
 
 function pairingPopupState() {

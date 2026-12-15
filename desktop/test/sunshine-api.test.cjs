@@ -215,14 +215,16 @@ test('handles scoped pairing, device UUIDs and unsuccessful actions', async (t) 
     ]}];
     if (method === 'GET') return [200, { pairings: [
       { id: requestId, name: 'iPad', address: '192.168.1.12' },
-      { id: 'fedcba9876543210fedcba9876543210', name: 'Remote Mac', address: '127.0.0.1', expires_in_ms: 295123.4, via_tailscale: true }
+      { id: 'fedcba9876543210fedcba9876543210', name: 'Remote Mac', address: '127.0.0.1', expires_in_ms: 295123.4, via_overlay: true, overlay_provider: 'tailscale' },
+      { id: '0123456789abcdef0123456789abcdef', name: 'EasyTier iPad', address: '127.0.0.1', expires_in_ms: 180000, via_overlay: true, overlay_provider: 'easytier' }
     ] }];
     return [200, { status: method !== 'DELETE' }];
   });
   assert.deepEqual(await client.getDevices(), [{ id: deviceId, name: 'Moonlight', enabled: false }]);
   assert.deepEqual(await client.getPairings(), [
-    { id: requestId, name: 'iPad', address: '192.168.1.12', expiresInMs: null, viaTailscale: false },
-    { id: 'fedcba9876543210fedcba9876543210', name: 'Remote Mac', address: '127.0.0.1', expiresInMs: 295123, viaTailscale: true }
+    { id: requestId, name: 'iPad', address: '192.168.1.12', expiresInMs: null, viaOverlay: false, overlayProvider: '' },
+    { id: 'fedcba9876543210fedcba9876543210', name: 'Remote Mac', address: '127.0.0.1', expiresInMs: 295123, viaOverlay: true, overlayProvider: 'tailscale' },
+    { id: '0123456789abcdef0123456789abcdef', name: 'EasyTier iPad', address: '127.0.0.1', expiresInMs: 180000, viaOverlay: true, overlayProvider: 'easytier' }
   ]);
   await assert.rejects(client.approvePairing({ id: 'invalid', pin: '0123', name: 'iPad' }), /配对请求/);
   await assert.rejects(client.approvePairing({ id: requestId, pin: '12345', name: 'iPad' }), /PIN/);

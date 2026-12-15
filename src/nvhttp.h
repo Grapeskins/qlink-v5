@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 // lib includes
@@ -190,7 +191,8 @@ namespace nvhttp {
       std::string id = {};  ///< Unguessable identifier used by the Web UI to approve this session.
       std::string device_name = {};  ///< Untrusted device name reported by the pairing client.
       std::string address = {};  ///< Network address from which the pairing request originated.
-      bool via_tailscale = false;  ///< Whether the pairing request arrived over Tailscale.
+      bool via_overlay = false;  ///< Whether the pairing request arrived through a mesh overlay proxy or overlay address.
+      std::string overlay_provider = {};  ///< Provider identifier for the overlay path, when recognized (e.g. "tailscale").
       std::chrono::steady_clock::time_point expires_at = std::chrono::steady_clock::time_point::max();  ///< Deadline for completing this pairing session.
     } async_insert_pin;  ///< Async insert pin.
 
@@ -209,7 +211,8 @@ namespace nvhttp {
     std::string name;  ///< Untrusted device name reported by the pairing client.
     std::string address;  ///< Network address from which the request originated.
     int64_t expires_in_ms = 0;  ///< Remaining milliseconds until the pairing request expires.
-    bool via_tailscale = false;  ///< Whether the pairing request arrived over Tailscale.
+    bool via_overlay = false;  ///< Whether the pairing request arrived through a mesh overlay proxy or overlay address.
+    std::string overlay_provider = {};  ///< Provider identifier for the overlay path, when recognized (e.g. "tailscale").
   };
 
   /**
@@ -526,6 +529,32 @@ namespace nvhttp {
       const std::optional<overlay_endpoint_t> &overlay,
       const boost::asio::ip::address &local_address,
       int port
+    );
+
+    /**
+     * @brief Resolve an overlay endpoint from a loopback request's Host header for regression tests.
+     *
+     * @param local_address Local socket endpoint address that accepted the request.
+     * @param headers HTTP request headers.
+     * @return Matched overlay endpoint, or empty when the request does not target one.
+     */
+    std::optional<overlay_endpoint_t> resolve_overlay_host(
+      const boost::asio::ip::address &local_address,
+      const SimpleWeb::CaseInsensitiveMultimap &headers
+    );
+
+    /**
+     * @brief Classify pairing overlay metadata for regression tests.
+     *
+     * @param local_address Local socket endpoint address that accepted the pairing request.
+     * @param headers HTTP request headers.
+     * @param remote_address Remote peer address that initiated the pairing request.
+     * @return Overlay flag paired with the recognized provider identifier.
+     */
+    std::pair<bool, std::string> pairing_overlay_metadata(
+      const boost::asio::ip::address &local_address,
+      const SimpleWeb::CaseInsensitiveMultimap &headers,
+      const boost::asio::ip::address &remote_address
     );
   }  // namespace test_support
 #endif

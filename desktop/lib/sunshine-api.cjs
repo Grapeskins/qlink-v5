@@ -364,7 +364,8 @@ function createSunshineClient({ port, username, password, certificate }) {
           name: typeof pairing.name === 'string' ? pairing.name : '',
           address: typeof pairing.address === 'string' ? pairing.address : '',
           expiresInMs: Number.isFinite(pairing.expires_in_ms) ? Math.max(0, Math.round(pairing.expires_in_ms)) : null,
-          viaTailscale: pairing.via_tailscale === true,
+          viaOverlay: pairing.via_overlay === true,
+          overlayProvider: typeof pairing.overlay_provider === 'string' ? pairing.overlay_provider : '',
         }));
     },
 

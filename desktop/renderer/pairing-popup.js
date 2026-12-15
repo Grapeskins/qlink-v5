@@ -18,22 +18,8 @@
   }
 
   function formatSource(pairing, language) {
-    if (pairing?.viaTailscale) {
-      return {
-        kind: 'tailscale',
-        label: i18n.translate(language, 'pairingSourceTailscale')
-      };
-    }
-    if (pairing?.address) {
-      return {
-        kind: 'lan',
-        label: i18n.translate(language, 'pairingSourceLan', { address: pairing.address })
-      };
-    }
-    return {
-      kind: 'lan',
-      label: i18n.translate(language, 'pairingSourceLocal')
-    };
+    const source = i18n.formatPairingSource(pairing, language);
+    return { kind: source.kind, label: source.label };
   }
 
   function initPairingPopup(doc = document, api = window.sideLanternPairing) {

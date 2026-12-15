@@ -3,7 +3,7 @@
 function pairingSignature(pairings) {
   if (!Array.isArray(pairings) || pairings.length === 0) return '';
   return pairings
-    .map(p => `${p.id}:${p.name || ''}:${p.address || ''}:${p.viaTailscale ? '1' : '0'}`)
+    .map(p => `${p.id}:${p.name || ''}:${p.address || ''}:${p.viaOverlay ? '1' : '0'}:${p.overlayProvider || ''}`)
     .join('|');
 }
 

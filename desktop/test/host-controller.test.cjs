@@ -215,7 +215,7 @@ test('refreshPairings polls only getPairings when idle, fetches getSessions when
   assert.equal(getSessionsCalls, 1);
 
   // Non-empty pairings: deduplicates in-flight calls AND refreshes live sessions for active-stream guard
-  pending = [{ id: '0123456789abcdef0123456789abcdef', name: 'iPad', address: '192.168.1.20', expiresInMs: 280000, viaTailscale: false }];
+  pending = [{ id: '0123456789abcdef0123456789abcdef', name: 'iPad', address: '192.168.1.20', expiresInMs: 280000, viaOverlay: false, overlayProvider: '' }];
   liveSessions = [{ deviceId: 'tv-1', name: 'Living Room TV', source: 'primary' }];
   const first = host.refreshPairings();
   const second = host.refreshPairings();

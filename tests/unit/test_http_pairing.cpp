@@ -572,13 +572,20 @@ TEST_F(PairingHttpHandlerTest, WebApprovalRequestRemainsPendingUntilCancelled) {
   EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
 }
 
-TEST_F(PairingHttpHandlerTest, PendingPairingReportsViaTailscaleAndRemainingLifetime) {
-  set_remote_access({"100.64.0.10", "macbook.tailnet.ts.net"});
+TEST_F(PairingHttpHandlerTest, PendingPairingReportsOverlayMetadataAndRemainingLifetime) {
+  set_remote_access({
+    .tailscale_ip = "100.64.0.10",
+    .magic_dns = "macbook.tailnet.ts.net",
+    .overlays = {
+      {.provider = "tailscale", .ip = "100.64.0.10", .dns_name = "macbook.tailnet.ts.net", .cidr = {}, .max_packetsize = 1168},
+      {.provider = "easytier", .ip = "10.126.126.1", .dns_name = "macbook.easytier.local", .cidr = "10.126.126.0/24", .max_packetsize = 1200},
+    },
+  });
   auto clear_remote_access = util::fail_guard([] {
     set_remote_access({});
   });
 
-  const auto run_case = [&](const std::string &unique_id, const std::string &host_header, const bool expected_via_tailscale) {
+  const auto run_case = [&](const std::string &unique_id, const std::string &host_header, const bool expected_via_overlay, const std::string &expected_provider) {
     std::packaged_task<std::string()> request_task {[this, unique_id, host_header]() {
       return request_with_host(server_certificate_target(unique_id), host_header);
     }};
@@ -590,7 +597,8 @@ TEST_F(PairingHttpHandlerTest, PendingPairingReportsViaTailscaleAndRemainingLife
     const auto pending = get_pending_pairings();
     ASSERT_EQ(pending.size(), 1);
     EXPECT_EQ(pending.front().id, pairing_id);
-    EXPECT_EQ(pending.front().via_tailscale, expected_via_tailscale) << host_header;
+    EXPECT_EQ(pending.front().via_overlay, expected_via_overlay) << host_header;
+    EXPECT_EQ(pending.front().overlay_provider, expected_provider) << host_header;
     EXPECT_GT(pending.front().expires_in_ms, 0);
     EXPECT_LE(pending.front().expires_in_ms, std::chrono::duration_cast<std::chrono::milliseconds>(PAIRING_SESSION_TIMEOUT).count());
 
@@ -598,9 +606,59 @@ TEST_F(PairingHttpHandlerTest, PendingPairingReportsViaTailscaleAndRemainingLife
     EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
   };
 
-  run_case("ts-ip", "100.64.0.10:47989", true);
-  run_case("ts-dns", "MACBOOK.tailnet.ts.net.:47989", true);
-  run_case("local-loopback", "127.0.0.1:47989", false);
+  run_case("ts-ip", "100.64.0.10:47989", true, "tailscale");
+  run_case("ts-dns", "MACBOOK.tailnet.ts.net.:47989", true, "tailscale");
+  run_case("easytier-ip", "10.126.126.1:47989", true, "easytier");
+  run_case("easytier-dns", "macbook.easytier.local:47989", true, "easytier");
+  run_case("local-loopback", "127.0.0.1:47989", false, "");
+}
+
+TEST_F(PairingHttpHandlerTest, OverlayResolutionAcceptsIpv4MappedLoopbackAndFallsBackToRemoteAddress) {
+  set_remote_access({
+    .tailscale_ip = "100.64.0.10",
+    .magic_dns = "macbook.tailnet.ts.net",
+    .overlays = {
+      {.provider = "easytier", .ip = "10.126.126.1", .dns_name = "macbook.easytier.local", .cidr = "10.126.126.0/24", .max_packetsize = 1200},
+    },
+  });
+  auto clear_remote_access = util::fail_guard([] {
+    set_remote_access({});
+  });
+
+  const SimpleWeb::CaseInsensitiveMultimap ts_headers {{"Host", "100.64.0.10:47989"}};
+  const auto mapped_loopback = nvhttp::test_support::resolve_overlay_host(
+    boost::asio::ip::make_address("::ffff:127.0.0.1"),
+    ts_headers
+  );
+  ASSERT_TRUE(mapped_loopback.has_value());
+  EXPECT_EQ(mapped_loopback->provider, "tailscale");
+  EXPECT_EQ(mapped_loopback->ip, "100.64.0.10");
+
+  EXPECT_FALSE(nvhttp::test_support::resolve_overlay_host(boost::asio::ip::make_address("192.0.2.10"), ts_headers).has_value());
+
+  const auto ts_remote = nvhttp::test_support::pairing_overlay_metadata(
+    boost::asio::ip::make_address("192.0.2.10"),
+    {},
+    boost::asio::ip::make_address("100.64.0.11")
+  );
+  EXPECT_TRUE(ts_remote.first);
+  EXPECT_EQ(ts_remote.second, "tailscale");
+
+  const auto registered_remote = nvhttp::test_support::pairing_overlay_metadata(
+    boost::asio::ip::make_address("192.0.2.10"),
+    {},
+    boost::asio::ip::make_address("10.126.126.9")
+  );
+  EXPECT_TRUE(registered_remote.first);
+  EXPECT_EQ(registered_remote.second, "");
+
+  const auto local_remote = nvhttp::test_support::pairing_overlay_metadata(
+    boost::asio::ip::make_address("192.0.2.10"),
+    {},
+    boost::asio::ip::make_address("192.0.2.11")
+  );
+  EXPECT_FALSE(local_remote.first);
+  EXPECT_EQ(local_remote.second, "");
 }
 
 TEST_F(PairingHttpHandlerTest, PinReturnsCompletedHandshakeResult) {

@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { createPairingPromptController } = require('../lib/pairing-prompt-controller.cjs');
+const { createPairingPromptController, pairingSignature } = require('../lib/pairing-prompt-controller.cjs');
 const {
   formatRemainingTime,
   sanitizePinDigits,
@@ -15,7 +15,8 @@ const P1 = {
   name: 'iPad Pro',
   address: '192.168.1.20',
   expiresInMs: 240000,
-  viaTailscale: false
+  viaOverlay: false,
+  overlayProvider: ''
 };
 
 const P2 = {
@@ -23,7 +24,22 @@ const P2 = {
   name: 'MacBook Air',
   address: '127.0.0.1',
   expiresInMs: 295000,
-  viaTailscale: true
+  viaOverlay: true,
+  overlayProvider: 'tailscale'
+};
+
+const P_EASYTIER = {
+  ...P2,
+  id: '11111111111111111111111111111111',
+  name: 'Office PC',
+  overlayProvider: 'easytier'
+};
+
+const P_GENERIC_OVERLAY = {
+  ...P2,
+  id: '22222222222222222222222222222222',
+  name: 'Unknown Mesh',
+  overlayProvider: ''
 };
 
 test('deduplicates seenPairingIds, avoids redundant tray rebuilds, and prunes disappeared IDs', () => {
@@ -195,14 +211,28 @@ test('host stop closes popup and resets tray state', () => {
   assert.deepEqual(lastTray, []);
 });
 
-test('pairing-popup helpers format countdown, digits, and Tailscale vs LAN sources safely', () => {
+test('pairing-popup helpers format countdown, digits, and provider-aware sources safely', () => {
   assert.equal(formatRemainingTime(295000), '4:55');
   assert.equal(formatRemainingTime(0), '0:00');
   assert.equal(formatRemainingTime(-500), '0:00');
   assert.equal(sanitizePinDigits('12a3-456'), '1234');
   assert.deepEqual(formatSource(P2, 'zh-CN'), { kind: 'tailscale', label: 'Tailscale 远程' });
   assert.deepEqual(formatSource(P2, 'en'), { kind: 'tailscale', label: 'Tailscale Remote' });
+  assert.deepEqual(formatSource(P_EASYTIER, 'zh-CN'), { kind: 'easytier', label: 'EasyTier 远程' });
+  assert.deepEqual(formatSource(P_EASYTIER, 'en'), { kind: 'easytier', label: 'EasyTier Remote' });
+  assert.deepEqual(formatSource(P_GENERIC_OVERLAY, 'zh-CN'), { kind: 'overlay', label: '组网远程' });
+  assert.deepEqual(formatSource(P_GENERIC_OVERLAY, 'en'), { kind: 'overlay', label: 'Mesh Remote' });
+  assert.deepEqual(formatSource({ ...P_GENERIC_OVERLAY, overlayProvider: 'unknown-provider' }, 'en'), { kind: 'overlay', label: 'Mesh Remote' });
   assert.deepEqual(formatSource(P1, 'en'), { kind: 'lan', label: 'LAN · 192.168.1.20' });
+  assert.deepEqual(formatSource({ ...P1, address: '127.0.0.1' }, 'en'), { kind: 'lan', label: 'Local network' });
+});
+
+test('pairing signature includes overlay provider so provider changes refresh the tray', () => {
+  const tailscale = pairingSignature([P2]);
+  const easytier = pairingSignature([{ ...P2, overlayProvider: 'easytier' }]);
+  assert.notEqual(tailscale, easytier);
+  assert.match(tailscale, /:tailscale$/);
+  assert.match(easytier, /:easytier$/);
 });
 
 function createStubPopupDom() {

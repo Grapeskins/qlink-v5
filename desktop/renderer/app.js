@@ -2,7 +2,7 @@
 
 const ui = document;
 const api = window.sideLantern;
-const { normalizeLanguage, translate } = window.sideLanternI18n;
+const { normalizeLanguage, translate, formatPairingSource } = window.sideLanternI18n;
 const byId = (id) => ui.getElementById(id);
 const panels = [...ui.querySelectorAll('[data-panel]')];
 const navButtons = [...ui.querySelectorAll('[data-page]')];
@@ -1512,9 +1512,7 @@ function ask(action) {
 }
 
 function formatPairingSourceText(pairing) {
-  if (pairing?.viaTailscale) return t('pairingSourceTailscale');
-  if (pairing?.address) return t('pairingSourceLan', { address: pairing.address });
-  return t('pairingSourceLocal');
+  return formatPairingSource(pairing, language).label;
 }
 
 function formatPairingRemainingText(pairing) {
@@ -1563,11 +1561,12 @@ function renderPairing() {
   const meta = byId('pair-dialog-meta');
   const sourceBadge = byId('pair-source-badge');
   const countdown = byId('pair-countdown');
+  const pairingSource = formatPairingSource(currentPairing, language);
   if (meta) {
     meta.hidden = isLegacy;
     if (!isLegacy && sourceBadge) {
-      sourceBadge.textContent = formatPairingSourceText(currentPairing);
-      sourceBadge.dataset.source = currentPairing.viaTailscale ? 'tailscale' : 'lan';
+      sourceBadge.textContent = pairingSource.label;
+      sourceBadge.dataset.source = pairingSource.kind;
     }
     if (!isLegacy && countdown) {
       const remaining = pairExpired ? '' : formatPairingRemainingText(currentPairing);
@@ -1577,7 +1576,7 @@ function renderPairing() {
   }
 
   const { address } = currentPairing;
-  setText('pair-detail', t(currentPairing.viaTailscale ? 'localPairDetail' : (address ? 'remotePairDetail' : 'localPairDetail'), { address }));
+  setText('pair-detail', t(pairingSource.showAddress ? 'remotePairDetail' : 'localPairDetail', { address }));
 
   const rejectBtn = byId('reject-pin');
   if (rejectBtn) {

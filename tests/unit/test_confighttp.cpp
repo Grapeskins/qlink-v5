@@ -701,25 +701,28 @@ TEST_F(ConfigHttpTest, PairingRestApiListsAuthenticatedPendingRequests) {
   EXPECT_EQ(body.at("pairings").front().at("address"), "192.0.2.30");
   EXPECT_GT(body.at("pairings").front().at("expires_in_ms").get<int64_t>(), 0);
   EXPECT_LE(body.at("pairings").front().at("expires_in_ms").get<int64_t>(), 300000);
-  EXPECT_FALSE(body.at("pairings").front().at("via_tailscale").get<bool>());
+  EXPECT_FALSE(body.at("pairings").front().at("via_overlay").get<bool>());
+  EXPECT_EQ(body.at("pairings").front().at("overlay_provider").get<std::string>(), "");
 
-  nvhttp::pair_session_t ts_sess;
-  ts_sess.client.uniqueID = "rest-ts-client";
-  ts_sess.client.cert = "client-cert";
-  ts_sess.async_insert_pin.salt = "0123456789abcdef0123456789abcdef";
-  ts_sess.async_insert_pin.device_name = "Tailscale iPad";
-  ts_sess.async_insert_pin.address = "127.0.0.1";
-  ts_sess.async_insert_pin.via_tailscale = true;
-  std::string ts_pairing_id;
-  ASSERT_EQ(nvhttp::insert_pair_session(std::move(ts_sess), ts_pairing_id), nvhttp::pair_session_insert_e::ADDED);
+  nvhttp::pair_session_t overlay_sess;
+  overlay_sess.client.uniqueID = "rest-overlay-client";
+  overlay_sess.client.cert = "client-cert";
+  overlay_sess.async_insert_pin.salt = "0123456789abcdef0123456789abcdef";
+  overlay_sess.async_insert_pin.device_name = "EasyTier iPad";
+  overlay_sess.async_insert_pin.address = "127.0.0.1";
+  overlay_sess.async_insert_pin.via_overlay = true;
+  overlay_sess.async_insert_pin.overlay_provider = "easytier";
+  std::string overlay_pairing_id;
+  ASSERT_EQ(nvhttp::insert_pair_session(std::move(overlay_sess), overlay_pairing_id), nvhttp::pair_session_insert_e::ADDED);
 
-  const auto ts_response = client->request("GET", "/pairing-test", "", headers);
-  ASSERT_EQ(ts_response->status_code, "200 OK");
-  const auto ts_body = nlohmann::json::parse(ts_response->content.string());
-  ASSERT_EQ(ts_body.at("pairings").size(), 2);
-  EXPECT_EQ(ts_body.at("pairings").at(1).at("id"), ts_pairing_id);
-  EXPECT_TRUE(ts_body.at("pairings").at(1).at("via_tailscale").get<bool>());
-  EXPECT_GT(ts_body.at("pairings").at(1).at("expires_in_ms").get<int64_t>(), 0);
+  const auto overlay_response = client->request("GET", "/pairing-test", "", headers);
+  ASSERT_EQ(overlay_response->status_code, "200 OK");
+  const auto overlay_body = nlohmann::json::parse(overlay_response->content.string());
+  ASSERT_EQ(overlay_body.at("pairings").size(), 2);
+  EXPECT_EQ(overlay_body.at("pairings").at(1).at("id"), overlay_pairing_id);
+  EXPECT_TRUE(overlay_body.at("pairings").at(1).at("via_overlay").get<bool>());
+  EXPECT_EQ(overlay_body.at("pairings").at(1).at("overlay_provider").get<std::string>(), "easytier");
+  EXPECT_GT(overlay_body.at("pairings").at(1).at("expires_in_ms").get<int64_t>(), 0);
 }
 
 TEST_F(ConfigHttpTest, SessionAndDisplayEndpointsRequireAuthentication) {

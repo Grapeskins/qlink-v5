@@ -452,6 +452,8 @@
     pairingPopupPrev: ['Previous request', '上一条请求'],
     pairingPopupNext: ['Next request', '下一条请求'],
     pairingSourceTailscale: ['Tailscale Remote', 'Tailscale 远程'],
+    pairingSourceProvider: ['{provider} Remote', '{provider} 远程'],
+    pairingSourceOverlay: ['Mesh Remote', '组网远程'],
     pairingSourceLan: ['LAN · {address}', '局域网 · {address}'],
     pairingSourceLocal: ['Local network', '本地网络'],
     pairingRemaining: ['Expires in {time}', '剩余 {time}'],
@@ -477,7 +479,66 @@
     );
   }
 
-  const i18n = { normalizeLanguage, translate };
+  const providerDisplayNames = {
+    tailscale: 'Tailscale',
+    easytier: 'EasyTier',
+    headscale: 'Headscale',
+    zerotier: 'ZeroTier',
+    direct_ipv6: 'Direct IPv6'
+  };
+
+  function normalizeProviderId(providerId) {
+    return typeof providerId === 'string' ? providerId.trim().toLowerCase() : '';
+  }
+
+  function providerDisplayName(providerId) {
+    const id = normalizeProviderId(providerId);
+    return Object.hasOwn(providerDisplayNames, id) ? providerDisplayNames[id] : '';
+  }
+
+  function isLoopbackAddress(address) {
+    const value = typeof address === 'string' ? address.trim().toLowerCase().replace(/^\[(.*)\]$/, '$1') : '';
+    if (!value) return false;
+    if (value === 'localhost' || value === '::1' || value === '0:0:0:0:0:0:0:1') return true;
+    const ipv4 = value.startsWith('::ffff:') ? value.slice(7) : value;
+    return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ipv4);
+  }
+
+  function formatPairingSource(pairing, language) {
+    if (pairing?.viaOverlay) {
+      const providerId = normalizeProviderId(pairing.overlayProvider);
+      const displayName = providerDisplayName(providerId);
+      if (displayName) {
+        return {
+          kind: providerId,
+          label: providerId === 'tailscale'
+            ? translate(language, 'pairingSourceTailscale')
+            : translate(language, 'pairingSourceProvider', { provider: displayName }),
+          showAddress: false
+        };
+      }
+      return {
+        kind: 'overlay',
+        label: translate(language, 'pairingSourceOverlay'),
+        showAddress: false
+      };
+    }
+    const address = typeof pairing?.address === 'string' ? pairing.address.trim() : '';
+    if (address && !isLoopbackAddress(address)) {
+      return {
+        kind: 'lan',
+        label: translate(language, 'pairingSourceLan', { address }),
+        showAddress: true
+      };
+    }
+    return {
+      kind: 'lan',
+      label: translate(language, 'pairingSourceLocal'),
+      showAddress: false
+    };
+  }
+
+  const i18n = { normalizeLanguage, translate, providerDisplayName, isLoopbackAddress, formatPairingSource };
   if (typeof module === 'object' && module.exports) module.exports = i18n;
   else window.sideLanternI18n = i18n;
 })();

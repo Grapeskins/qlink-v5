@@ -1372,7 +1372,8 @@ test('host pairing UX shows nav badge, Tailscale source, reject action, prompt a
     name: 'Remote iPad',
     address: '127.0.0.1',
     expiresInMs: 240000,
-    viaTailscale: true
+    viaOverlay: true,
+    overlayProvider: 'tailscale'
   };
   let current = getState({
     phase: 'running',
@@ -1433,6 +1434,46 @@ test('host pairing UX shows nav badge, Tailscale source, reject action, prompt a
   assert.equal(savedPrefs[0].pairingPopupEnabled, false);
 });
 
+test('pairing dialog renders provider-aware badges and never shows loopback addresses', async () => {
+  let promptListener = null;
+  const preferences = { theme: 'system', launchAtLogin: false, language: 'zh-CN', pairingPopupEnabled: false };
+  const easytier = {
+    id: '0123456789abcdef0123456789abcdef',
+    name: 'Office PC',
+    address: '127.0.0.1',
+    expiresInMs: 240000,
+    viaOverlay: true,
+    overlayProvider: 'easytier'
+  };
+  const stateFor = (pairings) => getState({ phase: 'running', pairings, preferences });
+  const renderer = mount(stateFor([easytier]), undefined, undefined, {
+    onOpenPairingPrompt: (cb) => {
+      promptListener = cb;
+      return () => { promptListener = null; };
+    }
+  });
+  await nextTurn();
+  await nextTurn();
+
+  promptListener({ pairingId: easytier.id, forceFocus: true });
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.equal(renderer.element('pair-source-badge').textContent, 'EasyTier 远程');
+  assert.equal(renderer.element('pair-source-badge').dataset.source, 'easytier');
+  assert.doesNotMatch(renderer.element('pair-detail').textContent, /127\.0\.0\.1/);
+
+  renderer.publish(stateFor([{ ...easytier, overlayProvider: 'unknown-provider' }]));
+  await nextTurn();
+  assert.equal(renderer.element('pair-source-badge').textContent, '组网远程');
+  assert.equal(renderer.element('pair-source-badge').dataset.source, 'overlay');
+  assert.doesNotMatch(renderer.element('pair-detail').textContent, /127\.0\.0\.1/);
+
+  renderer.publish(stateFor([{ ...easytier, viaOverlay: false, overlayProvider: '' }]));
+  await nextTurn();
+  assert.equal(renderer.element('pair-source-badge').textContent, '本地网络');
+  assert.equal(renderer.element('pair-source-badge').dataset.source, 'lan');
+  assert.doesNotMatch(renderer.element('pair-detail').textContent, /127\.0\.0\.1/);
+});
+
 test('main pairing prompt buffers before initial getState, avoids stacking over open dialogs, keeps wrong-PIN disabled, and localizes queue labels', async () => {
   let promptListener = null;
   let resolveInitial;
@@ -1441,14 +1482,16 @@ test('main pairing prompt buffers before initial getState, avoids stacking over 
     name: 'iPad',
     address: '192.168.1.20',
     expiresInMs: 240000,
-    viaTailscale: false
+    viaOverlay: false,
+    overlayProvider: ''
   };
   const p2 = {
     id: 'fedcba9876543210fedcba9876543210',
     name: 'MacBook',
     address: '127.0.0.1',
     expiresInMs: 290000,
-    viaTailscale: true
+    viaOverlay: true,
+    overlayProvider: 'tailscale'
   };
   const initial = getState({
     phase: 'running',
