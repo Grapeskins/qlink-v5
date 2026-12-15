@@ -17,8 +17,8 @@ extern "C" {
 }
 
 #if defined(__APPLE__)
-#include <CoreMedia/CMFormatDescription.h>
-#include <VideoToolbox/VideoToolbox.h>
+  #include <CoreMedia/CMFormatDescription.h>
+  #include <VideoToolbox/VideoToolbox.h>
 #endif
 
 namespace sidelantern::player {
@@ -349,6 +349,9 @@ namespace sidelantern::player {
     }
     last_frame_number_ = 0;
     has_last_frame_number_ = false;
+    recovery_.reset();
+    last_recovery_log_time_ = {};
+    suppressed_recovery_logs_ = 0;
     is_10bit_.store(negotiated_10bit, std::memory_order_release);
 
     if (!open_decoder(codec_id, true)) {
@@ -366,9 +369,7 @@ namespace sidelantern::player {
     }
 
     const bool hw = hw_active_.load(std::memory_order_acquire);
-    const char *impl_name = (codec_ctx_ != nullptr && codec_ctx_->codec != nullptr && codec_ctx_->codec->name != nullptr)
-                              ? codec_ctx_->codec->name
-                              : avcodec_get_name(codec_id);
+    const char *impl_name = (codec_ctx_ != nullptr && codec_ctx_->codec != nullptr && codec_ctx_->codec->name != nullptr) ? codec_ctx_->codec->name : avcodec_get_name(codec_id);
     std::fprintf(
       stderr,
       "[decoder] setup ok codec=%s decoder=%s %dx%d@%dfps bitdepth=%d mode=%s\n",
@@ -483,6 +484,111 @@ namespace sidelantern::player {
     return true;
   }
 
+  bool VideoDecoder::should_log_recovery_event(uint32_t &suppressed_out) {
+    const auto now = std::chrono::steady_clock::now();
+    if (last_recovery_log_time_ == std::chrono::steady_clock::time_point {} || now - last_recovery_log_time_ >= std::chrono::seconds(2)) {
+      suppressed_out = suppressed_recovery_logs_;
+      last_recovery_log_time_ = now;
+      suppressed_recovery_logs_ = 0;
+      return true;
+    }
+    ++suppressed_recovery_logs_;
+    return false;
+  }
+
+  void VideoDecoder::execute_recovery_action(DecoderRecoveryAction action, const char *stage, int errnum) {
+    if (action == DecoderRecoveryAction::None) {
+      return;
+    }
+
+    const std::string err_str = errnum != 0 ? ffmpeg_error_string(errnum) : "no output frame";
+    const char *mode_label = hw_active_.load(std::memory_order_acquire) ? "hw" : "sw";
+
+    switch (action) {
+      case DecoderRecoveryAction::FlushAndRequestIdr:
+        {
+          if (codec_ctx_ != nullptr) {
+            avcodec_flush_buffers(codec_ctx_);
+          }
+          uint32_t suppressed = 0;
+          if (should_log_recovery_event(suppressed)) {
+            if (errnum == 0) {
+              std::fprintf(
+                stderr,
+                "[decoder] %s %u consecutive decode units produced no output frame (stalls=%u%s%s); flushing buffers and requesting IDR\n",
+                mode_label,
+                DecoderRecoveryTracker::kZeroOutputIdrThreshold,
+                recovery_.consecutive_zero_output_stalls,
+                suppressed > 0 ? ", suppressed=" : "",
+                suppressed > 0 ? std::to_string(suppressed).c_str() : ""
+              );
+            } else {
+              std::fprintf(
+                stderr,
+                "[decoder] %s %s failed (%s) (errors=%u idr_errors=%u%s%s); flushing buffers and requesting IDR\n",
+                mode_label,
+                stage,
+                err_str.c_str(),
+                recovery_.consecutive_midstream_errors,
+                recovery_.consecutive_idr_errors,
+                suppressed > 0 ? ", suppressed=" : "",
+                suppressed > 0 ? std::to_string(suppressed).c_str() : ""
+              );
+            }
+            std::fflush(stderr);
+          }
+          break;
+        }
+
+      case DecoderRecoveryAction::ReopenHardware:
+        {
+          const uint32_t suppressed = suppressed_recovery_logs_;
+          last_recovery_log_time_ = std::chrono::steady_clock::now();
+          suppressed_recovery_logs_ = 0;
+          std::fprintf(
+            stderr,
+            "[decoder] persistent mid-stream hw failure at %s (%s) (errors=%u idr_errors=%u stalls=%u%s%s); reopening hw decoder and requesting IDR\n",
+            stage,
+            err_str.c_str(),
+            recovery_.consecutive_midstream_errors,
+            recovery_.consecutive_idr_errors,
+            recovery_.consecutive_zero_output_stalls,
+            suppressed > 0 ? ", suppressed=" : "",
+            suppressed > 0 ? std::to_string(suppressed).c_str() : ""
+          );
+          std::fflush(stderr);
+          if (open_decoder(codec_id_, true) && hw_active_.load(std::memory_order_acquire)) {
+            recovery_.on_hw_reopened();
+          } else {
+            recovery_.on_sw_fallback();
+          }
+          break;
+        }
+
+      case DecoderRecoveryAction::FallbackToSoftware:
+        {
+          const uint32_t suppressed = suppressed_recovery_logs_;
+          last_recovery_log_time_ = std::chrono::steady_clock::now();
+          suppressed_recovery_logs_ = 0;
+          std::fprintf(
+            stderr,
+            "[decoder] hw %s failed (%s)%s%s; falling back to sw\n",
+            stage,
+            err_str.c_str(),
+            suppressed > 0 ? " (suppressed=" : "",
+            suppressed > 0 ? (std::to_string(suppressed) + ")").c_str() : ""
+          );
+          std::fflush(stderr);
+          open_decoder(codec_id_, false);
+          recovery_.on_sw_fallback();
+          break;
+        }
+
+      case DecoderRecoveryAction::None:
+        break;
+    }
+  }
+
   int VideoDecoder::submit_decode_unit(PDECODE_UNIT decode_unit) {
     std::lock_guard<std::mutex> lock(decode_mutex_);
     if (codec_ctx_ == nullptr || decode_unit == nullptr || decode_unit->fullLength <= 0) {
@@ -538,25 +644,27 @@ namespace sidelantern::player {
     }
     std::memset(packet_buffer_.data() + offset, 0, AV_INPUT_BUFFER_PADDING_SIZE);
 
+    const bool is_idr = (decode_unit->frameType == FRAME_TYPE_IDR);
     av_packet_unref(packet_);
     packet_->data = packet_buffer_.data();
     packet_->size = static_cast<int>(offset);
     packet_->pts = static_cast<int64_t>(decode_unit->presentationTimeUs);
-    if (decode_unit->frameType == FRAME_TYPE_IDR) {
+    if (is_idr) {
       packet_->flags |= AV_PKT_FLAG_KEY;
     }
 
     const int send_err = avcodec_send_packet(codec_ctx_, packet_);
     if (send_err < 0) {
-      if (hw_active_.load(std::memory_order_acquire) && !has_decoded_hw_frame_) {
-        const std::string err_str = ffmpeg_error_string(send_err);
-        std::fprintf(stderr, "[decoder] hw avcodec_send_packet failed (%s); falling back to sw\n", err_str.c_str());
-        std::fflush(stderr);
-        open_decoder(codec_id_, false);
-      }
+      const auto action = recovery_.on_decode_error(
+        hw_active_.load(std::memory_order_acquire),
+        has_decoded_hw_frame_,
+        is_idr
+      );
+      execute_recovery_action(action, "avcodec_send_packet", send_err);
       return DR_NEED_IDR;
     }
 
+    bool published_any = false;
     while (true) {
       av_frame_unref(frame_);
       const int recv_err = avcodec_receive_frame(codec_ctx_, frame_);
@@ -564,12 +672,12 @@ namespace sidelantern::player {
         break;
       }
       if (recv_err < 0) {
-        if (hw_active_.load(std::memory_order_acquire) && !has_decoded_hw_frame_) {
-          const std::string err_str = ffmpeg_error_string(recv_err);
-          std::fprintf(stderr, "[decoder] hw avcodec_receive_frame failed (%s); falling back to sw\n", err_str.c_str());
-          std::fflush(stderr);
-          open_decoder(codec_id_, false);
-        }
+        const auto action = recovery_.on_decode_error(
+          hw_active_.load(std::memory_order_acquire),
+          has_decoded_hw_frame_,
+          is_idr
+        );
+        execute_recovery_action(action, "avcodec_receive_frame", recv_err);
         return DR_NEED_IDR;
       }
 
@@ -591,16 +699,12 @@ namespace sidelantern::player {
           transfer_err = av_hwframe_transfer_data(sw_frame_, frame_, 0);
         }
         if (transfer_err < 0) {
-          if (!has_decoded_hw_frame_) {
-            const std::string err_str = ffmpeg_error_string(transfer_err);
-            std::fprintf(
-              stderr,
-              "[decoder] hw av_hwframe_transfer_data failed (%s); falling back to sw\n",
-              err_str.c_str()
-            );
-            std::fflush(stderr);
-            open_decoder(codec_id_, false);
-          }
+          const auto action = recovery_.on_decode_error(
+            hw_active_.load(std::memory_order_acquire),
+            has_decoded_hw_frame_,
+            is_idr
+          );
+          execute_recovery_action(action, "av_hwframe_transfer_data", transfer_err);
           return DR_NEED_IDR;
         }
         has_decoded_hw_frame_ = true;
@@ -611,10 +715,13 @@ namespace sidelantern::player {
         std::fprintf(stderr, "[decoder] hw decoder produced software frame; reopening in multi-threaded sw mode\n");
         std::fflush(stderr);
         open_decoder(codec_id_, false);
+        recovery_.on_sw_fallback();
         return DR_NEED_IDR;
       }
 
       if (publish_software_frame(software_frame)) {
+        published_any = true;
+        recovery_.on_frame_published();
         const auto now = std::chrono::steady_clock::now();
         const auto decode_us = std::chrono::duration_cast<std::chrono::microseconds>(now - frame_start).count();
         {
@@ -626,6 +733,17 @@ namespace sidelantern::player {
           }
         }
         frame_start = now;
+      }
+    }
+
+    if (!published_any) {
+      const auto action = recovery_.on_zero_output_unit(
+        hw_active_.load(std::memory_order_acquire),
+        has_decoded_hw_frame_
+      );
+      if (action != DecoderRecoveryAction::None) {
+        execute_recovery_action(action, "zero-output stall", 0);
+        return DR_NEED_IDR;
       }
     }
 
@@ -670,6 +788,9 @@ namespace sidelantern::player {
     }
     last_frame_number_ = 0;
     has_last_frame_number_ = false;
+    recovery_.reset();
+    last_recovery_log_time_ = {};
+    suppressed_recovery_logs_ = 0;
     packet_buffer_.clear();
     packet_buffer_.shrink_to_fit();
     {

@@ -8,8 +8,13 @@
   #include "../../../tests_common.h"
 
   // standard includes
+  #include <cstdarg>
   #include <cstdint>
+  #include <cstring>
+  #include <limits>
   #include <memory>
+  #include <mutex>
+  #include <string>
   #include <type_traits>
   #include <vector>
 
@@ -17,6 +22,12 @@
   #import <CoreMedia/CoreMedia.h>
   #import <CoreVideo/CoreVideo.h>
   #import <VideoToolbox/VideoToolbox.h>
+extern "C" {
+  #include <libavcodec/avcodec.h>
+  #include <libavutil/frame.h>
+  #include <libavutil/log.h>
+  #include <libavutil/opt.h>
+}
 
   // local includes
   #include <src/platform/macos/av_img_t.h>
@@ -553,5 +564,272 @@ TEST(VTEncoder, HevcLowBitrateHighResolutionEncodesWithoutFatalErrors) {
     EXPECT_GE(encoded_count, 7) << "Too few frames encoded at " << tc.width << "x" << tc.height
                                 << " @ " << tc.bitrate_kbps << " kbps (dropped=" << dropped_count << ")";
   }
+}
+
+TEST(VTEncoder, MaxKeyFrameIntervalBoundsHevcStandardRateControlOnly) {
+  EXPECT_EQ(
+    platf::vt::max_key_frame_interval(kCMVideoCodecType_HEVC, false),
+    platf::vt::HEVC_STANDARD_MAX_KEYFRAME_INTERVAL
+  );
+  EXPECT_LT(platf::vt::HEVC_STANDARD_MAX_KEYFRAME_INTERVAL, 2048);
+  EXPECT_EQ(
+    platf::vt::max_key_frame_interval(kCMVideoCodecType_HEVC, true),
+    std::numeric_limits<int>::max()
+  );
+  EXPECT_EQ(
+    platf::vt::max_key_frame_interval(kCMVideoCodecType_H264, false),
+    std::numeric_limits<int>::max()
+  );
+  EXPECT_EQ(
+    platf::vt::max_key_frame_interval(kCMVideoCodecType_H264, true),
+    std::numeric_limits<int>::max()
+  );
+}
+
+TEST(VTEncoder, KeyframeIntervalTrackerEnforcesBoundedGopAndResetsOnIdr) {
+  platf::vt::keyframe_interval_tracker_t tracker;
+
+  // Unbounded configurations never request periodic IDRs.
+  for (int unbounded : {std::numeric_limits<int>::max(), 0, -5}) {
+    tracker.configure(unbounded);
+    EXPECT_EQ(tracker.max_interval, 0);
+    EXPECT_FALSE(tracker.should_force_idr());
+    tracker.record_encoded(true);
+    for (int i = 0; i < 10; ++i) {
+      tracker.record_encoded(false);
+      EXPECT_FALSE(tracker.should_force_idr());
+    }
+  }
+
+  // Bounded configuration requests an IDR once `max_interval` frames have elapsed since the last IDR.
+  tracker.configure(4);
+  EXPECT_FALSE(tracker.should_force_idr());
+  // Drops before any GOP starts do not advance the counter.
+  tracker.record_dropped();
+  EXPECT_EQ(tracker.frames_in_gop, 0);
+  EXPECT_FALSE(tracker.should_force_idr());
+
+  tracker.record_encoded(true);  // Frame 0 (IDR)
+  EXPECT_EQ(tracker.frames_in_gop, 1);
+  EXPECT_FALSE(tracker.should_force_idr());
+
+  tracker.record_encoded(false);  // Frame 1 (P)
+  EXPECT_EQ(tracker.frames_in_gop, 2);
+  EXPECT_FALSE(tracker.should_force_idr());
+
+  tracker.record_encoded(false);  // Frame 2 (P)
+  EXPECT_EQ(tracker.frames_in_gop, 3);
+  EXPECT_FALSE(tracker.should_force_idr());
+
+  tracker.record_encoded(false);  // Frame 3 (P)
+  EXPECT_EQ(tracker.frames_in_gop, 4);
+  EXPECT_TRUE(tracker.should_force_idr());  // Frame 4 must force IDR
+
+  // If the encoder fails to honor the forced IDR, subsequent frames keep requesting one.
+  tracker.record_encoded(false);
+  EXPECT_EQ(tracker.frames_in_gop, 5);
+  EXPECT_TRUE(tracker.should_force_idr());
+
+  // Emitting an IDR resets the GOP counter to 1.
+  tracker.record_encoded(true);
+  EXPECT_EQ(tracker.frames_in_gop, 1);
+  EXPECT_FALSE(tracker.should_force_idr());
+
+  // Drops conservatively advance the GOP counter so dropped inputs cannot delay the forced IDR.
+  tracker.record_dropped();
+  tracker.record_dropped();
+  EXPECT_EQ(tracker.frames_in_gop, 3);
+  EXPECT_FALSE(tracker.should_force_idr());
+  tracker.record_dropped();
+  EXPECT_EQ(tracker.frames_in_gop, 4);
+  EXPECT_TRUE(tracker.should_force_idr());
+
+  // A spontaneous or client-requested early IDR resets the counter cleanly.
+  tracker.record_encoded(true);
+  EXPECT_EQ(tracker.frames_in_gop, 1);
+  EXPECT_FALSE(tracker.should_force_idr());
+}
+
+namespace {
+  std::mutex g_hevc_ffmpeg_log_mutex;
+  int g_hevc_ffmpeg_error_count = 0;
+  std::string g_hevc_ffmpeg_first_error;
+
+  /**
+   * @brief Capture FFmpeg error logs emitted during HEVC long-run decode verification.
+   *
+   * @param ptr FFmpeg AVClass context pointer.
+   * @param level FFmpeg log severity level.
+   * @param fmt printf-style format string.
+   * @param vl Format arguments.
+   */
+  void capture_hevc_ffmpeg_log(void *ptr, int level, const char *fmt, va_list vl) {
+    if (level > AV_LOG_ERROR) {
+      return;
+    }
+    char line[512] = {};
+    int print_prefix = 1;
+    av_log_format_line(ptr, level, fmt, vl, line, sizeof(line), &print_prefix);
+    std::lock_guard<std::mutex> lock(g_hevc_ffmpeg_log_mutex);
+    ++g_hevc_ffmpeg_error_count;
+    if (g_hevc_ffmpeg_first_error.empty()) {
+      g_hevc_ffmpeg_first_error = line;
+    }
+  }
+}  // namespace
+
+TEST(VTEncoder, HevcStandardRateControlDecodesPastPoc2048WithoutErrors) {
+  auto device = platf::vt::make_encode_device(platf::pix_fmt_e::nv12, nullptr, nullptr);
+  ASSERT_NE(device, nullptr);
+
+  // 2560x1440@60 at 4 Mbps reliably triggers low-latency -> standard rate control fallback
+  // on Apple silicon, exercising the exact HEVC standard-RC + DataRateLimits path where
+  // unbounded MaxKeyFrameInterval previously failed at POC 2048 (missing ref POC 2045).
+  video::config_t config {};
+  config.width = 2560;
+  config.height = 1440;
+  config.framerate = 60;
+  config.bitrate = 4000;
+  config.videoFormat = 1;  // HEVC
+  const video::sunshine_colorspace_t colorspace {video::colorspace_e::rec709, false, 8};
+
+  if (!device->init_encoder(config, colorspace)) {
+    GTEST_SKIP() << "Hardware VideoToolbox HEVC encoder unavailable in this environment";
+  }
+
+  // Look up by name rather than AV_CODEC_ID_HEVC so machines with Homebrew FFmpeg headers
+  // ahead of Sunshine's bundled FFmpeg include directory cannot hit codec-ID enum drift.
+  const AVCodec *decoder_codec = avcodec_find_decoder_by_name("hevc");
+  ASSERT_NE(decoder_codec, nullptr);
+  AVCodecContext *decoder_ctx = avcodec_alloc_context3(decoder_codec);
+  ASSERT_NE(decoder_ctx, nullptr);
+  av_opt_set(decoder_ctx, "flags", "low_delay", 0);
+  av_opt_set(decoder_ctx, "thread_type", "slice", 0);
+  av_opt_set_int(decoder_ctx, "threads", 4, 0);
+  ASSERT_EQ(avcodec_open2(decoder_ctx, decoder_codec, nullptr), 0);
+
+  AVPacket *packet = av_packet_alloc();
+  AVFrame *decoded_frame = av_frame_alloc();
+  ASSERT_NE(packet, nullptr);
+  ASSERT_NE(decoded_frame, nullptr);
+
+  {
+    std::lock_guard<std::mutex> lock(g_hevc_ffmpeg_log_mutex);
+    g_hevc_ffmpeg_error_count = 0;
+    g_hevc_ffmpeg_first_error.clear();
+  }
+  const int prev_log_level = av_log_get_level();
+  av_log_set_level(AV_LOG_ERROR);
+  av_log_set_callback(&capture_hevc_ffmpeg_log);
+
+  auto cleanup_ffmpeg = util::fail_guard([&] {
+    av_log_set_callback(&av_log_default_callback);
+    av_log_set_level(prev_log_level);
+    av_frame_free(&decoded_frame);
+    av_packet_free(&packet);
+    avcodec_free_context(&decoder_ctx);
+  });
+
+  // Prepare an IOSurface-backed NV12 image with a smooth gradient so the initial low-latency
+  // session hits its bitrate floor and falls back to standard rate control quickly while
+  // keeping encoded frame sizes modest for fast decode verification.
+  auto frame_img = make_nv12_av_img(config.width, config.height);
+  CVPixelBufferRef pb = frame_img->pixel_buffer->buf;
+  if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+    auto *y_base = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+    const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    for (int y = 0; y < config.height; ++y) {
+      for (int x = 0; x < config.width; ++x) {
+        y_base[static_cast<size_t>(y) * y_stride + static_cast<size_t>(x)] =
+          static_cast<uint8_t>(16 + (((x / 16) + (y / 16)) % 200));
+      }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, 0);
+  }
+  ASSERT_EQ(device->convert(*frame_img), 0);
+
+  // Encode > 3000 non-dropped frames (well past POC 2048) and decode every single packet.
+  constexpr int target_encoded_frames = 3050;
+  int encoded_frames = 0;
+  int decoded_frames = 0;
+  int idr_frames = 0;
+  int dropped_frames = 0;
+  int zero_output_frames = 0;
+  uint64_t next_frame_index = 1;
+  bool request_idr = true;
+  std::vector<uint8_t> padded_buf;
+
+  for (int attempt = 0; encoded_frames < target_encoded_frames && attempt < target_encoded_frames + 200; ++attempt) {
+    // Slightly perturb a small stripe every frame to exercise inter-frame motion/RPS.
+    if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+      auto *y_base = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+      const size_t y_stride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+      const int row = (attempt * 7) % config.height;
+      const int col = (attempt * 13) % (config.width - 64);
+      std::memset(y_base + static_cast<size_t>(row) * y_stride + static_cast<size_t>(col), static_cast<uint8_t>((attempt * 29) & 0xff), 64);
+      CVPixelBufferUnlockBaseAddress(pb, 0);
+    }
+
+    const auto out = device->encode_frame(next_frame_index, request_idr);
+    if (out.dropped) {
+      ++dropped_frames;
+      continue;
+    }
+    ASSERT_FALSE(out.data.empty()) << "Fatal VideoToolbox encode error at attempt " << attempt;
+    if (out.idr) {
+      ++idr_frames;
+      request_idr = false;
+    }
+    ++encoded_frames;
+    ++next_frame_index;
+
+    padded_buf.resize(out.data.size() + AV_INPUT_BUFFER_PADDING_SIZE);
+    std::memcpy(padded_buf.data(), out.data.data(), out.data.size());
+    std::memset(padded_buf.data() + out.data.size(), 0, AV_INPUT_BUFFER_PADDING_SIZE);
+
+    av_packet_unref(packet);
+    packet->data = padded_buf.data();
+    packet->size = static_cast<int>(out.data.size());
+    packet->pts = static_cast<int64_t>(encoded_frames);
+    if (out.idr) {
+      packet->flags |= AV_PKT_FLAG_KEY;
+    }
+
+    const int send_rc = avcodec_send_packet(decoder_ctx, packet);
+    if (send_rc != 0) {
+      std::lock_guard<std::mutex> lock(g_hevc_ffmpeg_log_mutex);
+      FAIL() << "avcodec_send_packet failed at frame " << encoded_frames
+             << " (rc=" << send_rc << ", idr=" << out.idr << ", size=" << out.data.size()
+             << ", err=" << g_hevc_ffmpeg_first_error << ")";
+    }
+    int outputs_for_packet = 0;
+    while (true) {
+      av_frame_unref(decoded_frame);
+      const int recv = avcodec_receive_frame(decoder_ctx, decoded_frame);
+      if (recv == AVERROR(EAGAIN) || recv == AVERROR_EOF) {
+        break;
+      }
+      ASSERT_EQ(recv, 0) << "avcodec_receive_frame failed at frame " << encoded_frames;
+      ++decoded_frames;
+      ++outputs_for_packet;
+    }
+    if (outputs_for_packet == 0) {
+      ++zero_output_frames;
+    }
+  }
+
+  int ffmpeg_errors = 0;
+  std::string first_error;
+  {
+    std::lock_guard<std::mutex> lock(g_hevc_ffmpeg_log_mutex);
+    ffmpeg_errors = g_hevc_ffmpeg_error_count;
+    first_error = g_hevc_ffmpeg_first_error;
+  }
+
+  EXPECT_EQ(encoded_frames, target_encoded_frames) << "dropped=" << dropped_frames;
+  EXPECT_EQ(decoded_frames, encoded_frames) << "zero_output_frames=" << zero_output_frames;
+  EXPECT_EQ(zero_output_frames, 0);
+  EXPECT_EQ(ffmpeg_errors, 0) << "First FFmpeg HEVC decode error: " << first_error;
+  EXPECT_GE(idr_frames, 2) << "Expected at least one periodic IDR within " << target_encoded_frames << " frames";
 }
 #endif

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -136,6 +137,83 @@ namespace platf::vt {
 
     uint32_t window_mask = 0;  ///< Bitmask of the last `WINDOW_SIZE` frame outcomes (1 = dropped).
     std::size_t consecutive_drops = 0;  ///< Current streak of consecutive dropped frames.
+  };
+
+  /**
+   * @brief Safe bounded GOP length for HEVC sessions using standard rate control.
+   *
+   * Apple silicon VideoToolbox HEVC standard rate control with `DataRateLimits` configures
+   * `log2_max_pic_order_cnt_lsb_minus4 = 7` (`MaxPicOrderCntLsb = 2048`) and emits inline 1-ref
+   * short-term RPS on P-frames, then erroneously references SPS RPS 0 (requiring 4 negative
+   * references including POC 2045) when `slice_pic_order_cnt_lsb` wraps to 0 at frame 2048.
+   * Keeping the GOP at 1800 frames (30 s at 60 fps) leaves a 248-frame safety margin below 2048.
+   */
+  inline constexpr int HEVC_STANDARD_MAX_KEYFRAME_INTERVAL = 1800;
+
+  /**
+   * @brief Compute the maximum keyframe interval to declare to a VideoToolbox session.
+   *
+   * @param codec CoreMedia codec type of the session.
+   * @param low_latency Whether the session uses low-latency rate control.
+   * @return Frame count to set as `kVTCompressionPropertyKey_MaxKeyFrameInterval`.
+   */
+  int max_key_frame_interval(CMVideoCodecType codec, bool low_latency);
+
+  /**
+   * @brief Tracks frames elapsed since the last IDR and enforces a bounded GOP backstop.
+   *
+   * When configured with a bounded interval (`0 < interval < INT_MAX`), requests an explicit
+   * keyframe once `max_interval` frames have elapsed since the previous IDR so the stream never
+   * reaches VideoToolbox's HEVC POC 2048 wrap even if `MaxKeyFrameInterval` is ignored or
+   * rate-controller drops skew internal frame counting.
+   */
+  struct keyframe_interval_tracker_t {
+    /**
+     * @brief Configure the tracker for a new compression session.
+     *
+     * @param interval Maximum frames per GOP (`INT_MAX` or `<= 0` disables periodic forced IDRs).
+     */
+    void configure(int interval) {
+      max_interval = (interval > 0 && interval < std::numeric_limits<int>::max()) ? interval : 0;
+      frames_in_gop = 0;
+    }
+
+    /**
+     * @brief Report whether the next submitted frame should force an IDR.
+     *
+     * @return True when a bounded interval is active and `frames_in_gop >= max_interval`.
+     */
+    [[nodiscard]] bool should_force_idr() const {
+      return max_interval > 0 && frames_in_gop >= max_interval;
+    }
+
+    /**
+     * @brief Record a successfully encoded frame.
+     *
+     * @param emitted_idr True when the encoded frame was a sync (IDR) frame.
+     */
+    void record_encoded(bool emitted_idr) {
+      if (emitted_idr) {
+        frames_in_gop = 1;
+      } else if (frames_in_gop < std::numeric_limits<int>::max()) {
+        ++frames_in_gop;
+      }
+    }
+
+    /**
+     * @brief Record a rate-controller frame drop.
+     *
+     * Conservatively advances the GOP counter once a GOP has started so dropped inputs cannot
+     * push an HEVC session past its POC wrap boundary.
+     */
+    void record_dropped() {
+      if (frames_in_gop > 0 && frames_in_gop < std::numeric_limits<int>::max()) {
+        ++frames_in_gop;
+      }
+    }
+
+    int max_interval = 0;  ///< Bounded GOP length in frames (`0` disables periodic forced IDRs).
+    int frames_in_gop = 0;  ///< Frames elapsed in the current GOP (`1` immediately after an IDR).
   };
 
   /**
