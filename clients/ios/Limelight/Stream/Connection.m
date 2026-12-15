@@ -9,7 +9,7 @@
 #import "Connection.h"
 #import "Utils.h"
 #if !TARGET_OS_TV
-#import "TailscaleManager.h"
+#import "SLNetworkRouter.h"
 #endif
 
 #import <VideoToolbox/VideoToolbox.h>
@@ -549,13 +549,14 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     // need to check for that here.
     _streamConfig.encryptionFlags = ENCFLG_ALL;
     
-    BOOL isEmbeddedTailscaleProxy = NO;
+    BOOL isProviderLoopbackProxy = NO;
 #if !TARGET_OS_TV
-    isEmbeddedTailscaleProxy = [TailscaleManager.sharedManager isProxiedLoopbackAddress:config.host];
+    isProviderLoopbackProxy = [SLNetworkRouter.sharedRouter isAnyProviderProxyingLoopbackAddress:config.host] ||
+                              [SLNetworkRouter.sharedRouter isActiveLoopbackAddress:config.host];
 #endif
     BOOL isVpnRemote = [Utils isActiveNetworkVPN] && ![Utils isAddressOnLocalEnInterface:config.host];
-    if (config.remoteRoute || isVpnRemote || isEmbeddedTailscaleProxy) {
-        // Force remote streaming mode and 1024B packet size when over VPN or Tailscale (1280B MTU)
+    if (config.remoteRoute || isVpnRemote || isProviderLoopbackProxy) {
+        // Force remote streaming mode and 1024B packet size when over a VPN or overlay proxy (1280B MTU)
         _streamConfig.streamingRemotely = STREAM_CFG_REMOTE;
         _streamConfig.packetSize = 1024;
     }

@@ -3,6 +3,7 @@ package com.limelight;
 import android.content.SharedPreferences;
 
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.network.MeshRoute;
 import com.limelight.utils.NetHelper;
 
 import org.junit.Test;
@@ -138,6 +139,29 @@ public class DualBitrateAndRouteTest {
         // Tailscale CGNAT/ULA stays Remote even if onLinkLocalNetwork were passed as true
         assertTrue(NetHelper.isRemoteRoute("100.64.0.2", false, false, false, true, true));
         assertTrue(NetHelper.isRemoteRoute("fd7a:115c:a1e0::1", false, false, false, true, true));
+
+        // Normalized route/provider overlay classification (e.g. EasyTier 10.126.x inside RFC1918)
+        assertTrue(NetHelper.isRemoteRoute("10.126.126.42", false, false, false,
+                false, true, MeshRoute.MESH_RELAY, true));
+        assertTrue(NetHelper.isRemoteRoute("10.126.126.42", false, false, false,
+                false, true, null, true));
+        // Active loopback wins over a stale LAN route; real on-link LAN stays LAN.
+        assertTrue(NetHelper.isRemoteRoute("127.0.0.1", false, true, false,
+                false, false, MeshRoute.LAN, false));
+        assertFalse(NetHelper.isRemoteRoute("192.168.1.50", false, false, false,
+                false, true, MeshRoute.LAN, false));
+        // Empty/nil addresses are non-remote unless loopback-target/VPN metadata applies.
+        assertFalse(NetHelper.isRemoteRoute("", false, false, false,
+                false, false, MeshRoute.MESH_RELAY, false));
+        assertFalse(NetHelper.isRemoteRoute(null, false, false, false,
+                false, false, MeshRoute.MESH_RELAY, false));
+        assertTrue(NetHelper.isRemoteRoute("", false, false, true,
+                false, false, MeshRoute.MESH_RELAY, false));
+        assertTrue(NetHelper.isRemoteRoute(null, false, false, false,
+                true, false, MeshRoute.MESH_RELAY, false));
+        // Non-active loopback is not remote even with a stale mesh route.
+        assertFalse(NetHelper.isRemoteRoute("127.0.0.1", false, false, false,
+                false, false, MeshRoute.MESH_RELAY, false));
     }
 
     @Test

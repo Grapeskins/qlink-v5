@@ -35,6 +35,7 @@ import com.limelight.ui.DeviceBrowserPrefs;
 import com.limelight.ui.SideLanternTheme;
 import com.limelight.tailscale.TailscaleDialog;
 import com.limelight.tailscale.TailscaleFastP2pHelper;
+import com.limelight.network.NetworkRouter;
 import com.limelight.tailscale.TailscaleManager;
 import com.limelight.tailscale.TailscaleState;
 import com.limelight.utils.CacheHelper;
@@ -204,6 +205,7 @@ public class PcView extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         inForeground = true;
         TailscaleManager.getInstance(this).registerLifecycleCallbacks(getApplication());
+        NetworkRouter.getInstance(this);
 
         final GlPreferences glPrefs = GlPreferences.readPreferences(this);
         if (!glPrefs.savedFingerprint.equals(Build.FINGERPRINT) || glPrefs.glRenderer.isEmpty()) {
@@ -1101,7 +1103,7 @@ public class PcView extends Activity {
             try {
                 stopComputerUpdates(true);
 
-                httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
+                httpConn = new NvHTTP(PcView.this, ServerHelper.getCurrentAddressFromComputer(computer),
                         computer.httpsPort, managerBinder.getUniqueId(), computer.serverCert,
                         PlatformBinding.getCryptoProvider(PcView.this));
                 if (httpConn.getPairState() == PairState.PAIRED) {
@@ -1193,7 +1195,7 @@ public class PcView extends Activity {
         new Thread(() -> {
             String message;
             try {
-                NvHTTP httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer),
+                NvHTTP httpConn = new NvHTTP(PcView.this, ServerHelper.getCurrentAddressFromComputer(computer),
                         computer.httpsPort, managerBinder.getUniqueId(), computer.serverCert,
                         PlatformBinding.getCryptoProvider(PcView.this));
                 if (httpConn.getPairState() == PairState.PAIRED) {

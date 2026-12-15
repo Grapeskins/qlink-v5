@@ -20,6 +20,8 @@ import android.widget.Toast;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.network.MeshRoute;
+import com.limelight.network.NetworkRouter;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
 import com.sidelantern.tsnet.tsnetmobile.Client;
@@ -160,18 +162,6 @@ public final class TailscaleManager {
 
     public static TailscaleManager getInstanceIfInitialized() {
         return instance;
-    }
-
-    /**
-     * Returns true when the given address points to 127.0.0.1 while an embedded
-     * Tailscale loopback target is active (used to force 1024B WireGuard-safe MTU).
-     */
-    public static boolean isActiveLoopbackTarget(ComputerDetails.AddressTuple address) {
-        TailscaleManager mgr = instance;
-        if (mgr == null || address == null) {
-            return false;
-        }
-        return TailscaleState.isLoopbackProxyActive(address.address, mgr.activeTargetIp);
     }
 
     public static boolean isLoopbackTargetForUuid(String uuid) {
@@ -748,16 +738,6 @@ public final class TailscaleManager {
         return "";
     }
 
-    public String resolveTailscaleIpForHost(String uuid, String hostAddress) {
-        boolean hostRouteIsTailscale = uuid != null && !uuid.isEmpty() && getHostRoute(uuid).isTailscale();
-        return TailscaleFastP2pHelper.resolveTailscaleTargetIp(
-                hostAddress,
-                hostRouteIsTailscale,
-                isLoopbackTargetForUuid(uuid),
-                activeTargetIp,
-                getPersistedTailscaleIp(uuid));
-    }
-
     /**
      * Collects known Tailscale IPs for paired hosts (plus persisted peer bindings not explicitly
      * marked unpaired) so foreground/device-list triggers can pre-warm DISCO paths.
@@ -836,6 +816,8 @@ public final class TailscaleManager {
     public void setTargetBlocking(String targetIp, int basePort) throws Exception {
         final String safeIp = targetIp != null ? targetIp.trim() : "";
         final int safePort = basePort > 0 ? basePort : TailscaleState.DEFAULT_BASE_PORT;
+        String recordedTargetIp = "";
+        String recordedTargetUuid = null;
         synchronized (clientLock) {
             if (client == null) {
                 throw new IllegalStateException("Tailscale client is not running");
@@ -850,6 +832,16 @@ public final class TailscaleManager {
                 persistLastTarget(activeTargetUuid, safeIp, safePort);
             }
             publishState(TailscaleState.parse(client.getStateJSON()));
+            recordedTargetIp = activeTargetIp;
+            recordedTargetUuid = activeTargetUuid;
+        }
+        NetworkRouter router = getRouter();
+        if (router != null) {
+            if (safeIp.isEmpty() || !state.isRunning()) {
+                router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);
+            } else {
+                router.recordActiveTarget(recordedTargetUuid, TailscaleProvider.PROVIDER_ID, recordedTargetIp);
+            }
         }
     }
 
@@ -857,12 +849,41 @@ public final class TailscaleManager {
         if (targetIp != null && targetIp.equals(activeTargetIp)) {
             activeTargetUuid = uuid;
             persistLastTarget(uuid, targetIp, activeTargetBasePort);
+            NetworkRouter router = getRouter();
+            if (router != null) {
+                if (state.isRunning()) {
+                    router.recordActiveTarget(uuid, TailscaleProvider.PROVIDER_ID, targetIp);
+                } else {
+                    router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);
+                }
+            }
         }
     }
 
     public void clearActiveTargetUuidIfMatches(String uuid) {
         if (uuid != null && uuid.equals(activeTargetUuid)) {
             activeTargetUuid = null;
+        }
+    }
+
+    /**
+     * Releases the active 127.0.0.1 loopback proxy target so another mesh provider can bind it.
+     */
+    public void clearTarget() {
+        synchronized (clientLock) {
+            if (client != null) {
+                try {
+                    client.setTarget("", 0);
+                    publishState(TailscaleState.parse(client.getStateJSON()));
+                } catch (Exception e) {
+                    LimeLog.warning("Tailscale clearTarget failed: " + e.getMessage());
+                }
+            }
+            clearTargetMetadata(false);
+        }
+        NetworkRouter router = getRouter();
+        if (router != null) {
+            router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);
         }
     }
 
@@ -987,12 +1008,48 @@ public final class TailscaleManager {
         }
         synchronized (bindingsLock) {
             TailscaleState.PeerBinding previous = peerBindings.get(uuid);
-            if (binding.equals(previous)) {
-                return;
+            if (!binding.equals(previous)) {
+                peerBindings.put(uuid, binding);
+                prefs.edit().putString(KEY_PEER_BINDINGS, TailscaleState.encodeBindings(peerBindings)).apply();
             }
-            peerBindings.put(uuid, binding);
-            prefs.edit().putString(KEY_PEER_BINDINGS, TailscaleState.encodeBindings(peerBindings)).apply();
         }
+        NetworkRouter router = getRouter();
+        if (router != null) {
+            router.bindHost(uuid, new MeshRoute.HostBinding(
+                    TailscaleProvider.PROVIDER_ID,
+                    binding.ip,
+                    binding.peerId,
+                    binding.hostname,
+                    binding.basePort));
+        }
+    }
+
+    private NetworkRouter getRouter() {
+        NetworkRouter router = NetworkRouter.getInstanceIfInitialized();
+        if (router == null && appContext != null) {
+            router = NetworkRouter.getInstance(appContext);
+        }
+        return router;
+    }
+
+    private static MeshRoute mapHostRouteToMeshRoute(TailscaleState.HostRoute route) {
+        return TailscaleState.toMeshRoute(route);
+    }
+
+    private void syncHostRouteToRouter(String uuid, TailscaleState.HostRoute route, String relay) {
+        if (uuid == null || uuid.isEmpty()) {
+            return;
+        }
+        NetworkRouter router = getRouter();
+        if (router == null) {
+            return;
+        }
+        if (route == null || route == TailscaleState.HostRoute.NONE) {
+            router.clearHostRouteForProvider(uuid, TailscaleProvider.PROVIDER_ID);
+            return;
+        }
+        router.setHostRouteForProvider(uuid, mapHostRouteToMeshRoute(route),
+                TailscaleProvider.PROVIDER_ID, relay, TailscaleProvider.PROVIDER_ID);
     }
 
     public void bindHostUuidFromActiveTarget(String uuid, String fallbackHostname, int basePort) {
@@ -1038,6 +1095,10 @@ public final class TailscaleManager {
         }
         if (uuid.equals(lastActiveTargetUuid)) {
             persistLastTarget(null, "", TailscaleState.DEFAULT_BASE_PORT);
+        }
+        NetworkRouter router = getRouter();
+        if (router != null) {
+            router.removeBinding(uuid, TailscaleProvider.PROVIDER_ID);
         }
     }
 
@@ -1108,19 +1169,34 @@ public final class TailscaleManager {
         } else {
             hostRoutes.put(uuid, new TailscaleState.RouteInfo(route, relay));
         }
+        syncHostRouteToRouter(uuid, route, relay);
     }
 
     public void clearHostRoute(String uuid) {
         if (uuid != null && !uuid.isEmpty()) {
             hostRoutes.remove(uuid);
+            NetworkRouter router = getRouter();
+            if (router != null) {
+                router.clearHostRouteForProvider(uuid, TailscaleProvider.PROVIDER_ID);
+            }
         }
     }
 
     public void clearAllTailscaleRoutes() {
+        List<String> removed = new java.util.ArrayList<>();
         for (Map.Entry<String, TailscaleState.RouteInfo> entry : hostRoutes.entrySet()) {
             TailscaleState.RouteInfo info = entry.getValue();
             if (info != null && info.route.isTailscale()) {
-                hostRoutes.remove(entry.getKey());
+                removed.add(entry.getKey());
+            }
+        }
+        for (String uuid : removed) {
+            hostRoutes.remove(uuid);
+        }
+        NetworkRouter router = getRouter();
+        if (router != null) {
+            for (String uuid : removed) {
+                router.clearHostRouteForProvider(uuid, TailscaleProvider.PROVIDER_ID);
             }
         }
     }
@@ -1349,6 +1425,10 @@ public final class TailscaleManager {
         if (clearPersisted) {
             persistLastTarget(null, "", TailscaleState.DEFAULT_BASE_PORT);
         }
+        NetworkRouter router = getRouter();
+        if (router != null) {
+            router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);
+        }
     }
 
     private void loadPersistedState() {
@@ -1454,6 +1534,7 @@ public final class TailscaleManager {
                 if (!updated.equals(existing)) {
                     hostRoutes.put(uuid, updated);
                 }
+                syncHostRouteToRouter(uuid, updated.route, updated.relay);
             }
         }
     }
@@ -1482,10 +1563,32 @@ public final class TailscaleManager {
             beginDirectOptimizationGrace();
         }
         syncTailscaleHostRoutes(resolved);
+        String currentTargetIp = activeTargetIp;
+        String currentTargetUuid = activeTargetUuid;
+        syncProviderStateToRouter(getRouter(), resolved.isRunning(), currentTargetUuid, currentTargetIp);
         mainHandler.post(() -> {
             for (Listener l : listeners) {
                 l.onTailscaleStateChanged(resolved);
             }
         });
+    }
+
+    /**
+     * Syncs provider target metadata and emits a generic router state notification so
+     * upgrade observers work even when the host has no synced route entry yet.
+     */
+    static void syncProviderStateToRouter(NetworkRouter router,
+                                          boolean stateRunning,
+                                          String targetUuid,
+                                          String targetIp) {
+        if (router == null) {
+            return;
+        }
+        if (stateRunning && targetIp != null && !targetIp.isEmpty()) {
+            router.recordActiveTarget(targetUuid, TailscaleProvider.PROVIDER_ID, targetIp);
+        } else {
+            router.clearActiveTargetForProvider(TailscaleProvider.PROVIDER_ID);
+        }
+        router.notifyProviderStateChanged(TailscaleProvider.PROVIDER_ID);
     }
 }

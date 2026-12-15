@@ -265,12 +265,12 @@ TEST(VideoPacingPlanTest, PacesHighBitrateLanStreamsAndClampsAtCeiling) {
  * @brief Verify direct Gigabit LAN stays at 800 Mbps zero-latency pacing while WAN, external Tailscale, and embedded tsnet loopback use smooth micro-batching.
  */
 TEST(VideoPacingPlanTest, RouteClassifierSeparatesDirectLanFromWanTailscaleAndLoopbackTsnet) {
-  // 1. Direct non-Tailscale LAN (192.168.x.x / 10.x.x.x / 172.16.x.x): unconstrained 800 Mbps pacing
+  // 1. Direct non-overlay LAN (192.168.x.x / 10.x.x.x / 172.16.x.x): unconstrained 800 Mbps pacing
   const bool lan_tight = stream::should_use_tight_video_pacing(
     /*is_wan_peer=*/false,
     /*is_loopback_peer=*/false,
-    /*is_tailscale_peer=*/false,
-    /*via_tailscale_proxy=*/false,
+    /*is_overlay_peer=*/false,
+    /*via_overlay_proxy=*/false,
     /*packetsize=*/1392,
     /*effective_bitrate_kbps=*/100000
   );
@@ -288,7 +288,7 @@ TEST(VideoPacingPlanTest, RouteClassifierSeparatesDirectLanFromWanTailscaleAndLo
   EXPECT_EQ(wan_plan.pacing_bps, 17'400'000ULL);
   EXPECT_EQ(wan_plan.send_batch_size, 2U);
 
-  // 3. Embedded tsnet loopback proxy (127.0.0.1): tight smooth pacing whether via_tailscale flag is set
+  // 3. Embedded overlay loopback proxy (127.0.0.1): tight smooth pacing whether via_overlay flag is set
   //    or detected from remote packet size (<= 1024) / remote bitrate (<= 50 Mbps)
   EXPECT_TRUE(stream::should_use_tight_video_pacing(false, true, false, true, 1392, 80000));
   EXPECT_TRUE(stream::should_use_tight_video_pacing(false, true, false, false, 1024, 80000));

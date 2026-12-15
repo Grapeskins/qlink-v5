@@ -28,6 +28,8 @@
 #import "ConnectionHelper.h"
 
 #if !TARGET_OS_TV
+#import "SLNetworkRouter.h"
+#import "SLTailscaleProvider.h"
 #import "StreamModesResponse.h"
 #import "SideLanternNavigationController.h"
 #import "SettingsViewController.h"
@@ -323,7 +325,8 @@ static NSMutableSet* hostList;
     };
     _deviceBrowser.openRemoteAccess = ^{ [weakSelf openRemoteAccess]; };
     _deviceBrowser.backToHosts = ^{ [weakSelf showHostSelectionView]; };
-    [TailscaleManager.sharedManager startIfEnabled];
+    [SLNetworkRouter.sharedRouter registerProvider:SLTailscaleProvider.sharedProvider];
+    [SLTailscaleProvider.sharedProvider startIfEnabled];
     _deviceBrowser.didManageApps = ^{ MainFrameViewController *controller = weakSelf; if (controller) controller->_showHiddenApps = NO; };
     _deviceBrowser.supportsFiles = ^BOOL(TemporaryHost *host) {
         if (host.state != StateOnline || host.pairState != PairStatePaired || !host.serverCert || !host.activeAddress) return NO;
@@ -986,14 +989,19 @@ static NSMutableSet* hostList;
 #endif
     
 #if !TARGET_OS_TV
-    BOOL isRemoteRoute = [TailscaleManager.sharedManager isRemoteRouteForAddress:app.host.activeAddress
-                                                                        hostUUID:app.host.uuid
-                                                                       vpnActive:[Utils isActiveNetworkVPN]];
+    SLNetworkRouter *networkRouter = SLNetworkRouter.sharedRouter;
+    BOOL onLinkLAN = [Utils isAddressOnLocalEnInterface:app.host.activeAddress];
+    BOOL isRemoteRoute = [networkRouter isRemoteRouteForAddress:app.host.activeAddress
+                                                      hostUUID:app.host.uuid
+                                                     vpnActive:[Utils isActiveNetworkVPN]
+                                                     onLinkLAN:onLinkLAN];
     _streamConfig.remoteRoute = isRemoteRoute;
-    _streamConfig.tailscaleTargetIP = [TailscaleManager.sharedManager tailscaleTargetIPForStreamAddress:app.host.activeAddress
-                                                                                                   host:app.host];
+    _streamConfig.remoteTargetIP = [networkRouter targetIPForStreamAddress:app.host.activeAddress
+                                                                 hostUUID:app.host.uuid];
     _streamConfig.bitRate = isRemoteRoute ? [streamSettings.remoteBitrate intValue] : [streamSettings.bitrate intValue];
 #else
+    // tvOS target intentionally has no embedded mesh provider/router; retain legacy CGNAT/VPN-only
+    // remote classification for the TV stream-launch path.
     BOOL onLinkLAN = [Utils isAddressOnLocalEnInterface:app.host.activeAddress];
     BOOL isRemoteRoute = [Utils isTailscaleCGNATAddress:app.host.activeAddress] ||
                          ([Utils isActiveNetworkVPN] && !onLinkLAN);

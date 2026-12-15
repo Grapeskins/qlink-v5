@@ -406,6 +406,26 @@ namespace {
     CHECK(wan_sc.streamingRemotely == STREAM_CFG_REMOTE);
     CHECK(wan_sc.packetSize == kRemotePacketSize);
 
+    // Generic overlay / mesh:* routes also resolve to STREAM_CFG_REMOTE + 1024B
+    StartCommand overlay_cmd;
+    overlay_cmd.host_address = "10.126.126.1";
+    overlay_cmd.route = "overlay";
+    overlay_cmd.packet_size = 1392;
+    STREAM_CONFIGURATION overlay_sc {};
+    populate_stream_configuration(overlay_cmd, overlay_sc);
+    CHECK(is_remote_stream_route(overlay_cmd));
+    CHECK(overlay_sc.streamingRemotely == STREAM_CFG_REMOTE);
+    CHECK(overlay_sc.packetSize == kRemotePacketSize);
+
+    StartCommand mesh_cmd;
+    mesh_cmd.host_address = "10.126.126.2";
+    mesh_cmd.route = "mesh:easytier";
+    STREAM_CONFIGURATION mesh_sc {};
+    populate_stream_configuration(mesh_cmd, mesh_sc);
+    CHECK(is_remote_stream_route(mesh_cmd));
+    CHECK(mesh_sc.streamingRemotely == STREAM_CFG_REMOTE);
+    CHECK(mesh_sc.packetSize == kRemotePacketSize);
+
     // Direct LAN connection (explicit route or RFC1918 auto) keeps STREAM_CFG_LOCAL + 1392B packets
     StartCommand lan_cmd;
     lan_cmd.host_address = "192.168.1.28";

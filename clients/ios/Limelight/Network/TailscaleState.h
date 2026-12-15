@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import "SLMeshProvider.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -38,11 +39,7 @@ FOUNDATION_EXPORT NSTimeInterval const TailscaleDirectUpgradeDebounceDuration;
 FOUNDATION_EXPORT NSInteger const TailscaleRelaySafeBitrateKbps;
 FOUNDATION_EXPORT NSInteger const TailscalePreLaunchDirectWaitTimeoutMs;
 
-typedef struct {
-    NSInteger effectiveBitrateKbps;
-    NSInteger savedTargetRemoteBitrateKbps;
-    BOOL relayBitrateCapped;
-} TailscaleRelayBitratePlan;
+typedef SLRelayBitratePlan TailscaleRelayBitratePlan;
 
 typedef void (^TailscaleRelayUpgradeSchedule)(NSTimeInterval delay, void (^operation)(void));
 typedef void (^TailscaleRelayUpgradeRestoreHandler)(NSInteger targetBitrateKbps);
@@ -158,6 +155,7 @@ TailscaleStatusBadgeKind TailscaleResolveStatusBadgeKind(BOOL isOnline,
                                                          BOOL inDirectGraceWindow,
                                                          BOOL detailed,
                                                          BOOL tailscaleReconnecting);
+SLHostRoute SLHostRouteFromTailscaleHostRoute(TailscaleHostRoute route);
 TailscaleRelayBitratePlan TailscaleResolveRelayBitratePlan(NSInteger userRemoteBitrateKbps,
                                                            NSString * _Nullable connectionMode);
 

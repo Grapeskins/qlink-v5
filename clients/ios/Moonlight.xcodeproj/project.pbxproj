@@ -71,6 +71,9 @@
 		AABB0015202611210000000A /* KeyboardShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = AABB00152026112100000009 /* KeyboardShortcuts.strings */; };
 		AABB00172026120800000003 /* TailscaleState.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00172026120800000002 /* TailscaleState.m */; };
 		AABB00172026120800000006 /* TailscaleManager.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00172026120800000005 /* TailscaleManager.m */; };
+		AABB00172026121500000003 /* SLMeshProvider.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00172026121500000002 /* SLMeshProvider.m */; };
+		AABB00172026121500000006 /* SLNetworkRouter.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00172026121500000005 /* SLNetworkRouter.m */; };
+		AABB00172026121500000009 /* SLTailscaleProvider.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00172026121500000008 /* SLTailscaleProvider.m */; };
 		AABB00172026120800000009 /* TailscaleViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00172026120800000008 /* TailscaleViewController.m */; };
 		AABB0017202612080000000B /* TsnetMobile.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AABB0017202612080000000A /* TsnetMobile.xcframework */; };
 		AABB00182026121100000003 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
@@ -303,6 +306,12 @@
 		AABB00172026120800000002 /* TailscaleState.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = TailscaleState.m; sourceTree = "<group>"; };
 		AABB00172026120800000004 /* TailscaleManager.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TailscaleManager.h; sourceTree = "<group>"; };
 		AABB00172026120800000005 /* TailscaleManager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = TailscaleManager.m; sourceTree = "<group>"; };
+		AABB00172026121500000001 /* SLMeshProvider.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLMeshProvider.h; sourceTree = "<group>"; };
+		AABB00172026121500000002 /* SLMeshProvider.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLMeshProvider.m; sourceTree = "<group>"; };
+		AABB00172026121500000004 /* SLNetworkRouter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLNetworkRouter.h; sourceTree = "<group>"; };
+		AABB00172026121500000005 /* SLNetworkRouter.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLNetworkRouter.m; sourceTree = "<group>"; };
+		AABB00172026121500000007 /* SLTailscaleProvider.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLTailscaleProvider.h; sourceTree = "<group>"; };
+		AABB00172026121500000008 /* SLTailscaleProvider.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLTailscaleProvider.m; sourceTree = "<group>"; };
 		AABB00172026120800000007 /* TailscaleViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = TailscaleViewController.h; sourceTree = "<group>"; };
 		AABB00172026120800000008 /* TailscaleViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = TailscaleViewController.m; sourceTree = "<group>"; };
 		AABB00182026121100000001 /* VirtualGamepadLayout.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = VirtualGamepadLayout.h; sourceTree = "<group>"; };
@@ -801,6 +810,12 @@
 				AABB00172026120800000002 /* TailscaleState.m */,
 				AABB00172026120800000004 /* TailscaleManager.h */,
 				AABB00172026120800000005 /* TailscaleManager.m */,
+				AABB00172026121500000001 /* SLMeshProvider.h */,
+				AABB00172026121500000002 /* SLMeshProvider.m */,
+				AABB00172026121500000004 /* SLNetworkRouter.h */,
+				AABB00172026121500000005 /* SLNetworkRouter.m */,
+				AABB00172026121500000007 /* SLTailscaleProvider.h */,
+				AABB00172026121500000008 /* SLTailscaleProvider.m */,
 				FB89460F19F646E200339C8A /* HttpManager.h */,
 				FB89461019F646E200339C8A /* HttpManager.m */,
 				FB9AFD351A7E02DB00872C98 /* HttpRequest.h */,
@@ -1111,6 +1126,9 @@
 				AABB00082026112000000003 /* ManualVideoSettings.m in Sources */,
 				AABB00172026120800000003 /* TailscaleState.m in Sources */,
 				AABB00172026120800000006 /* TailscaleManager.m in Sources */,
+				AABB00172026121500000003 /* SLMeshProvider.m in Sources */,
+				AABB00172026121500000006 /* SLNetworkRouter.m in Sources */,
+				AABB00172026121500000009 /* SLTailscaleProvider.m in Sources */,
 				AABB00172026120800000009 /* TailscaleViewController.m in Sources */,
 				AABB00092026112000000003 /* ManualVideoController.m in Sources */,
 				AABB00032026112000000003 /* SettingsChoiceView.m in Sources */,

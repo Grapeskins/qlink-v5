@@ -1,5 +1,7 @@
 package com.limelight.tailscale;
 
+import com.limelight.network.MeshRoute;
+
 import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -380,7 +382,7 @@ public final class TailscaleFastP2pHelper {
          * Evaluates pre-launch bitrate cap after {@code waitForDirect} settles.
          * Never mutates persisted preferences; only determines the session launch bitrate.
          */
-        public synchronized PreLaunchResult evaluatePreLaunch(boolean isTailscaleRoute,
+        public synchronized PreLaunchResult evaluatePreLaunch(boolean isOverlayRoute,
                                                               String connectionMode,
                                                               int userRemoteBitrateKbps) {
             this.userManuallyAdjustedBitrate = false;
@@ -391,7 +393,7 @@ public final class TailscaleFastP2pHelper {
             this.savedTargetRemoteBitrateKbps = userRemoteBitrateKbps;
 
             String normalizedMode = normalizeMode(connectionMode);
-            if (isTailscaleRoute && TailscaleState.MODE_RELAY.equals(normalizedMode)) {
+            if (isOverlayRoute && TailscaleState.MODE_RELAY.equals(normalizedMode)) {
                 int cappedBitrate = computeRelayCappedBitrateKbps(userRemoteBitrateKbps);
                 if (userRemoteBitrateKbps > RELAY_SAFE_BITRATE_KBPS && cappedBitrate < userRemoteBitrateKbps) {
                     this.relayBitrateCapped = true;
@@ -403,6 +405,16 @@ public final class TailscaleFastP2pHelper {
             this.relayBitrateCapped = false;
             this.activeSessionBitrateKbps = userRemoteBitrateKbps;
             return new PreLaunchResult(userRemoteBitrateKbps, false, userRemoteBitrateKbps);
+        }
+
+        /**
+         * Evaluates pre-launch relay capping from a normalized {@link MeshRoute} decision
+         * so any overlay provider (Tailscale, EasyTier, etc.) receives identical protection.
+         */
+        public synchronized PreLaunchResult evaluatePreLaunch(MeshRoute normalizedRoute,
+                                                              String connectionMode,
+                                                              int userRemoteBitrateKbps) {
+            return evaluatePreLaunch(isOverlayRoute(normalizedRoute), connectionMode, userRemoteBitrateKbps);
         }
 
         public synchronized boolean shouldObserveDirectUpgrade() {
@@ -610,5 +622,9 @@ public final class TailscaleFastP2pHelper {
         public synchronized boolean isRestoreInFlight() {
             return restoreInFlight;
         }
+    }
+
+    public static boolean isOverlayRoute(MeshRoute route) {
+        return route != null && route.isMesh();
     }
 }

@@ -332,7 +332,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
                 if (art != null && art.isFile()) {
                     bmp = BitmapFactory.decodeFile(art.getAbsolutePath());
                 } else if (computer.state == ComputerDetails.State.ONLINE && managerBinder != null && computer.activeAddress != null) {
-                    NvHTTP http = new NvHTTP(computer.activeAddress, computer.httpsPort, managerBinder.getUniqueId(),
+                    NvHTTP http = new NvHTTP(AppView.this, computer.activeAddress, computer.httpsPort, managerBinder.getUniqueId(),
                             computer.serverCert, com.limelight.binding.PlatformBinding.getCryptoProvider(AppView.this));
                     try (java.io.InputStream in = http.getBoxArt(app)) {
                         bmp = BitmapFactory.decodeStream(in);
@@ -907,6 +907,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
             String message;
             try {
                 NvHTTP httpConn = new NvHTTP(
+                        AppView.this,
                         ServerHelper.getCurrentAddressFromComputer(computer),
                         computer.httpsPort,
                         managerBinder.getUniqueId(),

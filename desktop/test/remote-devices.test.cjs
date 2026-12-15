@@ -71,13 +71,16 @@ test('mergeRemoteDevices propagates directIpFamily for Tailscale peers including
   assert.equal(byAddr['100.64.0.24'].connectionMode, 'relay');
   assert.equal(byAddr['100.64.0.24'].directIpFamily, '');
 
-  // LAN host must never inherit Tailscale connectionMode/directIpFamily
+  // Reachable LAN host must never inherit Tailscale connectionMode/directIpFamily
   const lanMerged = mergeRemoteDevices({
     localAddresses: ['192.168.1.36'],
     localPort: 47989,
     tailscaleEnabled: true,
     savedHosts: [
       { id: 'host:lan', name: 'LAN Box', address: '192.168.1.50', port: 47989, route: 'lan', paired: true }
+    ],
+    lanHosts: [
+      { id: 'lan:192.168.1.50:47989', name: 'LAN Box', address: '192.168.1.50', port: 47989 }
     ],
     tailscalePeers: [
       { id: 'p-lan', hostname: 'lan-box-sl-server', ip: '192.168.1.50', os: 'windows', online: true, sideLanternHost: true, connectionMode: 'direct', directIpFamily: 'ipv6' }

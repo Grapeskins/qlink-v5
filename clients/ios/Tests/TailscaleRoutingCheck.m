@@ -8,6 +8,7 @@
 #import "HttpManager.h"
 #import "HttpRequest.h"
 #import "DataManager.h"
+#import "SLNetworkRouter.h"
 #include <assert.h>
 
 // Minimal runtime stubs so we can execute the real TailscaleState, TailscaleManager,
@@ -381,6 +382,10 @@ int main(void) {
             [mgr bindHostUUID:@"uuid-a" toTailscaleIP:@"100.64.1.9" peerID:@"peer-a" hostname:@"studio-sl-server" basePort:47989];
             [mgr setHostRoute:TailscaleHostRouteTailscaleRelay relay:@"hkg" forUUID:@"uuid-a"];
             [mgr setHostRoute:TailscaleHostRouteLAN relay:nil forUUID:@"uuid-lan"];
+            assert([SLNetworkRouter.sharedRouter hostRouteForUUID:@"uuid-a"] == SLHostRouteMeshRelay);
+            assert([[SLNetworkRouter.sharedRouter hostProviderIdForUUID:@"uuid-a"] isEqualToString:@"tailscale"]);
+            assert([[SLNetworkRouter.sharedRouter hostRelayForUUID:@"uuid-a"] isEqualToString:@"hkg"]);
+            assert([SLNetworkRouter.sharedRouter hostRouteForUUID:@"uuid-lan"] == SLHostRouteLAN);
 
             // Entering Running from Stopped automatically opens the 2.0s direct-optimization grace window
             assert(mgr.directGraceUntil != nil);
@@ -433,6 +438,9 @@ int main(void) {
             assert([mgr hostRouteForUUID:@"uuid-a"] == TailscaleHostRouteTailscaleDirect);
             assert([mgr hostRelayForUUID:@"uuid-a"] == nil);
             assert([mgr hostRouteForUUID:@"uuid-lan"] == TailscaleHostRouteLAN);
+            assert([SLNetworkRouter.sharedRouter hostRouteForUUID:@"uuid-a"] == SLHostRouteMeshDirect);
+            assert([SLNetworkRouter.sharedRouter hostRelayForUUID:@"uuid-a"] == nil);
+            assert([SLNetworkRouter.sharedRouter hostRouteForUUID:@"uuid-lan"] == SLHostRouteLAN);
 
             // tailscaleIPsForHosts: deduplicates persisted, CGNAT, and matched peer IPs
             TemporaryHost *hostA = [[TemporaryHost alloc] init];
@@ -454,6 +462,11 @@ int main(void) {
             assert([[mgr tailscaleTargetIPForStreamAddress:@"100.64.1.20:47989" host:hostB] isEqualToString:@"100.64.1.20"]);
             assert([mgr tailscaleTargetIPForStreamAddress:@"192.168.1.50:47989" host:hostA] == nil);
             assert([mgr tailscaleTargetIPForStreamAddress:@"203.0.113.10:47989" host:hostA] == nil);
+
+            // Clearing a manager route clears the corresponding router route/provider/relay.
+            [mgr clearHostRouteForUUID:@"uuid-a"];
+            assert([SLNetworkRouter.sharedRouter hostRouteForUUID:@"uuid-a"] == SLHostRouteNone);
+            assert([SLNetworkRouter.sharedRouter hostProviderIdForUUID:@"uuid-a"] == nil);
         }
 
         [defaults removePersistentDomainForName:suiteName];

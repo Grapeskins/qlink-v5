@@ -1,5 +1,6 @@
 package com.limelight.nvstream.http;
 
+import android.content.Context;
 import android.os.Build;
 
 import java.io.FileNotFoundException;
@@ -48,10 +49,10 @@ import org.xmlpull.v1.XmlPullParserFactory;
 
 import com.limelight.BuildConfig;
 import com.limelight.LimeLog;
+import com.limelight.network.NetworkRouter;
 import com.limelight.nvstream.ConnectionContext;
 import com.limelight.nvstream.http.PairingManager.PairState;
 import com.limelight.nvstream.jni.MoonBridge;
-import com.limelight.tailscale.TailscaleManager;
 import com.limelight.tailscale.TailscaleState;
 import com.limelight.utils.DeviceNameHelper;
 
@@ -92,6 +93,7 @@ public class NvHTTP {
     private X509TrustManager trustManager;
     private X509KeyManager keyManager;
     private X509Certificate serverCert;
+    private LimelightCryptoProvider cryptoProvider;
 
     void setServerCert(X509Certificate serverCert) {
         this.serverCert = serverCert;
@@ -212,14 +214,24 @@ public class NvHTTP {
     }
     
     public NvHTTP(ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
+        this(NetworkRouter.getInstanceIfInitialized(), address, httpsPort, uniqueId, serverCert, cryptoProvider);
+    }
+
+    public NvHTTP(Context appContext, ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
+        this(appContext != null ? NetworkRouter.getInstance(appContext) : NetworkRouter.getInstanceIfInitialized(),
+                address, httpsPort, uniqueId, serverCert, cryptoProvider);
+    }
+
+    NvHTTP(NetworkRouter router, ComputerDetails.AddressTuple address, int httpsPort, String uniqueId, X509Certificate serverCert, LimelightCryptoProvider cryptoProvider) throws IOException {
         // Use the same UID for all Moonlight clients so we can quit games
         // started by other Moonlight clients.
         this.uniqueId = "0123456789ABCDEF";
 
         this.serverCert = serverCert;
+        this.cryptoProvider = cryptoProvider;
 
-        boolean activeLoopback = TailscaleManager.isActiveLoopbackTarget(address);
-        this.useRemoteTimeouts = shouldUseRemoteTimeouts(address != null ? address.address : null, activeLoopback);
+        String hostAddress = address != null ? address.address : null;
+        this.useRemoteTimeouts = shouldUseRemoteTimeouts(router, hostAddress);
         initializeHttpState(cryptoProvider, this.useRemoteTimeouts);
 
         this.httpsPort = httpsPort;
@@ -444,7 +456,19 @@ public class NvHTTP {
     }
 
     public static boolean shouldUseRemoteTimeouts(String hostAddress, boolean activeLoopbackTarget) {
-        if (activeLoopbackTarget) {
+        return shouldUseRemoteTimeouts(hostAddress, activeLoopbackTarget, false);
+    }
+
+    public static boolean shouldUseRemoteTimeouts(NetworkRouter router, String hostAddress) {
+        boolean activeLoopback = router != null && router.isActiveLoopbackAddress(hostAddress);
+        boolean providerOverlay = router != null && router.isProviderOverlayTransportAddress(hostAddress);
+        return shouldUseRemoteTimeouts(hostAddress, activeLoopback, providerOverlay);
+    }
+
+    public static boolean shouldUseRemoteTimeouts(String hostAddress,
+                                                  boolean activeLoopbackTarget,
+                                                  boolean providerOverlayAddress) {
+        if (activeLoopbackTarget || providerOverlayAddress) {
             return true;
         }
         if (hostAddress == null || hostAddress.trim().isEmpty()) {
@@ -464,8 +488,26 @@ public class NvHTTP {
         return useRemoteTimeouts;
     }
 
+    int getLongConnectTimeoutMillisForTest() {
+        return httpClientLongConnectTimeout.connectTimeoutMillis();
+    }
+
+    int getShortConnectTimeoutMillisForTest() {
+        return httpClientShortConnectTimeout.connectTimeoutMillis();
+    }
+
+    int getReadTimeoutMillisForTest() {
+        return httpClientLongConnectTimeout.readTimeoutMillis();
+    }
+
     public void setUseRemoteTimeouts(boolean useRemoteTimeouts) {
+        if (this.useRemoteTimeouts == useRemoteTimeouts) {
+            return;
+        }
         this.useRemoteTimeouts = useRemoteTimeouts;
+        if (cryptoProvider != null) {
+            initializeHttpState(cryptoProvider, useRemoteTimeouts);
+        }
     }
 
     public boolean hasPinnedServerCert() {

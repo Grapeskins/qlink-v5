@@ -20,7 +20,8 @@
 #import "ManualVideoController.h"
 #import "HttpManager.h"
 #import "OnScreenControlsEditorView.h"
-#import "TailscaleManager.h"
+#import "SLNetworkRouter.h"
+#import "TailscaleState.h"
 
 static BOOL StreamHasTextResponder(UIView *view) {
     if (view.isFirstResponder && [view conformsToProtocol:@protocol(UITextInput)]) return YES;
@@ -106,7 +107,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     UILayoutGuide *_keyboardViewportGuide;
     ManualVideoController *_manualVideoController;
     TailscaleRelayUpgradeController *_relayUpgradeController;
-    BOOL _observingTailscaleForUpgrade;
+    BOOL _observingNetworkRouteForUpgrade;
     UIView *_streamNoticeBanner;
     UILabel *_streamNoticeLabel;
     dispatch_block_t _streamNoticeDismissBlock;
@@ -1070,7 +1071,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 - (void)setupRelayUpgradeObserverIfNeeded {
     if (!self.streamConfig.relayBitrateCapped ||
         self.streamConfig.savedTargetRemoteBitrateKbps <= self.streamConfig.bitRate ||
-        self.streamConfig.tailscaleTargetIP.length == 0) {
+        self.streamConfig.remoteTargetIP.length == 0) {
         return;
     }
     [self showStreamNoticeToast:NSLocalizedStringFromTable(@"stream.relay_bitrate_capped", @"StreamTarget", nil)];
@@ -1099,7 +1100,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
                                                                             height:current.height
                                                                          frameRate:current.frameRate
                                                                            bitrate:targetBitrateKbps];
-        Log(LOG_I, @"Tailscale upgraded to direct P2P; restoring remote bitrate to %ld kbps", (long)targetBitrateKbps);
+        Log(LOG_I, @"Overlay route upgraded to direct P2P; restoring remote bitrate to %ld kbps", (long)targetBitrateKbps);
         [controller->_manualVideoController requestSettings:restored
                                                      fields:ManualVideoBitrate
                                               bitrateBudget:targetBitrateKbps];
@@ -1111,29 +1112,30 @@ static BOOL StreamHasTextResponder(UIView *view) {
     if (_manualVideoController.available) {
         [_relayUpgradeController markManualVideoReady];
     }
-    if (!_observingTailscaleForUpgrade) {
-        _observingTailscaleForUpgrade = YES;
+    if (!_observingNetworkRouteForUpgrade) {
+        _observingNetworkRouteForUpgrade = YES;
         [NSNotificationCenter.defaultCenter addObserver:self
-                                               selector:@selector(handleTailscaleStateUpdatedForUpgrade)
-                                                   name:TailscaleManagerDidUpdateStateNotification
+                                               selector:@selector(handleNetworkRouteUpdatedForUpgrade)
+                                                   name:SLNetworkRouterDidUpdateStateNotification
                                                  object:nil];
     }
-    [self handleTailscaleStateUpdatedForUpgrade];
+    [self handleNetworkRouteUpdatedForUpgrade];
 }
 
-- (void)handleTailscaleStateUpdatedForUpgrade {
+- (void)handleNetworkRouteUpdatedForUpgrade {
     if (_relayUpgradeController == nil || _isReturningToMainFrame) return;
-    NSString *mode = [TailscaleManager.sharedManager connectionModeForIP:self.streamConfig.tailscaleTargetIP];
+    NSString *mode = [SLNetworkRouter.sharedRouter connectionModeForHostUUID:self.streamConfig.settingsHost.uuid
+                                                                    targetIP:self.streamConfig.remoteTargetIP];
     [_relayUpgradeController handleConnectionMode:mode];
 }
 
 - (void)teardownRelayUpgradeObserver {
     [_relayUpgradeController invalidate];
     _relayUpgradeController = nil;
-    if (_observingTailscaleForUpgrade) {
-        _observingTailscaleForUpgrade = NO;
+    if (_observingNetworkRouteForUpgrade) {
+        _observingNetworkRouteForUpgrade = NO;
         [NSNotificationCenter.defaultCenter removeObserver:self
-                                                      name:TailscaleManagerDidUpdateStateNotification
+                                                      name:SLNetworkRouterDidUpdateStateNotification
                                                     object:nil];
     }
     [self hideStreamNoticeToastAnimated:NO];

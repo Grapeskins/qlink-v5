@@ -1,4 +1,5 @@
 #import "TailscaleManager.h"
+#import "SLNetworkRouter.h"
 #import "TemporaryHost.h"
 #import "Utils.h"
 #import <UIKit/UIKit.h>
@@ -456,6 +457,8 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     return [self connectionModeForIP:targetIP inState:snapshot relayOut:nil];
 }
 
+// Legacy Phase 1.5 compatibility helper (checks only); production launch uses
+// SLNetworkRouter targetIPForStreamAddress:hostUUID:.
 - (nullable NSString *)tailscaleTargetIPForStreamAddress:(nullable NSString *)address host:(nullable TemporaryHost *)host {
     if (!self.enabled || self.state.phase != TailscalePhaseRunning) {
         return nil;
@@ -489,12 +492,25 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
 }
 
 - (void)setActiveTargetUuid:(nullable NSString *)uuid {
+    NSString *syncedTargetIP = nil;
+    NSString *syncedUUID = nil;
+    BOOL isRunning = NO;
     @synchronized(self) {
         _activeTargetUuid = uuid.length > 0 ? [uuid copy] : nil;
         if (_activeTargetUuid.length > 0) {
             _lastActiveTargetUuid = [_activeTargetUuid copy];
             [_defaults setObject:_lastActiveTargetUuid forKey:kTailscaleLastTargetUuidDefaultsKey];
         }
+        syncedTargetIP = [_activeTargetIP copy];
+        syncedUUID = [_activeTargetUuid copy];
+        isRunning = _state.phase == TailscalePhaseRunning;
+    }
+    if (syncedTargetIP.length > 0 && isRunning) {
+        [[SLNetworkRouter sharedRouter] noteActiveTargetForHostUUID:syncedUUID
+                                                         providerId:@"tailscale"
+                                                            targetIP:syncedTargetIP];
+    } else {
+        [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
     }
 }
 
@@ -527,6 +543,8 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     }
 }
 
+// Legacy Phase 1.5 compatibility helper (checks only); production classification uses
+// SLNetworkRouter isRemoteRouteForAddress:hostUUID:vpnActive:onLinkLAN:.
 - (BOOL)isRemoteRouteForAddress:(nullable NSString *)addressPortString
                        hostUUID:(nullable NSString *)hostUUID
                       vpnActive:(BOOL)vpnActive {
@@ -601,6 +619,12 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         _hostBindings[uuid] = entry;
         [_defaults setObject:[_hostBindings copy] forKey:kTailscaleHostBindingsDefaultsKey];
     }
+    SLMeshHostBinding *v2Binding = [[SLMeshHostBinding alloc] initWithProviderId:@"tailscale"
+                                                                          peerIP:ip
+                                                                          peerID:peerID
+                                                                        hostname:hostname
+                                                                        basePort:resolvedPort];
+    [[SLNetworkRouter sharedRouter] bindHostUUID:uuid binding:v2Binding];
 }
 
 - (nullable NSString *)persistedTailscaleIPForHostUUID:(nullable NSString *)uuid {
@@ -628,6 +652,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         [_hostRoutes removeObjectForKey:uuid];
         [_hostRelays removeObjectForKey:uuid];
     }
+    [[SLNetworkRouter sharedRouter] removeBindingForHostUUID:uuid providerId:@"tailscale"];
 }
 
 - (nullable TailscalePeer *)matchingOnlinePeerForHost:(nullable TemporaryHost *)host {
@@ -765,6 +790,15 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
             }
         }
     }
+    if (route == TailscaleHostRouteNone) {
+        [[SLNetworkRouter sharedRouter] clearHostRouteForUUID:uuid providerId:@"tailscale"];
+    } else {
+        (void)[[SLNetworkRouter sharedRouter] setHostRoute:SLHostRouteFromTailscaleHostRoute(route)
+                                                providerId:@"tailscale"
+                                                     relay:relay
+                                                   forUUID:uuid
+                                      preservingProviderId:@"tailscale"];
+    }
     if (changed) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [NSNotificationCenter.defaultCenter postNotificationName:TailscaleManagerDidUpdateStateNotification object:self];
@@ -787,6 +821,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     for (NSString *uuid in toRemove) {
         [_hostRoutes removeObjectForKey:uuid];
         [_hostRelays removeObjectForKey:uuid];
+        [[SLNetworkRouter sharedRouter] clearHostRouteForUUID:uuid providerId:@"tailscale"];
     }
 }
 
@@ -825,12 +860,21 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                 [_hostRelays removeObjectForKey:uuid];
             }
         }
+        TailscaleHostRoute finalRoute = (TailscaleHostRoute)_hostRoutes[uuid].integerValue;
+        NSString *finalRelay = _hostRelays[uuid];
+        (void)[[SLNetworkRouter sharedRouter] setHostRoute:SLHostRouteFromTailscaleHostRoute(finalRoute)
+                                                providerId:@"tailscale"
+                                                     relay:finalRelay
+                                                   forUUID:uuid
+                                      preservingProviderId:@"tailscale"];
     }
 }
 
 - (void)publishState:(TailscaleState *)newState {
     BOOL enteredRunning = NO;
     NSArray<NSString *> *boundIPsToWarm = nil;
+    NSString *routerTargetIP = nil;
+    NSString *routerTargetUUID = nil;
     @synchronized(self) {
         TailscalePhase previousPhase = _state.phase;
         if (_isRecovering && (newState.phase == TailscalePhaseStopped || newState.phase == TailscalePhaseStarting)) {
@@ -855,7 +899,17 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                 boundIPsToWarm = [self allKnownBoundTailscaleIPsLocked];
             }
         }
+        routerTargetIP = _state.phase == TailscalePhaseRunning ? [_activeTargetIP copy] : nil;
+        routerTargetUUID = [_activeTargetUuid copy];
     }
+    if (routerTargetIP.length > 0) {
+        [[SLNetworkRouter sharedRouter] noteActiveTargetForHostUUID:routerTargetUUID
+                                                         providerId:@"tailscale"
+                                                            targetIP:routerTargetIP];
+    } else {
+        [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
+    }
+    [[SLNetworkRouter sharedRouter] notifyProviderStateChangedForProviderId:@"tailscale"];
     if (enteredRunning) {
         [self beginDirectGraceWindow];
         if (boundIPsToWarm.count > 0) {
@@ -986,6 +1040,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                 [self clearAllTailscaleHostRoutesLocked];
                 [self clearDirectGraceWindowLocked];
             }
+            [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
         }
 #else
         error = [NSError errorWithDomain:@"SideLantern.Tailscale"
@@ -1043,6 +1098,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
             [self clearAllTailscaleHostRoutesLocked];
             [self clearDirectGraceWindowLocked];
         }
+        [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
 #endif
         if (completion != nil) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1488,6 +1544,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
             [self->_defaults removeObjectForKey:kTailscaleLastTargetIPDefaultsKey];
             [self->_defaults removeObjectForKey:kTailscaleLastTargetUuidDefaultsKey];
         }
+        [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
     });
 }
 

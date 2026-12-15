@@ -18,7 +18,7 @@
 #import "HttpRequest.h"
 #import "IdManager.h"
 #if !TARGET_OS_TV
-#import "TailscaleManager.h"
+#import "SLNetworkRouter.h"
 #endif
 
 #include <math.h>
@@ -49,14 +49,17 @@
     [CryptoManager generateKeyPairUsingSSL];
 
 #if !TARGET_OS_TV
-    TailscaleManager *tsManager = TailscaleManager.sharedManager;
-    NSString *tailscaleTargetIP = _config.tailscaleTargetIP;
-    if (tailscaleTargetIP.length == 0) {
-        tailscaleTargetIP = [tsManager tailscaleTargetIPForStreamAddress:_config.host host:_config.settingsHost];
-        _config.tailscaleTargetIP = tailscaleTargetIP;
+    SLNetworkRouter *networkRouter = SLNetworkRouter.sharedRouter;
+    NSString *remoteTargetIP = _config.remoteTargetIP;
+    NSString *streamHostUUID = _config.settingsHost.uuid;
+    if (remoteTargetIP.length == 0) {
+        remoteTargetIP = [networkRouter targetIPForStreamAddress:_config.host hostUUID:streamHostUUID];
+        _config.remoteTargetIP = remoteTargetIP;
     }
-    if (tailscaleTargetIP.length > 0 && ![[tsManager connectionModeForIP:tailscaleTargetIP] isEqualToString:@"direct"]) {
-        [tsManager warmupPeers:@[tailscaleTargetIP]];
+    if (_config.remoteRoute && remoteTargetIP.length > 0 &&
+        [networkRouter isOverlayTargetReadyForHostUUID:streamHostUUID targetIP:remoteTargetIP] &&
+        ![[networkRouter connectionModeForHostUUID:streamHostUUID targetIP:remoteTargetIP] isEqualToString:@"direct"]) {
+        [networkRouter warmupPeers:@[remoteTargetIP] forHostUUID:streamHostUUID];
     }
 #endif
 
@@ -139,23 +142,26 @@
     _config.rtspSessionUrl = sessionUrl;
 
 #if !TARGET_OS_TV
-    if (!self.cancelled && !atomic_load(&_stopped) && tailscaleTargetIP.length > 0) {
-        NSString *currentMode = [tsManager connectionModeForIP:tailscaleTargetIP];
+    if (!self.cancelled && !atomic_load(&_stopped) && _config.remoteRoute && remoteTargetIP.length > 0 &&
+        [networkRouter isOverlayTargetReadyForHostUUID:streamHostUUID targetIP:remoteTargetIP]) {
+        NSString *currentMode = [networkRouter connectionModeForHostUUID:streamHostUUID targetIP:remoteTargetIP];
         if (![currentMode isEqualToString:@"direct"]) {
-            currentMode = [tsManager waitForDirect:tailscaleTargetIP timeoutMs:TailscalePreLaunchDirectWaitTimeoutMs];
+            currentMode = [networkRouter waitForDirectForHostUUID:streamHostUUID
+                                                         targetIP:remoteTargetIP
+                                                        timeoutMs:SLPreLaunchDirectWaitTimeoutMs];
         }
         if (self.cancelled || atomic_load(&_stopped)) {
             return;
         }
-        TailscaleRelayBitratePlan plan = TailscaleResolveRelayBitratePlan(_config.bitRate, currentMode);
+        SLRelayBitratePlan plan = SLResolveRelayBitratePlan(_config.bitRate, currentMode);
         if (plan.relayBitrateCapped) {
             int originalBitrate = (int)plan.savedTargetRemoteBitrateKbps;
             int cappedBitrate = (int)plan.effectiveBitrateKbps;
             _config.relayBitrateCapped = YES;
             _config.savedTargetRemoteBitrateKbps = originalBitrate;
             _config.bitRate = cappedBitrate;
-            Log(LOG_I, @"Tailscale peer %@ still on relay after pre-launch wait; capping session bitrate %d -> %d kbps",
-                tailscaleTargetIP, originalBitrate, cappedBitrate);
+            Log(LOG_I, @"Overlay peer %@ still on relay after pre-launch wait; capping session bitrate %d -> %d kbps",
+                remoteTargetIP, originalBitrate, cappedBitrate);
             __weak id<ConnectionCallbacks> weakCallbacks = _callbacks;
             if ([weakCallbacks respondsToSelector:@selector(relayBitrateCappedFromBitrate:toBitrate:)]) {
                 dispatch_async(dispatch_get_main_queue(), ^{

@@ -1,5 +1,7 @@
 package com.limelight.tailscale;
 
+import com.limelight.network.MeshRoute;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -51,6 +53,29 @@ public final class TailscaleState {
 
         public boolean isTailscale() {
             return this == TAILSCALE_DIRECT || this == TAILSCALE_RELAY;
+        }
+    }
+
+    /**
+     * Maps a Tailscale-specific host route into the provider-agnostic {@link MeshRoute}
+     * stored by NetworkRouter.
+     */
+    public static MeshRoute toMeshRoute(HostRoute route) {
+        if (route == null) {
+            return MeshRoute.NONE;
+        }
+        switch (route) {
+            case LAN:
+                return MeshRoute.LAN;
+            case TAILSCALE_DIRECT:
+                return MeshRoute.MESH_DIRECT;
+            case TAILSCALE_RELAY:
+                return MeshRoute.MESH_RELAY;
+            case WAN:
+                return MeshRoute.WAN;
+            case NONE:
+            default:
+                return MeshRoute.NONE;
         }
     }
 
@@ -561,17 +586,6 @@ public final class TailscaleState {
         }
 
         return cleaned + ANDROID_HOSTNAME_SUFFIX;
-    }
-
-    /**
-     * Returns true when {@code hostAddress} points to the local loopback proxy
-     * while an embedded Tailscale target is active.
-     */
-    public static boolean isLoopbackProxyActive(String hostAddress, String activeTargetIp) {
-        if (hostAddress == null || activeTargetIp == null || activeTargetIp.isEmpty()) {
-            return false;
-        }
-        return LOOPBACK_HOST.equals(hostAddress) || "localhost".equalsIgnoreCase(hostAddress);
     }
 
     public static boolean isLoopbackAddress(String hostAddress) {

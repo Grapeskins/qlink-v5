@@ -9,6 +9,7 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
@@ -1698,17 +1699,37 @@ namespace confighttp {
       });
     }
 
+    bool is_valid_overlay_provider(std::string_view value) {
+      if (value.empty() || value.size() > 64) {
+        return false;
+      }
+      return std::ranges::all_of(value, [](const unsigned char ch) {
+        return std::isalnum(ch) || ch == '-' || ch == '_';
+      });
+    }
+
     nlohmann::json remote_access_status_json(const nvhttp::remote_access_config_t &cfg) {
+      auto overlays = nlohmann::json::array();
+      for (const auto &ep : cfg.overlays) {
+        overlays.push_back(nlohmann::json {
+          {"provider", ep.provider},
+          {"ip", ep.ip},
+          {"dnsName", ep.dns_name},
+          {"cidr", ep.cidr},
+          {"maxPacketSize", ep.max_packetsize},
+        });
+      }
       return nlohmann::json {
         {"status", true},
         {"tailscaleIp", cfg.tailscale_ip},
         {"magicDns", cfg.magic_dns},
+        {"overlays", std::move(overlays)},
       };
     }
   }  // namespace
 
   /**
-   * @brief Query registered runtime Tailscale remote-access addresses.
+   * @brief Query registered runtime remote-access overlay addresses.
    * @api_examples{/api/remote-access|:| GET|:| null}
    */
   void getRemoteAccess(const resp_https_t &response, const req_https_t &request) {
@@ -1720,8 +1741,8 @@ namespace confighttp {
   }
 
   /**
-   * @brief Update registered runtime Tailscale remote-access addresses.
-   * @api_examples{/api/remote-access|:| POST|:| {"tailscaleIp":"100.64.0.10","magicDns":"macbook.tailnet.ts.net"}}
+   * @brief Update registered runtime remote-access overlay addresses.
+   * @api_examples{/api/remote-access|:| POST|:| {"tailscaleIp":"100.64.0.10","magicDns":"macbook.tailnet.ts.net","overlays":[{"provider":"tailscale","ip":"100.64.0.10","dnsName":"macbook.tailnet.ts.net","maxPacketSize":1168}]}}
    */
   void setRemoteAccess(const resp_https_t &response, const req_https_t &request) {
     if (!authenticate(response, request)) {
@@ -1745,6 +1766,10 @@ namespace confighttp {
         bad_request(response, "tailscaleIp and magicDns must be strings");
         return;
       }
+      if (input.contains("overlays") && !input["overlays"].is_array()) {
+        bad_request(response, "overlays must be an array");
+        return;
+      }
 
       nvhttp::remote_access_config_t next;
       next.tailscale_ip = input.value("tailscaleIp", std::string {});
@@ -1765,7 +1790,67 @@ namespace confighttp {
         return;
       }
 
-      nvhttp::set_remote_access(next);
+      if (input.contains("overlays")) {
+        for (const auto &item : input["overlays"]) {
+          if (!item.is_object()) {
+            bad_request(response, "Each overlay entry must be an object");
+            return;
+          }
+          if (!item.contains("provider") || !item["provider"].is_string() || !is_valid_overlay_provider(item["provider"].get<std::string_view>())) {
+            bad_request(response, "Invalid overlay provider");
+            return;
+          }
+          if (!item.contains("ip") || !item["ip"].is_string()) {
+            bad_request(response, "Overlay ip must be a string");
+            return;
+          }
+          if ((item.contains("dnsName") && !item["dnsName"].is_string()) || (item.contains("cidr") && !item["cidr"].is_string())) {
+            bad_request(response, "Overlay dnsName and cidr must be strings");
+            return;
+          }
+          if (item.contains("maxPacketSize") && !item["maxPacketSize"].is_number_integer()) {
+            bad_request(response, "Overlay maxPacketSize must be an integer");
+            return;
+          }
+
+          nvhttp::overlay_endpoint_t ep;
+          ep.provider = item["provider"].get<std::string>();
+          const auto raw_ip = item["ip"].get<std::string>();
+          if (!raw_ip.empty()) {
+            boost::system::error_code ec;
+            const auto parsed = boost::asio::ip::make_address(raw_ip, ec);
+            if (ec) {
+              bad_request(response, "Invalid overlay IP address");
+              return;
+            }
+            ep.ip = net::addr_to_normalized_string(parsed);
+          }
+
+          ep.dns_name = item.value("dnsName", std::string {});
+          if (!ep.dns_name.empty() && !is_valid_magic_dns(ep.dns_name)) {
+            bad_request(response, "Invalid overlay dnsName");
+            return;
+          }
+
+          ep.cidr = item.value("cidr", std::string {});
+          if (!ep.cidr.empty() && !net::is_valid_ip_or_cidr(ep.cidr)) {
+            bad_request(response, "Invalid overlay CIDR");
+            return;
+          }
+
+          ep.max_packetsize = item.value("maxPacketSize", rtsp_stream::DEFAULT_OVERLAY_MAX_PACKETSIZE);
+          if (ep.max_packetsize < 512 || ep.max_packetsize > 1500) {
+            bad_request(response, "Overlay maxPacketSize must be between 512 and 1500");
+            return;
+          }
+
+          if (!ep.ip.empty() || !ep.cidr.empty()) {
+            next.overlays.push_back(std::move(ep));
+          }
+        }
+      }
+
+      nvhttp::set_remote_access(std::move(next));
       send_response(response, remote_access_status_json(nvhttp::get_remote_access()));
     } catch (const nlohmann::json::exception &) {
       bad_request(response, "Invalid remote access request");

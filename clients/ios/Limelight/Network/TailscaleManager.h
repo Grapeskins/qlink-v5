@@ -38,6 +38,8 @@ FOUNDATION_EXPORT NSInteger const TailscaleDefaultBasePort;
 - (BOOL)isInDirectGraceWindowAtDate:(NSDate *)date;
 - (NSArray<NSString *> *)tailscaleIPsForHosts:(nullable NSArray<TemporaryHost *> *)hosts;
 - (nullable NSString *)connectionModeForIP:(nullable NSString *)targetIP;
+// Phase 1.5 legacy compatibility surface: production streaming launch uses
+// SLNetworkRouter targetIPForStreamAddress:hostUUID:. Retained only for routing checks.
 - (nullable NSString *)tailscaleTargetIPForStreamAddress:(nullable NSString *)address host:(nullable TemporaryHost *)host;
 - (void)selectPeer:(TailscalePeer *)peer completion:(void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion;
 - (void)recoverIfNeededWithCompletion:(nullable void (^)(NSError * _Nullable error))completion;
@@ -64,6 +66,9 @@ FOUNDATION_EXPORT NSInteger const TailscaleDefaultBasePort;
 - (void)clearTarget;
 - (BOOL)openAuthURLIfAvailable;
 - (BOOL)isProxiedLoopbackAddress:(nullable NSString *)addressPortString;
+// Phase 1.5 legacy compatibility surface: production classification uses
+// SLNetworkRouter isRemoteRouteForAddress:hostUUID:vpnActive:onLinkLAN:.
+// Retained only for routing regression checks.
 - (BOOL)isRemoteRouteForAddress:(nullable NSString *)addressPortString
                        hostUUID:(nullable NSString *)hostUUID
                       vpnActive:(BOOL)vpnActive;

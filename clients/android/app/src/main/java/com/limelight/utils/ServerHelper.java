@@ -16,7 +16,6 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.StreamModesResponse;
 import com.limelight.nvstream.jni.MoonBridge;
-import com.limelight.tailscale.TailscaleManager;
 
 import org.xmlpull.v1.XmlPullParserException;
 
@@ -73,11 +72,7 @@ public class ServerHelper {
         intent.putExtra(Game.EXTRA_PC_UUID, computer.uuid);
         intent.putExtra(Game.EXTRA_PC_NAME, computer.name);
         boolean isRemoteRoute = NetHelper.isRemoteRoute(
-                parent,
-                computer.activeAddress.address,
-                false,
-                TailscaleManager.isActiveLoopbackTarget(computer.activeAddress),
-                TailscaleManager.isLoopbackTargetForUuid(computer.uuid));
+                parent, computer.activeAddress.address, computer.uuid, false);
         intent.putExtra(Game.EXTRA_IS_REMOTE_ROUTE, isRemoteRoute);
         if (sideLanternMode != null) {
             intent.putExtra(Game.EXTRA_SIDELANTERN_MODE, sideLanternMode);
@@ -155,7 +150,7 @@ public class ServerHelper {
                 NvHTTP httpConn;
                 String message;
                 try {
-                    httpConn = new NvHTTP(ServerHelper.getCurrentAddressFromComputer(computer), computer.httpsPort,
+                    httpConn = new NvHTTP(parent, ServerHelper.getCurrentAddressFromComputer(computer), computer.httpsPort,
                             managerBinder.getUniqueId(), computer.serverCert, PlatformBinding.getCryptoProvider(parent));
                     if (httpConn.quitApp()) {
                         message = parent.getResources().getString(R.string.applist_quit_success) + " " + app.getAppName();

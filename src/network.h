@@ -5,8 +5,11 @@
 #pragma once
 
 // standard includes
+#include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 // lib includes
 #include <boost/asio.hpp>
@@ -165,6 +168,30 @@ namespace net {
    * @return `true` when the address is within a Tailscale range, otherwise `false`.
    */
   bool is_tailscale_address(boost::asio::ip::address address);
+
+  /**
+   * @brief Validate whether a string represents a valid IPv4/IPv6 address or CIDR prefix.
+   * @param value Candidate IP address or CIDR string (e.g. `"10.126.126.1"`, `"10.126.126.0/24"`, `"fd00::/48"`).
+   * @return `true` when `value` parses as a valid IP address or CIDR block.
+   */
+  bool is_valid_ip_or_cidr(std::string_view value);
+
+  /**
+   * @brief Replace the dynamically registered encrypted overlay IP addresses and CIDR ranges.
+   * @details Invalid entries are ignored. Passing an empty list clears all dynamic overlay ranges
+   *          while preserving built-in Tailscale range recognition.
+   * @param networks List of IPv4/IPv6 addresses or CIDR strings belonging to active encrypted overlays.
+   */
+  void set_overlay_networks(const std::vector<std::string> &networks);
+
+  /**
+   * @brief Check whether an address belongs to any known encrypted mesh overlay.
+   * @details Matches Tailscale's WireGuard ranges (`is_tailscale_address()`) as well as any
+   *          dynamically registered overlay IP addresses or CIDR ranges configured via `set_overlay_networks()`.
+   * @param address The address to classify.
+   * @return `true` when the address is within an encrypted overlay range, otherwise `false`.
+   */
+  bool is_encrypted_overlay_address(boost::asio::ip::address address);
 
   /**
    * @brief Get the encryption mode for the given remote endpoint address.

@@ -100,7 +100,12 @@ public class ManualVideoTest {
         assertFalse(NvHTTP.shouldUseRemoteTimeouts("127.0.0.1", false));
         assertEquals(NvHTTP.SIDELANTERN_LOCAL_TIMEOUT_SECONDS, NvHTTP.getSideLanternTimeoutSeconds(false));
 
+        // Non-Tailscale provider loopback proxy (activeLoopbackTarget/overlay metadata) forces remote timeouts.
         assertTrue(NvHTTP.shouldUseRemoteTimeouts("127.0.0.1", true));
+        assertTrue(NvHTTP.shouldUseRemoteTimeouts("127.0.0.1", false, true));
+        // EasyTier-style 10.126.x overlay IP is RFC1918 but provider overlay metadata classifies remote.
+        assertFalse(NvHTTP.shouldUseRemoteTimeouts("10.126.126.42", false, false));
+        assertTrue(NvHTTP.shouldUseRemoteTimeouts("10.126.126.42", false, true));
         assertTrue(NvHTTP.shouldUseRemoteTimeouts("100.64.0.5", false));
         assertTrue(NvHTTP.shouldUseRemoteTimeouts("100.127.255.254", false));
         assertTrue(NvHTTP.shouldUseRemoteTimeouts("fd7a:115c:a1e0::1", false));

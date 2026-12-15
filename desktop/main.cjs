@@ -13,7 +13,9 @@ const { prepareProfile, syncProfilePort } = require('./lib/profile.cjs');
 const { ensurePortsAvailable, launchEngine, waitForEngine } = require('./lib/engine.cjs');
 const { createSunshineClient } = require('./lib/sunshine-api.cjs');
 const { createVirtualDisplay } = require('./lib/virtual-display.cjs');
-const { createTailscaleController, formatTailscaleHostname } = require('./lib/tailscale.cjs');
+const { createNetworkRouter } = require('./lib/network-router.cjs');
+const { createTailscaleProvider, formatTailscaleHostname } = require('./lib/providers/tailscale-provider.cjs');
+const { isOverlayRoute } = require('./lib/client-store.cjs');
 const { createMacPngConverter, createWindowsPngConverter, ensurePngCover } = require('./lib/cover-image.cjs');
 const { exportSunshineProfile, restoreSunshineProfile } = require('./lib/migration.cjs');
 const { macosBackupStorage } = require('./lib/macos-backup-storage.cjs');
@@ -114,10 +116,11 @@ const player = createPlayerController({
   },
   onChange: () => {
     if (!isPlayerActive() && activeRemoteSession) {
-      const wasTailscale = activeRemoteSession.isTailscale;
+      const wasOverlay = activeRemoteSession.isOverlay;
+      const prevProviderId = activeRemoteSession.providerId;
       activeRemoteSession = null;
-      if (wasTailscale) {
-        void tailscale.clearTarget().catch(() => {});
+      if (wasOverlay) {
+        void networkRouter.clearTarget(prevProviderId).catch(() => {});
       }
     }
     publish();
@@ -133,124 +136,113 @@ const tsnetBinary = isMac
         ? path.join(process.resourcesPath, 'engine', 'side-lantern-tsnet.exe')
         : (process.env.SIDELANTERN_TSNET_BIN || path.join(__dirname, 'native', 'tsnet', 'bin', 'side-lantern-tsnet.exe')))
     : '';
-const tailscale = (isMac || isWin) && existsSync(tsnetBinary)
-  ? createTailscaleController({
-      binaryPath: tsnetBinary,
-      stateDirectory: path.join(dataDir, 'tailscale'),
-      port: hostPort,
-      hostname: formatTailscaleHostname(os.hostname()),
-      initialHostingEnabled: false,
-      openExternal: url => shell.openExternal(url),
-      onLog: (data, isChunk) => {
-        if (isChunk) void diagnosticsLog.appendChunk('tsnet', data);
-        else void diagnosticsLog.append('tsnet', data);
-      },
-      onChange: () => {
-        const ts = tailscale.getState();
-        const becameRunning = previousTailscalePhase !== 'running' && ts.phase === 'running';
-        previousTailscalePhase = ts.phase;
-        void syncRemoteAccessToEngine();
-        if (becameRunning) {
-          const hasPeers = Array.isArray(ts.peers) && ts.peers.length > 0;
-          pendingInitialPeerWarmup = !hasPeers;
-          warmupKnownTailscaleHosts('tailscale-running');
-        } else if (ts.phase !== 'running') {
-          pendingInitialPeerWarmup = false;
-          lastWarmupByIp.clear();
-        } else if (pendingInitialPeerWarmup && Array.isArray(ts.peers) && ts.peers.length > 0) {
-          pendingInitialPeerWarmup = false;
-          warmupKnownTailscaleHosts('tailscale-peers-ready');
-        }
-        publish();
+const tailscaleProvider = createTailscaleProvider({
+  available: (isMac || isWin) && existsSync(tsnetBinary),
+  binaryPath: tsnetBinary,
+  stateDirectory: path.join(dataDir, 'tailscale'),
+  port: hostPort,
+  hostname: formatTailscaleHostname(os.hostname()),
+  initialHostingEnabled: false,
+  openExternal: url => shell.openExternal(url),
+  onLog: (data, isChunk) => {
+    if (isChunk) void diagnosticsLog.appendChunk('tsnet', data);
+    else void diagnosticsLog.append('tsnet', data);
+  },
+  onChange: () => {
+    const ts = tailscaleProvider.getState();
+    const becameRunning = previousTailscalePhase !== 'running' && ts.phase === 'running';
+    previousTailscalePhase = ts.phase;
+    void syncRemoteAccessToEngine();
+    if (becameRunning) {
+      const hasPeers = Array.isArray(ts.peers) && ts.peers.length > 0;
+      pendingInitialPeerWarmup = !hasPeers;
+      warmupKnownOverlayHosts('tailscale-running');
+    } else if (ts.phase !== 'running') {
+      pendingInitialPeerWarmup = false;
+      lastWarmupByIp.clear();
+    } else if (pendingInitialPeerWarmup && Array.isArray(ts.peers) && ts.peers.length > 0) {
+      pendingInitialPeerWarmup = false;
+      warmupKnownOverlayHosts('tailscale-peers-ready');
+    }
+    publish();
+  }
+});
+
+const networkRouter = createNetworkRouter({
+  providers: [tailscaleProvider]
+});
+
+function getKnownOverlayHostIpsByProvider() {
+  const byProvider = new Map();
+  const peerGroups = networkRouter.getProviderPeerGroups();
+  const selfIps = new Set();
+  const peerOnlineByKey = new Map();
+
+  for (const group of peerGroups) {
+    if (group.selfIp) selfIps.add(group.selfIp.trim().toLowerCase());
+    for (const peer of group.peers) {
+      if (peer?.ip) {
+        peerOnlineByKey.set(`${group.providerId}:${String(peer.ip).trim().toLowerCase()}`, Boolean(peer.online));
       }
-    })
-  : {
-      getState: () => ({
-        available: false, enabled: false, hostingEnabled: false, phase: 'stopped', ip: '', dnsName: '',
-        hostname: 'SideLantern', connectionMode: '', directIpFamily: '', authUrl: '', peers: [], activeTarget: null, error: null
-      }),
-      load: async () => {},
-      setEnabled: async () => { throw new Error('当前环境不支持内置 Tailscale 远程访问。'); },
-      setHosting: async () => {},
-      refreshPeers: async () => [],
-      probeHost: async () => ({ok: false, error: '当前环境不支持内置 Tailscale。'}),
-      warmupPeers: () => false,
-      waitForDirect: async (targetIp = '') => ({targetIp, connectionMode: '', relay: '', directIpFamily: ''}),
-      selectTarget: async () => { throw new Error('当前环境不支持内置 Tailscale。'); },
-      setTargetRtspKey: async () => { throw new Error('当前环境不支持内置 Tailscale。'); },
-      clearTarget: async () => {},
-      login: async () => { throw new Error('当前环境不支持内置 Tailscale 远程访问。'); },
-      logout: async () => { throw new Error('当前环境不支持内置 Tailscale 远程访问。'); },
-      teardown: async () => {}
-    };
-
-function isTailscaleUlaIpv6(address) {
-  const trimmed = String(address || '').trim().toLowerCase();
-  const unwrapped = trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
-  return unwrapped.startsWith('fd7a:115c:a1e0:');
-}
-
-function isTailscaleIp(address) {
-  return isTailscaleCgnatIpv4(address) || isTailscaleUlaIpv6(address);
-}
-
-function getKnownTailscaleHostIps() {
-  const ts = tailscale.getState();
-  const selfIp = String(ts.ip || '').trim().toLowerCase();
-  const peerOnlineByIp = new Map();
-  for (const peer of Array.isArray(ts.peers) ? ts.peers : []) {
-    if (peer?.ip) {
-      peerOnlineByIp.set(String(peer.ip).trim().toLowerCase(), Boolean(peer.online));
     }
   }
-  const ips = new Set();
+
+  const addIp = (providerId, ip) => {
+    const trimmed = String(ip || '').trim();
+    const ipLower = trimmed.toLowerCase();
+    if (!providerId || !trimmed || selfIps.has(ipLower)) return;
+    if (!byProvider.has(providerId)) byProvider.set(providerId, new Set());
+    byProvider.get(providerId).add(trimmed);
+  };
+
   for (const device of getMergedRemoteDevices()) {
-    if (device.route === 'tailscale' && device.online !== false && device.address) {
-      const ip = String(device.address).trim();
-      if (ip && ip.toLowerCase() !== selfIp) ips.add(ip);
+    if (isOverlayRoute(device.route) && device.online !== false && device.address) {
+      addIp(device.providerId || 'tailscale', device.address);
     }
   }
   for (const saved of clientStore.getState().hosts) {
-    if ((saved.route === 'tailscale' || isTailscaleIp(saved.address)) && saved.address) {
-      const ip = String(saved.address).trim();
-      const ipLower = ip.toLowerCase();
-      if (!ip || ipLower === selfIp) continue;
-      if (peerOnlineByIp.get(ipLower) === false) continue;
-      ips.add(ip);
-    }
+    if (!saved.address) continue;
+    const matchedProvider = saved.providerId
+      ? networkRouter.getProvider(saved.providerId)
+      : (isOverlayRoute(saved.route) ? tailscaleProvider : networkRouter.resolveProviderForAddress(saved.address));
+    if (!matchedProvider) continue;
+    const ipLower = String(saved.address).trim().toLowerCase();
+    if (peerOnlineByKey.get(`${matchedProvider.id}:${ipLower}`) === false) continue;
+    addIp(matchedProvider.id, saved.address);
   }
-  return [...ips];
+  return byProvider;
 }
 
-function warmupKnownTailscaleHosts(reason, { force = false } = {}) {
-  if (tailscale.getState().phase !== 'running') return false;
-  const ips = getKnownTailscaleHostIps();
-  if (!ips.length) return false;
+function warmupKnownOverlayHosts(reason, { force = false } = {}) {
+  const byProvider = getKnownOverlayHostIpsByProvider();
   const now = Date.now();
-  const eligible = force
-    ? ips
-    : ips.filter((ip) => now - (lastWarmupByIp.get(ip.toLowerCase()) || 0) >= WARMUP_COOLDOWN_MS);
-  if (!eligible.length) return false;
-  const sent = Boolean(tailscale.warmupPeers?.(eligible));
-  if (sent) {
-    for (const ip of eligible) {
-      lastWarmupByIp.set(ip.toLowerCase(), now);
+  let anySent = false;
+  for (const [providerId, ipSet] of byProvider.entries()) {
+    const ips = [...ipSet];
+    const eligible = force
+      ? ips
+      : ips.filter((ip) => now - (lastWarmupByIp.get(`${providerId}:${ip.toLowerCase()}`) || 0) >= WARMUP_COOLDOWN_MS);
+    if (!eligible.length) continue;
+    const sent = networkRouter.warmupPeers(providerId, eligible);
+    if (sent) {
+      anySent = true;
+      for (const ip of eligible) {
+        lastWarmupByIp.set(`${providerId}:${ip.toLowerCase()}`, now);
+      }
+      logDesktop(`warming up ${eligible.length} ${providerId} peer(s) (${reason})`);
     }
-    logDesktop(`warming up ${eligible.length} Tailscale peer(s) (${reason})`);
   }
-  return sent;
+  return anySent;
 }
 
 function onPowerResume() {
   if (quitAllowed || quitJob) return;
-  logDesktop('system resumed from sleep; refreshing and warming up Tailscale peers');
-  if (tailscale.getState().phase === 'running') {
-    void tailscale.refreshPeers().catch(() => {}).finally(() => {
-      if (!quitAllowed && !quitJob && tailscale.getState().phase === 'running') {
-        warmupKnownTailscaleHosts('power-resume', { force: true });
-      }
-    });
-  }
+  logDesktop('system resumed from sleep; refreshing and warming up overlay peers');
+  void networkRouter.refreshPeers().catch(() => {}).finally(() => {
+    if (!quitAllowed && !quitJob) {
+      warmupKnownOverlayHosts('power-resume', { force: true });
+    }
+  });
 }
 
 function registerPowerMonitor() {
@@ -267,11 +259,7 @@ function unregisterPowerMonitor() {
 
 async function syncRemoteAccessToEngine() {
   if (host.getState().phase !== 'running') return;
-  const ts = tailscale.getState();
-  await host.setRemoteAccess({
-    tailscaleIp: ts.phase === 'running' ? ts.ip : '',
-    magicDns: ts.phase === 'running' ? ts.dnsName : ''
-  }).catch(() => {});
+  await host.setRemoteAccess(networkRouter.getRemoteAccessPayload()).catch(() => {});
 }
 const virtualDisplay = createVirtualDisplay({
   dataDirectory: dataDir,
@@ -361,14 +349,14 @@ function getLocalIPv4Addresses() {
 }
 
 function getMergedRemoteDevices() {
-  const ts = tailscale.getState();
+  const peerGroups = networkRouter.getProviderPeerGroups();
   const cs = clientStore.getState();
-  const localAddresses = [...getLocalIPv4Addresses(), ...(ts.ip ? [ts.ip] : [])];
+  const providerSelfIps = peerGroups.map(g => g.selfIp).filter(Boolean);
+  const localAddresses = [...getLocalIPv4Addresses(), ...providerSelfIps];
   return mergeRemoteDevices({
     savedHosts: cs.hosts,
     lanHosts: lanDiscovery.getHosts(),
-    tailscalePeers: ts.peers || [],
-    tailscaleEnabled: ts.enabled && ts.phase === 'running',
+    providerPeers: peerGroups,
     localAddresses,
     localPort: hostPort
   });
@@ -377,7 +365,7 @@ function getMergedRemoteDevices() {
 function state() {
   const localIps = getLocalIPv4Addresses();
   const address = localIps[0];
-  const ts = tailscale.getState();
+  const ts = tailscaleProvider.getState();
   const cs = clientStore.getState();
   const showExplicitPort = hostPort !== DEFAULT_HOST_PORT || !installed;
   const displayAddress = ts.phase === 'running' && ts.ip ? (showExplicitPort ? `${ts.ip}:${hostPort}` : ts.ip) : '';
@@ -387,7 +375,7 @@ function state() {
     macAppPath: getMacAppBundlePath(),
     preferences,
     display,
-    remoteAccess: {...ts, displayAddress},
+    remoteAccess: {...ts, displayAddress, providers: networkRouter.getState().providers},
     allowRemoteControl: cs.allowRemoteControl,
     migratedFromLegacyHost: cs.migratedFromLegacyHost,
     clientSettings: cs.streamSettings,
@@ -461,19 +449,13 @@ function findRemoteDevice(hostId) {
   };
 }
 
-function isTailscaleCgnatIpv4(address) {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(address || '').trim());
-  if (!match) return false;
-  const octets = match.slice(1).map(Number);
-  if (octets.some(o => o < 0 || o > 255)) return false;
-  return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
-}
-
 async function resolveEndpointForDevice(device) {
-  const isTailscale = device.route === 'tailscale';
-  if (isTailscale) {
-    if (isPlayerActive() && activeRemoteSession?.isTailscale) {
+  const isOverlay = isOverlayRoute(device.route);
+  if (isOverlay) {
+    const providerId = device.providerId || 'tailscale';
+    if (isPlayerActive() && activeRemoteSession?.isOverlay) {
       if (
+        activeRemoteSession.providerId === providerId &&
         activeRemoteSession.targetIp === device.address &&
         activeRemoteSession.basePort === device.port &&
         activeRemoteSession.endpoint
@@ -483,10 +465,10 @@ async function resolveEndpointForDevice(device) {
           serverCertPem: device.serverCertPem || activeRemoteSession.endpoint.serverCertPem || ''
         };
       }
-      throw new Error('当前正在通过 Tailscale 串流其他设备，请先断开当前串流后再切换目标主机。');
+      throw new Error('当前正在通过远程网络串流其他设备，请先断开当前串流后再切换目标主机。');
     }
-    const target = await tailscale.selectTarget({targetIp: device.address, basePort: device.port});
-    if (!target?.localPorts) throw new Error('无法建立 Tailscale 本地代理端口。');
+    const target = await networkRouter.selectTarget(providerId, {targetIp: device.address, basePort: device.port});
+    if (!target?.localPorts) throw new Error('无法建立远程网络本地代理端口。');
     return {
       host: '127.0.0.1',
       httpPort: target.localPorts.http,
@@ -494,7 +476,9 @@ async function resolveEndpointForDevice(device) {
       hostHeader: device.address,
       serverCertPem: device.serverCertPem || '',
       localPorts: target.localPorts,
-      isTailscale: true
+      isOverlay: true,
+      isTailscale: providerId === 'tailscale',
+      providerId
     };
   }
   return {
@@ -503,7 +487,9 @@ async function resolveEndpointForDevice(device) {
     httpsPort: device.httpsPort || device.port - 5,
     serverCertPem: device.serverCertPem || '',
     localPorts: null,
-    isTailscale: false
+    isOverlay: false,
+    isTailscale: false,
+    providerId: ''
   };
 }
 
@@ -522,7 +508,7 @@ async function setAllowRemoteControl(enabled) {
   const next = Boolean(enabled);
   logDesktop(`allowRemoteControl -> ${next}`);
   await clientStore.setAllowRemoteControl(next);
-  await tailscale.setHosting(next, hostPort).catch(() => {});
+  await networkRouter.setHosting(next, hostPort).catch(() => {});
   if (next) {
     if (host.getState().phase !== 'running') {
       await host.start();
@@ -573,7 +559,7 @@ const setHostPort = createSerializedRunner(async (rawPort) => {
       return saveJob;
     },
     syncConfigPort: nextPort => syncProfilePort(path.join(privateHost, 'config', 'sunshine.conf'), nextPort),
-    updateTailscaleHosting: (enabled, nextPort) => tailscale.setHosting(enabled, nextPort),
+    updateTailscaleHosting: (enabled, nextPort) => networkRouter.setHosting(enabled, nextPort),
     syncRemoteAccess: syncRemoteAccessToEngine,
     refreshDisplay,
     translateError: (key, values) => translate(preferences.language, key, values),
@@ -716,7 +702,7 @@ function requestQuit() {
       lanDiscovery.stop();
       await player.teardown();
       await host.stop();
-      await tailscale.teardown();
+      await networkRouter.teardown();
       await virtualDisplay.teardown();
       await diagnosticsLog.flush().catch(() => {});
       quitAllowed = true;
@@ -740,7 +726,7 @@ function registerIpc() {
     start: async () => {
       logDesktop('host start requested');
       await clientStore.setAllowRemoteControl(true);
-      await tailscale.setHosting(true, hostPort).catch(() => {});
+      await networkRouter.setHosting(true, hostPort).catch(() => {});
       await host.start();
       await syncRemoteAccessToEngine();
       await refreshDisplay(true);
@@ -752,7 +738,7 @@ function registerIpc() {
       logDesktop('host stop requested');
       await clientStore.setAllowRemoteControl(false);
       await host.stop();
-      await tailscale.setHosting(false, hostPort).catch(() => {});
+      await networkRouter.setHosting(false, hostPort).catch(() => {});
       await refreshDisplay(true);
       updateTrayMenu();
       logDesktop('host stopped');
@@ -779,43 +765,45 @@ function registerIpc() {
       return true;
     },
     applyVirtualDisplay: async value => {await virtualDisplay.apply(value); await refreshDisplay(true); return state();},
-    setRemoteAccessEnabled: async value => {await tailscale.setEnabled(Boolean(value)); await syncRemoteAccessToEngine(); return state();},
-    loginRemoteAccess: async () => {await tailscale.login(); await syncRemoteAccessToEngine(); return state();},
-    logoutRemoteAccess: async () => {await tailscale.logout(); await syncRemoteAccessToEngine(); return state();},
-    probeTailscaleHost: async value => tailscale.probeHost(value || {}),
+    setRemoteAccessEnabled: async value => {await tailscaleProvider.setEnabled(Boolean(value)); await syncRemoteAccessToEngine(); return state();},
+    loginRemoteAccess: async () => {await tailscaleProvider.login(); await syncRemoteAccessToEngine(); return state();},
+    logoutRemoteAccess: async () => {await tailscaleProvider.logout(); await syncRemoteAccessToEngine(); return state();},
+    probeTailscaleHost: async value => networkRouter.probeHost('tailscale', value || {}),
     warmupRemoteDevices: async () => {
-      warmupKnownTailscaleHosts('open-devices-view');
+      warmupKnownOverlayHosts('open-devices-view');
       return true;
     },
     refreshRemoteDevices: async () => {
-      logDesktop('refreshing remote devices (LAN + Tailscale)');
+      logDesktop('refreshing remote devices (LAN + Mesh)');
       lanDiscovery.refresh();
-      if (tailscale.getState().phase === 'running') {
-        await tailscale.refreshPeers().catch(() => {});
-        warmupKnownTailscaleHosts('refresh-devices', { force: true });
-      }
+      await networkRouter.refreshPeers().catch(() => {});
+      warmupKnownOverlayHosts('refresh-devices', { force: true });
       return state();
     },
     addRemoteHost: async value => {
       const address = String(value?.address || '').trim();
       const customPort = value?.port ? Number(value.port) : 47989;
-      const isTsIp = isTailscaleCgnatIpv4(address);
-      const tsRunning = tailscale.getState().phase === 'running';
-      const route = isTsIp && tsRunning ? 'tailscale' : 'manual';
+      const matchedProvider = networkRouter.resolveProviderForAddress(address);
+      const providerRunning = Boolean(matchedProvider && matchedProvider.getState().phase === 'running');
+      const route = providerRunning
+        ? (matchedProvider.id === 'tailscale' ? 'tailscale' : 'remote')
+        : 'manual';
+      const providerId = providerRunning ? matchedProvider.id : '';
       let info = null;
-      let usedTailscaleTarget = false;
+      let usedOverlayTarget = false;
       try {
         const identity = await ensureClientIdentity();
-        if (isTsIp && tsRunning) {
+        if (providerRunning) {
           if (!isPlayerActive()) {
             const endpoint = await resolveEndpointForDevice({
               address,
               port: customPort,
               httpsPort: customPort - 5,
-              route: 'tailscale',
+              route,
+              providerId,
               serverCertPem: ''
             });
-            usedTailscaleTarget = endpoint.isTailscale;
+            usedOverlayTarget = endpoint.isOverlay;
             info = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 3000});
           }
         } else {
@@ -824,8 +812,8 @@ function registerIpc() {
       } catch {
         // Offline or unreachable host can still be added manually.
       } finally {
-        if (usedTailscaleTarget && !isPlayerActive()) {
-          await tailscale.clearTarget().catch(() => {});
+        if (usedOverlayTarget && !isPlayerActive()) {
+          await networkRouter.clearTarget(providerId).catch(() => {});
         }
       }
       await clientStore.upsertHost({
@@ -834,6 +822,7 @@ function registerIpc() {
         port: customPort,
         httpsPort: info?.httpsPort || customPort - 5,
         route,
+        providerId,
         uniqueId: info?.uniqueId || '',
         platform: info?.hostPlatform || '',
         paired: Boolean(info?.pairStatus),
@@ -857,6 +846,8 @@ function registerIpc() {
         port: device.port,
         httpsPort: device.httpsPort,
         route: device.route,
+        providerId: device.providerId || '',
+        uniqueId: device.uniqueId || '',
         platform: device.platform,
         manual: device.manual
       });
@@ -867,7 +858,7 @@ function registerIpc() {
       const endpoint = await resolveEndpointForDevice(device);
       try {
         const info = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 5000, signal: controller.signal}).catch(() => null);
-        const pairEndpoint = info?.httpsPort && !endpoint.isTailscale ? {...endpoint, httpsPort: info.httpsPort} : endpoint;
+        const pairEndpoint = info?.httpsPort && !endpoint.isOverlay ? {...endpoint, httpsPort: info.httpsPort} : endpoint;
         const result = await gamestream.pairHost(pairEndpoint, identity, pin, {
           deviceName: os.hostname().replace(/\.local\.?$/i, '') || 'SideLantern',
           signal: controller.signal
@@ -883,8 +874,8 @@ function registerIpc() {
         return state();
       } finally {
         if (activePairAbort === controller) activePairAbort = null;
-        if (endpoint.isTailscale && !isPlayerActive()) {
-          await tailscale.clearTarget().catch(() => {});
+        if (endpoint.isOverlay && !isPlayerActive()) {
+          await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
         }
       }
     },
@@ -899,8 +890,8 @@ function registerIpc() {
       try {
         const endpoint = await resolveEndpointForDevice(device);
         await gamestream.unpairHost(endpoint, identity).catch(() => {});
-        if (endpoint.isTailscale && !isPlayerActive()) {
-          await tailscale.clearTarget().catch(() => {});
+        if (endpoint.isOverlay && !isPlayerActive()) {
+          await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
         }
       } catch {
         // Local unpair succeeds even if remote host is offline.
@@ -914,7 +905,7 @@ function registerIpc() {
       const endpoint = await resolveEndpointForDevice(device);
       try {
         const serverInfo = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 6000});
-        const activeEndpoint = serverInfo.httpsPort && !endpoint.isTailscale
+        const activeEndpoint = serverInfo.httpsPort && !endpoint.isOverlay
           ? {...endpoint, httpsPort: serverInfo.httpsPort}
           : endpoint;
         const [apps, streamModes] = await Promise.all([
@@ -923,8 +914,8 @@ function registerIpc() {
         ]);
         return {device, serverInfo, apps, streamModes};
       } finally {
-        if (endpoint.isTailscale && !isPlayerActive()) {
-          await tailscale.clearTarget().catch(() => {});
+        if (endpoint.isOverlay && !isPlayerActive()) {
+          await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
         }
       }
     },
@@ -933,37 +924,38 @@ function registerIpc() {
       const identity = await ensureClientIdentity();
       const clientSettings = clientStore.getState().streamSettings;
       const {width, height} = parseResolution(clientSettings.resolution);
-      const isTailscaleRoute = device.route === 'tailscale';
+      const isOverlay = isOverlayRoute(device.route);
+      const providerId = isOverlay ? (device.providerId || 'tailscale') : '';
       const configuredBitrateKbps = resolveStreamBitrateKbps(
         clientSettings,
-        isTailscaleRoute ? 'tailscale' : device.route
+        device.route
       );
       const launchPlan = await resolveLaunchNetworkPlan({
-        route: isTailscaleRoute ? 'tailscale' : device.route,
+        route: device.route,
         targetIp: device.address,
         initialConnectionMode: device.connectionMode,
         configuredBitrateKbps,
-        waitForDirect: (targetIp, timeoutMs) => tailscale.waitForDirect(targetIp, timeoutMs)
+        waitForDirect: (targetIp, timeoutMs) => networkRouter.waitForDirect(providerId || 'tailscale', targetIp, timeoutMs)
       });
       const effectiveBitrateKbps = launchPlan.effectiveBitrateKbps;
       if (launchPlan.relayBitrateCapped) {
         logDesktop(
-          `tailscale peer ${device.address} stayed on relay after direct wait; ` +
+          `overlay peer (${providerId || 'mesh'}) ${device.address} stayed on relay after direct wait; ` +
           `capping session bitrate to ${effectiveBitrateKbps}kbps (configured=${configuredBitrateKbps}kbps)`
         );
       } else if (launchPlan.relayMode) {
-        logDesktop(`tailscale peer ${device.address} stayed on relay after direct wait (bitrate=${effectiveBitrateKbps}kbps)`);
+        logDesktop(`overlay peer (${providerId || 'mesh'}) ${device.address} stayed on relay after direct wait (bitrate=${effectiveBitrateKbps}kbps)`);
       }
       const endpoint = await resolveEndpointForDevice(device);
       logDesktop(
-        `starting remote stream host=${device.name} (${device.address}:${device.port}) route=${endpoint.isTailscale ? 'tailscale' : device.route} ` +
+        `starting remote stream host=${device.name} (${device.address}:${device.port}) route=${device.route}${endpoint.providerId ? ` provider=${endpoint.providerId}` : ''} ` +
         `${width}x${height}@${clientSettings.fps}fps bitrate=${effectiveBitrateKbps}kbps packetSize=${launchPlan.packetSize} ` +
         `(${launchPlan.packetSize <= 1024 ? 'remote' : 'lan'}) codec=${clientSettings.codec} hdr=${Boolean(clientSettings.hdr)}`
       );
 
       try {
         const serverInfo = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 6000});
-        const activeEndpoint = serverInfo.httpsPort && !endpoint.isTailscale
+        const activeEndpoint = serverInfo.httpsPort && !endpoint.isOverlay
           ? {...endpoint, httpsPort: serverInfo.httpsPort}
           : endpoint;
 
@@ -993,12 +985,12 @@ function registerIpc() {
           manualVideo: modes.manualVideoVersion > 0
         });
 
-        const rtspSessionUrl = endpoint.isTailscale && endpoint.localPorts
+        const rtspSessionUrl = endpoint.isOverlay && endpoint.localPorts
           ? rewriteRtspForLoopback(session.sessionUrl, endpoint.localPorts.rtsp)
           : session.sessionUrl;
 
-        if (endpoint.isTailscale && session.riKeyHex) {
-          await tailscale.setTargetRtspKey(session.riKeyHex);
+        if (endpoint.isOverlay && session.riKeyHex) {
+          await networkRouter.setTargetRtspKey(session.riKeyHex, endpoint.providerId);
         }
 
         await clientStore.upsertHost({
@@ -1008,6 +1000,7 @@ function registerIpc() {
           port: device.port,
           httpsPort: serverInfo.httpsPort || device.httpsPort,
           route: device.route,
+          providerId: endpoint.providerId || device.providerId || '',
           uniqueId: serverInfo.uniqueId || device.uniqueId,
           platform: serverInfo.hostPlatform || device.platform,
           paired: true,
@@ -1021,7 +1014,9 @@ function registerIpc() {
           targetIp: device.address,
           basePort: device.port,
           endpoint: activeEndpoint,
-          isTailscale: endpoint.isTailscale
+          isOverlay: endpoint.isOverlay,
+          isTailscale: endpoint.isTailscale,
+          providerId: endpoint.providerId || ''
         };
 
         await player.start({
@@ -1039,7 +1034,7 @@ function registerIpc() {
           height,
           fps: clientSettings.fps,
           bitrateKbps: effectiveBitrateKbps,
-          route: endpoint.isTailscale ? 'tailscale' : launchPlan.route,
+          route: endpoint.isOverlay ? (device.route || 'remote') : launchPlan.route,
           packetSize: launchPlan.packetSize,
           relayMode: launchPlan.relayMode,
           relayBitrateCapped: launchPlan.relayBitrateCapped,
@@ -1056,11 +1051,11 @@ function registerIpc() {
 
         return state();
       } catch (error) {
-        if (endpoint.isTailscale && !isPlayerActive()) {
+        if (endpoint.isOverlay && !isPlayerActive()) {
           if (activeRemoteSession?.hostId === device.id) {
             activeRemoteSession = null;
           }
-          await tailscale.clearTarget().catch(() => {});
+          await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
         }
         throw error;
       }
@@ -1074,8 +1069,8 @@ function registerIpc() {
         const identity = await ensureClientIdentity();
         await gamestream.cancelApp(current.endpoint, identity).catch(() => {});
       }
-      if (current?.isTailscale) {
-        await tailscale.clearTarget().catch(() => {});
+      if (current?.isOverlay) {
+        await networkRouter.clearTarget(current.providerId).catch(() => {});
       }
       return state();
     },
@@ -1282,8 +1277,8 @@ async function boot() {
     logDesktop(`client identity init failed: ${err.message}`);
   });
   if (!smoke) {
-    await tailscale.setHosting(clientState.allowRemoteControl, hostPort).catch(() => {});
-    await tailscale.load();
+    await networkRouter.setHosting(clientState.allowRemoteControl, hostPort).catch(() => {});
+    await networkRouter.load();
     lanDiscovery.start();
     registerPowerMonitor();
   }
@@ -1391,7 +1386,7 @@ if (!app.requestSingleInstanceLock()) {
     await diagnosticsLog.flush().catch(() => {});
     lanDiscovery.stop();
     await player.teardown().catch(console.error);
-    await tailscale.teardown().catch(console.error);
+    await networkRouter.teardown().catch(console.error);
     await host.stop().catch(console.error);
     app.exit(1);
   });
