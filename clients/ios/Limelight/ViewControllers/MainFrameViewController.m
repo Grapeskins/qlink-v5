@@ -64,6 +64,8 @@
     NSArray* _sortedAppList;
     NSCache* _boxArtCache;
     bool _background;
+    BOOL _hostClickOperationInProgress;
+    NSUInteger _selectedHostRefreshGeneration;
 #if !TARGET_OS_TV
     DeviceBrowserViewController *_deviceBrowser;
     NSUInteger _foregroundRecoveryGeneration;
@@ -109,11 +111,16 @@ static NSMutableSet* hostList;
 
 - (void)pairFailed:(NSString *)message {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->_pairAlert != nil) {
-            [self->_pairAlert dismissViewControllerAnimated:YES completion:^{
+        UIAlertController *pairAlert = self->_pairAlert;
+        self->_pairAlert = nil;
+        if (pairAlert != nil) {
+            if (pairAlert.presentingViewController != nil) {
+                [pairAlert dismissViewControllerAnimated:YES completion:^{
+                    [self displayPairingFailureDialog:message];
+                }];
+            } else {
                 [self displayPairingFailureDialog:message];
-            }];
-            self->_pairAlert = nil;
+            }
         }
     });
 }
@@ -524,9 +531,13 @@ static NSMutableSet* hostList;
 #endif
     
     [_appManager stopRetrieving];
+    _selectedHostRefreshGeneration++;
     _showHiddenApps = NO;
     _selectedHost = nil;
     _sortedAppList = nil;
+    if (![_loadingFrame isShown] && !_hostClickOperationInProgress) {
+        [self enableNavigation];
+    }
     
     [self updateTitle];
     [self disableUpButton];
@@ -619,13 +630,12 @@ static NSMutableSet* hostList;
     _selectedHost = host;
     [self updateTitle];
     [self enableUpButton];
-    [self disableNavigation];
-    
+
 #if TARGET_OS_TV
     // Intercept the menu key to go back to the host page
     [self.navigationController.view addGestureRecognizer:_menuRecognizer];
 #endif
-    
+
     // If we are online, paired, and have a cached app list, skip straight
     // to the app grid without a loading frame. This is the fast path that users
     // should hit most. Check for a valid view because we don't want to hit the fast
@@ -641,7 +651,9 @@ static NSMutableSet* hostList;
         [self alreadyPaired];
         return;
     }
-    
+
+    _hostClickOperationInProgress = YES;
+    [self disableNavigation];
     [self showLoadingFrame: ^{
         void (^fetchServerInfoAndEnter)(void) = ^{
 #if !TARGET_OS_TV
@@ -784,10 +796,38 @@ static NSMutableSet* hostList;
     }];
 }
 
-- (UIViewController*) activeViewController {
-    UIViewController *topController = [UIApplication sharedApplication].keyWindow.rootViewController;
+- (UIWindow *)activeWindow {
+    if (@available(iOS 13.0, tvOS 13.0, *)) {
+        UIWindow *fallback = nil;
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) {
+                continue;
+            }
+            UIWindowScene *windowScene = (UIWindowScene *)scene;
+            for (UIWindow *window in windowScene.windows) {
+                if (window.isKeyWindow && window.rootViewController != nil) {
+                    return window;
+                }
+                if (fallback == nil && !window.isHidden && window.rootViewController != nil) {
+                    fallback = window;
+                }
+            }
+        }
+        if (fallback != nil) {
+            return fallback;
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return [UIApplication sharedApplication].keyWindow;
+#pragma clang diagnostic pop
+}
 
-    while (topController.presentedViewController) {
+- (UIViewController*) activeViewController {
+    UIViewController *topController = [self activeWindow].rootViewController;
+
+    while (topController.presentedViewController != nil &&
+           !topController.presentedViewController.isBeingDismissed) {
         topController = topController.presentedViewController;
     }
 
@@ -1284,6 +1324,13 @@ static NSMutableSet* hostList;
 }
 
 - (void) hideLoadingFrame:(void (^)(void))completion {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self hideLoadingFrame:completion];
+        });
+        return;
+    }
+    _hostClickOperationInProgress = NO;
     [self enableNavigation];
     [_loadingFrame dismissLoadingFrame:completion];
 }
@@ -1419,6 +1466,55 @@ static NSMutableSet* hostList;
 }
 #endif
 
+- (id<UIViewControllerTransitionCoordinator>)activeAppearanceTransitionCoordinator {
+    if (self.navigationController.transitionCoordinator != nil) {
+        return self.navigationController.transitionCoordinator;
+    }
+    if (self.transitionCoordinator != nil) {
+        return self.transitionCoordinator;
+    }
+#if !TARGET_OS_TV
+    if (self.revealViewController.transitionCoordinator != nil) {
+        return self.revealViewController.transitionCoordinator;
+    }
+#endif
+    return self.viewIfLoaded.window.rootViewController.transitionCoordinator;
+}
+
+- (void)refreshSelectedHostIfNeeded {
+    if (_background || _selectedHost == nil || _selectedHost.pairState != PairStatePaired) {
+        return;
+    }
+    NSUInteger generation = ++_selectedHostRefreshGeneration;
+    id<UIViewControllerTransitionCoordinator> coordinator = [self activeAppearanceTransitionCoordinator];
+    if (coordinator != nil) {
+        __weak typeof(self) weakSelf = self;
+        [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            BOOL cancelled = context.isCancelled;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                MainFrameViewController *strongSelf = weakSelf;
+                if (strongSelf == nil ||
+                    strongSelf->_background ||
+                    strongSelf->_selectedHostRefreshGeneration != generation ||
+                    strongSelf->_selectedHost == nil ||
+                    strongSelf->_selectedHost.pairState != PairStatePaired) {
+                    return;
+                }
+                if (cancelled) {
+                    return;
+                }
+                if (strongSelf.navigationController != nil &&
+                    strongSelf.navigationController.topViewController != strongSelf) {
+                    return;
+                }
+                [strongSelf hostClicked:strongSelf->_selectedHost view:nil];
+            });
+        }];
+        return;
+    }
+    [self hostClicked:_selectedHost view:nil];
+}
+
 -(void)beginForegroundRefresh
 {
     if (!_background) {
@@ -1453,9 +1549,7 @@ static NSMutableSet* hostList;
                 [strongSelf updateHosts];
                 [strongSelf->_discMan resetDiscoveryState];
                 [strongSelf->_discMan startDiscovery];
-                if (strongSelf->_selectedHost != nil && strongSelf->_selectedHost.pairState == PairStatePaired) {
-                    [strongSelf hostClicked:strongSelf->_selectedHost view:nil];
-                }
+                [strongSelf refreshSelectedHostIfNeeded];
             }];
             return;
         }
@@ -1469,9 +1563,7 @@ static NSMutableSet* hostList;
         [_discMan startDiscovery];
 
         // This will refresh the applist when a paired host is selected
-        if (_selectedHost != nil && _selectedHost.pairState == PairStatePaired) {
-            [self hostClicked:_selectedHost view:nil];
-        }
+        [self refreshSelectedHostIfNeeded];
     }
 }
 
@@ -1558,16 +1650,20 @@ static NSMutableSet* hostList;
 -(void)handleEnterBackground
 {
     _background = YES;
+    _selectedHostRefreshGeneration++;
 #if !TARGET_OS_TV
     _foregroundRecoveryGeneration++;
 #endif
-    
+
     [_discMan stopDiscovery];
 }
 
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
+    if (![_loadingFrame isShown] && !_hostClickOperationInProgress) {
+        [self enableNavigation];
+    }
     
 #if !TARGET_OS_TV
     [[self revealViewController] setPrimaryViewController:self];
