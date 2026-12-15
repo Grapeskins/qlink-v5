@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <Limelight.h>
@@ -56,6 +57,129 @@ namespace sidelantern::player {
     uint64_t total_dropped_frames = 0;  ///< Cumulative dropped frames across the active session.
     double host_latency_ms = -1.0;  ///< Average host capture/encode latency in ms (`< 0` if unavailable).
     double decode_latency_ms = 0.0;  ///< Average client decode + transfer latency in ms.
+  };
+
+  /**
+   * @brief Recovery action selected after a decode error or zero-output stall.
+   */
+  enum class DecoderRecoveryAction {
+    None,  ///< Continue normal decoding (`DR_OK`).
+    FlushAndRequestIdr,  ///< Flush FFmpeg decoder buffers and return `DR_NEED_IDR`.
+    ReopenHardware,  ///< Reopen the hardware decoder (falling back to SW if open fails) and return `DR_NEED_IDR`.
+    FallbackToSoftware,  ///< Reopen in multi-threaded software mode and return `DR_NEED_IDR`.
+  };
+
+  /**
+   * @brief Stateful tracker deciding when decode stalls or mid-stream errors require IDR, HW reopen, or SW fallback.
+   *
+   * Detects silent FFmpeg stalls where undecodable NALUs are skipped (`avcodec_send_packet == 0`
+   * followed by `avcodec_receive_frame == AVERROR(EAGAIN)`) and escalates persistent mid-stream
+   * hardware decode failures to hardware reopen and finally software fallback.
+   */
+  struct DecoderRecoveryTracker {
+    static constexpr uint32_t kZeroOutputIdrThreshold = 10;  ///< Consecutive zero-output units before flushing and requesting IDR.
+    static constexpr uint32_t kMidstreamIdrErrorReopenThreshold = 3;  ///< Consecutive IDR decode errors before reopening HW decoder.
+    static constexpr uint32_t kMidstreamErrorReopenThreshold = 6;  ///< Consecutive mid-stream decode errors before reopening HW decoder.
+    static constexpr uint32_t kZeroOutputStallReopenThreshold = 3;  ///< Consecutive zero-output IDR cycles without output before reopening HW.
+
+    /**
+     * @brief Clear all recovery counters and reopen state (called on setup/cleanup).
+     */
+    void reset() {
+      consecutive_zero_output = 0;
+      consecutive_zero_output_stalls = 0;
+      consecutive_midstream_errors = 0;
+      consecutive_idr_errors = 0;
+      hw_reopen_attempted_without_output = false;
+    }
+
+    /**
+     * @brief Record that a decoded video frame was successfully published.
+     */
+    void on_frame_published() {
+      reset();
+    }
+
+    /**
+     * @brief Record that the hardware decoder was reopened after persistent mid-stream failures.
+     */
+    void on_hw_reopened() {
+      consecutive_zero_output = 0;
+      consecutive_zero_output_stalls = 0;
+      consecutive_midstream_errors = 0;
+      consecutive_idr_errors = 0;
+      hw_reopen_attempted_without_output = true;
+    }
+
+    /**
+     * @brief Record that decoding switched to software fallback mode.
+     */
+    void on_sw_fallback() {
+      consecutive_zero_output = 0;
+      consecutive_zero_output_stalls = 0;
+      consecutive_midstream_errors = 0;
+      consecutive_idr_errors = 0;
+      hw_reopen_attempted_without_output = false;
+    }
+
+    /**
+     * @brief Record a decode unit that succeeded in `avcodec_send_packet` but produced zero output frames.
+     *
+     * @param hw_active `true` if a hardware decoder is currently active.
+     * @param has_decoded_hw_frame `true` if the current HW decoder has already decoded at least one frame.
+     * @return Recommended recovery action (`None` until `kZeroOutputIdrThreshold` is reached).
+     */
+    DecoderRecoveryAction on_zero_output_unit(bool hw_active, bool has_decoded_hw_frame) {
+      ++consecutive_zero_output;
+      if (consecutive_zero_output < kZeroOutputIdrThreshold) {
+        return DecoderRecoveryAction::None;
+      }
+
+      consecutive_zero_output = 0;
+      ++consecutive_zero_output_stalls;
+      if (hw_active) {
+        if (hw_reopen_attempted_without_output) {
+          return DecoderRecoveryAction::FallbackToSoftware;
+        }
+        if (consecutive_zero_output_stalls >= kZeroOutputStallReopenThreshold) {
+          return has_decoded_hw_frame ? DecoderRecoveryAction::ReopenHardware : DecoderRecoveryAction::FallbackToSoftware;
+        }
+      }
+      return DecoderRecoveryAction::FlushAndRequestIdr;
+    }
+
+    /**
+     * @brief Record an explicit FFmpeg send, receive, or hardware surface transfer error.
+     *
+     * @param hw_active `true` if a hardware decoder is currently active.
+     * @param has_decoded_hw_frame `true` if the current HW decoder has already decoded at least one frame.
+     * @param is_idr `true` if the failing decode unit was marked `FRAME_TYPE_IDR`.
+     * @return Recommended recovery action (never `None`).
+     */
+    DecoderRecoveryAction on_decode_error(bool hw_active, bool has_decoded_hw_frame, bool is_idr) {
+      consecutive_zero_output = 0;
+      if (hw_active && !has_decoded_hw_frame) {
+        return DecoderRecoveryAction::FallbackToSoftware;
+      }
+
+      ++consecutive_midstream_errors;
+      if (is_idr) {
+        ++consecutive_idr_errors;
+      }
+      if (hw_active && (consecutive_idr_errors >= kMidstreamIdrErrorReopenThreshold || consecutive_midstream_errors >= kMidstreamErrorReopenThreshold)) {
+        if (hw_reopen_attempted_without_output) {
+          return DecoderRecoveryAction::FallbackToSoftware;
+        }
+        return DecoderRecoveryAction::ReopenHardware;
+      }
+      return DecoderRecoveryAction::FlushAndRequestIdr;
+    }
+
+    uint32_t consecutive_zero_output = 0;  ///< Consecutive submitted units that produced no decoded frame.
+    uint32_t consecutive_zero_output_stalls = 0;  ///< Consecutive zero-output IDR requests without any published frame.
+    uint32_t consecutive_midstream_errors = 0;  ///< Consecutive mid-stream decode errors without any published frame.
+    uint32_t consecutive_idr_errors = 0;  ///< Consecutive IDR-frame decode errors without any published frame.
+    bool hw_reopen_attempted_without_output = false;  ///< `true` after HW reopen until a frame is successfully published.
   };
 
   /**
@@ -194,6 +318,23 @@ namespace sidelantern::player {
      */
     bool publish_software_frame(const AVFrame *src_frame);
 
+    /**
+     * @brief Check whether a rate-limited recovery diagnostic log should be emitted now.
+     *
+     * @param suppressed_out Receives the number of suppressed logs since the last emitted warning.
+     * @return `true` if the caller should emit a log line now.
+     */
+    bool should_log_recovery_event(uint32_t &suppressed_out);
+
+    /**
+     * @brief Execute a recovery action (flush, HW reopen, or SW fallback) with diagnostic logging.
+     *
+     * @param action Recovery action chosen by `recovery_`.
+     * @param stage Human-readable FFmpeg stage or stall label for diagnostics.
+     * @param errnum Negative FFmpeg error code, or `0` for zero-output stall recovery.
+     */
+    void execute_recovery_action(DecoderRecoveryAction action, const char *stage, int errnum);
+
     std::mutex decode_mutex_;  ///< Serializes setup/submit/cleanup calls.
     AVCodecID codec_id_ = AV_CODEC_ID_NONE;  ///< Active FFmpeg codec ID.
     AVCodecContext *codec_ctx_ = nullptr;  ///< Active FFmpeg decoder context.
@@ -208,6 +349,9 @@ namespace sidelantern::player {
     std::atomic<bool> hw_active_ {false};  ///< `true` when hardware decode is active.
     std::atomic<bool> is_10bit_ {false};  ///< `true` when decoding a 10-bit (P010 / Main10) stream.
     bool has_decoded_hw_frame_ = false;  ///< Tracks whether HW decode has produced at least one frame.
+    DecoderRecoveryTracker recovery_;  ///< Tracks zero-output stalls and mid-stream decode error escalation.
+    std::chrono::steady_clock::time_point last_recovery_log_time_ {};  ///< Last timestamp a rate-limited recovery warning was logged.
+    uint32_t suppressed_recovery_logs_ = 0;  ///< Recovery warnings suppressed since `last_recovery_log_time_`.
 
     std::mutex frame_mutex_;  ///< Protects `latest_frame_` handoff to the main thread.
     DecodedFrame latest_frame_;  ///< Most recent decoded frame waiting for render.

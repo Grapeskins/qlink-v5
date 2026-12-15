@@ -104,7 +104,7 @@ namespace {
 
       {
         std::lock_guard lg {mutex};
-        if (need_idr) {
+        if (need_idr || keyframe_tracker.should_force_idr()) {
           force_idr = true;
         }
         ready = false;
@@ -142,6 +142,7 @@ namespace {
         if (force_idr) {
           need_idr = true;
         }
+        keyframe_tracker.record_dropped();
         log_frame_drop();
         const bool trigger_fallback = low_latency_active && drop_tracker.record(true);
         const auto recent_drop_count = drop_tracker.recent_drops();
@@ -176,6 +177,7 @@ namespace {
       if (idr_out) {
         need_idr = false;
       }
+      keyframe_tracker.record_encoded(idr_out);
 
       frame_size_logger.collect_and_log(annexb.size() / 1000.);
 
@@ -261,7 +263,16 @@ namespace {
                         << session_config.width << 'x' << session_config.height << ")"sv;
       }
       set_int_property(kVTCompressionPropertyKey_ExpectedFrameRate, expected_rate, "ExpectedFrameRate"sv);
-      set_int_property(kVTCompressionPropertyKey_MaxKeyFrameInterval, std::numeric_limits<int>::max(), "MaxKeyFrameInterval"sv);
+      const int max_kf_interval = platf::vt::max_key_frame_interval(codec, low_latency);
+      set_int_property(kVTCompressionPropertyKey_MaxKeyFrameInterval, max_kf_interval, "MaxKeyFrameInterval"sv);
+      {
+        std::lock_guard lg {mutex};
+        keyframe_tracker.configure(max_kf_interval);
+      }
+      if (max_kf_interval < std::numeric_limits<int>::max()) {
+        BOOST_LOG(info) << "VideoToolbox HEVC standard rate control bounded MaxKeyFrameInterval to "sv << max_kf_interval
+                        << " frames to avoid POC 2048 wrap RPS corruption"sv;
+      }
       apply_colorspace(session_colorspace);
 
       const auto prepare_status = VTCompressionSessionPrepareToEncodeFrames(session);
@@ -518,6 +529,7 @@ namespace {
     uint64_t next_pts = 0;  ///< Monotonic presentation timestamp counter per compression session.
     bool low_latency_active = false;  ///< Whether the current VTCompressionSession uses low-latency rate control.
     platf::vt::low_latency_drop_tracker_t drop_tracker;  ///< Sliding-window drop tracker for low-latency fallback.
+    platf::vt::keyframe_interval_tracker_t keyframe_tracker;  ///< Bounded GOP tracker and software periodic-IDR backstop.
     std::chrono::steady_clock::time_point last_drop_log_time {};  ///< Timestamp of the most recent drop warning log.
     uint64_t suppressed_drop_logs = 0;  ///< Count of rate-limited drop logs since `last_drop_log_time`.
 
@@ -741,6 +753,13 @@ namespace platf::vt {
     const std::int64_t macroblocks_per_frame = static_cast<std::int64_t>((width + 15) / 16) * ((height + 15) / 16);
     const auto level_limit = static_cast<int>(std::max<std::int64_t>(1, max_macroblocks_per_second / macroblocks_per_frame));
     return std::min(framerate, level_limit);
+  }
+
+  int max_key_frame_interval(CMVideoCodecType codec, bool low_latency) {
+    if (codec == kCMVideoCodecType_HEVC && !low_latency) {
+      return HEVC_STANDARD_MAX_KEYFRAME_INTERVAL;
+    }
+    return std::numeric_limits<int>::max();
   }
 
   std::unique_ptr<vt_encode_device_t> make_encode_device(pix_fmt_e pix_fmt, capture_config_fn_t capture_config_fn, const pixel_format_fn_t &pixel_format_fn) {

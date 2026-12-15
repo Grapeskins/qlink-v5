@@ -623,6 +623,246 @@ namespace {
   }
 
   /**
+   * @brief Verify DecoderRecoveryTracker state transitions and live VideoDecoder zero-output IDR recovery.
+   */
+  void test_video_decoder_recovery() {
+    // 1. Normal 1-2 frame initial buffering does not false-trigger DR_NEED_IDR.
+    {
+      DecoderRecoveryTracker tracker;
+      CHECK(tracker.on_zero_output_unit(true, false) == DecoderRecoveryAction::None);
+      CHECK(tracker.on_zero_output_unit(true, false) == DecoderRecoveryAction::None);
+      CHECK(tracker.consecutive_zero_output == 2);
+      tracker.on_frame_published();
+      CHECK(tracker.consecutive_zero_output == 0);
+      CHECK(tracker.consecutive_zero_output_stalls == 0);
+    }
+
+    // 2. Consecutive zero-output frames trigger FlushAndRequestIdr at exact threshold and reset on publish.
+    {
+      DecoderRecoveryTracker tracker;
+      for (uint32_t i = 1; i < DecoderRecoveryTracker::kZeroOutputIdrThreshold; ++i) {
+        CHECK(tracker.on_zero_output_unit(true, true) == DecoderRecoveryAction::None);
+      }
+      CHECK(tracker.on_zero_output_unit(true, true) == DecoderRecoveryAction::FlushAndRequestIdr);
+      CHECK(tracker.consecutive_zero_output == 0);
+      CHECK(tracker.consecutive_zero_output_stalls == 1);
+      // Subsequent single zero-output unit does not spam DR_NEED_IDR.
+      CHECK(tracker.on_zero_output_unit(true, true) == DecoderRecoveryAction::None);
+      // Publishing a decoded frame clears all stall counters.
+      tracker.on_frame_published();
+      CHECK(tracker.consecutive_zero_output == 0);
+      CHECK(tracker.consecutive_zero_output_stalls == 0);
+    }
+
+    // 3. Persistent zero-output HW stalls escalate: FlushAndRequestIdr -> ReopenHardware -> FallbackToSoftware.
+    {
+      DecoderRecoveryTracker tracker;
+      for (uint32_t cycle = 1; cycle < DecoderRecoveryTracker::kZeroOutputStallReopenThreshold; ++cycle) {
+        for (uint32_t i = 1; i < DecoderRecoveryTracker::kZeroOutputIdrThreshold; ++i) {
+          CHECK(tracker.on_zero_output_unit(true, true) == DecoderRecoveryAction::None);
+        }
+        CHECK(tracker.on_zero_output_unit(true, true) == DecoderRecoveryAction::FlushAndRequestIdr);
+      }
+      for (uint32_t i = 1; i < DecoderRecoveryTracker::kZeroOutputIdrThreshold; ++i) {
+        CHECK(tracker.on_zero_output_unit(true, true) == DecoderRecoveryAction::None);
+      }
+      CHECK(tracker.on_zero_output_unit(true, true) == DecoderRecoveryAction::ReopenHardware);
+      tracker.on_hw_reopened();
+      CHECK(tracker.hw_reopen_attempted_without_output);
+
+      // If reopened HW still stalls without producing a frame, escalate to software fallback.
+      for (uint32_t i = 1; i < DecoderRecoveryTracker::kZeroOutputIdrThreshold; ++i) {
+        CHECK(tracker.on_zero_output_unit(true, false) == DecoderRecoveryAction::None);
+      }
+      CHECK(tracker.on_zero_output_unit(true, false) == DecoderRecoveryAction::FallbackToSoftware);
+      tracker.on_sw_fallback();
+      CHECK(!tracker.hw_reopen_attempted_without_output);
+    }
+
+    // 4. Startup HW error immediately falls back to software; mid-stream HW errors flush then escalate on persistence.
+    {
+      DecoderRecoveryTracker tracker;
+      CHECK(tracker.on_decode_error(true, false, true) == DecoderRecoveryAction::FallbackToSoftware);
+
+      // Transient mid-stream HW error flushes and requests IDR; publishing a frame resets counters.
+      tracker.reset();
+      CHECK(tracker.on_decode_error(true, true, false) == DecoderRecoveryAction::FlushAndRequestIdr);
+      CHECK(tracker.consecutive_midstream_errors == 1);
+      CHECK(tracker.consecutive_idr_errors == 0);
+      tracker.on_frame_published();
+      CHECK(tracker.consecutive_midstream_errors == 0);
+
+      // Persistent mid-stream IDR errors escalate to HW reopen, then SW fallback if reopen fails.
+      for (uint32_t i = 1; i < DecoderRecoveryTracker::kMidstreamIdrErrorReopenThreshold; ++i) {
+        CHECK(tracker.on_decode_error(true, true, true) == DecoderRecoveryAction::FlushAndRequestIdr);
+      }
+      CHECK(tracker.on_decode_error(true, true, true) == DecoderRecoveryAction::ReopenHardware);
+      tracker.on_hw_reopened();
+      // Freshly reopened HW decoder has has_decoded_hw_frame == false; another error immediately falls back to SW.
+      CHECK(tracker.on_decode_error(true, false, true) == DecoderRecoveryAction::FallbackToSoftware);
+      tracker.on_sw_fallback();
+
+      // Persistent non-IDR mid-stream HW errors also escalate at kMidstreamErrorReopenThreshold.
+      tracker.reset();
+      for (uint32_t i = 1; i < DecoderRecoveryTracker::kMidstreamErrorReopenThreshold; ++i) {
+        CHECK(tracker.on_decode_error(true, true, false) == DecoderRecoveryAction::FlushAndRequestIdr);
+      }
+      CHECK(tracker.on_decode_error(true, true, false) == DecoderRecoveryAction::ReopenHardware);
+
+      // Software-mode errors always flush and request IDR (no HW reopen/fallback).
+      tracker.reset();
+      for (uint32_t i = 0; i < DecoderRecoveryTracker::kMidstreamErrorReopenThreshold + 2; ++i) {
+        CHECK(tracker.on_decode_error(false, false, true) == DecoderRecoveryAction::FlushAndRequestIdr);
+      }
+    }
+
+    // 5. Live VideoDecoder integration: consecutive zero-output HEVC units trigger DR_NEED_IDR at threshold.
+    {
+      VideoDecoder decoder;
+      CHECK(decoder.setup(VIDEO_FORMAT_H265, 640, 360, 60) == 0);
+
+      // HEVC Access Unit Delimiter (NAL type 35): avcodec_send_packet succeeds (0) and
+      // avcodec_receive_frame returns AVERROR(EAGAIN), matching FFmpeg skipping undecodable NALUs.
+      char hevc_aud_nal[7] = {0, 0, 0, 1, 0x46, 0x01, 0x50};
+      LENTRY entry {};
+      entry.data = hevc_aud_nal;
+      entry.length = static_cast<int>(sizeof(hevc_aud_nal));
+
+      for (uint32_t i = 1; i < DecoderRecoveryTracker::kZeroOutputIdrThreshold; ++i) {
+        DECODE_UNIT du {};
+        du.frameNumber = static_cast<int>(i);
+        du.frameType = (i == 1) ? FRAME_TYPE_IDR : FRAME_TYPE_PFRAME;
+        du.fullLength = entry.length;
+        du.bufferList = &entry;
+        CHECK(decoder.submit_decode_unit(&du) == DR_OK);
+      }
+
+      DECODE_UNIT trigger_du {};
+      trigger_du.frameNumber = static_cast<int>(DecoderRecoveryTracker::kZeroOutputIdrThreshold);
+      trigger_du.frameType = FRAME_TYPE_PFRAME;
+      trigger_du.fullLength = entry.length;
+      trigger_du.bufferList = &entry;
+      CHECK(decoder.submit_decode_unit(&trigger_du) == DR_NEED_IDR);
+
+      // Next unit after recovery trigger does not immediately spam DR_NEED_IDR.
+      DECODE_UNIT post_du {};
+      post_du.frameNumber = static_cast<int>(DecoderRecoveryTracker::kZeroOutputIdrThreshold + 1);
+      post_du.frameType = FRAME_TYPE_PFRAME;
+      post_du.fullLength = entry.length;
+      post_du.bufferList = &entry;
+      CHECK(decoder.submit_decode_unit(&post_du) == DR_OK);
+
+      decoder.cleanup();
+    }
+
+    // 6. Live VideoDecoder integration: decoding a real HEVC IDR resets the zero-output streak,
+    //    and a subsequent mid-stream error triggers flush + DR_NEED_IDR.
+    {
+      const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_HEVC);
+      if (enc != nullptr) {
+        AVCodecContext *enc_ctx = avcodec_alloc_context3(enc);
+        AVFrame *src = av_frame_alloc();
+        AVPacket *pkt = av_packet_alloc();
+        if (enc_ctx != nullptr && src != nullptr && pkt != nullptr) {
+          enc_ctx->width = 128;
+          enc_ctx->height = 128;
+          enc_ctx->time_base = AVRational {1, 60};
+          enc_ctx->framerate = AVRational {60, 1};
+          enc_ctx->pix_fmt = AV_PIX_FMT_YUV420P;
+          enc_ctx->gop_size = 1;
+          enc_ctx->max_b_frames = 0;
+          if (avcodec_open2(enc_ctx, enc, nullptr) == 0) {
+            src->format = AV_PIX_FMT_YUV420P;
+            src->width = 128;
+            src->height = 128;
+            if (av_frame_get_buffer(src, 32) == 0) {
+              std::memset(src->data[0], 80, static_cast<size_t>(src->linesize[0]) * 128);
+              std::memset(src->data[1], 128, static_cast<size_t>(src->linesize[1]) * 64);
+              std::memset(src->data[2], 128, static_cast<size_t>(src->linesize[2]) * 64);
+              src->pts = 0;
+              src->pict_type = AV_PICTURE_TYPE_I;
+              std::vector<uint8_t> idr_bytes;
+              if (avcodec_send_frame(enc_ctx, src) == 0) {
+                avcodec_send_frame(enc_ctx, nullptr);
+                if (avcodec_receive_packet(enc_ctx, pkt) == 0 && pkt->size > 0) {
+                  idr_bytes.assign(pkt->data, pkt->data + pkt->size);
+                }
+              }
+
+              if (!idr_bytes.empty()) {
+                VideoDecoder decoder;
+                CHECK(decoder.setup(VIDEO_FORMAT_H265, 128, 128, 60) == 0);
+                char hevc_aud[7] = {0, 0, 0, 1, 0x46, 0x01, 0x50};
+                LENTRY aud_entry {};
+                aud_entry.data = hevc_aud;
+                aud_entry.length = static_cast<int>(sizeof(hevc_aud));
+
+                // Submit 5 zero-output units (below threshold).
+                for (int i = 1; i <= 5; ++i) {
+                  DECODE_UNIT du {};
+                  du.frameNumber = i;
+                  du.frameType = FRAME_TYPE_PFRAME;
+                  du.fullLength = aud_entry.length;
+                  du.bufferList = &aud_entry;
+                  CHECK(decoder.submit_decode_unit(&du) == DR_OK);
+                }
+
+                // Submit valid HEVC IDR frame; should publish and reset the zero-output counter.
+                LENTRY idr_entry {};
+                idr_entry.data = reinterpret_cast<char *>(idr_bytes.data());
+                idr_entry.length = static_cast<int>(idr_bytes.size());
+                DECODE_UNIT idr_du {};
+                idr_du.frameNumber = 6;
+                idr_du.frameType = FRAME_TYPE_IDR;
+                idr_du.fullLength = idr_entry.length;
+                idr_du.bufferList = &idr_entry;
+                const int idr_rc = decoder.submit_decode_unit(&idr_du);
+                if (idr_rc == DR_NEED_IDR) {
+                  idr_du.frameNumber = 7;
+                  CHECK(decoder.submit_decode_unit(&idr_du) == DR_OK);
+                } else {
+                  CHECK(idr_rc == DR_OK);
+                }
+
+                DecodedFrame out_frame;
+                CHECK(decoder.consume_latest_frame(out_frame));
+                CHECK(out_frame.width == 128 && out_frame.height == 128);
+
+                // After a published frame, a full kZeroOutputIdrThreshold streak is required before DR_NEED_IDR.
+                for (uint32_t i = 1; i < DecoderRecoveryTracker::kZeroOutputIdrThreshold; ++i) {
+                  DECODE_UNIT du {};
+                  du.frameNumber = static_cast<int>(7 + i);
+                  du.frameType = FRAME_TYPE_PFRAME;
+                  du.fullLength = aud_entry.length;
+                  du.bufferList = &aud_entry;
+                  CHECK(decoder.submit_decode_unit(&du) == DR_OK);
+                }
+                DECODE_UNIT final_du {};
+                final_du.frameNumber = static_cast<int>(7 + DecoderRecoveryTracker::kZeroOutputIdrThreshold);
+                final_du.frameType = FRAME_TYPE_PFRAME;
+                final_du.fullLength = aud_entry.length;
+                final_du.bufferList = &aud_entry;
+                CHECK(decoder.submit_decode_unit(&final_du) == DR_NEED_IDR);
+
+                decoder.cleanup();
+              }
+            }
+          }
+        }
+        if (pkt != nullptr) {
+          av_packet_free(&pkt);
+        }
+        if (src != nullptr) {
+          av_frame_free(&src);
+        }
+        if (enc_ctx != nullptr) {
+          avcodec_free_context(&enc_ctx);
+        }
+      }
+    }
+  }
+
+  /**
    * @brief Verify stats overlay IPC parsing, hotkey detection, and HUD line formatting.
    */
   void test_stats_overlay() {
@@ -706,6 +946,7 @@ int main() {
   test_input_mapping_and_layout();
   test_player_app_headless_ipc();
   test_video_decoder_setup();
+  test_video_decoder_recovery();
   test_stats_overlay();
 
   if (g_failures == 0) {
