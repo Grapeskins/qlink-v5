@@ -190,6 +190,7 @@ namespace nvhttp {
       std::string id = {};  ///< Unguessable identifier used by the Web UI to approve this session.
       std::string device_name = {};  ///< Untrusted device name reported by the pairing client.
       std::string address = {};  ///< Network address from which the pairing request originated.
+      bool via_tailscale = false;  ///< Whether the pairing request arrived over Tailscale.
       std::chrono::steady_clock::time_point expires_at = std::chrono::steady_clock::time_point::max();  ///< Deadline for completing this pairing session.
     } async_insert_pin;  ///< Async insert pin.
 
@@ -207,6 +208,8 @@ namespace nvhttp {
     std::string id;  ///< Unguessable approval identifier.
     std::string name;  ///< Untrusted device name reported by the pairing client.
     std::string address;  ///< Network address from which the request originated.
+    int64_t expires_in_ms = 0;  ///< Remaining milliseconds until the pairing request expires.
+    bool via_tailscale = false;  ///< Whether the pairing request arrived over Tailscale.
   };
 
   /**

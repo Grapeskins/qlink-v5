@@ -163,7 +163,7 @@ namespace nvhttp {
       const boost::asio::ip::address &local_addr,
       const SimpleWeb::CaseInsensitiveMultimap &headers
     ) {
-      if (!local_addr.is_loopback()) {
+      if (!net::normalize_address(local_addr).is_loopback()) {
         return std::nullopt;
       }
       const auto [host_begin, host_end] = headers.equal_range("Host");
@@ -965,7 +965,8 @@ namespace nvhttp {
 
   std::vector<pending_pairing_t> get_pending_pairings() {
     std::scoped_lock lock {map_id_sess_mutex()};
-    expire_pair_sessions_unlocked(std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    expire_pair_sessions_unlocked(now);
 
     std::vector<const pair_session_t *> pending_sessions;
     pending_sessions.reserve(map_id_sess.size());
@@ -981,10 +982,13 @@ namespace nvhttp {
     std::vector<pending_pairing_t> result;
     result.reserve(pending_sessions.size());
     for (const auto *sess : pending_sessions) {
+      const auto remaining_ms = sess->async_insert_pin.expires_at > now ? std::chrono::duration_cast<std::chrono::milliseconds>(sess->async_insert_pin.expires_at - now).count() : int64_t {0};
       result.push_back({
         .id = sess->async_insert_pin.id,
         .name = sess->async_insert_pin.device_name,
         .address = sess->async_insert_pin.address,
+        .expires_in_ms = std::max<int64_t>(0, remaining_ms),
+        .via_tailscale = sess->async_insert_pin.via_tailscale,
       });
     }
     return result;
@@ -1304,7 +1308,11 @@ namespace nvhttp {
       fresh_sess.client.cert = util::from_hex_vec(get_arg(args, "clientcert"), true);
       fresh_sess.async_insert_pin.salt = get_arg(args, "salt");
       fresh_sess.async_insert_pin.device_name = get_arg(args, "devicename");
-      fresh_sess.async_insert_pin.address = net::addr_to_normalized_string(request->remote_endpoint().address());
+      const auto remote_address = request->remote_endpoint().address();
+      fresh_sess.async_insert_pin.address = net::addr_to_normalized_string(remote_address);
+      fresh_sess.async_insert_pin.via_tailscale =
+        resolve_tailscale_host(request->local_endpoint().address(), request->header).has_value() ||
+        net::is_tailscale_address(remote_address);
       if (!pin_stdin) {
         fresh_sess.async_insert_pin.response = response;
       }

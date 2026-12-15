@@ -140,12 +140,12 @@ try {
             }
         }
     }
-    foreach ($name in @('main.cjs', 'preload.cjs', 'package.json', 'lib', 'assets')) {
+    foreach ($name in @('main.cjs', 'preload.cjs', 'pairing-popup-preload.cjs', 'package.json', 'lib', 'assets')) {
         Copy-BundleItem (Get-Item -LiteralPath (Join-Path $desktop $name)) $app
     }
     $renderer = Join-Path $app 'renderer'
     New-Item -ItemType Directory -Path $renderer | Out-Null
-    foreach ($name in @('index.html', 'styles.css', 'i18n.js', 'app.js', 'chevron-light.svg', 'chevron-dark.svg')) {
+    foreach ($name in @('index.html', 'styles.css', 'i18n.js', 'app.js', 'pairing-popup.html', 'pairing-popup.css', 'pairing-popup.js', 'chevron-light.svg', 'chevron-dark.svg')) {
         Copy-BundleItem (Get-Item -LiteralPath (Join-Path $desktop "renderer\$name")) $renderer
     }
     $engineAssets = Join-Path $engineStage 'assets'

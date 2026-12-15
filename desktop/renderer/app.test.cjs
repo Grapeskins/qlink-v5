@@ -1362,3 +1362,73 @@ test('launch stream modal omits unavailable display modes, falls back preferred 
   assert.equal(renderer.element('launch-stream-mode-note').hidden, false);
   assert.match(renderer.element('launch-stream-mode-note').textContent, /没有可用的显示模式/);
 });
+
+test('host pairing UX shows nav badge, Tailscale source, reject action, prompt auto-open, and popup toggle', async () => {
+  let promptListener = null;
+  const savedPrefs = [];
+  const cancelledIds = [];
+  const pTs = {
+    id: '0123456789abcdef0123456789abcdef',
+    name: 'Remote iPad',
+    address: '127.0.0.1',
+    expiresInMs: 240000,
+    viaTailscale: true
+  };
+  let current = getState({
+    phase: 'running',
+    pairings: [pTs],
+    preferences: { theme: 'system', launchAtLogin: false, language: 'zh-CN', pairingPopupEnabled: true }
+  });
+
+  const renderer = mount(
+    current,
+    undefined,
+    async (patch) => {
+      savedPrefs.push(patch);
+      current = { ...current, preferences: { ...current.preferences, ...patch } };
+      return current;
+    },
+    {
+      cancelPairing: async (id) => {
+        cancelledIds.push(id);
+        current = { ...current, pairings: current.pairings.filter((p) => p.id !== id) };
+        return current;
+      },
+      onOpenPairingPrompt: (cb) => {
+        promptListener = cb;
+        return () => { promptListener = null; };
+      }
+    }
+  );
+  await nextTurn();
+  await nextTurn();
+
+  // Nav badge displays pending count
+  assert.equal(renderer.element('host-pairing-badge').hidden, false);
+  assert.equal(renderer.element('host-pairing-badge').textContent, '1');
+
+  // Auto-open IPC opens #pair-dialog with Tailscale badge and countdown
+  assert.ok(promptListener);
+  promptListener({ pairingId: pTs.id, forceFocus: false });
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.equal(renderer.element('pair-source-badge').textContent, 'Tailscale 远程');
+  assert.equal(renderer.element('pair-source-badge').dataset.source, 'tailscale');
+  assert.equal(renderer.element('pair-countdown').hidden, false);
+  assert.equal(renderer.element('reject-pin').hidden, false);
+
+  // Reject inside modal cancels pairing and closes dialog
+  await renderer.element('reject-pin').handlers.get('click')();
+  await nextTurn();
+  assert.deepEqual(cancelledIds, [pTs.id]);
+  assert.equal(renderer.element('pair-dialog').open, false);
+  assert.equal(renderer.element('host-pairing-badge').hidden, true);
+
+  // Host Settings toggle updates pairingPopupEnabled preference
+  const toggle = renderer.element('host-pairing-popup-toggle');
+  assert.equal(toggle.checked, true);
+  toggle.checked = false;
+  toggle.handlers.get('change')({ target: toggle });
+  await nextTurn();
+  assert.equal(savedPrefs.length, 1);
+  assert.equal(savedPrefs[0].pairingPopupEnabled, false);
+});

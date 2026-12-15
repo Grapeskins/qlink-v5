@@ -4,6 +4,7 @@ const {
   DEFAULT_HOST_PORT,
   COEXIST_HOST_PORT,
   validatePreferences,
+  resolvePairingPopupEnabled,
   validateHostPort,
   resolveActiveHostPort,
   languageFromWindows
@@ -56,4 +57,15 @@ test('validates and resolves custom hostPort for installed and dev/test modes', 
   assert.equal(resolveActiveHostPort({installed: false, preferences: null, envTestPort: '49989'}), 49989);
   assert.equal(resolveActiveHostPort({installed: false, preferences: {hostPort: 47989}, envTestPort: '49989'}), 49989);
   assert.equal(resolveActiveHostPort({installed: false, preferences: {hostPort: 50000}, envTestPort: '49989'}), 50000);
+});
+
+test('validates and resolves pairingPopupEnabled with true default', () => {
+  const base = {theme: 'system', launchAtLogin: false, language: 'en'};
+  assert.deepEqual(validatePreferences({...base, pairingPopupEnabled: true}, 'en'), {...base, pairingPopupEnabled: true});
+  assert.deepEqual(validatePreferences({...base, pairingPopupEnabled: false}, 'en'), {...base, pairingPopupEnabled: false});
+  assert.throws(() => validatePreferences({...base, pairingPopupEnabled: 'yes'}, 'en'), /设置/);
+  assert.equal(resolvePairingPopupEnabled(null), true);
+  assert.equal(resolvePairingPopupEnabled(base), true);
+  assert.equal(resolvePairingPopupEnabled({...base, pairingPopupEnabled: true}), true);
+  assert.equal(resolvePairingPopupEnabled({...base, pairingPopupEnabled: false}), false);
 });

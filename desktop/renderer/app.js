@@ -120,6 +120,9 @@ let hostPortSaving = false;
 let hostPortFeedback = { key: '', values: undefined, text: '', isError: false };
 let currentPairing;
 let pairValidationFailed = false;
+let pairExpired = false;
+let pairSubmitting = false;
+let pairingsSyncedAt = Date.now();
 let confirmation;
 let currentPage = 'devices';
 let currentHostTab = 'overview';
@@ -643,6 +646,12 @@ function renderHost(snapshot) {
   serviceButton.disabled = busy || snapshot.phase === 'starting' || snapshot.phase === 'stopping';
   serviceButton.textContent = t(running ? 'stopService' : 'startService');
 
+  const navBadge = byId('host-pairing-badge');
+  if (navBadge) {
+    navBadge.hidden = pairings.length === 0;
+    if (pairings.length > 0) navBadge.textContent = String(pairings.length);
+  }
+
   const showLegacy = running && snapshot.legacyPairing === true;
   byId('legacy-pair').hidden = !showLegacy;
   byId('legacy-pair').disabled = busy;
@@ -651,12 +660,15 @@ function renderHost(snapshot) {
 
   renderList('pairings', pairings, (pairing) => {
     const displayName = pairing.name || t('moonlightDevice');
-    const item = row(displayName, pairing.address);
+    const sourceText = formatPairingSourceText(pairing);
+    const remainingText = formatPairingRemainingText(pairing);
+    const detail = remainingText ? `${sourceText} · ${remainingText}` : sourceText;
+    const item = row(displayName, detail);
     const actions = ui.createElement('div');
     actions.className = 'inline-controls';
     actions.append(
       itemButton(t('enterPin'), () => openPairing(pairing)),
-      itemButton(t('cancelRequest'), () => run(() => api.cancelPairing(pairing.id)))
+      itemButton(t('pairingPopupReject'), () => run(() => api.cancelPairing(pairing.id)), { danger: true })
     );
     item.append(actions);
     return item;
@@ -1291,6 +1303,11 @@ function renderPreferences(snapshot) {
   byId('theme').disabled = busy || !preferences;
   byId('language').disabled = busy || !preferences;
   byId('launch-login').disabled = busy || !preferences;
+  const pairingPopupToggle = byId('host-pairing-popup-toggle');
+  if (pairingPopupToggle) {
+    pairingPopupToggle.checked = preferences?.pairingPopupEnabled !== false;
+    pairingPopupToggle.disabled = busy || !preferences;
+  }
   const launchLabel = byId('launch-login-label');
   const launchKey = snapshot.platform === 'darwin' ? 'launchAtLoginMac' : 'launchAtLogin';
   if (launchLabel) {
@@ -1321,6 +1338,7 @@ function receiveState(next) {
   if (!next) return;
   const phaseChanged = state?.phase !== next.phase;
   state = next;
+  pairingsSyncedAt = Date.now();
   if (phaseChanged) {
     applications = null;
     applicationsError = '';
@@ -1481,23 +1499,109 @@ function ask(action) {
   confirmDialog.showModal();
 }
 
+function formatPairingSourceText(pairing) {
+  if (pairing?.viaTailscale) return t('pairingSourceTailscale');
+  if (pairing?.address) return t('pairingSourceLan', { address: pairing.address });
+  return t('pairingSourceLocal');
+}
+
+function formatPairingRemainingText(pairing) {
+  if (!pairing || !Number.isFinite(pairing.expiresInMs)) return '';
+  const remainingMs = Math.max(0, pairing.expiresInMs - (Date.now() - pairingsSyncedAt));
+  const totalSeconds = Math.ceil(remainingMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return t('pairingRemaining', { time: `${minutes}:${String(seconds).padStart(2, '0')}` });
+}
+
 function renderPairing() {
   if (!currentPairing) return;
+  const activePairings = state?.phase === 'running' ? (state.pairings ?? []) : [];
+  const isLegacy = currentPairing.id === null;
+  const live = isLegacy ? currentPairing : activePairings.find(p => p.id === currentPairing.id);
+  if (!isLegacy && !live && !pairSubmitting) {
+    pairExpired = true;
+  } else if (live) {
+    currentPairing = live;
+    pairExpired = false;
+  }
+
+  const queueNav = byId('pair-queue-nav');
+  const queueCount = byId('pair-queue-count');
+  const queuePrev = byId('pair-queue-prev');
+  const queueNext = byId('pair-queue-next');
+  const activeIndex = !isLegacy && live ? activePairings.findIndex(p => p.id === live.id) : -1;
+  if (queueNav) {
+    const showQueue = !isLegacy && activePairings.length > 1 && !pairExpired;
+    queueNav.hidden = !showQueue;
+    if (showQueue && queueCount) {
+      queueCount.textContent = t('pairingPopupQueue', { current: activeIndex + 1, total: activePairings.length });
+    }
+    if (queuePrev) queuePrev.disabled = busy;
+    if (queueNext) queueNext.disabled = busy;
+  }
+
+  const meta = byId('pair-dialog-meta');
+  const sourceBadge = byId('pair-source-badge');
+  const countdown = byId('pair-countdown');
+  if (meta) {
+    meta.hidden = isLegacy;
+    if (!isLegacy && sourceBadge) {
+      sourceBadge.textContent = formatPairingSourceText(currentPairing);
+      sourceBadge.dataset.source = currentPairing.viaTailscale ? 'tailscale' : 'lan';
+    }
+    if (!isLegacy && countdown) {
+      const remaining = pairExpired ? '' : formatPairingRemainingText(currentPairing);
+      countdown.hidden = !remaining;
+      if (remaining) countdown.textContent = remaining;
+    }
+  }
+
   const { address } = currentPairing;
-  setText('pair-detail', t(address ? 'remotePairDetail' : 'localPairDetail', { address }));
-  if (pairValidationFailed) setStatusMessage('pair-feedback', t('invalidPairing'));
+  setText('pair-detail', t(currentPairing.viaTailscale ? 'localPairDetail' : (address ? 'remotePairDetail' : 'localPairDetail'), { address }));
+
+  const rejectBtn = byId('reject-pin');
+  if (rejectBtn) {
+    rejectBtn.hidden = isLegacy;
+    rejectBtn.disabled = busy || pairExpired;
+  }
+  const approveBtn = byId('approve-pin');
+  if (approveBtn) {
+    approveBtn.disabled = busy || pairExpired || state?.phase !== 'running';
+    approveBtn.textContent = pairSubmitting ? t('pairingPopupVerifying') : t('confirmPairing');
+  }
+  const pinField = byId('pair-pin');
+  if (pinField) pinField.disabled = busy || pairExpired;
+  const nameField = byId('pair-name');
+  if (nameField) nameField.disabled = busy || pairExpired;
+
+  if (pairExpired && !byId('pair-feedback')?.textContent) {
+    setStatusMessage('pair-feedback', t('pairingPopupExpired'));
+  } else if (pairValidationFailed) {
+    setStatusMessage('pair-feedback', t('invalidPairing'));
+  }
 }
 
 function openPairing(pairing) {
   if (busy || state?.phase !== 'running') return;
   currentPairing = pairing;
+  pairExpired = false;
+  pairSubmitting = false;
   byId('pair-name').value = pairing.name || 'Moonlight';
   byId('pair-pin').value = '';
   pairValidationFailed = false;
   setStatusMessage('pair-feedback', '');
   renderPairing();
-  pairDialog.showModal();
+  if (!pairDialog.open) pairDialog.showModal();
   byId('pair-pin').focus();
+}
+
+function stepPairDialogQueue(delta) {
+  const activePairings = state?.phase === 'running' ? (state.pairings ?? []) : [];
+  if (busy || !currentPairing || currentPairing.id === null || activePairings.length < 2) return;
+  const idx = Math.max(0, activePairings.findIndex(p => p.id === currentPairing.id));
+  const next = activePairings[(idx + delta + activePairings.length) % activePairings.length];
+  if (next) openPairing(next);
 }
 
 // Navigation listeners
@@ -1790,28 +1894,67 @@ byId('service-toggle').addEventListener('click', () => {
 });
 
 byId('legacy-pair').addEventListener('click', () => openPairing({ id: null }));
+byId('pair-queue-prev')?.addEventListener('click', () => stepPairDialogQueue(-1));
+byId('pair-queue-next')?.addEventListener('click', () => stepPairDialogQueue(1));
+byId('pair-pin')?.addEventListener('input', (event) => {
+  const cleaned = String(event.target.value || '').replace(/\D+/g, '').slice(0, 4);
+  if (event.target.value !== cleaned) event.target.value = cleaned;
+});
+byId('host-pairing-popup-toggle')?.addEventListener('change', (event) => {
+  const enabled = Boolean(event.target.checked);
+  void run(() => api.setPreferences({ pairingPopupEnabled: enabled }));
+});
+byId('reject-pin')?.addEventListener('click', async () => {
+  if (busy || !currentPairing || currentPairing.id === null) return;
+  const targetId = currentPairing.id;
+  const ok = await run(() => api.cancelPairing(targetId), (message) => setStatusMessage('pair-feedback', message));
+  if (!ok) return;
+  const remaining = state?.phase === 'running' ? (state.pairings ?? []) : [];
+  if (remaining.length > 0) {
+    openPairing(remaining[0]);
+  } else if (pairDialog.open) {
+    pairDialog.close();
+  }
+});
 pairDialog.addEventListener('close', () => {
   currentPairing = undefined;
   pairValidationFailed = false;
+  pairExpired = false;
+  pairSubmitting = false;
   byId('pair-pin').value = '';
 });
 byId('pin-form').addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (!currentPairing) return;
+  if (!currentPairing || pairExpired) return;
   const name = byId('pair-name').value.trim();
-  const pin = byId('pair-pin').value;
+  const pin = String(byId('pair-pin').value || '').replace(/\D+/g, '').slice(0, 4);
   if (!name || !/^[0-9]{4}$/.test(pin)) {
     pairValidationFailed = true;
     renderPairing();
     return;
   }
   pairValidationFailed = false;
+  pairSubmitting = true;
+  setStatusMessage('pair-feedback', t('pairingPopupVerifying'));
   const success = await run(() => api.approvePairing({
     id: currentPairing.id,
     pin,
     name
-  }), (message) => setStatusMessage('pair-feedback', message));
-  if (success && pairDialog.open) pairDialog.close();
+  }), () => {
+    pairExpired = currentPairing?.id !== null;
+    setStatusMessage('pair-feedback', t('pairingPopupWrongPin'));
+  });
+  pairSubmitting = false;
+  if (success) {
+    const remaining = state?.phase === 'running' ? (state.pairings ?? []) : [];
+    if (remaining.length > 0) {
+      openPairing(remaining[0]);
+    } else if (pairDialog.open) {
+      pairDialog.close();
+    }
+  } else {
+    renderPairing();
+  }
 });
 
 byId('host-port')?.addEventListener('input', () => {
@@ -2145,7 +2288,24 @@ byId('restart-engine-permissions')?.addEventListener('click', restartPermissionE
 
 if (api) {
   const unsubscribe = api.onState(receiveState);
-  window.addEventListener('pagehide', () => unsubscribe(), { once: true });
+  const unsubscribePrompt = api.onOpenPairingPrompt?.(({ pairingId, forceFocus } = {}) => {
+    if (state?.phase !== 'running') return;
+    const pairings = state.pairings ?? [];
+    if (!pairings.length) return;
+    if (pairDialog.open && !forceFocus && currentPairing && !pairExpired) return;
+    const target = (pairingId && pairings.find(p => p.id === pairingId)) || pairings[0];
+    if (target) openPairing(target);
+  });
+  const pairingCountdownTimer = typeof setInterval === 'function'
+    ? setInterval(() => {
+        if (pairDialog.open && currentPairing && !pairExpired) renderPairing();
+      }, 1000)
+    : null;
+  window.addEventListener('pagehide', () => {
+    if (pairingCountdownTimer && typeof clearInterval === 'function') clearInterval(pairingCountdownTimer);
+    unsubscribe();
+    unsubscribePrompt?.();
+  }, { once: true });
   void run(() => api.getState()).then((ok) => {
     if (ok && currentPage === 'devices') {
       void api?.warmupRemoteDevices?.()?.catch?.(() => {});

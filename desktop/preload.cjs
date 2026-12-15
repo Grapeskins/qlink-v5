@@ -46,5 +46,10 @@ contextBridge.exposeInMainWorld('sideLantern', {
     const listener = (_event, state) => callback(state);
     ipcRenderer.on('side-lantern:state', listener);
     return () => ipcRenderer.removeListener('side-lantern:state', listener);
+  },
+  onOpenPairingPrompt(callback) {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('side-lantern:open-pairing-prompt', listener);
+    return () => ipcRenderer.removeListener('side-lantern:open-pairing-prompt', listener);
   }
 });

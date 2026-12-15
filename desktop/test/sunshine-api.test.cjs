@@ -213,11 +213,17 @@ test('handles scoped pairing, device UUIDs and unsuccessful actions', async (t) 
     if (url === '/api/clients/list') return [200, {status: true, named_certs: [
       { uuid: deviceId, name: 'Moonlight', enabled: false },
     ]}];
-    if (method === 'GET') return [200, { pairings: [{ id: requestId, name: 'iPad', address: '192.168.1.12' }] }];
+    if (method === 'GET') return [200, { pairings: [
+      { id: requestId, name: 'iPad', address: '192.168.1.12' },
+      { id: 'fedcba9876543210fedcba9876543210', name: 'Remote Mac', address: '127.0.0.1', expires_in_ms: 295123.4, via_tailscale: true }
+    ] }];
     return [200, { status: method !== 'DELETE' }];
   });
   assert.deepEqual(await client.getDevices(), [{ id: deviceId, name: 'Moonlight', enabled: false }]);
-  assert.deepEqual(await client.getPairings(), [{ id: requestId, name: 'iPad', address: '192.168.1.12' }]);
+  assert.deepEqual(await client.getPairings(), [
+    { id: requestId, name: 'iPad', address: '192.168.1.12', expiresInMs: null, viaTailscale: false },
+    { id: 'fedcba9876543210fedcba9876543210', name: 'Remote Mac', address: '127.0.0.1', expiresInMs: 295123, viaTailscale: true }
+  ]);
   await assert.rejects(client.approvePairing({ id: 'invalid', pin: '0123', name: 'iPad' }), /配对请求/);
   await assert.rejects(client.approvePairing({ id: requestId, pin: '12345', name: 'iPad' }), /PIN/);
   assert.equal(requests.length, 2);

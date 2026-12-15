@@ -2344,6 +2344,8 @@ namespace confighttp {
         {"id", pairing.id},
         {"name", pairing.name},
         {"address", pairing.address},
+        {"expires_in_ms", pairing.expires_in_ms},
+        {"via_tailscale", pairing.via_tailscale},
       });
     }
     send_response(response, output_tree);

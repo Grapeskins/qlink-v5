@@ -16,6 +16,7 @@ function createHostController({open, onChange = () => {}, resolvePermissions = p
   let current = null;
   let queue = Promise.resolve();
   let refreshInFlight = null;
+  let pairingsRefreshInFlight = null;
   let enginePermissions = null;
 
   function update({permissions = enginePermissions, ...changes} = {}) {
@@ -53,6 +54,31 @@ function createHostController({open, onChange = () => {}, resolvePermissions = p
       return state;
     })();
     refreshInFlight = {session, promise};
+    return promise;
+  }
+
+  async function refreshPairings() {
+    if (state.phase !== 'running' || !current) return state;
+    const session = current;
+    if (refreshInFlight?.session === session) return refreshInFlight.promise;
+    if (pairingsRefreshInFlight?.session === session) return pairingsRefreshInFlight.promise;
+    const promise = (async () => {
+      try {
+        const requests = await session.client.getPairings();
+        if (current === session && state.phase === 'running') {
+          update({
+            pairings: requests ?? [],
+            legacyPairing: requests === null
+          });
+        }
+      } catch {
+        // Keep background pairing polling non-intrusive; full refresh surfaces persistent host errors.
+      } finally {
+        if (pairingsRefreshInFlight?.session === session) pairingsRefreshInFlight = null;
+      }
+      return state;
+    })();
+    pairingsRefreshInFlight = {session, promise};
     return promise;
   }
 
@@ -119,7 +145,7 @@ function createHostController({open, onChange = () => {}, resolvePermissions = p
   }
 
   return {
-    getState: () => state, refresh,
+    getState: () => state, refresh, refreshPairings,
     start: () => schedule(start),
     stop: () => schedule(stop),
     getDisplays: () => current?.client.getDisplays?.(),

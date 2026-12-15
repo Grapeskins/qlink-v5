@@ -487,6 +487,29 @@ namespace {
     }
 
     /**
+     * @brief Send a raw HTTP/1.1 GET request with an explicit single Host header.
+     *
+     * @param target Request target including query parameters.
+     * @param host_header Single Host header value to send.
+     * @return Raw HTTP response bytes.
+     */
+    std::string request_with_host(const std::string_view target, const std::string_view host_header) {
+      boost::asio::io_context io;
+      boost::asio::ip::tcp::socket socket {io};
+      socket.connect({boost::asio::ip::make_address_v4("127.0.0.1"), port_.load()});
+      const std::string raw_request = std::format(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        target,
+        host_header
+      );
+      boost::asio::write(socket, boost::asio::buffer(raw_request));
+      std::string raw_response;
+      boost::system::error_code ec;
+      boost::asio::read(socket, boost::asio::dynamic_buffer(raw_response), ec);
+      return raw_response;
+    }
+
+    /**
      * @brief Wait for a request to enter the pending pairing registry.
      *
      * @return The operator-facing pairing identifier, or an empty string on timeout.
@@ -547,6 +570,37 @@ TEST_F(PairingHttpHandlerTest, WebApprovalRequestRemainsPendingUntilCancelled) {
   ASSERT_FALSE(pairing_id.empty());
   EXPECT_TRUE(cancel_pairing(pairing_id));
   EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
+}
+
+TEST_F(PairingHttpHandlerTest, PendingPairingReportsViaTailscaleAndRemainingLifetime) {
+  set_remote_access({"100.64.0.10", "macbook.tailnet.ts.net"});
+  auto clear_remote_access = util::fail_guard([] {
+    set_remote_access({});
+  });
+
+  const auto run_case = [&](const std::string &unique_id, const std::string &host_header, const bool expected_via_tailscale) {
+    std::packaged_task<std::string()> request_task {[this, unique_id, host_header]() {
+      return request_with_host(server_certificate_target(unique_id), host_header);
+    }};
+    auto response = request_task.get_future();
+    std::jthread request_thread {std::move(request_task)};
+
+    const auto pairing_id = wait_for_pending_pairing();
+    ASSERT_FALSE(pairing_id.empty()) << unique_id;
+    const auto pending = get_pending_pairings();
+    ASSERT_EQ(pending.size(), 1);
+    EXPECT_EQ(pending.front().id, pairing_id);
+    EXPECT_EQ(pending.front().via_tailscale, expected_via_tailscale) << host_header;
+    EXPECT_GT(pending.front().expires_in_ms, 0);
+    EXPECT_LE(pending.front().expires_in_ms, std::chrono::duration_cast<std::chrono::milliseconds>(PAIRING_SESSION_TIMEOUT).count());
+
+    EXPECT_TRUE(cancel_pairing(pairing_id));
+    EXPECT_NE(response.get().find("cancelled by operator"), std::string::npos);
+  };
+
+  run_case("ts-ip", "100.64.0.10:47989", true);
+  run_case("ts-dns", "MACBOOK.tailnet.ts.net.:47989", true);
+  run_case("local-loopback", "127.0.0.1:47989", false);
 }
 
 TEST_F(PairingHttpHandlerTest, PinReturnsCompletedHandshakeResult) {

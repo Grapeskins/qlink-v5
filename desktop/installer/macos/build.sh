@@ -168,7 +168,7 @@ done
 
 APP_RESOURCES="$APP_BUNDLE/Contents/Resources/app"
 mkdir -p "$APP_RESOURCES"
-cp "$DESKTOP_DIR/package.json" "$DESKTOP_DIR/main.cjs" "$DESKTOP_DIR/preload.cjs" "$APP_RESOURCES/"
+cp "$DESKTOP_DIR/package.json" "$DESKTOP_DIR/main.cjs" "$DESKTOP_DIR/preload.cjs" "$DESKTOP_DIR/pairing-popup-preload.cjs" "$APP_RESOURCES/"
 ditto "$DESKTOP_DIR/assets" "$APP_RESOURCES/assets"
 ditto "$DESKTOP_DIR/lib" "$APP_RESOURCES/lib"
 ditto "$DESKTOP_DIR/renderer" "$APP_RESOURCES/renderer"

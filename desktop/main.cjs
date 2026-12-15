@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, Menu, nativeImage, nativeTheme, powerMonitor, safeStorage, shell, systemPreferences, Tray, ipcMain } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, Menu, nativeImage, nativeTheme, Notification, powerMonitor, safeStorage, screen, shell, systemPreferences, Tray, ipcMain } = require('electron');
 const { execFile } = require('node:child_process');
 const { once } = require('node:events');
 const { existsSync, mkdirSync } = require('node:fs');
@@ -24,9 +24,11 @@ const {
   DEFAULT_HOST_PORT,
   languageFromWindows,
   resolveActiveHostPort,
+  resolvePairingPopupEnabled,
   validateHostPort,
   validatePreferences
 } = require('./lib/preferences.cjs');
+const { createPairingPromptController } = require('./lib/pairing-prompt-controller.cjs');
 const { openPermissionSettings } = require('./lib/mac-permission-settings.cjs');
 const { loadOrCreateClientIdentity } = require('./lib/client-identity.cjs');
 const { createClientStore, parseResolution, resolveStreamBitrateKbps } = require('./lib/client-store.cjs');
@@ -46,7 +48,8 @@ let hostPort = resolveActiveHostPort({
   envTestPort: process.env.SIDELANTERN_TEST_PORT
 });
 const rendererFile = path.join(__dirname, 'renderer', 'index.html');
-const defaultPreferences = {theme: 'system', launchAtLogin: false};
+const pairingPopupFile = path.join(__dirname, 'renderer', 'pairing-popup.html');
+const defaultPreferences = {theme: 'system', launchAtLogin: false, pairingPopupEnabled: true};
 const smoke = process.argv.includes('--smoke-test');
 const execFileAsync = promisify(execFile);
 const convertCoverImage = isMac
@@ -56,6 +59,12 @@ let preferences = defaultPreferences;
 let preferencesWrite = Promise.resolve();
 let window;
 let windowLoading;
+let pairingPopupWindow;
+let pairingPopupLoading;
+let pairingPopupFocusId = null;
+let pairingPopupHoldUntil = 0;
+let pairingPopupCloseTimer = null;
+let activePairingNotification = null;
 let tray;
 let quitJob;
 let quitAllowed = false;
@@ -90,7 +99,14 @@ function logDesktop(message) {
   void diagnosticsLog.append('desktop', message);
 }
 
-const host = createHostController({open: openPrivateHost, onChange: publish, resolvePermissions: enrichMacPermissions});
+const host = createHostController({
+  open: openPrivateHost,
+  onChange: () => {
+    publish();
+    pairingPrompt.sync(host.getState());
+  },
+  resolvePermissions: enrichMacPermissions
+});
 const clientStore = createClientStore({dataDirectory: dataDir, onChange: publish});
 const lanDiscovery = createLanDiscovery({onChange: publish});
 
@@ -373,7 +389,7 @@ function state() {
   return {
     ...host.getState(),
     macAppPath: getMacAppBundlePath(),
-    preferences,
+    preferences: {...preferences, pairingPopupEnabled: resolvePairingPopupEnabled(preferences)},
     display,
     remoteAccess: {...ts, displayAddress, providers: networkRouter.getState().providers},
     allowRemoteControl: cs.allowRemoteControl,
@@ -537,7 +553,7 @@ async function loadPreferences() {
   nativeTheme.themeSource = preferences.theme;
   hostPort = resolveActiveHostPort({
     installed,
-    preferences,
+    preferences: {...preferences, pairingPopupEnabled: resolvePairingPopupEnabled(preferences)},
     envTestPort: process.env.SIDELANTERN_TEST_PORT
   });
 }
@@ -591,6 +607,7 @@ async function setPreferences(patch) {
   nativeTheme.themeSource = preferences.theme;
   updateTrayMenu();
   publish();
+  publishPairingPopup();
   return state();
 }
 
@@ -706,6 +723,8 @@ function requestQuit() {
       await virtualDisplay.teardown();
       await diagnosticsLog.flush().catch(() => {});
       quitAllowed = true;
+      pairingPrompt.dispose();
+      activePairingNotification = null;
       clearInterval(timer);
       tray?.destroy();
       app.quit();
@@ -1160,7 +1179,244 @@ function registerIpc() {
       event.sender.startDrag({file: target, icon: getMacDragIcon()});
     }
   });
+
+  const pairingPopupActions = {
+    getState: async () => pairingPopupState(),
+    approvePairing: async value => {
+      try {
+        await host.approvePairing(value);
+        return pairingPopupState();
+      } catch (error) {
+        pairingPopupHoldUntil = Date.now() + 4000;
+        throw error;
+      }
+    },
+    cancelPairing: async id => {
+      await host.cancelPairing(id);
+      return pairingPopupState();
+    },
+    dismiss: async () => {
+      pairingPopupHoldUntil = 0;
+      closePairingPopup(true);
+      return { dismissed: true };
+    }
+  };
+  for (const [name, action] of Object.entries(pairingPopupActions)) {
+    ipcMain.handle(`side-lantern-pairing:${name}`, async (event, input) => {
+      if (event.sender !== pairingPopupWindow?.webContents || event.senderFrame?.parent ||
+          event.senderFrame?.url !== pathToFileURL(pairingPopupFile).href) {
+        throw new Error('未授权的桌面请求。');
+      }
+      try {
+        return await action(input);
+      } catch (error) {
+        logDesktop(`IPC pairing-popup:${name} failed: ${error?.message || error}`);
+        throw error;
+      }
+    });
+  }
 }
+
+function formatPairingSource(pairing, language = preferences.language) {
+  if (pairing?.viaTailscale) return translate(language, 'pairingSourceTailscale');
+  if (pairing?.address) return translate(language, 'pairingSourceLan', { address: pairing.address });
+  return translate(language, 'pairingSourceLocal');
+}
+
+function pairingPopupState() {
+  const hostState = host.getState();
+  return {
+    phase: hostState.phase,
+    pairings: hostState.phase === 'running' ? (hostState.pairings ?? []) : [],
+    focusPairingId: pairingPopupFocusId,
+    language: preferences.language || 'zh-CN',
+    theme: preferences.theme || 'system',
+    platform: process.platform
+  };
+}
+
+function publishPairingPopup() {
+  const contents = pairingPopupWindow?.webContents;
+  if (contents && !contents.isDestroyed()) {
+    contents.send('side-lantern-pairing:state', pairingPopupState());
+  }
+}
+
+function closePairingPopup(force = false) {
+  if (pairingPopupCloseTimer) {
+    clearTimeout(pairingPopupCloseTimer);
+    pairingPopupCloseTimer = null;
+  }
+  if (!pairingPopupWindow || pairingPopupWindow.isDestroyed()) return;
+  const remainingHold = force ? 0 : pairingPopupHoldUntil - Date.now();
+  if (remainingHold > 0 && !quitAllowed) {
+    pairingPopupCloseTimer = setTimeout(() => {
+      pairingPopupCloseTimer = null;
+      if (!host.getState().pairings?.length) closePairingPopup(true);
+    }, remainingHold);
+    pairingPopupCloseTimer.unref?.();
+    return;
+  }
+  pairingPopupHoldUntil = 0;
+  pairingPopupWindow.close();
+}
+
+async function openPairingPopup({ focusPairingId = null, stealFocus = true } = {}) {
+  if (quitAllowed || smoke) return;
+  pairingPopupFocusId = focusPairingId;
+  if (pairingPopupWindow && !pairingPopupWindow.isDestroyed()) {
+    publishPairingPopup();
+    if (stealFocus) {
+      pairingPopupWindow.show();
+      pairingPopupWindow.focus();
+    }
+    return;
+  }
+
+  const popupWidth = 400;
+  const popupHeight = 320;
+  let x;
+  let y;
+  try {
+    const workArea = screen.getPrimaryDisplay().workArea;
+    x = Math.round(workArea.x + workArea.width - popupWidth - 16);
+    y = isMac
+      ? Math.round(workArea.y + 16)
+      : Math.round(workArea.y + workArea.height - popupHeight - 16);
+  } catch {}
+
+  const popup = new BrowserWindow({
+    width: popupWidth,
+    height: popupHeight,
+    ...(Number.isFinite(x) && Number.isFinite(y) ? { x, y } : {}),
+    show: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
+    ...(isMac ? {} : { icon: path.join(__dirname, 'assets', 'app.ico') }),
+    title: translate(preferences.language, 'pairingPopupTitle'),
+    autoHideMenuBar: true,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b211e' : '#f5f7f4',
+    webPreferences: {
+      preload: path.join(__dirname, 'pairing-popup-preload.cjs'),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+  pairingPopupWindow = popup;
+  popup.setAlwaysOnTop(true, 'floating');
+  if (isMac) {
+    popup.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
+  popup.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  popup.webContents.on('will-navigate', event => event.preventDefault());
+  popup.webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  popup.webContents.session.setPermissionCheckHandler(() => false);
+  popup.once('ready-to-show', () => {
+    if (quitAllowed || popup.isDestroyed() || pairingPopupWindow !== popup) return;
+    if (stealFocus) {
+      popup.show();
+      popup.focus();
+    } else {
+      popup.showInactive();
+    }
+    if (isWin && !popup.isFocused()) {
+      popup.flashFrame(true);
+    }
+  });
+  popup.once('closed', () => {
+    if (pairingPopupWindow === popup) {
+      pairingPopupWindow = undefined;
+      pairingPopupLoading = undefined;
+      pairingPopupFocusId = null;
+    }
+  });
+
+  pairingPopupLoading = popup.loadFile(pairingPopupFile).catch(error => {
+    if (!popup.isDestroyed()) popup.destroy();
+    throw error;
+  });
+  await pairingPopupLoading;
+}
+
+function showPairingNotification({ pairing, totalCount }) {
+  if (smoke || !Notification.isSupported()) return;
+  const lang = preferences.language;
+  const device = pairing?.name || translate(lang, 'moonlightDevice');
+  const source = formatPairingSource(pairing, lang);
+  const body = totalCount > 1
+    ? translate(lang, 'pairingNotificationBodyMultiple', { device, count: totalCount })
+    : translate(lang, 'pairingNotificationBody', { device, source });
+  try {
+    const notification = new Notification({
+      title: translate(lang, 'pairingNotificationTitle'),
+      body,
+      silent: false
+    });
+    notification.on('click', () => {
+      pairingPrompt.openPrompt(pairing?.id || null);
+    });
+    notification.on('close', () => {
+      if (activePairingNotification === notification) activePairingNotification = null;
+    });
+    activePairingNotification = notification;
+    notification.show();
+  } catch (error) {
+    logDesktop(`pairing notification failed: ${error?.message || error}`);
+  }
+}
+
+async function openMainWindowForPairing(pairingId) {
+  await showWindow();
+  const contents = window?.webContents;
+  if (contents && !contents.isDestroyed()) {
+    contents.send('side-lantern:open-pairing-prompt', { pairingId, forceFocus: true });
+  }
+}
+
+const pairingPrompt = createPairingPromptController({
+  isMainWindowFocused: () => Boolean(window && !window.isDestroyed() && window.isVisible() && window.isFocused()),
+  isPopupEnabled: () => resolvePairingPopupEnabled(preferences),
+  isPopupOpen: () => Boolean(pairingPopupWindow && !pairingPopupWindow.isDestroyed()),
+  openPopup: ({ focusPairingId, stealFocus }) => {
+    void openPairingPopup({ focusPairingId, stealFocus }).catch(error => {
+      logDesktop(`openPairingPopup failed: ${error?.message || error}`);
+    });
+  },
+  pushPopupState: () => publishPairingPopup(),
+  closePopup: () => closePairingPopup(),
+  notifyMainWindowPairing: pairing => {
+    const contents = window?.webContents;
+    if (contents && !contents.isDestroyed()) {
+      contents.send('side-lantern:open-pairing-prompt', { pairingId: pairing?.id || null, forceFocus: false });
+    }
+  },
+  openMainWindowPairing: pairingId => {
+    void openMainWindowForPairing(pairingId).catch(error => {
+      logDesktop(`openMainWindowForPairing failed: ${error?.message || error}`);
+    });
+  },
+  showNotification: showPairingNotification,
+  requestAttention: ({ popupOpen }) => {
+    if (smoke) return;
+    if (isMac) {
+      // Only bounce Dock if Dock is already visible (main window open); preserve tray-only dock-hide behavior.
+      if (window && !window.isDestroyed()) {
+        app.dock?.bounce?.('informational');
+      }
+    } else if (isWin) {
+      if (popupOpen && pairingPopupWindow && !pairingPopupWindow.isDestroyed() && !pairingPopupWindow.isFocused()) {
+        pairingPopupWindow.flashFrame(true);
+      } else if (window && !window.isDestroyed() && !window.isFocused()) {
+        window.flashFrame(true);
+      }
+    }
+  },
+  onTrayUpdate: () => updateTrayMenu()
+});
 
 async function createWindow() {
   const view = new BrowserWindow({
@@ -1229,12 +1485,28 @@ function updateTrayMenu() {
   updateApplicationMenu();
   if (!tray) return;
   const hosting = clientStore.getState().allowRemoteControl;
-  tray.setToolTip(hosting ? 'SideLantern · Host Ready' : 'SideLantern');
-  tray.setContextMenu(Menu.buildFromTemplate([
-    {label: translate(preferences.language, 'trayOpen'), click: openDesktop},
+  const hostState = host.getState();
+  const pendingPairings = hostState.phase === 'running' && Array.isArray(hostState.pairings) ? hostState.pairings : [];
+  const lang = preferences.language;
+  if (pendingPairings.length > 0) {
+    tray.setToolTip(translate(lang, 'trayPairingTooltip', { count: pendingPairings.length }));
+  } else {
+    tray.setToolTip(hosting ? 'SideLantern · Host Ready' : 'SideLantern');
+  }
+  const pairingItems = pendingPairings.slice(0, 5).map(pairing => ({
+    label: translate(lang, 'trayPairingItem', {
+      device: pairing.name || translate(lang, 'moonlightDevice'),
+      source: formatPairingSource(pairing, lang)
+    }),
+    click: () => pairingPrompt.openPrompt(pairing.id)
+  }));
+  const template = [
+    ...(pairingItems.length ? [...pairingItems, { type: 'separator' }] : []),
+    {label: translate(lang, 'trayOpen'), click: openDesktop},
     {type: 'separator'},
-    {label: translate(preferences.language, 'trayExit'), click: () => {void requestQuit().catch(console.error);}}
-  ]));
+    {label: translate(lang, 'trayExit'), click: () => {void requestQuit().catch(console.error);}}
+  ];
+  tray.setContextMenu(Menu.buildFromTemplate(template));
 }
 
 async function migrateProfile() {
@@ -1350,8 +1622,10 @@ async function boot() {
     if (window?.isVisible()) {
       void host.refresh();
       void refreshDisplay();
+    } else if (host.getState().phase === 'running') {
+      void host.refreshPairings();
     }
-  }, 2000);
+  }, 1500);
   timer.unref();
 }
 
