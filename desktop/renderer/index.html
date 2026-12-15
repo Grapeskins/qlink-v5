@@ -339,7 +339,11 @@
           </div>
 
           <div data-host-panel="settings" hidden>
-            <section class="card" id="host-port-card" aria-labelledby="host-port-heading">
+            <section class="card host-settings-section" id="host-port-card" aria-labelledby="host-port-section-heading">
+              <div class="settings-section-header">
+                <h2 id="host-port-section-heading" data-i18n="hostPortSectionTitle">主机端口与共存</h2>
+                <p class="settings-section-subtitle" data-i18n="hostPortSectionIntro">独立于主机编码配置，服务停止或发生端口冲突时仍可直接修改。</p>
+              </div>
               <form id="host-port-form">
                 <div class="setting-row host-port-row">
                   <div>
@@ -359,10 +363,13 @@
                 <p id="host-port-feedback" class="inline-message" role="status" hidden></p>
               </form>
             </section>
-            <p class="page-intro" data-i18n="streamingSettingsIntro">主屏和虚拟副屏共用此主机编码设置。串流分辨率、帧率和目标码率由客户端控制。</p>
-            <form id="stream-form">
-              <fieldset id="stream-fields" disabled>
-                <div class="card">
+            <section class="card host-settings-section" id="host-encoding-card" aria-labelledby="host-encoding-heading">
+              <div class="settings-section-header">
+                <h2 id="host-encoding-heading" data-i18n="streamingSettings">主机编码设置</h2>
+                <p class="settings-section-subtitle" data-i18n="streamingSettingsIntro">主屏和虚拟副屏共用此主机编码设置。串流分辨率、帧率和目标码率由客户端控制。</p>
+              </div>
+              <form id="stream-form">
+                <fieldset id="stream-fields" disabled>
                   <div class="setting-row">
                     <div><label for="source" data-i18n="streamingSource">串流来源</label><p id="source-note" data-i18n="defaultSource">主显示器为默认来源。</p></div>
                     <select id="source" disabled>
@@ -416,21 +423,12 @@
                     </div>
                     <label class="switch-label"><input type="checkbox" id="adaptive-streaming" name="adaptiveStreaming" checked><span data-i18n="enabled">启用</span></label>
                   </div>
-                </div>
-                <div class="form-actions">
-                  <button type="submit" class="button primary" id="save-settings" disabled data-i18n="saveAndApply">保存并应用</button>
-                  <p id="stream-feedback" class="muted" role="status" data-i18n="startServiceForSettings">启动服务后可读取和修改主机编码设置。</p>
-                </div>
-              </fieldset>
-            </form>
-            <section class="card settings-card" aria-labelledby="pairing-popup-setting-heading">
-              <div class="setting-row">
-                <div>
-                  <label for="host-pairing-popup-toggle" id="pairing-popup-setting-heading" data-i18n="pairingPopupSettingTitle">配对请求弹窗</label>
-                  <p data-i18n="pairingPopupSettingHelp">开启后，即使 SideLantern 驻留托盘也会弹出紧凑的置顶配对小窗；关闭后仅通过系统通知与托盘提醒。</p>
-                </div>
-                <label class="switch-label"><input type="checkbox" id="host-pairing-popup-toggle" checked><span data-i18n="pairingPopupSettingLabel">收到配对请求时弹出置顶小窗</span></label>
-              </div>
+                  <div class="form-actions settings-section-actions">
+                    <button type="submit" class="button primary" id="save-settings" disabled data-i18n="saveAndApply">保存并应用</button>
+                    <p id="stream-feedback" class="muted" role="status" data-i18n="startServiceForSettings">启动服务后可读取和修改主机编码设置。</p>
+                  </div>
+                </fieldset>
+              </form>
             </section>
           </div>
         </section>
@@ -618,6 +616,10 @@
     <div class="setting-row">
       <div><label for="launch-login" id="launch-login-label" data-i18n="launchAtLogin">登录 Windows 时启动</label><p data-i18n="launchAtLoginHelp">登录后在托盘启动。</p></div>
       <label class="switch-label"><input type="checkbox" id="launch-login" disabled><span data-i18n="enabled">启用</span></label>
+    </div>
+    <div class="setting-row">
+      <div><label for="pairing-popup-enabled" data-i18n="pairingPopupSettingTitle">配对请求弹窗</label><p data-i18n="pairingPopupSettingHelp">当本机作为主机收到配对请求时，即使最小化到托盘也会弹出紧凑的置顶小窗；关闭后仅使用系统通知和托盘提醒。</p></div>
+      <label class="switch-label"><input type="checkbox" id="pairing-popup-enabled" disabled><span data-i18n="enabled">启用</span></label>
     </div>
     <div class="setting-row">
       <span class="setting-label" data-i18n="logs">日志</span>

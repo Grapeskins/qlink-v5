@@ -515,9 +515,20 @@ code { font-size: .94em; overflow-wrap: anywhere; }
 .port-conflict-copy p { margin-top: 3px; font-size: 12px; color: var(--muted); }
 .port-conflict-inline { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
 .error-text { color: var(--danger); }
-.host-port-row { align-items: flex-start; }
+.host-settings-section + .host-settings-section { margin-top: 16px; }
+.settings-section-header {
+  padding-bottom: 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--stroke);
+}
+.settings-section-header h2 { font-size: 16px; font-weight: 670; letter-spacing: -.01em; }
+.settings-section-subtitle { margin-top: 3px; color: var(--muted); font-size: 13px; }
+.host-settings-section .setting-row > div > label,
+.host-settings-section .setting-label { font-size: 14px; }
+.host-port-row { align-items: flex-start; padding-bottom: 0; border-bottom: 0; }
 .host-port-controls { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
 .host-port-controls input { width: 112px; }
+.settings-section-actions { margin-top: 14px; }
 .port-range-note { margin-top: 4px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 fieldset { border: 0; min-width: 0; padding: 0; margin: 0; }
 .setting-row { min-width: 0; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--stroke); }
@@ -704,4 +715,5 @@ dialog h2 { font-size: 21px; font-weight: 680; }
   .workspace-bar { min-height: 46px; }
   .page-content { padding: 18px 16px 26px; }
   .device-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .host-port-controls { align-items: flex-start; }
 }

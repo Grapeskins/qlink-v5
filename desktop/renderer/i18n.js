@@ -417,6 +417,8 @@
     desktopProcessError: ['Could not connect to the SideLantern desktop process. Reopen the app.', '无法连接 SideLantern 桌面进程。请重新打开应用。'],
     trayOpen: ['Open SideLantern', '打开 SideLantern'],
     trayExit: ['Exit and stop streaming', '退出并停止串流'],
+    hostPortSectionTitle: ['Host port & coexistence', '主机端口与共存'],
+    hostPortSectionIntro: ['Managed independently from encoding settings and remains editable while the host service is stopped.', '独立于主机编码配置，服务停止或发生端口冲突时仍可直接修改。'],
     hostPortTitle: ['Host base port', '主机基础端口'],
     hostPortHelp: ['Default 47989 matches standard Moonlight/Sunshine. Change it (e.g., 48989) to run SideLantern alongside upstream Sunshine or forks.', '默认 47989 兼容原版 Moonlight/Sunshine。如需与原版 Sunshine 或其他分支共存，可改为 48989 等端口。'],
     hostPortRange: ['Port range: {start}–{end} (management port {mgmt} is local-only).', '占用端口范围：{start}–{end}（管理端口 {mgmt} 仅本机可访问）。'],
@@ -463,8 +465,7 @@
     trayPairingTooltip: ['SideLantern · {count} pairing request(s)', 'SideLantern · {count} 个待处理配对请求'],
     trayPairingItem: ['Pair: {device} ({source})', '配对请求：{device}（{source}）'],
     pairingPopupSettingTitle: ['Pairing request prompt', '配对请求弹窗'],
-    pairingPopupSettingLabel: ['Pop up floating window on incoming pairing requests', '收到配对请求时弹出置顶小窗'],
-    pairingPopupSettingHelp: ['When enabled, a compact floating PIN prompt appears even when SideLantern is in the tray. When disabled, only system notifications and tray badges are shown.', '开启后，即使 SideLantern 驻留托盘也会弹出紧凑的置顶配对小窗；关闭后仅通过系统通知与托盘提醒。']
+    pairingPopupSettingHelp: ['When this computer acts as a host and receives a pairing request, show a compact always-on-top window even while minimized to the tray. When off, only system notifications and tray alerts are used.', '当本机作为主机收到配对请求时，即使最小化到托盘也会弹出紧凑的置顶小窗；关闭后仅使用系统通知和托盘提醒。']
   };
 
   function normalizeLanguage(language) {

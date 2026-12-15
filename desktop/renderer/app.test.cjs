@@ -257,7 +257,7 @@ test('changing language immediately translates the existing page and preserves d
   assert.equal(renderer.hostSubPanels.find(panel => panel.dataset.hostPanel === 'settings').hidden, false);
   assert.equal(renderer.element('preferences-dialog').open, true);
   assert.equal(fields.maxBitrateMbps.value, '35');
-  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ theme: 'system', launchAtLogin: false, language: 'en' }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ theme: 'system', launchAtLogin: false, pairingPopupEnabled: true, language: 'en' }]);
   persist();
   await change;
   assert.equal(renderer.element('language').value, 'en');
@@ -1234,10 +1234,21 @@ test('host port settings supports coexistence presets, live range preview, activ
   assert.equal(renderer.element('host-port').disabled, false);
   assert.match(renderer.element('host-port-range').textContent, /47984–48010/);
 
-  // Clicking "Change port in Settings" navigates to Host -> Settings
+  // Clicking "Change port in Settings" navigates to Host -> Settings and focuses #host-port
+  let hostPortFocusCount = 0;
+  renderer.element('host-port').focus = () => { hostPortFocusCount++; };
   renderer.element('host-port-conflict-settings').handlers.get('click')();
   assert.equal(renderer.sections.find((s) => s.dataset.panel === 'host').hidden, false);
   assert.equal(renderer.hostSubPanels.find((p) => p.dataset.hostPanel === 'settings').hidden, false);
+  assert.equal(hostPortFocusCount, 1);
+
+  // Clicking summary conflict shortcut from Devices page also navigates to Host -> Settings and focuses #host-port
+  renderer.nav.find((b) => b.dataset.page === 'devices').handlers.get('click')();
+  assert.equal(renderer.sections.find((s) => s.dataset.panel === 'devices').hidden, false);
+  renderer.element('summary-port-conflict-settings').handlers.get('click')();
+  assert.equal(renderer.sections.find((s) => s.dataset.panel === 'host').hidden, false);
+  assert.equal(renderer.hostSubPanels.find((p) => p.dataset.hostPanel === 'settings').hidden, false);
+  assert.equal(hostPortFocusCount, 2);
 
   // One-click coexistence preset updates input & live range preview
   renderer.element('host-port-preset').handlers.get('click')();
@@ -1424,14 +1435,45 @@ test('host pairing UX shows nav badge, Tailscale source, reject action, prompt a
   assert.equal(renderer.element('pair-dialog').open, false);
   assert.equal(renderer.element('host-pairing-badge').hidden, true);
 
-  // Host Settings toggle updates pairingPopupEnabled preference
-  const toggle = renderer.element('host-pairing-popup-toggle');
+  // App Settings toggle updates pairingPopupEnabled preference and surfaces failures via #preferences-feedback
+  const prefsMarkup = markup.match(/<dialog id="preferences-dialog"[\s\S]*?<\/dialog>/)[0];
+  const hostSettingsMarkup = markup.match(/<div data-host-panel="settings"[\s\S]*?<\/div>\s*<\/section>/)[0];
+  assert.ok(prefsMarkup.indexOf('id="launch-login"') < prefsMarkup.indexOf('id="pairing-popup-enabled"'));
+  assert.ok(prefsMarkup.indexOf('id="pairing-popup-enabled"') < prefsMarkup.indexOf('id="view-logs"'));
+  assert.doesNotMatch(hostSettingsMarkup, /pairing-popup/);
+  assert.match(hostSettingsMarkup, /id="host-port-card"[\s\S]*?class="settings-section-header"/);
+  assert.match(hostSettingsMarkup, /id="host-encoding-card"[\s\S]*?class="settings-section-header"/);
+
+  renderer.element('open-preferences').handlers.get('click')();
+  const toggle = renderer.element('pairing-popup-enabled');
   assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, false);
   toggle.checked = false;
-  toggle.handlers.get('change')({ target: toggle });
-  await nextTurn();
+  await toggle.handlers.get('change')();
   assert.equal(savedPrefs.length, 1);
   assert.equal(savedPrefs[0].pairingPopupEnabled, false);
+  assert.equal(toggle.checked, false);
+});
+
+test('app settings pairing popup toggle reports save failures in #preferences-feedback and reverts state', async () => {
+  const initial = getState({
+    preferences: { theme: 'system', launchAtLogin: false, language: 'zh-CN', pairingPopupEnabled: true }
+  });
+  const renderer = mount(
+    initial,
+    undefined,
+    async () => { throw new Error('Disk full'); }
+  );
+  await nextTurn();
+
+  renderer.element('open-preferences').handlers.get('click')();
+  const toggle = renderer.element('pairing-popup-enabled');
+  assert.equal(toggle.checked, true);
+  toggle.checked = false;
+  await toggle.handlers.get('change')();
+  assert.equal(renderer.element('preferences-feedback').hidden, false);
+  assert.match(renderer.element('preferences-feedback').textContent, /Disk full/);
+  assert.equal(toggle.checked, true);
 });
 
 test('pairing dialog renders provider-aware badges and never shows loopback addresses', async () => {
