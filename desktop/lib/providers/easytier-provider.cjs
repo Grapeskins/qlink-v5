@@ -1,5 +1,4 @@
 const {
-  DEFAULT_PUBLIC_PEERS,
   createEasyTierController,
   decodeInviteToken,
   encodeInviteToken,
@@ -55,6 +54,7 @@ function createUnavailableController() {
       enabled: false,
       hostingEnabled: false,
       phase: 'stopped',
+      signalingConnected: false,
       ip: '',
       cidr: '',
       hostname: 'SideLantern',
@@ -64,7 +64,7 @@ function createUnavailableController() {
       networkName: '',
       hasCredentials: false,
       customPeers: [],
-      effectivePeers: [...DEFAULT_PUBLIC_PEERS],
+      effectivePeers: [],
       peers: [],
       activeTarget: null,
       error: null

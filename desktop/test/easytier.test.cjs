@@ -7,14 +7,14 @@ const { PassThrough } = require('node:stream');
 const test = require('node:test');
 
 const {
-  DEFAULT_PUBLIC_PEERS,
   INVITE_TOKEN_PREFIX,
   createEasyTierController,
   decodeInviteToken,
   encodeInviteToken,
   formatEasyTierHostname,
   generateCredentials,
-  normalizeCustomPeers
+  normalizeCustomPeers,
+  validatePeerUrl
 } = require('../lib/easytier.cjs');
 const {
   DEFAULT_OVERLAY_CIDR,
@@ -70,21 +70,24 @@ test('formatEasyTierHostname appends -sl-server, strips .local, and preserves -s
   assert.ok(longName.endsWith('-sl-server'));
 });
 
-test('invite token codec encodes/decodes round-trip and validates malformed tokens in Chinese', () => {
+test('invite token codec requires peers on encode, supports IPv6 peer URLs, and validates malformed tokens in Chinese', () => {
   const creds = generateCredentials();
   assert.match(creds.networkName, /^sl-[0-9a-f]{16}$/);
   assert.match(creds.networkSecret, /^[0-9a-f]{32}$/);
 
-  const tokenNoPeers = encodeInviteToken({
+  // Generating an invite token without any peer URL is rejected so remote paste works out-of-the-box.
+  assert.throws(() => encodeInviteToken({
     networkName: creds.networkName,
     networkSecret: creds.networkSecret,
     peers: []
-  });
-  assert.ok(tokenNoPeers.startsWith(INVITE_TOKEN_PREFIX));
-  const rawPayloadNoPeers = JSON.parse(Buffer.from(tokenNoPeers.slice(INVITE_TOKEN_PREFIX.length), 'base64url').toString('utf8'));
-  assert.equal(Object.hasOwn(rawPayloadNoPeers, 'p'), false);
+  }), /请先配置至少一个 EasyTier 节点地址/);
 
-  const decodedNoPeers = decodeInviteToken(tokenNoPeers);
+  // Legacy/external token omitting `p` still decodes cleanly (importInviteToken handles fallback/rejection).
+  const legacyTokenNoPeers = `${INVITE_TOKEN_PREFIX}${Buffer.from(JSON.stringify({
+    n: creds.networkName,
+    s: creds.networkSecret
+  })).toString('base64url')}`;
+  const decodedNoPeers = decodeInviteToken(legacyTokenNoPeers);
   assert.deepEqual(decodedNoPeers, {
     networkName: creds.networkName,
     networkSecret: creds.networkSecret,
@@ -94,14 +97,36 @@ test('invite token codec encodes/decodes round-trip and validates malformed toke
   const tokenWithPeers = encodeInviteToken({
     networkName: 'sl-custom12345678',
     networkSecret: 'secret-value-0123456789abcdef',
-    peers: ['tcp://relay.example.com:11010', 'udp://relay2.example.com:11010']
+    peers: [
+      'tcp://relay.example.com:11010',
+      'udp://relay2.example.com:11010',
+      'tcp://[240e:1234::1]:11010',
+      'udp://[240e:1234::1]:11010'
+    ]
   });
+  assert.ok(tokenWithPeers.startsWith(INVITE_TOKEN_PREFIX));
+  const rawPayload = JSON.parse(Buffer.from(tokenWithPeers.slice(INVITE_TOKEN_PREFIX.length), 'base64url').toString('utf8'));
+  assert.equal(Array.isArray(rawPayload.p), true);
+  assert.equal(rawPayload.p.length, 4);
+
   const decodedWithPeers = decodeInviteToken(tokenWithPeers);
   assert.deepEqual(decodedWithPeers, {
     networkName: 'sl-custom12345678',
     networkSecret: 'secret-value-0123456789abcdef',
-    peers: ['tcp://relay.example.com:11010', 'udp://relay2.example.com:11010']
+    peers: [
+      'tcp://relay.example.com:11010',
+      'udp://relay2.example.com:11010',
+      'tcp://[240e:1234::1]:11010',
+      'udp://[240e:1234::1]:11010'
+    ]
   });
+
+  assert.equal(validatePeerUrl('tcp://[240e:1234::1]:11010'), 'tcp://[240e:1234::1]:11010');
+  assert.equal(validatePeerUrl('udp://[240e:1234::1]:11010'), 'udp://[240e:1234::1]:11010');
+  assert.throws(() => validatePeerUrl('tcp://240e:1234::1:11010'), /格式无效/);
+  assert.throws(() => validatePeerUrl('tcp://[not-ipv6]:11010'), /格式无效|IPv6/);
+  assert.throws(() => validatePeerUrl('tcp://relay.example.com'), /端口/);
+  assert.throws(() => validatePeerUrl('tcp://relay.example.com:0'), /端口/);
 
   assert.throws(() => decodeInviteToken(''), /组网口令/);
   assert.throws(() => decodeInviteToken('https://example.com'), /sl-et:\/\/v1\//);
@@ -121,9 +146,88 @@ test('invite token codec encodes/decodes round-trip and validates malformed toke
   }
 
   assert.deepEqual(
-    normalizeCustomPeers('tcp://a.example:11010\nudp://b.example:11010, udp://c.example:11011, tcp://a.example:11010'),
-    ['tcp://a.example:11010', 'udp://b.example:11010', 'udp://c.example:11011']
+    normalizeCustomPeers('tcp://a.example:11010\nudp://[240e:1234::1]:11010, udp://c.example:11011, tcp://a.example:11010'),
+    ['tcp://a.example:11010', 'udp://[240e:1234::1]:11010', 'udp://c.example:11011']
   );
+});
+
+test('BYO node enforcement: setEnabled(true) and peerless invite import fail clearly when no node is configured', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sl-et-byo-guard-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const spawned = [];
+  const controller = createEasyTierController({
+    binaryPath: '/fake/side-lantern-easytier',
+    stateDirectory: dir,
+    port: 47989,
+    hostname: 'OfficeMac',
+    initialHostingEnabled: false,
+    spawn: () => {
+      const proc = createFakeProcess();
+      spawned.push(proc);
+      return proc;
+    }
+  });
+
+  await controller.load();
+  assert.deepEqual(controller.getState().customPeers, []);
+  assert.deepEqual(controller.getState().effectivePeers, []);
+
+  // setEnabled(true) without customPeers throws clear Chinese error and does NOT start helper.
+  await assert.rejects(() => controller.setEnabled(true), /请先填写至少一个 EasyTier 节点地址/);
+  assert.equal(controller.getState().enabled, false);
+  assert.equal(controller.getState().phase, 'stopped');
+  assert.equal(spawned.length, 0);
+
+  // getInviteToken without customPeers also rejects clearly.
+  await assert.rejects(() => controller.getInviteToken(), /请先配置至少一个 EasyTier 节点地址/);
+
+  // Importing a token lacking `p` when local customPeers is empty throws clear Chinese error.
+  const peerlessToken = `${INVITE_TOKEN_PREFIX}${Buffer.from(JSON.stringify({
+    n: 'sl-no-peers-net',
+    s: '0123456789abcdef0123456789abcdef'
+  })).toString('base64url')}`;
+  await assert.rejects(() => controller.importInviteToken(peerlessToken), /未包含节点地址/);
+  assert.equal(controller.getState().enabled, false);
+  assert.equal(spawned.length, 0);
+
+  // Once a local node is saved, importing a peerless token preserves local customPeers and starts cleanly.
+  await controller.setCustomPeers(['tcp://[240e:1234::1]:11010']);
+  assert.equal(spawned.length, 0); // stays disabled until toggled or imported
+  await controller.importInviteToken(peerlessToken);
+  assert.equal(controller.getState().enabled, true);
+  assert.deepEqual(controller.getState().customPeers, ['tcp://[240e:1234::1]:11010']);
+  assert.equal(spawned.length, 1);
+
+  await controller.teardown();
+});
+
+test('load() gracefully disables stale persisted config that had enabled: true with empty customPeers', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sl-et-stale-cfg-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  await fs.writeFile(path.join(dir, 'config.json'), JSON.stringify({
+    enabled: true,
+    networkName: 'sl-old',
+    networkSecret: 'old-secret-0123456789abcdef012345',
+    customPeers: []
+  }), 'utf8');
+
+  const spawned = [];
+  const controller = createEasyTierController({
+    binaryPath: '/fake/side-lantern-easytier',
+    stateDirectory: dir,
+    spawn: () => {
+      const proc = createFakeProcess();
+      spawned.push(proc);
+      return proc;
+    }
+  });
+
+  await controller.load();
+  assert.equal(controller.getState().enabled, false);
+  assert.equal(controller.getState().phase, 'stopped');
+  assert.equal(spawned.length, 0);
 });
 
 test('importInviteToken starting from enabled: false enables EasyTier, persists config, and spawns helper immediately', async (t) => {
@@ -201,6 +305,7 @@ test('createEasyTierController auto-generates credentials, persists config, hand
   assert.equal(controller.getState().enabled, false);
   assert.equal(controller.getState().phase, 'stopped');
 
+  await controller.setCustomPeers(['tcp://my-vps.example.com:11010']);
   await controller.setEnabled(true);
   assert.equal(spawned.length, 1);
   const proc1 = spawned[0];
@@ -208,7 +313,7 @@ test('createEasyTierController auto-generates credentials, persists config, hand
   assert.equal(proc1.commands[0].type, 'start');
   assert.match(proc1.commands[0].networkName, /^sl-[0-9a-f]{16}$/);
   assert.match(proc1.commands[0].networkSecret, /^[0-9a-f]{32}$/);
-  assert.deepEqual(proc1.commands[0].peers, [...DEFAULT_PUBLIC_PEERS]);
+  assert.deepEqual(proc1.commands[0].peers, ['tcp://my-vps.example.com:11010']);
   assert.equal(proc1.commands[0].hostname, 'MacBook-Pro-sl-server');
   assert.equal(proc1.commands[0].basePort, 48989);
   assert.equal(proc1.commands[0].hostingEnabled, false);
@@ -219,10 +324,30 @@ test('createEasyTierController auto-generates credentials, persists config, hand
   assert.equal(persisted.networkName, proc1.commands[0].networkName);
   assert.equal(persisted.networkSecret, proc1.commands[0].networkSecret);
 
-  // Transition to running and emit peers
+  // Unreachable node with DHCP IP stays non-running (signalingConnected: false) and propagates message.
+  proc1.emitEvent({
+    type: 'state',
+    phase: 'starting',
+    signalingConnected: false,
+    ip: '10.126.126.1',
+    cidr: '10.126.126.0/24',
+    hostname: 'macbook-pro-sl-server',
+    connectionMode: 'idle',
+    hostingEnabled: false,
+    message: 'Unable to reach configured EasyTier node(s)'
+  });
+  await nextTurn();
+  assert.equal(controller.getState().phase, 'starting');
+  assert.equal(controller.getState().signalingConnected, false);
+  assert.match(controller.getState().error, /Unable to reach/);
+  const providerForOverlayCheck = createEasyTierProvider({ controller });
+  assert.equal(providerForOverlayCheck.getOverlayEndpoint(), null);
+
+  // Transition to running (real signaling connected) and emit peers
   proc1.emitEvent({
     type: 'state',
     phase: 'running',
+    signalingConnected: true,
     ip: '10.126.126.1',
     cidr: '10.126.126.0/24',
     hostname: 'macbook-pro-sl-server',
@@ -248,10 +373,13 @@ test('createEasyTierController auto-generates credentials, persists config, hand
   });
   await nextTurn();
   assert.equal(controller.getState().phase, 'running');
+  assert.equal(controller.getState().signalingConnected, true);
+  assert.equal(controller.getState().error, null);
   assert.equal(controller.getState().ip, '10.126.126.1');
   assert.equal(controller.getState().cidr, '10.126.126.0/24');
   assert.equal(controller.getState().peers.length, 1);
   assert.equal(controller.getState().peers[0].rttMs, 42);
+  assert.equal(providerForOverlayCheck.getOverlayEndpoint()?.ip, '10.126.126.1');
 
   // setHosting
   await controller.setHosting(true, 49989);
@@ -321,9 +449,10 @@ test('createEasyTierController auto-generates credentials, persists config, hand
   await clearPromise;
   assert.equal(controller.getState().activeTarget, null);
 
-  // getInviteToken reflects active credentials
+  // getInviteToken reflects active credentials and embeds configured peers
   const invite = await controller.getInviteToken();
   assert.equal(decodeInviteToken(invite).networkName, persisted.networkName);
+  assert.deepEqual(decodeInviteToken(invite).peers, ['tcp://my-vps.example.com:11010']);
 
   // importInviteToken restarts running helper with imported credentials & peers
   const externalToken = encodeInviteToken({
@@ -339,20 +468,23 @@ test('createEasyTierController auto-generates credentials, persists config, hand
   assert.equal(proc2.commands[0].networkName, 'sl-imported123456');
   assert.deepEqual(proc2.commands[0].peers, ['tcp://my-node.example.com:11010']);
 
-  // setCustomPeers([]) resets to default public peer and restarts
-  await controller.setCustomPeers([]);
-  assert.equal(spawned.length, 3);
-  const proc3 = spawned[2];
-  await nextTurn();
-  assert.deepEqual(proc3.commands[0].peers, [...DEFAULT_PUBLIC_PEERS]);
-
   // regenerateCredentials rotates networkName/networkSecret and restarts
   const prevName = controller.getState().networkName;
   await controller.regenerateCredentials();
-  assert.equal(spawned.length, 4);
-  const proc4 = spawned[3];
+  assert.equal(spawned.length, 3);
+  const proc3 = spawned[2];
   await nextTurn();
-  assert.notEqual(proc4.commands[0].networkName, prevName);
+  assert.notEqual(proc3.commands[0].networkName, prevName);
+
+  // setCustomPeers([]) while enabled persists [], disables EasyTier, and stops helper cleanly!
+  await controller.setCustomPeers([]);
+  assert.equal(controller.getState().enabled, false);
+  assert.equal(controller.getState().phase, 'stopped');
+  assert.deepEqual(controller.getState().customPeers, []);
+  assert.deepEqual(controller.getState().effectivePeers, []);
+  const clearedPersisted = JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8'));
+  assert.equal(clearedPersisted.enabled, false);
+  assert.deepEqual(clearedPersisted.customPeers, []);
 
   // Verify logs never leaked secrets
   const combinedLogs = logs.join('\n');
@@ -381,6 +513,7 @@ test('createEasyTierController auto-restarts with backoff after unexpected exit 
     maxConsecutiveRestarts: 2
   });
 
+  await controller.setCustomPeers(['tcp://node.example.com:11010']);
   await controller.setEnabled(true);
   assert.equal(spawned.length, 1);
   spawned[0].emit('exit', 1, null);
@@ -423,8 +556,9 @@ test('createEasyTierProvider exposes MeshProvider contract, CIDR matching, overl
       relay: '',
       networkName: 'sl-0011223344556677',
       hasCredentials: true,
-      customPeers: [],
-      effectivePeers: [...DEFAULT_PUBLIC_PEERS],
+      customPeers: ['tcp://node.example.com:11010'],
+      effectivePeers: ['tcp://node.example.com:11010'],
+      signalingConnected: true,
       peers: [
         {
           id: 'p1',

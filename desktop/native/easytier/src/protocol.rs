@@ -14,8 +14,6 @@ pub const MAX_BASE_PORT: u16 = 65514;
 pub const DISCOVERY_PORT: u16 = 47980;
 /// Base ports whose derived GameStream TCP ports collide with `DISCOVERY_PORT`.
 pub const DISCOVERY_COLLISION_BASE_PORTS: [u16; 3] = [47959, 47980, 47985];
-/// Default EasyTier public signaling/relay peer used when `start.peers` is omitted.
-pub const DEFAULT_PUBLIC_PEER: &str = "tcp://public.easytier.top:11010";
 /// Maximum allowed `wait_for_direct` timeout in milliseconds.
 pub const MAX_WAIT_DIRECT_TIMEOUT_MS: u64 = 3000;
 
@@ -259,6 +257,8 @@ pub struct Event {
     pub rtt_ms: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hosting_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signaling_connected: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

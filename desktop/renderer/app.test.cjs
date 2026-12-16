@@ -1693,12 +1693,12 @@ test('EasyTier panel controls and remote device cards display status, invite wor
   assert.equal(renderer.element('easytier-invite-input').value, '');
   assert.match(renderer.element('easytier-feedback').textContent, /已加入该网络/);
 
-  // Save custom peers
+  // Save custom peers while enabled
   renderer.element('easytier-peers-input').value = 'tcp://node2.example:11010';
   await renderer.element('easytier-peers-form').handlers.get('submit')(submit);
   await nextTurn();
   assert.deepEqual(calls.at(-1), ['setEasyTierPeers', 'tcp://node2.example:11010']);
-  assert.match(renderer.element('easytier-feedback').textContent, /自定义节点已保存/);
+  assert.match(renderer.element('easytier-feedback').textContent, /节点地址已保存/);
 
   // Regenerate goes through confirm dialog
   renderer.element('easytier-regenerate').handlers.get('click')();
@@ -1729,4 +1729,108 @@ test('EasyTier panel controls and remote device cards display status, invite wor
   await nextTurn();
   assert.deepEqual(calls.at(-1), ['setEasyTierEnabled', false]);
   assert.equal(renderer.element('easytier-summary-status').textContent, '未开启');
+});
+
+test('EasyTier BYO node UX prompts when enabling without nodes, supports Save & Connect, and never shows false green when unreachable', async () => {
+  const calls = [];
+  let current = getState({
+    platform: 'darwin',
+    easytier: {
+      available: true,
+      enabled: false,
+      phase: 'stopped',
+      signalingConnected: false,
+      ip: '',
+      displayAddress: '',
+      customPeers: [],
+      peers: [],
+      error: null
+    }
+  });
+
+  const renderer = mount(current, undefined, undefined, {
+    async setEasyTierEnabled(enabled) {
+      calls.push(['setEasyTierEnabled', enabled]);
+      current = {
+        ...current,
+        easytier: {
+          ...current.easytier,
+          enabled,
+          phase: enabled ? 'starting' : 'stopped',
+          signalingConnected: false
+        }
+      };
+      return current;
+    },
+    async setEasyTierPeers(peers) {
+      calls.push(['setEasyTierPeers', peers]);
+      const list = peers.trim() ? [peers.trim()] : [];
+      current = { ...current, easytier: { ...current.easytier, customPeers: list } };
+      return current;
+    }
+  });
+  await nextTurn();
+
+  // Initial stopped state with Save & Connect CTA
+  assert.equal(renderer.element('easytier-summary-status').textContent, '未开启');
+  assert.equal(renderer.element('easytier-summary-status').className, 'status-pill');
+  assert.equal(renderer.element('easytier-save-peers').textContent, '保存并连接');
+
+  // Toggling switch ON with no node configured focuses input and shows clear inline prompt (no API call)
+  let focused = false;
+  renderer.element('easytier-peers-input').focus = () => { focused = true; };
+  renderer.element('easytier-summary-switch').handlers.get('click')();
+  await nextTurn();
+  assert.equal(focused, true);
+  assert.equal(calls.length, 0);
+  assert.match(renderer.element('easytier-feedback').textContent, /请先在上方填写至少一个节点地址/);
+
+  // Entering an IPv6 node and clicking Save & Connect saves peers then enables EasyTier
+  renderer.element('easytier-peers-input').value = 'tcp://[240e:1234::1]:11010';
+  await renderer.element('easytier-peers-form').handlers.get('submit')(submit);
+  await nextTurn();
+  assert.deepEqual(calls, [
+    ['setEasyTierPeers', 'tcp://[240e:1234::1]:11010'],
+    ['setEasyTierEnabled', true]
+  ]);
+  assert.match(renderer.element('easytier-feedback').textContent, /节点已保存，正在连接/);
+  assert.equal(renderer.element('easytier-summary-status').textContent, '连接节点中…');
+  assert.equal(renderer.element('easytier-summary-status').className, 'status-pill warn');
+
+  // When node is unreachable even after DHCP assigned an IP, NEVER show green Connected!
+  renderer.publish({
+    ...current,
+    easytier: {
+      ...current.easytier,
+      enabled: true,
+      phase: 'starting',
+      signalingConnected: false,
+      ip: '10.126.126.1',
+      displayAddress: '',
+      error: 'Unable to reach configured EasyTier node(s); check node address, port, DNS, or firewall'
+    }
+  });
+  assert.equal(renderer.element('easytier-summary-status').textContent, '未连上节点');
+  assert.equal(renderer.element('easytier-summary-status').className, 'status-pill error');
+  assert.equal(renderer.element('easytier-summary-ip').textContent, '');
+  assert.match(renderer.element('easytier-summary-error').textContent, /Unable to reach configured EasyTier node/);
+
+  // Once real signaling connects (running + signalingConnected: true), show green Connected & detail
+  renderer.publish({
+    ...current,
+    easytier: {
+      ...current.easytier,
+      enabled: true,
+      phase: 'running',
+      signalingConnected: true,
+      ip: '10.126.126.1',
+      displayAddress: '10.126.126.1',
+      connectionMode: 'idle',
+      error: null
+    }
+  });
+  assert.equal(renderer.element('easytier-summary-status').textContent, '已连接');
+  assert.equal(renderer.element('easytier-summary-status').className, 'status-pill on');
+  assert.equal(renderer.element('easytier-summary-detail').textContent, '已连上节点 · 10.126.126.1');
+  assert.equal(renderer.element('easytier-summary-ip').textContent, '10.126.126.1');
 });

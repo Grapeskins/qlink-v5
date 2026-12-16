@@ -171,24 +171,31 @@
                 <div class="card-heading">
                   <div class="network-title">
                     <svg class="icon" aria-hidden="true"><use href="#i-easytier"/></svg>
-                    <h2 id="easytier-summary-heading" data-i18n="easytierCardTitle">免账号远程直连（EasyTier）</h2>
+                    <h2 id="easytier-summary-heading" data-i18n="easytierCardTitle">自带节点直连（EasyTier）</h2>
                   </div>
                   <span class="status-pill" id="easytier-summary-status" data-i18n="easytierPhaseStopped">未开启</span>
                 </div>
-                <p class="aside-note" id="easytier-summary-detail" data-i18n="easytierCardHelp">零注册跨网 P2P 打洞，默认免费公共节点。</p>
+                <p class="aside-note" id="easytier-summary-detail" data-i18n="easytierCardHelp">免注册账号，填写自有节点（轻量云 / 公网 IP / IPv6）即可跨网 P2P 打洞；复制口令会自动附带节点地址。</p>
                 <p class="host-error notice" id="easytier-summary-error" role="status" hidden></p>
                 <div class="network-controls">
                   <div class="easytier-meta">
                     <span class="muted small-text" id="easytier-summary-ip"></span>
                     <span class="muted small-text" id="easytier-summary-peers" hidden></span>
                   </div>
-                  <button type="button" class="switch" role="switch" id="easytier-summary-switch" aria-checked="false" aria-label="开启免账号远程直连（EasyTier）" data-i18n-label="easytierToggleLabel"></button>
+                  <button type="button" class="switch" role="switch" id="easytier-summary-switch" aria-checked="false" aria-label="开启自带节点直连（EasyTier）" data-i18n-label="easytierToggleLabel"></button>
                 </div>
                 <div class="easytier-section" id="easytier-controls">
+                  <form class="easytier-block easytier-peers-form" id="easytier-peers-form">
+                    <label class="easytier-label" for="easytier-peers-input" data-i18n="easytierNodesHeading">节点地址</label>
+                    <textarea id="easytier-peers-input" rows="2" spellcheck="false" data-i18n-placeholder="easytierNodesPlaceholder" placeholder="例如 tcp://your-node.com:11010 或 tcp://[240e:...]:11010"></textarea>
+                    <div class="inline-controls">
+                      <button type="submit" class="button small primary" id="easytier-save-peers" data-i18n="easytierSaveAndConnect">保存并连接</button>
+                    </div>
+                  </form>
                   <div class="easytier-block">
                     <span class="easytier-label" data-i18n="easytierInviteHeading">组网口令（跨网互联）</span>
                     <div class="inline-controls">
-                      <button type="button" class="button small primary" id="easytier-copy-invite" data-i18n="easytierCopyInvite">复制组网口令</button>
+                      <button type="button" class="button small" id="easytier-copy-invite" data-i18n="easytierCopyInvite">复制组网口令</button>
                       <button type="button" class="button small" id="easytier-regenerate" data-i18n="easytierRegenerate">重新生成</button>
                     </div>
                   </div>
@@ -199,15 +206,6 @@
                       <button type="submit" class="button small" id="easytier-import-invite" data-i18n="easytierImportInvite">粘贴加入</button>
                     </div>
                   </form>
-                  <details class="easytier-peers-details" id="easytier-peers-details">
-                    <summary data-i18n="easytierCustomPeersHeading">自定义节点（可选）</summary>
-                    <form class="easytier-peers-form" id="easytier-peers-form">
-                      <textarea id="easytier-peers-input" rows="2" spellcheck="false" data-i18n-placeholder="easytierCustomPeersPlaceholder" placeholder="每行或逗号分隔，如 tcp://host:11010；留空使用免费公共节点"></textarea>
-                      <div class="inline-controls">
-                        <button type="submit" class="button small" id="easytier-save-peers" data-i18n="easytierSavePeers">保存节点</button>
-                      </div>
-                    </form>
-                  </details>
                   <p class="inline-message easytier-feedback" id="easytier-feedback" role="status" hidden></p>
                 </div>
               </section>
@@ -308,10 +306,10 @@
 
             <section class="card" id="easytier-host-card" aria-labelledby="easytier-host-heading" hidden>
               <div class="card-heading">
-                <h2 id="easytier-host-heading" data-i18n="easytierHostTitle">免账号远程直连（EasyTier）</h2>
+                <h2 id="easytier-host-heading" data-i18n="easytierHostTitle">自带节点直连（EasyTier）</h2>
                 <span class="status-label" id="easytier-host-status" data-phase="stopped"></span>
               </div>
-              <p class="empty-text" id="easytier-host-detail" data-i18n="easytierCardHelp">零注册跨网 P2P 打洞，默认免费公共节点。</p>
+              <p class="empty-text" id="easytier-host-detail" data-i18n="easytierCardHelp">免注册账号，填写自有节点（轻量云 / 公网 IP / IPv6）即可跨网 P2P 打洞；复制口令会自动附带节点地址。</p>
               <p class="host-error notice" id="easytier-host-error" role="status" hidden></p>
               <div class="inline-controls">
                 <button type="button" class="button primary" id="easytier-host-toggle"></button>

@@ -14,12 +14,13 @@
 SideLantern's pluggable networking architecture decouples remote streaming from any single overlay backend. **EasyTier Desktop M1** adds EasyTier as a first-class, zero-account, ¥0-server-cost `MeshProvider` (`id: "easytier"`) on macOS and Windows desktop apps, supporting both Host and Client roles:
 
 - **Zero TUN / Zero VPN / Zero Admin Privileges**: Runs entirely in userspace via a dedicated Rust helper binary (`side-lantern-easytier`) using EasyTier's embedded `smoltcp` DataPlane (`no_tun = true`). No kernel TUN driver, no macOS NetworkExtension, no Windows Wintun/admin prompt, and no OS routing table mutations.
-- **¥0 Server Cost**: Defaults to EasyTier's free public signaling/relay node (`tcp://public.easytier.top:11010`) for peer discovery, NAT hole punching, and fallback relay, while allowing users to supply custom signaling/relay peer URLs.
+- **BYO Node (自带节点) & ¥0 Server Cost**: Ships with **no hardcoded third-party public servers** and requires no SideLantern-hosted cloud relay (¥0 infrastructure cost & Mainland China compliance). Users supply their own signaling/relay node URLs (lightweight VPS, public IPv4, or direct IPv6 literal such as `tcp://[240e:...]:11010` / `udp://[240e:...]:11010`) for peer discovery, NAT hole punching, and fallback relay.
 - **Dual-Role Desktop Support (macOS + Windows)**:
   - **Host role**: Exposes ONLY SideLantern's strict 6-port GameStream whitelist + read-only `47980` discovery port on the node's virtual IP, forwarding to `127.0.0.1:<port>`.
   - **Client role**: Binds 6 ephemeral `127.0.0.1` loopback listeners/sockets targeting a remote EasyTier peer, with plaintext and AES-128-GCM (`rtspenc://`) RTSP `server_port=` rewriting so a dual-role machine hosting locally on `47989` can simultaneously stream from a remote host.
-- **Cross-Network Invite Token (`sl-et://v1/...`)**: Allows a user at the office (e.g., macOS) to join their home PC's EasyTier virtual network and pair/stream across the internet without prior LAN enrollment or a third-party OAuth account.
-- **Coexistence with Tailscale**: `EasyTierProvider` plugs into `NetworkRouter` alongside `TailscaleProvider`. `LAN > MESH_DIRECT (lowest RTT) > MESH_RELAY (highest relayPreferenceRank) > WAN`. EasyTier `MESH_DIRECT` always beats Tailscale `MESH_RELAY`, while Tailscale's managed DERP (`relayPreferenceRank: 100`) takes precedence over EasyTier's public community relay (`relayPreferenceRank: 50`) when both are relayed.
+- **Cross-Network Invite Token (`sl-et://v1/...`)**: Encodes network credentials together with the configured node address list (`p`), allowing a remote device (e.g., office macOS) to join a home PC's EasyTier virtual network out-of-the-box without manual node re-entry or a third-party OAuth account.
+- **Real Signaling / Peer Connectivity Gating**: The helper NEVER reports `phase: "running"` merely because local DHCP assigned a virtual IP. When signaling peers are configured, `phase: "running"` (`signalingConnected: true`) is emitted ONLY once both a virtual IPv4 and at least one non-closed remote peer/signaling connection or remote route exist; unreachable nodes remain in `starting` / `reconnecting` (`signalingConnected: false`) and surface a diagnostic message after a ~6s threshold.
+- **Coexistence with Tailscale**: `EasyTierProvider` plugs into `NetworkRouter` alongside `TailscaleProvider`. `LAN > MESH_DIRECT (lowest RTT) > MESH_RELAY (highest relayPreferenceRank) > WAN`. EasyTier `MESH_DIRECT` always beats Tailscale `MESH_RELAY`, while Tailscale's managed DERP (`relayPreferenceRank: 100`) takes precedence over EasyTier's relay (`relayPreferenceRank: 50`) when both are relayed.
 
 ### Out of Scope for M1
 
@@ -74,7 +75,7 @@ Each command identifies its action via `"type"` (or fallback `"cmd"`):
 
 | Command | Fields | Behavior |
 |---|---|---|
-| `start` | `networkName` (string, required), `networkSecret` (string, required), `peers?` (`string[]`, `tcp://` or `udp://` signaling URLs; defaults to `["tcp://public.easytier.top:11010"]`), `hostname?` (string), `basePort?` (int, default `47989`, range `1029..=65514`), `hostingEnabled?` (bool, default `true`), `stateDir?` (string), `ipv4?` (string, optional static CIDR e.g. `"10.126.126.1/24"`), `listeners?` (`string[]`, optional explicit underlay listener URLs; defaults to ephemeral `udp://0.0.0.0:0`, `tcp://0.0.0.0:0`) | Stops any running instance, validates inputs, persists/loads stable instance UUID in `stateDir` (if provided), starts EasyTier `CoreInstance`, emits `state` (`starting` -> `running`), binds inbound host forwarders when `hostingEnabled` and virtual IPv4 is ready, and begins peer polling & `47980` discovery. |
+| `start` | `networkName` (string, required), `networkSecret` (string, required), `peers?` (`string[]`, `tcp://` or `udp://` signaling URLs supporting IPv4, domain, and bracketed IPv6 e.g. `tcp://[240e:...]:11010`; **required** unless explicit non-empty `listeners` are provided for pure-listener hub mode), `hostname?` (string), `basePort?` (int, default `47989`, range `1029..=65514`), `hostingEnabled?` (bool, default `true`), `stateDir?` (string), `ipv4?` (string, optional static CIDR e.g. `"10.126.126.1/24"`), `listeners?` (`string[]`, optional explicit underlay listener URLs; defaults to ephemeral `udp://0.0.0.0:0`, `tcp://0.0.0.0:0`) | Stops any running instance, validates inputs (rejecting empty `peers` when no explicit `listeners` are supplied), persists/loads stable instance UUID in `stateDir` (if provided), starts EasyTier `CoreInstance`, emits `state` (`starting` -> `running` once virtual IPv4 + real signaling connectivity are established, or `reconnecting` if connectivity drops), binds inbound host forwarders when `hostingEnabled` and virtual IPv4 is ready, and begins peer polling & `47980` discovery. |
 | `stop` | *(none)* | Tears down outbound target, inbound host forwarders, background tasks, and EasyTier `CoreInstance`; emits `state` (`phase: "stopped"`), then exits cleanly. |
 | `set_hosting` | `enabled` (bool, or fallback `hostingEnabled`), `basePort?` (int, `1029..=65514`) | Dynamically starts, rebinds, or stops inbound host forwarders on the EasyTier DataPlane without restarting the overlay node. Emits updated `state`. |
 | `refresh_peers` | *(none)* | Forces immediate peer/route snapshot emission (`peers` event) and bypasses `47980` discovery cooldown for online SideLantern peers. |
@@ -93,7 +94,8 @@ All events identify their kind via `"type"`:
   ```json
   {
     "type": "state",
-    "phase": "stopped | starting | running | error",
+    "phase": "stopped | starting | reconnecting | running | error",
+    "signalingConnected": true,
     "ip": "10.126.126.1",
     "cidr": "10.126.126.0/24",
     "hostname": "MyPC-sl-server",
@@ -105,6 +107,11 @@ All events identify their kind via `"type"`:
     "message": ""
   }
   ```
+  Signaling connectivity gating:
+  - When `peers` is non-empty (`requires_signaling == true`), `phase: "running"` (`signalingConnected: true`) is emitted ONLY when both `node.ipv4_addr.is_some()` AND at least one non-closed remote peer/signaling connection (`!conn.is_closed`) or remote route exists.
+  - While waiting for signaling connectivity (even if DHCP already allocated a local IPv4), `phase` remains `"starting"` (or `"reconnecting"` after a previously established connection drops) with `signalingConnected: false` and `connectionMode: "idle"`. If unreachable for >= 6 seconds, `message` carries a diagnostic explanation (including EasyTier's underlying `ConnectError` when available).
+  - In pure-listener hub mode (`peers: []` with explicit non-empty `listeners`), `phase: "running"` is emitted once `node.ipv4_addr.is_some()`, with `signalingConnected` reflecting whether any remote peer is currently connected.
+  - Desktop `EasyTierProvider.getOverlayEndpoint()` returns `null` unless `phase === "running" && ip`.
 - **`peers`**:
   ```json
   {
@@ -245,7 +252,7 @@ sl-et://v1/<base64url-no-padding(UTF-8 JSON)>
 |---|---|---|
 | `n` | Yes | EasyTier `networkName` (1..64 printable ASCII chars; SideLantern auto-generates `sl-<random-hex>` with >= 96 bits of entropy). |
 | `s` | Yes | EasyTier `networkSecret` (1..128 chars; SideLantern auto-generates >= 192 bits of entropy). |
-| `p` | No | Optional custom signaling/relay peer URLs restricted strictly to compiled transports (`tcp://`, `udp://`; unsupported schemes such as `quic://`, `ws://`, `wss://`, `http://`, and `https://` are rejected by both Desktop JS and `side-lantern-easytier`). When omitted or empty, clients use the default public signaling node (`tcp://public.easytier.top:11010`). |
+| `p` | Required when generating; optional when decoding legacy tokens | Non-empty list of signaling/relay peer URLs restricted strictly to compiled transports (`tcp://`, `udp://`) with valid host (IPv4, domain, or bracketed IPv6 e.g. `tcp://[240e:...]:11010`) and port (`1..=65535`). Unsupported schemes (`quic://`, `ws://`, `wss://`, `http://`, `https://`) are rejected by both Desktop JS and `side-lantern-easytier`. `encodeInviteToken` / `getInviteToken` always embed `p` so pasted tokens work out-of-the-box; `importInviteToken` saves `customPeers = decoded.peers` and starts immediately, or rejects tokens omitting `p` if the local device also has no configured node addresses. |
 
 ### Security & UX Rules (Part 2 Desktop Integration)
 

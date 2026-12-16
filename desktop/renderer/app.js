@@ -42,6 +42,7 @@ const REMOTE_ACCESS_PHASES = {
 const EASYTIER_PHASES = {
   stopped: 'easytierPhaseStopped',
   starting: 'easytierPhaseStarting',
+  reconnecting: 'easytierPhaseStarting',
   running: 'easytierPhaseRunning',
   error: 'easytierPhaseError'
 };
@@ -597,6 +598,46 @@ function formatEasyTierDetail(et) {
   return t(modeKey, { target });
 }
 
+function getEasyTierStatusPresentation(et) {
+  const phase = et?.phase || 'stopped';
+  const signalingConnected = et?.signalingConnected === true;
+  const hasError = typeof et?.error === 'string' && et.error.trim().length > 0;
+
+  if (phase === 'running') {
+    return {
+      key: 'easytierPhaseRunning',
+      pillClass: ' on',
+      hostDataPhase: 'running'
+    };
+  }
+  if (phase === 'error') {
+    return {
+      key: 'easytierPhaseError',
+      pillClass: ' error',
+      hostDataPhase: 'error'
+    };
+  }
+  if (phase === 'starting' || phase === 'reconnecting') {
+    if (!signalingConnected && hasError) {
+      return {
+        key: 'easytierPhaseUnreachable',
+        pillClass: ' error',
+        hostDataPhase: 'unreachable'
+      };
+    }
+    return {
+      key: 'easytierPhaseStarting',
+      pillClass: ' warn',
+      hostDataPhase: phase
+    };
+  }
+  return {
+    key: EASYTIER_PHASES[phase] ?? 'easytierPhaseStopped',
+    pillClass: '',
+    hostDataPhase: 'stopped'
+  };
+}
+
 function renderEasyTierSummaryCard(snapshot) {
   const card = byId('easytier-summary-card');
   if (!card) return;
@@ -605,12 +646,13 @@ function renderEasyTierSummaryCard(snapshot) {
   const enabled = et.enabled === true;
   const phase = et.phase || 'stopped';
   const onlinePeers = Array.isArray(et.peers) ? et.peers.filter((p) => p && p.online).length : 0;
+  const hasNodes = Array.isArray(et.customPeers) && et.customPeers.length > 0;
+  const presentation = getEasyTierStatusPresentation(et);
 
   const statusPill = byId('easytier-summary-status');
   if (statusPill) {
-    statusPill.textContent = t(EASYTIER_PHASES[phase] ?? 'easytierPhaseStopped');
-    const cls = phase === 'running' ? ' on' : phase === 'error' ? ' error' : phase === 'starting' ? ' warn' : '';
-    statusPill.className = `status-pill${cls}`;
+    statusPill.textContent = t(presentation.key);
+    statusPill.className = `status-pill${presentation.pillClass}`;
   }
 
   let detail = available ? t('easytierCardHelp') : t('easytierNotAvailable');
@@ -640,7 +682,10 @@ function renderEasyTierSummaryCard(snapshot) {
     controls.hidden = !available;
   }
   const copyBtn = byId('easytier-copy-invite');
-  if (copyBtn) copyBtn.disabled = busy || !available;
+  if (copyBtn) {
+    copyBtn.disabled = busy || !available;
+    copyBtn.className = enabled && hasNodes ? 'button small primary' : 'button small';
+  }
   const regenBtn = byId('easytier-regenerate');
   if (regenBtn) regenBtn.disabled = busy || !available;
   const inviteInput = byId('easytier-invite-input');
@@ -656,7 +701,11 @@ function renderEasyTierSummaryCard(snapshot) {
     }
   }
   const savePeersBtn = byId('easytier-save-peers');
-  if (savePeersBtn) savePeersBtn.disabled = busy || !available;
+  if (savePeersBtn) {
+    savePeersBtn.disabled = busy || !available;
+    savePeersBtn.textContent = t(enabled ? 'easytierSavePeers' : 'easytierSaveAndConnect');
+    savePeersBtn.className = enabled ? 'button small' : 'button small primary';
+  }
 }
 
 function renderTailscaleSummaryCard(snapshot) {
@@ -842,10 +891,11 @@ function renderEasyTierHostCard(snapshot) {
   if (!visible) return;
 
   const phase = et.phase || 'stopped';
+  const presentation = getEasyTierStatusPresentation(et);
   const badge = byId('easytier-host-status');
   if (badge) {
-    badge.dataset.phase = phase;
-    badge.textContent = t(EASYTIER_PHASES[phase] ?? 'easytierPhaseStopped');
+    badge.dataset.phase = presentation.hostDataPhase;
+    badge.textContent = t(presentation.key);
   }
 
   let detailText = t('easytierCardHelp');
@@ -1929,8 +1979,15 @@ function promptRegenerateEasyTier({ useNotice = false } = {}) {
 
 byId('easytier-summary-switch')?.addEventListener('click', () => {
   if (!state || busy || state.easytier?.available !== true || !api?.setEasyTierEnabled) return;
+  const nextEnabled = state.easytier.enabled !== true;
+  const configuredPeers = Array.isArray(state.easytier.customPeers) ? state.easytier.customPeers : [];
+  if (nextEnabled && configuredPeers.length === 0) {
+    byId('easytier-peers-input')?.focus?.();
+    setEasyTierFeedback('', { key: 'easytierNodeRequiredPrompt', isError: true });
+    return;
+  }
   setEasyTierFeedback('', { isError: false });
-  void run(() => api.setEasyTierEnabled(state.easytier.enabled !== true), (msg) => setEasyTierFeedback(msg, { isError: true }));
+  void run(() => api.setEasyTierEnabled(nextEnabled), (msg) => setEasyTierFeedback(msg, { isError: true }));
 });
 byId('easytier-copy-invite')?.addEventListener('click', () => {
   void copyEasyTierInviteToken();
@@ -1960,22 +2017,38 @@ byId('easytier-peers-form')?.addEventListener('submit', async (event) => {
   event.preventDefault();
   if (!state || busy || !api?.setEasyTierPeers) return;
   const rawPeers = String(byId('easytier-peers-input')?.value || '');
+  const isEmpty = !rawPeers.trim();
+  const shouldConnect = !isEmpty && state.easytier?.enabled !== true && Boolean(api?.setEasyTierEnabled);
   const ok = await run(
-    () => api.setEasyTierPeers(rawPeers),
+    async () => {
+      const saved = await api.setEasyTierPeers(rawPeers);
+      if (shouldConnect) {
+        return api.setEasyTierEnabled(true);
+      }
+      return saved;
+    },
     (msg) => setEasyTierFeedback(msg, { isError: true })
   );
   if (ok) {
     easytierPeersDirty = false;
-    const isEmpty = !rawPeers.trim();
-    setEasyTierFeedback('', {
-      key: isEmpty ? 'easytierPeersResetDefault' : 'easytierPeersSaved',
-      isError: false
-    });
+    const key = isEmpty
+      ? 'easytierPeersCleared'
+      : shouldConnect
+        ? 'easytierPeersSavedConnecting'
+        : 'easytierPeersSaved';
+    setEasyTierFeedback('', { key, isError: false });
   }
 });
 byId('easytier-host-toggle')?.addEventListener('click', () => {
   if (!state || busy || state.easytier?.available !== true || !api?.setEasyTierEnabled) return;
-  void run(() => api.setEasyTierEnabled(state.easytier.enabled !== true));
+  const nextEnabled = state.easytier.enabled !== true;
+  const configuredPeers = Array.isArray(state.easytier.customPeers) ? state.easytier.customPeers : [];
+  if (nextEnabled && configuredPeers.length === 0) {
+    setEasyTierFeedback('', { key: 'easytierHostNodeRequiredPrompt', isError: true });
+    return;
+  }
+  setEasyTierFeedback('', { isError: false });
+  void run(() => api.setEasyTierEnabled(nextEnabled), (msg) => setEasyTierFeedback(msg, { isError: true }));
 });
 byId('easytier-host-copy-invite')?.addEventListener('click', () => {
   void copyEasyTierInviteToken((msg) => {

@@ -2,6 +2,7 @@ const { spawn: defaultSpawn } = require('node:child_process');
 const crypto = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
+const net = require('node:net');
 const path = require('node:path');
 
 const RPC_TIMEOUT_MS = 10000;
@@ -15,9 +16,11 @@ const MAX_CONSECUTIVE_RESTARTS = 5;
 
 const EASYTIER_HOSTNAME_SUFFIX = '-sl-server';
 const MAX_DNS_LABEL_LENGTH = 63;
-const DEFAULT_PUBLIC_PEERS = Object.freeze(['tcp://public.easytier.top:11010']);
 const INVITE_TOKEN_PREFIX = 'sl-et://v1/';
 const ALLOWED_PEER_PROTOCOLS = new Set(['tcp:', 'udp:']);
+const MISSING_PEERS_ERROR = '请先填写至少一个 EasyTier 节点地址（如自有轻量云、公网 IP 或 IPv6 节点）';
+const MISSING_PEERS_FOR_INVITE_ERROR = '请先配置至少一个 EasyTier 节点地址，再生成组网口令。';
+const INVITE_MISSING_PEERS_ERROR = '该组网口令未包含节点地址，请先填写至少一个 EasyTier 节点地址，或让对方配置节点后重新复制口令。';
 
 function formatEasyTierHostname(rawHostname) {
   const trimmed = typeof rawHostname === 'string'
@@ -47,7 +50,7 @@ function generateCredentials() {
 
 function validatePeerUrl(rawUrl) {
   if (typeof rawUrl !== 'string') {
-    throw new Error('自定义节点地址格式无效：请填写 tcp:// 或 udp:// 开头的节点地址。');
+    throw new Error('节点地址格式无效：请填写 tcp:// 或 udp:// 开头的节点地址。');
   }
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
@@ -55,13 +58,23 @@ function validatePeerUrl(rawUrl) {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error(`节点地址格式无效：「${trimmed}」，请使用例如 tcp://host:11010 的格式。`);
+    throw new Error(`节点地址格式无效：「${trimmed}」，请使用例如 tcp://host:11010 或 tcp://[240e:...]:11010 的格式。`);
   }
   if (!ALLOWED_PEER_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
     throw new Error(`不支持的节点协议「${parsed.protocol}」，仅支持 tcp:// 或 udp://。`);
   }
   if (!parsed.hostname) {
     throw new Error(`节点地址缺少主机名：「${trimmed}」。`);
+  }
+  if (parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']')) {
+    const innerIpv6 = parsed.hostname.slice(1, -1);
+    if (!net.isIPv6(innerIpv6)) {
+      throw new Error(`IPv6 节点地址无效：「${trimmed}」。`);
+    }
+  }
+  const portNum = Number(parsed.port);
+  if (!parsed.port || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    throw new Error(`节点地址缺少有效端口：「${trimmed}」，请使用例如 tcp://host:11010 或 tcp://[240e:...]:11010 的格式。`);
   }
   return trimmed;
 }
@@ -105,7 +118,10 @@ function encodeInviteToken({ networkName, networkSecret, peers } = {}) {
   const n = validateNetworkField(networkName, { label: '网络名称', maxLen: 64 });
   const s = validateNetworkField(networkSecret, { label: '网络密钥', maxLen: 128 });
   const normalizedPeers = normalizeCustomPeers(peers);
-  const payload = normalizedPeers.length > 0 ? { n, s, p: normalizedPeers } : { n, s };
+  if (normalizedPeers.length === 0) {
+    throw new Error(MISSING_PEERS_FOR_INVITE_ERROR);
+  }
+  const payload = { n, s, p: normalizedPeers };
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   return `${INVITE_TOKEN_PREFIX}${encoded}`;
 }
@@ -184,6 +200,7 @@ function createEasyTierController({
     enabled: false,
     hostingEnabled: desiredHostingEnabled,
     phase: 'stopped',
+    signalingConnected: false,
     ip: '',
     cidr: '',
     hostname: formattedHostname,
@@ -193,7 +210,7 @@ function createEasyTierController({
     networkName: '',
     hasCredentials: false,
     customPeers: [],
-    effectivePeers: [...DEFAULT_PUBLIC_PEERS],
+    effectivePeers: [],
     peers: [],
     activeTarget: null,
     error: null
@@ -215,9 +232,7 @@ function createEasyTierController({
   let queue = Promise.resolve();
 
   function effectivePeersFor(customPeers) {
-    return Array.isArray(customPeers) && customPeers.length > 0
-      ? [...customPeers]
-      : [...DEFAULT_PUBLIC_PEERS];
+    return Array.isArray(customPeers) ? [...customPeers] : [];
   }
 
   function currentPeerResult(targetIp) {
@@ -457,6 +472,9 @@ function createEasyTierController({
 
     if (eventType === 'state' || eventType === 'status') {
       const phase = typeof event.phase === 'string' && event.phase ? event.phase : 'stopped';
+      const nextSignalingConnected = typeof event.signalingConnected === 'boolean'
+        ? event.signalingConnected
+        : phase === 'running';
       const nextIp = typeof event.ip === 'string' ? event.ip : '';
       const nextCidr = typeof event.cidr === 'string' ? event.cidr : '';
       const nextMode = phase === 'running' && typeof event.connectionMode === 'string' ? event.connectionMode : '';
@@ -470,6 +488,7 @@ function createEasyTierController({
       }
       if (
         phase !== state.phase ||
+        nextSignalingConnected !== state.signalingConnected ||
         nextIp !== state.ip ||
         nextCidr !== state.cidr ||
         nextMode !== state.connectionMode ||
@@ -477,10 +496,11 @@ function createEasyTierController({
         nextHosting !== state.hostingEnabled
       ) {
         const familySuffix = nextMode === 'direct' && nextDirectIpFamily ? ` family=${nextDirectIpFamily}` : '';
-        emitLog(`[lifecycle] state phase=${phase} ip=${nextIp || '-'} cidr=${nextCidr || '-'} mode=${nextMode || '-'}${familySuffix} hosting=${nextHosting}`);
+        emitLog(`[lifecycle] state phase=${phase} signaling=${nextSignalingConnected} ip=${nextIp || '-'} cidr=${nextCidr || '-'} mode=${nextMode || '-'}${familySuffix} hosting=${nextHosting}`);
       }
       update({
         phase,
+        signalingConnected: nextSignalingConnected,
         ip: nextIp,
         cidr: nextCidr,
         hostname: typeof event.hostname === 'string' && event.hostname ? event.hostname : state.hostname,
@@ -496,7 +516,7 @@ function createEasyTierController({
           : {}),
         error: typeof event.message === 'string' && event.message
           ? event.message
-          : (phase === 'running' ? null : state.error)
+          : (phase === 'error' ? state.error : null)
       });
     }
   }
@@ -577,7 +597,7 @@ function createEasyTierController({
   }
 
   function scheduleRestartIfNeeded() {
-    if (!config.enabled || !available) return;
+    if (!config.enabled || !available || config.customPeers.length === 0) return;
     if (consecutiveRestarts >= maxConsecutiveRestarts) {
       emitLog(`[lifecycle] max consecutive restarts (${maxConsecutiveRestarts}) reached; not restarting automatically`);
       return;
@@ -592,7 +612,7 @@ function createEasyTierController({
     restartTimer = setTimeout(() => {
       restartTimer = null;
       void schedule(async () => {
-        if (config.enabled && available && !child) {
+        if (config.enabled && available && config.customPeers.length > 0 && !child) {
           await startHelper();
         }
       }).catch(() => {});
@@ -602,6 +622,9 @@ function createEasyTierController({
 
   async function startHelper() {
     if (!available) throw new Error('当前环境缺少内置 EasyTier 组件。');
+    if (config.customPeers.length === 0) {
+      throw new Error(MISSING_PEERS_ERROR);
+    }
     cancelPendingRestart();
     if (child) return;
 
@@ -633,6 +656,7 @@ function createEasyTierController({
         child = null;
         update({
           phase: 'error',
+          signalingConnected: false,
           ip: '',
           cidr: '',
           connectionMode: '',
@@ -653,6 +677,7 @@ function createEasyTierController({
         if (wasStopping) {
           update({
             phase: 'stopped',
+            signalingConnected: false,
             ip: '',
             cidr: '',
             connectionMode: '',
@@ -664,6 +689,7 @@ function createEasyTierController({
         } else {
           update({
             phase: 'error',
+            signalingConnected: false,
             ip: '',
             cidr: '',
             connectionMode: '',
@@ -679,7 +705,7 @@ function createEasyTierController({
       rejectAllPendingRpc('EasyTier 服务已停止。');
     });
 
-    update({ phase: 'starting', error: null });
+    update({ phase: 'starting', signalingConnected: false, error: null });
     const startCmd = {
       type: 'start',
       networkName: config.networkName,
@@ -700,6 +726,7 @@ function createEasyTierController({
     if (!proc) {
       update({
         phase: 'stopped',
+        signalingConnected: false,
         ip: '',
         cidr: '',
         connectionMode: '',
@@ -734,6 +761,7 @@ function createEasyTierController({
     rejectAllPendingRpc('EasyTier 服务已停止。');
     update({
       phase: 'stopped',
+      signalingConnected: false,
       ip: '',
       cidr: '',
       connectionMode: '',
@@ -748,7 +776,7 @@ function createEasyTierController({
   async function restartHelperIfEnabled() {
     if (!config.enabled) return;
     await stopHelper();
-    if (available) {
+    if (available && config.customPeers.length > 0) {
       await startHelper();
     }
   }
@@ -764,7 +792,11 @@ function createEasyTierController({
 
     load: () => schedule(async () => {
       await loadConfig();
-      if (config.enabled && available) {
+      if (config.enabled && config.customPeers.length === 0) {
+        config.enabled = false;
+        await saveConfig();
+        syncConfigToState();
+      } else if (config.enabled && available) {
         await startHelper();
       }
       return state;
@@ -772,6 +804,9 @@ function createEasyTierController({
 
     setEnabled: (enabled) => schedule(async () => {
       const next = Boolean(enabled);
+      if (next && config.customPeers.length === 0) {
+        throw new Error(MISSING_PEERS_ERROR);
+      }
       config.enabled = next;
       if (next) {
         ensureCredentialsPresent();
@@ -966,6 +1001,9 @@ function createEasyTierController({
     }),
 
     getInviteToken: () => schedule(async () => {
+      if (config.customPeers.length === 0) {
+        throw new Error(MISSING_PEERS_FOR_INVITE_ERROR);
+      }
       const created = ensureCredentialsPresent();
       if (created) {
         await saveConfig();
@@ -979,13 +1017,17 @@ function createEasyTierController({
 
     importInviteToken: (rawToken) => schedule(async () => {
       const decoded = decodeInviteToken(rawToken);
+      const nextPeers = decoded.peers.length > 0 ? [...decoded.peers] : [...config.customPeers];
+      if (nextPeers.length === 0) {
+        throw new Error(INVITE_MISSING_PEERS_ERROR);
+      }
       const changed =
         config.networkName !== decoded.networkName ||
         config.networkSecret !== decoded.networkSecret ||
-        JSON.stringify(config.customPeers) !== JSON.stringify(decoded.peers);
+        JSON.stringify(config.customPeers) !== JSON.stringify(nextPeers);
       config.networkName = decoded.networkName;
       config.networkSecret = decoded.networkSecret;
-      config.customPeers = [...decoded.peers];
+      config.customPeers = nextPeers;
       if (available) {
         config.enabled = true;
       }
@@ -1011,12 +1053,24 @@ function createEasyTierController({
 
     setCustomPeers: (rawPeers) => schedule(async () => {
       const normalized = normalizeCustomPeers(rawPeers);
+      if (normalized.length === 0) {
+        const wasEnabled = config.enabled;
+        config.customPeers = [];
+        config.enabled = false;
+        await saveConfig();
+        syncConfigToState();
+        update({ error: null });
+        if (wasEnabled || child) {
+          await stopHelper();
+        }
+        return state;
+      }
       const changed = JSON.stringify(config.customPeers) !== JSON.stringify(normalized);
       config.customPeers = normalized;
       await saveConfig();
       syncConfigToState();
       update({ error: null });
-      if (config.enabled && changed) {
+      if (config.enabled && (changed || !child)) {
         await restartHelperIfEnabled();
       }
       return state;
@@ -1027,8 +1081,10 @@ function createEasyTierController({
 }
 
 module.exports = {
-  DEFAULT_PUBLIC_PEERS,
+  INVITE_MISSING_PEERS_ERROR,
   INVITE_TOKEN_PREFIX,
+  MISSING_PEERS_ERROR,
+  MISSING_PEERS_FOR_INVITE_ERROR,
   createEasyTierController,
   decodeInviteToken,
   encodeInviteToken,

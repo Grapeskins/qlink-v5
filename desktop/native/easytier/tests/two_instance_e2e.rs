@@ -259,14 +259,16 @@ async fn two_instance_no_tun_end_to_end_forwarding_discovery_and_security() {
         })
         .await;
 
-    // Wait for Client to obtain a distinct DHCP virtual IP.
+    // Wait for Client to obtain a distinct DHCP virtual IP and establish real signaling connectivity.
     let client_state = client_rec
         .wait_for(Duration::from_secs(15), |ev| {
             ev.kind == "state"
                 && ev.phase.as_deref() == Some("running")
+                && ev.signaling_connected == Some(true)
                 && ev.ip.as_deref().is_some_and(|ip| !ip.is_empty())
         })
         .await;
+    assert_eq!(client_state.signaling_connected, Some(true));
     let client_ip: Ipv4Addr = client_state.ip.as_deref().unwrap().parse().unwrap();
     assert_ne!(
         host_ip, client_ip,
@@ -738,4 +740,121 @@ async fn inbound_udp_concurrent_reply_sessions_do_not_deadlock() {
         .await
         .expect("host stop timed out");
     udp_srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreachable_peer_never_reports_running_and_real_listener_transitions_to_running() {
+    let unused_port = reserve_free_tcp_port();
+    let host_listen_port = reserve_free_tcp_port();
+    let client_dir = tempfile::tempdir().unwrap();
+    let host_dir = tempfile::tempdir().unwrap();
+
+    let (client_rec, client_sink) = EventRecorder::new();
+    let (host_rec, host_sink) = EventRecorder::new();
+
+    // Use a 2-second unreachable diagnostic threshold so this E2E test stays fast while still
+    // exercising the real EasyTier NativeCoreInstance DHCP + PeerConnector retry loop.
+    let client = EasyTierHelper::with_unreachable_threshold(client_sink, Duration::from_secs(2));
+    let host = EasyTierHelper::new(host_sink);
+
+    let net_name = format!("sl-unreach-{}", uuid::Uuid::new_v4().simple());
+    let net_secret = "sl-unreach-secret-0123456789abcdef".to_string();
+
+    // 1) Start client pointing at an unreachable localhost port.
+    client
+        .handle_command(Command {
+            kind: "start".to_string(),
+            network_name: net_name.clone(),
+            network_secret: net_secret.clone(),
+            peers: Some(vec![format!("tcp://127.0.0.1:{unused_port}")]),
+            listeners: Some(vec![]),
+            state_dir: client_dir.path().to_string_lossy().to_string(),
+            hostname: "IsolatedClient".to_string(),
+            hosting_enabled: Some(false),
+            ..Default::default()
+        })
+        .await;
+
+    // Wait for DHCP to assign a local virtual IP AND the unreachable diagnostic message to appear.
+    let unreach_ev = client_rec
+        .wait_for(Duration::from_secs(10), |ev| {
+            ev.kind == "state"
+                && ev.phase.as_deref() == Some("starting")
+                && ev.signaling_connected == Some(false)
+                && ev.ip.as_deref().is_some_and(|ip| !ip.is_empty())
+                && ev
+                    .message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Unable to reach configured EasyTier node"))
+        })
+        .await;
+    assert_eq!(unreach_ev.phase.as_deref(), Some("starting"));
+    assert_eq!(unreach_ev.signaling_connected, Some(false));
+    assert_eq!(unreach_ev.connection_mode.as_deref(), Some("idle"));
+
+    // Confirm phase NEVER became "running" at any point while pointing at the unreachable peer.
+    {
+        let recorded = client_rec.events.lock().unwrap();
+        assert!(
+            !recorded
+                .iter()
+                .any(|ev| ev.kind == "state" && ev.phase.as_deref() == Some("running")),
+            "client against unreachable peer MUST NEVER emit phase=running; events: {recorded:#?}"
+        );
+    }
+
+    // 2) Start a real EasyTier listener Host, then connect the client to it.
+    host.handle_command(Command {
+        kind: "start".to_string(),
+        network_name: net_name.clone(),
+        network_secret: net_secret.clone(),
+        peers: Some(vec![]),
+        listeners: Some(vec![format!("tcp://127.0.0.1:{host_listen_port}")]),
+        state_dir: host_dir.path().to_string_lossy().to_string(),
+        hostname: "RealHub-sl-server".to_string(),
+        hosting_enabled: Some(false),
+        ..Default::default()
+    })
+    .await;
+    let _ = host_rec
+        .wait_for(Duration::from_secs(15), |ev| {
+            ev.kind == "state"
+                && ev.phase.as_deref() == Some("running")
+                && ev.ip.as_deref().is_some_and(|ip| !ip.is_empty())
+        })
+        .await;
+
+    client
+        .handle_command(Command {
+            kind: "start".to_string(),
+            network_name: net_name,
+            network_secret: net_secret,
+            peers: Some(vec![format!("tcp://127.0.0.1:{host_listen_port}")]),
+            listeners: Some(vec![]),
+            state_dir: client_dir.path().to_string_lossy().to_string(),
+            hostname: "IsolatedClient".to_string(),
+            hosting_enabled: Some(false),
+            ..Default::default()
+        })
+        .await;
+
+    // Client MUST transition cleanly to phase="running" with signalingConnected=true and no error message.
+    let running_ev = client_rec
+        .wait_for(Duration::from_secs(15), |ev| {
+            ev.kind == "state"
+                && ev.phase.as_deref() == Some("running")
+                && ev.signaling_connected == Some(true)
+                && ev.message.is_none()
+        })
+        .await;
+    assert_eq!(running_ev.phase.as_deref(), Some("running"));
+    assert_eq!(running_ev.signaling_connected, Some(true));
+    assert_eq!(running_ev.message, None);
+
+    tokio::time::timeout(Duration::from_secs(5), client.stop())
+        .await
+        .expect("client stop timed out");
+    tokio::time::timeout(Duration::from_secs(5), host.stop())
+        .await
+        .expect("host stop timed out");
 }

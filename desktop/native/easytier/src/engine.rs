@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use cidr::Ipv4Inet;
-use easytier::instance::factory::{NativeCoreInstance, create_native_instance};
+use easytier::common::global_ctx::GlobalCtxEvent;
+use easytier::instance::factory::{
+    NativeCoreInstance, create_native_instance, subscribe_native_instance_event,
+};
 use easytier_core::config::toml::{ConfigLoader, NetworkIdentity, PeerConfig, TomlConfig};
 use easytier_core::peers::peer_manager::{NodeSnapshot, PeerSnapshot};
 use easytier_proto::common::CompressionAlgoPb;
@@ -19,15 +22,19 @@ use uuid::Uuid;
 
 use crate::forward::{InboundProxy, OutboundProxy, probe_host_tcp, query_peer_base_port};
 use crate::protocol::{
-    Command, DEFAULT_BASE_PORT, DEFAULT_PUBLIC_PEER, Event, MAX_WAIT_DIRECT_TIMEOUT_MS, PeerInfo,
-    allowed_ports, direct_addr_ip_family, is_sidelantern_hostname, sanitize_hostname, sort_peers,
+    Command, DEFAULT_BASE_PORT, Event, MAX_WAIT_DIRECT_TIMEOUT_MS, PeerInfo, allowed_ports,
+    direct_addr_ip_family, is_sidelantern_hostname, sanitize_hostname, sort_peers,
 };
 use crate::rtsp::parse_rtsp_key_hex;
 
 const ALLOWED_PEER_SCHEMES: &[&str] = &["tcp", "udp"];
 
 const POLL_INTERVAL_STARTING: Duration = Duration::from_millis(250);
+const POLL_INTERVAL_UNREACHABLE: Duration = Duration::from_secs(1);
 const POLL_INTERVAL_RUNNING: Duration = Duration::from_secs(3);
+const SIGNALING_UNREACHABLE_THRESHOLD: Duration = Duration::from_secs(6);
+const DEFAULT_UNREACHABLE_MESSAGE: &str =
+    "Unable to reach configured EasyTier node(s); check node address, port, DNS, or firewall";
 const FAST_BURST_DURATION: Duration = Duration::from_secs(3);
 const FAST_BURST_INTERVAL: Duration = Duration::from_millis(350);
 const WAIT_DIRECT_POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -60,6 +67,12 @@ struct HelperState {
     base_port: u16,
     hostname: String,
     hosting_enabled: bool,
+    requires_signaling: bool,
+    was_connected: bool,
+    is_running: bool,
+    disconnected_since: Option<Instant>,
+    last_connect_error: Option<String>,
+    unreachable_threshold: Duration,
     last_state_json: String,
     last_peers_json: String,
     peer_base_ports: HashMap<Ipv4Addr, u16>,
@@ -78,6 +91,11 @@ impl HelperState {
 
 impl EasyTierHelper {
     pub fn new(sink: EventSink) -> Self {
+        Self::with_unreachable_threshold(sink, SIGNALING_UNREACHABLE_THRESHOLD)
+    }
+
+    /// Creates a helper with a custom signaling-unreachable diagnostic threshold (useful for tests).
+    pub fn with_unreachable_threshold(sink: EventSink, unreachable_threshold: Duration) -> Self {
         Self {
             sink,
             inner: Arc::new(Mutex::new(HelperState {
@@ -87,6 +105,12 @@ impl EasyTierHelper {
                 base_port: DEFAULT_BASE_PORT,
                 hostname: "sidelantern-desktop".to_string(),
                 hosting_enabled: true,
+                requires_signaling: false,
+                was_connected: false,
+                is_running: false,
+                disconnected_since: None,
+                last_connect_error: None,
+                unreachable_threshold,
                 last_state_json: String::new(),
                 last_peers_json: String::new(),
                 peer_base_ports: HashMap::new(),
@@ -223,11 +247,15 @@ impl EasyTierHelper {
             }
         };
 
+        let requires_signaling = !config.get_peers().is_empty();
+
         let starting_event = Event {
             kind: "state".to_string(),
             phase: Some("starting".to_string()),
             hostname: Some(hostname.clone()),
+            connection_mode: Some("idle".to_string()),
             hosting_enabled: Some(hosting_enabled),
+            signaling_connected: Some(false),
             base_port: Some(base_port),
             ..Default::default()
         };
@@ -244,6 +272,7 @@ impl EasyTierHelper {
                     phase: Some("error".to_string()),
                     hostname: Some(hostname),
                     hosting_enabled: Some(hosting_enabled),
+                    signaling_connected: Some(false),
                     base_port: Some(base_port),
                     message: Some(msg),
                     ..Default::default()
@@ -260,6 +289,7 @@ impl EasyTierHelper {
                 phase: Some("error".to_string()),
                 hostname: Some(hostname),
                 hosting_enabled: Some(hosting_enabled),
+                signaling_connected: Some(false),
                 base_port: Some(base_port),
                 message: Some(msg),
                 ..Default::default()
@@ -275,6 +305,15 @@ impl EasyTierHelper {
             guard.base_port = base_port;
             guard.hostname = hostname;
             guard.hosting_enabled = hosting_enabled;
+            guard.requires_signaling = requires_signaling;
+            guard.was_connected = false;
+            guard.is_running = false;
+            guard.disconnected_since = if requires_signaling {
+                Some(Instant::now())
+            } else {
+                None
+            };
+            guard.last_connect_error = None;
             guard.last_state_json = starting_json;
             guard.last_peers_json.clear();
             guard.peer_base_ports.clear();
@@ -290,6 +329,39 @@ impl EasyTierHelper {
             guard.tasks.spawn(async move {
                 poll_helper.poll_loop(poll_cancel).await;
             });
+
+            if let Some(mut event_rx) = subscribe_native_instance_event(&instance) {
+                let ev_helper = self.clone_handle();
+                let ev_inst = instance.clone();
+                let ev_cancel = cancel.child_token();
+                guard.tasks.spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = ev_cancel.cancelled() => break,
+                            res = event_rx.recv() => match res {
+                                Ok(GlobalCtxEvent::ConnectError(dst, _ip_ver, err_msg)) => {
+                                    let detail = format_connect_error(&dst, &err_msg);
+                                    eprintln!("[easytier] connect error: {detail}");
+                                    let mut g = ev_helper.inner.lock().await;
+                                    if g.instance.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &ev_inst))
+                                        && !g.is_running
+                                    {
+                                        g.last_connect_error = Some(detail);
+                                    }
+                                }
+                                Ok(GlobalCtxEvent::PeerConnAdded(_))
+                                | Ok(GlobalCtxEvent::PeerConnRemoved(_)) => {
+                                    ev_helper.refresh_state_and_peers(false, false).await;
+                                }
+                                Ok(_) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                });
+            }
         }
 
         self.refresh_state_and_peers(false, false).await;
@@ -303,6 +375,11 @@ impl EasyTierHelper {
         let (instance, cancel, mut tasks, burst_cancel, hosting_enabled, hostname, base_port) = {
             let mut guard = self.inner.lock().await;
             let tasks = std::mem::replace(&mut guard.tasks, JoinSet::new());
+            guard.requires_signaling = false;
+            guard.was_connected = false;
+            guard.is_running = false;
+            guard.disconnected_since = None;
+            guard.last_connect_error = None;
             guard.last_state_json.clear();
             guard.last_peers_json.clear();
             guard.peer_base_ports.clear();
@@ -349,6 +426,7 @@ impl EasyTierHelper {
                 phase: Some("stopped".to_string()),
                 hostname: Some(hostname),
                 hosting_enabled: Some(hosting_enabled),
+                signaling_connected: Some(false),
                 base_port: Some(base_port),
                 ..Default::default()
             });
@@ -829,17 +907,20 @@ impl EasyTierHelper {
 
     async fn poll_loop(&self, cancel: CancellationToken) {
         loop {
-            let has_ip = {
-                let inst = self.inner.lock().await.instance.clone();
-                match inst {
-                    Some(i) => i.node_snapshot().await.ipv4_addr.is_some(),
-                    None => break,
+            let sleep_dur = {
+                let guard = self.inner.lock().await;
+                if guard.instance.is_none() {
+                    break;
                 }
-            };
-            let sleep_dur = if has_ip {
-                POLL_INTERVAL_RUNNING
-            } else {
-                POLL_INTERVAL_STARTING
+                if guard.is_running {
+                    POLL_INTERVAL_RUNNING
+                } else if guard.disconnected_since.is_some_and(|since| {
+                    Instant::now().saturating_duration_since(since) >= guard.unreachable_threshold
+                }) {
+                    POLL_INTERVAL_UNREACHABLE
+                } else {
+                    POLL_INTERVAL_STARTING
+                }
             };
             tokio::select! {
                 biased;
@@ -890,6 +971,7 @@ impl EasyTierHelper {
                     phase: Some("stopped".to_string()),
                     hostname: Some(fallback_hostname),
                     hosting_enabled: Some(hosting_enabled),
+                    signaling_connected: Some(false),
                     base_port: Some(base_port),
                     ..Default::default()
                 });
@@ -901,11 +983,18 @@ impl EasyTierHelper {
         let routes = instance.route_snapshots().await;
         let peer_snaps = instance.peer_snapshots().await;
 
+        let has_active_conn = has_active_connection(&node, &routes, &peer_snaps);
         let mut peers = extract_peers(&node, &routes, &peer_snaps);
 
-        // Apply cached discovered basePorts.
-        {
-            let guard = self.inner.lock().await;
+        // Apply cached discovered basePorts and update signaling connectivity tracking.
+        let (
+            requires_signaling,
+            was_connected,
+            disconnected_since,
+            last_connect_error,
+            unreachable_threshold,
+        ) = {
+            let mut guard = self.inner.lock().await;
             if guard
                 .instance
                 .as_ref()
@@ -920,7 +1009,21 @@ impl EasyTierHelper {
                     peer.base_port = port;
                 }
             }
-        }
+            if has_active_conn {
+                guard.was_connected = true;
+                guard.disconnected_since = None;
+                guard.last_connect_error = None;
+            } else if guard.requires_signaling && guard.disconnected_since.is_none() {
+                guard.disconnected_since = Some(Instant::now());
+            }
+            (
+                guard.requires_signaling,
+                guard.was_connected,
+                guard.disconnected_since,
+                guard.last_connect_error.clone(),
+                guard.unreachable_threshold,
+            )
+        };
 
         // Bind or close inbound Host forwarders once virtual IPv4 is available.
         let mut inbound_err: Option<String> = None;
@@ -940,14 +1043,33 @@ impl EasyTierHelper {
             self.inbound.stop().await;
         }
 
-        let state_event = build_state_event(
-            &node,
-            &peers,
-            &fallback_hostname,
+        let unreachable_msg = if requires_signaling
+            && !has_active_conn
+            && disconnected_since.is_some_and(|since| {
+                Instant::now().saturating_duration_since(since) >= unreachable_threshold
+            }) {
+            Some(
+                last_connect_error
+                    .as_deref()
+                    .map(|detail| format!("{DEFAULT_UNREACHABLE_MESSAGE} ({detail})"))
+                    .unwrap_or_else(|| DEFAULT_UNREACHABLE_MESSAGE.to_string()),
+            )
+        } else {
+            None
+        };
+
+        let state_event = build_state_event(StateEventInputs {
+            node: &node,
+            peers: &peers,
+            fallback_hostname: &fallback_hostname,
             hosting_enabled,
             base_port,
-            inbound_err.as_deref(),
-        );
+            requires_signaling,
+            has_active_conn,
+            was_connected,
+            unreachable_msg: unreachable_msg.as_deref(),
+            inbound_err: inbound_err.as_deref(),
+        });
 
         let state_json = serde_json::to_string(&state_event).unwrap_or_default();
         let peers_json = serde_json::to_string(&peers).unwrap_or_default();
@@ -962,6 +1084,7 @@ impl EasyTierHelper {
             {
                 return (None, Vec::new(), false);
             }
+            guard.is_running = state_event.phase.as_deref() == Some("running");
             let state_changed = state_json != guard.last_state_json;
             if state_changed {
                 guard.last_state_json = state_json;
@@ -1156,16 +1279,34 @@ pub fn build_easytier_config(
         config.set_dhcp(true);
     }
 
-    // Signaling/relay peers: default to public signaling node when omitted.
-    let peer_urls: Vec<String> = match peers {
-        Some(list) => list
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect(),
-        None => vec![DEFAULT_PUBLIC_PEER.to_string()],
-    };
+    // Signaling/relay peers: BYO Node mode — at least one peer URL is required unless explicit
+    // underlay listeners are configured (pure-listener hub / E2E host mode).
+    let peer_urls: Vec<String> = peers
+        .map(|list| {
+            list.iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let explicit_listeners: Vec<String> = listeners
+        .map(|list| {
+            list.iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if peer_urls.is_empty() && explicit_listeners.is_empty() {
+        anyhow::bail!(
+            "at least one signaling peer URL is required (e.g., tcp://host:11010 or udp://host:11010)"
+        );
+    }
+
     let mut parsed_peers = Vec::with_capacity(peer_urls.len());
     for raw_url in peer_urls {
         let uri = Url::parse(&raw_url).with_context(|| format!("invalid peer URL {raw_url:?}"))?;
@@ -1178,6 +1319,9 @@ pub fn build_easytier_config(
         if uri.host_str().is_none() {
             anyhow::bail!("peer URL {raw_url:?} is missing a host");
         }
+        if uri.port().is_none_or(|p| p == 0) {
+            anyhow::bail!("peer URL {raw_url:?} is missing a valid port");
+        }
         parsed_peers.push(PeerConfig {
             uri,
             peer_public_key: None,
@@ -1186,17 +1330,13 @@ pub fn build_easytier_config(
     config.set_peers(parsed_peers);
 
     // Listeners: default to ephemeral UDP + TCP on 0.0.0.0:0 (IPv6 shadow added automatically).
-    let listener_urls: Vec<String> = match listeners {
-        Some(list) => list
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .collect(),
-        None => vec![
+    let listener_urls: Vec<String> = if listeners.is_some() {
+        explicit_listeners
+    } else {
+        vec![
             "udp://0.0.0.0:0".to_string(),
             "tcp://0.0.0.0:0".to_string(),
-        ],
+        ]
     };
     let mut parsed_listeners = Vec::with_capacity(listener_urls.len());
     for raw_url in listener_urls {
@@ -1379,21 +1519,75 @@ fn positive_i32_to_u32(val: i32) -> Option<u32> {
     if val > 0 { Some(val as u32) } else { None }
 }
 
-fn build_state_event(
+/// Reports whether at least one remote signaling/peer connection or remote route is active.
+pub fn has_active_connection(
     node: &NodeSnapshot,
-    peers: &[PeerInfo],
-    fallback_hostname: &str,
+    routes: &[Route],
+    peer_snaps: &[PeerSnapshot],
+) -> bool {
+    let has_open_conn = peer_snaps
+        .iter()
+        .filter(|snap| snap.peer_id != node.peer_id)
+        .any(|snap| snap.conns.iter().any(|conn| !conn.is_closed));
+    if has_open_conn {
+        return true;
+    }
+    routes.iter().any(|route| route.peer_id != node.peer_id)
+}
+
+fn format_connect_error(dst: &str, err_msg: &str) -> String {
+    let dst = dst.trim();
+    let msg = err_msg.trim();
+    let combined = if dst.is_empty() {
+        msg.to_string()
+    } else if msg.is_empty() {
+        dst.to_string()
+    } else {
+        format!("{dst}: {msg}")
+    };
+    const MAX_LEN: usize = 200;
+    if combined.chars().count() > MAX_LEN {
+        let truncated: String = combined.chars().take(MAX_LEN).collect();
+        format!("{truncated}...")
+    } else {
+        combined
+    }
+}
+
+struct StateEventInputs<'a> {
+    node: &'a NodeSnapshot,
+    peers: &'a [PeerInfo],
+    fallback_hostname: &'a str,
     hosting_enabled: bool,
     base_port: u16,
-    inbound_err: Option<&str>,
-) -> Event {
+    requires_signaling: bool,
+    has_active_conn: bool,
+    was_connected: bool,
+    unreachable_msg: Option<&'a str>,
+    inbound_err: Option<&'a str>,
+}
+
+fn build_state_event(inputs: StateEventInputs<'_>) -> Event {
+    let StateEventInputs {
+        node,
+        peers,
+        fallback_hostname,
+        hosting_enabled,
+        base_port,
+        requires_signaling,
+        has_active_conn,
+        was_connected,
+        unreachable_msg,
+        inbound_err,
+    } = inputs;
+
     let hostname = if node.hostname.trim().is_empty() {
         fallback_hostname.to_string()
     } else {
         node.hostname.trim().to_string()
     };
 
-    let (phase, ip, cidr) = if let Some(err) = inbound_err {
+    if let Some(err) = inbound_err {
         return Event {
             kind: "state".to_string(),
             phase: Some("error".to_string()),
@@ -1401,18 +1595,33 @@ fn build_state_event(
             cidr: node.ipv4_addr.map(|v| v.network().to_string()),
             hostname: Some(hostname),
             hosting_enabled: Some(hosting_enabled),
+            signaling_connected: Some(has_active_conn),
             base_port: Some(base_port),
             message: Some(err.to_string()),
             ..Default::default()
         };
-    } else if let Some(inet) = node.ipv4_addr {
-        (
-            "running".to_string(),
-            Some(inet.address().to_string()),
-            Some(inet.network().to_string()),
-        )
+    }
+
+    let ip = node.ipv4_addr.map(|v| v.address().to_string());
+    let cidr = node.ipv4_addr.map(|v| v.network().to_string());
+
+    let is_running = if requires_signaling {
+        node.ipv4_addr.is_some() && has_active_conn
     } else {
-        ("starting".to_string(), None, None)
+        node.ipv4_addr.is_some()
+    };
+
+    let (phase, message) = if is_running {
+        ("running".to_string(), None)
+    } else if requires_signaling {
+        let phase = if was_connected {
+            "reconnecting".to_string()
+        } else {
+            "starting".to_string()
+        };
+        (phase, unreachable_msg.map(ToString::to_string))
+    } else {
+        ("starting".to_string(), None)
     };
 
     let (connection_mode, direct_ip_family, relay) = if phase == "running" {
@@ -1448,7 +1657,7 @@ fn build_state_event(
             (Some("idle".to_string()), None, None)
         }
     } else {
-        (None, None, None)
+        (Some("idle".to_string()), None, None)
     };
 
     Event {
@@ -1461,7 +1670,9 @@ fn build_state_event(
         direct_ip_family,
         relay,
         hosting_enabled: Some(hosting_enabled),
+        signaling_connected: Some(has_active_conn),
         base_port: Some(base_port),
+        message,
         ..Default::default()
     }
 }
@@ -1525,11 +1736,12 @@ mod tests {
     #[test]
     fn build_config_enforces_streaming_safe_flags_and_persists_instance_id() {
         let dir = tempfile::tempdir().unwrap();
+        let peer_list = vec!["tcp://node.example.com:11010".to_string()];
         let cfg1 = build_easytier_config(
             "sl-test-net",
             "sl-test-secret",
             "homepc-sl-server",
-            None,
+            Some(&peer_list),
             None,
             None,
             dir.path().to_str().unwrap(),
@@ -1537,6 +1749,7 @@ mod tests {
         .unwrap();
         let flags = cfg1.get_flags();
         assert!(flags.no_tun);
+        assert!(!flags.bind_device);
         assert!(flags.enable_encryption);
         assert_eq!(flags.encryption_algorithm, "aes-gcm");
         assert!(flags.enable_ipv6);
@@ -1548,14 +1761,19 @@ mod tests {
         assert_eq!(flags.data_compress_algo, CompressionAlgoPb::None as i32);
         assert!(cfg1.get_dhcp());
         assert_eq!(cfg1.get_peers().len(), 1);
-        assert_eq!(cfg1.get_peers()[0].uri.as_str(), DEFAULT_PUBLIC_PEER);
+        assert_eq!(
+            cfg1.get_peers()[0].uri.as_str(),
+            "tcp://node.example.com:11010"
+        );
 
+        // Pure-listener hub mode: peers: Some(&[]) is allowed ONLY when explicit listeners are given.
+        let hub_listeners = vec!["tcp://127.0.0.1:0".to_string()];
         let cfg2 = build_easytier_config(
             "sl-test-net",
             "sl-test-secret",
             "homepc-sl-server",
             Some(&[]),
-            None,
+            Some(&hub_listeners),
             Some("10.126.126.5/24"),
             dir.path().to_str().unwrap(),
         )
@@ -1567,6 +1785,179 @@ mod tests {
             Ipv4Addr::new(10, 126, 126, 5)
         );
         assert!(cfg2.get_peers().is_empty());
+        assert_eq!(cfg2.get_listeners().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn build_config_rejects_empty_peers_without_explicit_listeners_and_supports_ipv6() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+
+        for (peers, listeners) in [
+            (None, None),
+            (Some(&[][..]), None),
+            (Some(&[][..]), Some(&[][..])),
+            (None, Some(&[][..])),
+        ] {
+            let err = build_easytier_config(
+                "sl-test-net",
+                "sl-test-secret",
+                "homepc-sl-server",
+                peers,
+                listeners,
+                None,
+                state_dir,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("at least one signaling peer URL is required"),
+                "expected missing-peer error, got: {err:#}"
+            );
+        }
+
+        // Bracketed IPv6 literal peer URLs (TCP & UDP) must parse and validate cleanly.
+        let ipv6_peers = vec![
+            "tcp://[240e:1234::1]:11010".to_string(),
+            "udp://[240e:1234::1]:11010".to_string(),
+        ];
+        let cfg = build_easytier_config(
+            "sl-test-net",
+            "sl-test-secret",
+            "homepc-sl-server",
+            Some(&ipv6_peers),
+            None,
+            None,
+            state_dir,
+        )
+        .unwrap();
+        assert_eq!(cfg.get_peers().len(), 2);
+        assert_eq!(
+            cfg.get_peers()[0].uri.as_str(),
+            "tcp://[240e:1234::1]:11010"
+        );
+        assert_eq!(
+            cfg.get_peers()[1].uri.as_str(),
+            "udp://[240e:1234::1]:11010"
+        );
+    }
+
+    #[test]
+    fn signaling_connectivity_gates_running_phase_and_surfaces_unreachable_state() {
+        use easytier_proto::common::{PeerFeatureFlag, StunInfo};
+        use easytier_proto::core_peer::peer::PeerConnInfo;
+
+        let node_with_ip = NodeSnapshot {
+            peer_id: 1,
+            ipv4_addr: Some("10.126.126.1/24".parse().unwrap()),
+            ipv6_addr: None,
+            proxy_networks: Vec::new(),
+            hostname: "self-sl-desktop".to_string(),
+            stun_info: StunInfo::default(),
+            instance_id: Uuid::new_v4(),
+            listeners: Vec::new(),
+            version: "2.7.1".to_string(),
+            feature_flags: PeerFeatureFlag::default(),
+            ip_list: Default::default(),
+            public_ipv6_addr: None,
+            ipv6_public_addr_prefix: None,
+        };
+
+        // Closed connections do NOT count as active signaling connectivity.
+        let closed_snap = vec![PeerSnapshot {
+            peer_id: 99,
+            default_conn_id: None,
+            directly_connected_conns: Vec::new(),
+            conns: vec![PeerConnInfo {
+                is_closed: true,
+                ..Default::default()
+            }],
+        }];
+        assert!(!has_active_connection(&node_with_ip, &[], &closed_snap));
+
+        // Open connection to signaling/relay peer DOES count as active signaling connectivity.
+        let open_snap = vec![PeerSnapshot {
+            peer_id: 99,
+            default_conn_id: None,
+            directly_connected_conns: Vec::new(),
+            conns: vec![PeerConnInfo {
+                is_closed: false,
+                ..Default::default()
+            }],
+        }];
+        assert!(has_active_connection(&node_with_ip, &[], &open_snap));
+
+        // Local DHCP IP alone with requires_signaling == true MUST NOT report running!
+        let starting_ev = build_state_event(StateEventInputs {
+            node: &node_with_ip,
+            peers: &[],
+            fallback_hostname: "self-sl-desktop",
+            hosting_enabled: true,
+            base_port: DEFAULT_BASE_PORT,
+            requires_signaling: true,
+            has_active_conn: false,
+            was_connected: false,
+            unreachable_msg: Some(DEFAULT_UNREACHABLE_MESSAGE),
+            inbound_err: None,
+        });
+        assert_eq!(starting_ev.phase.as_deref(), Some("starting"));
+        assert_eq!(starting_ev.signaling_connected, Some(false));
+        assert_eq!(starting_ev.connection_mode.as_deref(), Some("idle"));
+        assert_eq!(
+            starting_ev.message.as_deref(),
+            Some(DEFAULT_UNREACHABLE_MESSAGE)
+        );
+
+        // If it was previously connected and dropped, report "reconnecting".
+        let reconnecting_ev = build_state_event(StateEventInputs {
+            node: &node_with_ip,
+            peers: &[],
+            fallback_hostname: "self-sl-desktop",
+            hosting_enabled: true,
+            base_port: DEFAULT_BASE_PORT,
+            requires_signaling: true,
+            has_active_conn: false,
+            was_connected: true,
+            unreachable_msg: None,
+            inbound_err: None,
+        });
+        assert_eq!(reconnecting_ev.phase.as_deref(), Some("reconnecting"));
+        assert_eq!(reconnecting_ev.signaling_connected, Some(false));
+        assert_eq!(reconnecting_ev.connection_mode.as_deref(), Some("idle"));
+        assert_eq!(reconnecting_ev.message, None);
+
+        // Once signaling connects AND DHCP IP is assigned -> running + signalingConnected: true.
+        let running_ev = build_state_event(StateEventInputs {
+            node: &node_with_ip,
+            peers: &[],
+            fallback_hostname: "self-sl-desktop",
+            hosting_enabled: true,
+            base_port: DEFAULT_BASE_PORT,
+            requires_signaling: true,
+            has_active_conn: true,
+            was_connected: true,
+            unreachable_msg: None,
+            inbound_err: None,
+        });
+        assert_eq!(running_ev.phase.as_deref(), Some("running"));
+        assert_eq!(running_ev.signaling_connected, Some(true));
+        assert_eq!(running_ev.message, None);
+
+        // Pure-listener hub mode (requires_signaling == false) enters running once IP is assigned.
+        let hub_ev = build_state_event(StateEventInputs {
+            node: &node_with_ip,
+            peers: &[],
+            fallback_hostname: "hub-sl-server",
+            hosting_enabled: true,
+            base_port: DEFAULT_BASE_PORT,
+            requires_signaling: false,
+            has_active_conn: false,
+            was_connected: false,
+            unreachable_msg: None,
+            inbound_err: None,
+        });
+        assert_eq!(hub_ev.phase.as_deref(), Some("running"));
+        assert_eq!(hub_ev.signaling_connected, Some(false));
     }
 
     #[test]
@@ -1732,6 +2123,8 @@ mod tests {
             "https://relay.example.com:11010",
             "ftp://relay.example.com:21",
             "tcp://:11010",
+            "tcp://relay.example.com",
+            "tcp://relay.example.com:0",
         ] {
             let err = build_easytier_config(
                 "sl-test-net",
@@ -1746,7 +2139,8 @@ mod tests {
             assert!(
                 err.to_string().contains("unsupported peer URL protocol")
                     || err.to_string().contains("invalid peer URL")
-                    || err.to_string().contains("missing a host"),
+                    || err.to_string().contains("missing a host")
+                    || err.to_string().contains("missing a valid port"),
                 "unexpected error for {unsupported}: {err:#}"
             );
         }
@@ -1768,7 +2162,7 @@ mod tests {
                 network_name: format!("sl-key-val-{}", Uuid::new_v4().simple()),
                 network_secret: "sl-key-val-secret-1234567890".to_string(),
                 peers: Some(vec![]),
-                listeners: Some(vec![]),
+                listeners: Some(vec!["tcp://127.0.0.1:0".to_string()]),
                 ipv4: Some("10.126.126.9/24".to_string()),
                 state_dir: dir.path().to_string_lossy().to_string(),
                 hostname: "TestClient".to_string(),
