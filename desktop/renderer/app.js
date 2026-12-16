@@ -1538,10 +1538,12 @@ function renderPairing() {
   const live = isLegacy ? currentPairing : activePairings.find(p => p.id === currentPairing.id);
   const failedPreviously = !isLegacy && (pairSubmitFailed || failedPairingIds.has(currentPairing.id));
   if (!isLegacy && !live && !pairSubmitting) {
+    if (activePairings.length > 0 && !busy) {
+      openPairing(activePairings[0]);
+      return;
+    }
     if (!failedPreviously) {
-      if (activePairings.length > 0 && !busy) {
-        openPairing(activePairings[0]);
-      } else if (activePairings.length === 0) {
+      if (activePairings.length === 0) {
         if (pairDialog.open) pairDialog.close();
         else currentPairing = undefined;
       }
@@ -1633,8 +1635,10 @@ function openPairing(pairing) {
   byId('pair-pin').focus();
 }
 
-function hasOpenModalDialog() {
-  return Boolean(ui.querySelector?.('dialog[open]')) || modalDialogs.some(dialog => Boolean(dialog?.open));
+function hasOtherOpenModalDialog(excludeDialog = null) {
+  const openInDom = ui.querySelectorAll?.('dialog[open]');
+  if (openInDom && [...openInDom].some(dialog => dialog !== excludeDialog)) return true;
+  return modalDialogs.some(dialog => dialog !== excludeDialog && Boolean(dialog?.open));
 }
 
 function flushPendingPairingPrompt() {
@@ -1644,7 +1648,7 @@ function flushPendingPairingPrompt() {
   if (state.phase !== 'running') return;
   const pairings = state.pairings ?? [];
   if (!pairings.length) return;
-  if (!forceFocus && hasOpenModalDialog()) return;
+  if (!forceFocus && hasOtherOpenModalDialog(pairDialog)) return;
   if (pairDialog.open && !forceFocus && currentPairing && !pairExpired) return;
   const target = (pairingId && pairings.find(p => p.id === pairingId)) || pairings[0];
   if (target) openPairing(target);
@@ -1703,7 +1707,6 @@ byId('add-device-form')?.addEventListener('submit', async (event) => {
 });
 
 byId('client-pair-cancel')?.addEventListener('click', () => {
-  void api?.cancelRemotePairing?.();
   clientPairDialog?.close();
 });
 clientPairDialog?.addEventListener('close', () => {

@@ -30,6 +30,8 @@
 #include <boost/property_tree/xml_parser.hpp>
 #include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <Simple-Web-Server/server_http.hpp>
 
 // local includes
@@ -1163,27 +1165,50 @@ namespace nvhttp {
               if (!was_non_blocking) {
                 tcp_socket.non_blocking(true, peek_ec);
               }
-              char peek_byte = 0;
-              const std::size_t bytes = tcp_socket.receive(
-                boost::asio::buffer(&peek_byte, 1),
-                boost::asio::socket_base::message_peek,
-                peek_ec
-              );
-              if (!was_non_blocking) {
-                SimpleWeb::error_code restore_ec;
-                tcp_socket.non_blocking(false, restore_ec);
-              }
-
-              if (peek_ec == boost::asio::error::would_block || peek_ec == boost::asio::error::try_again) {
-                arm_disconnect_watcher<SocketType>(weak_conn, state, std::move(unique_id), std::move(pairing_id));
-                return;
-              }
-              if (bytes == 0 || peek_ec) {
+              if (peek_ec) {
                 disconnected = true;
-              } else if constexpr (std::is_same_v<SocketType, SunshineHTTPS>) {
-                // TLS alert record (0x15, e.g. close_notify) indicates peer shutdown.
-                if (static_cast<unsigned char>(peek_byte) == 0x15) {
-                  disconnected = true;
+              } else {
+                char peek_byte = 0;
+                if constexpr (std::is_same_v<SocketType, SunshineHTTPS>) {
+                  // Drive Boost.Asio's SSL stream engine in non-blocking mode so TLS 1.3
+                  // encrypted close_notify (outer record 0x17) and TLS 1.2 alerts (0x15)
+                  // are decrypted and classified properly rather than inspecting raw TCP bytes.
+                  const std::size_t bytes = conn->socket->read_some(
+                    boost::asio::buffer(&peek_byte, 1),
+                    peek_ec
+                  );
+                  const int shutdown_state = SSL_get_shutdown(conn->socket->native_handle());
+                  ERR_clear_error();
+                  if (!was_non_blocking) {
+                    SimpleWeb::error_code restore_ec;
+                    tcp_socket.non_blocking(false, restore_ec);
+                  }
+
+                  if (peek_ec == boost::asio::error::would_block || peek_ec == boost::asio::error::try_again) {
+                    arm_disconnect_watcher<SocketType>(weak_conn, state, std::move(unique_id), std::move(pairing_id));
+                    return;
+                  }
+                  if (bytes == 0 || peek_ec || (shutdown_state & SSL_RECEIVED_SHUTDOWN) != 0) {
+                    disconnected = true;
+                  }
+                } else {
+                  const std::size_t bytes = tcp_socket.receive(
+                    boost::asio::buffer(&peek_byte, 1),
+                    boost::asio::socket_base::message_peek,
+                    peek_ec
+                  );
+                  if (!was_non_blocking) {
+                    SimpleWeb::error_code restore_ec;
+                    tcp_socket.non_blocking(false, restore_ec);
+                  }
+
+                  if (peek_ec == boost::asio::error::would_block || peek_ec == boost::asio::error::try_again) {
+                    arm_disconnect_watcher<SocketType>(weak_conn, state, std::move(unique_id), std::move(pairing_id));
+                    return;
+                  }
+                  if (bytes == 0 || peek_ec) {
+                    disconnected = true;
+                  }
                 }
               }
             }
@@ -1733,6 +1758,7 @@ namespace nvhttp {
 
     getservercert(sess_it->second, tree, pin);
     if (sess_it->second.failed) {
+      cancel_disconnect_watcher(sess_it->second);
       map_id_sess.erase(sess_it);
     }
     return false;
@@ -1811,6 +1837,17 @@ namespace nvhttp {
     }
 
     if (pairing_complete || sess_it->second.failed) {
+      cancel_disconnect_watcher(sess_it->second);
+      if (sess_it->second.failed) {
+        if (sess_it->second.last_phase == PAIR_PHASE::NONE) {
+          pt::ptree parked_tree;
+          parked_tree.put("root.paired", 0);
+          parked_tree.put("root.<xmlattr>.status_code", 400);
+          parked_tree.put("root.<xmlattr>.status_message", "Pairing session aborted by out-of-order request");
+          write_pairing_response(sess_it->second, parked_tree);
+        }
+        complete_pairing(sess_it->second, false);
+      }
       map_id_sess.erase(sess_it);
     }
   }
@@ -1864,6 +1901,7 @@ namespace nvhttp {
           return entry.second.async_insert_pin.id == pairing_id && entry.second.completion == completion;
         });
         sess_it != map_id_sess.end()) {
+      cancel_disconnect_watcher(sess_it->second);
       complete_pairing(sess_it->second, false);
       map_id_sess.erase(sess_it);
     }
@@ -2833,6 +2871,9 @@ namespace nvhttp {
 
       auto server = std::make_unique<test_https_server_t>(certificate_file, private_key_file);
       handler_scope = server->handler_runner;
+      server->resource["^/pair$"]["GET"] = [server = server.get()](auto response, auto request) {
+        pair<SunshineHTTPS>(std::move(response), std::move(request), server);
+      };
       if (report_verified_client) {
         server->verify = verify_https_peer;
         server->on_verify_failed = [](const auto &response, const auto &) {
@@ -2920,6 +2961,12 @@ namespace nvhttp {
       }
 
       cancel_disconnect_watcher(sess_it->second);
+      auto &response = sess_it->second.async_insert_pin.response;
+      if (response.has_left() && response.left()) {
+        response.left()->close_connection_after_response = true;
+      } else if (response.has_right() && response.right()) {
+        response.right()->close_connection_after_response = true;
+      }
       nvhttp::complete_pairing(sess_it->second, success);
       map_id_sess.erase(sess_it);
       return true;
