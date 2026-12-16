@@ -29,12 +29,146 @@ const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MIN_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1500);
+const SERVERINFO_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
+const MAX_SERVERINFO_BODY_BYTES: u64 = 64 * 1024;
+const UNIQUE_ID_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_UNIQUE_ID_LENGTH: usize = 128;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct HostDiscoveryInfo {
     base_port: u16,
     version: u8,
+    #[serde(rename = "uniqueId", default, skip_serializing_if = "Option::is_none")]
+    unique_id: Option<String>,
+}
+
+/// Metadata advertised by a SideLantern host on virtual discovery port `47980`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerDiscoveryResult {
+    pub base_port: u16,
+    pub unique_id: Option<String>,
+}
+
+fn sanitize_unique_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_UNIQUE_ID_LENGTH {
+        return None;
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn extract_unique_id_from_serverinfo(body: &[u8]) -> Option<String> {
+    if body.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(body);
+    // ASCII-only lowercasing preserves byte indices 1:1 with `text`, even with non-ASCII UTF-8.
+    let lower = text.to_ascii_lowercase();
+    const OPEN_TAG: &str = "<uniqueid";
+    const CLOSE_TAG: &str = "</uniqueid>";
+
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(OPEN_TAG) {
+        let start = search_from + rel;
+        let after_tag = start + OPEN_TAG.len();
+        let &next_byte = lower.as_bytes().get(after_tag)?;
+        if !matches!(next_byte, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+            search_from = after_tag;
+            continue;
+        }
+        let open_end_rel = lower[after_tag..].find('>')?;
+        let val_start = after_tag + open_end_rel + 1;
+        let close_rel = lower[val_start..].find(CLOSE_TAG)?;
+        return sanitize_unique_id(&text[val_start..val_start + close_rel]);
+    }
+    None
+}
+
+async fn fetch_local_server_unique_id(base_port: u16) -> Option<String> {
+    let raw = tokio::time::timeout(SERVERINFO_FETCH_TIMEOUT, async {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, base_port)).await?;
+        let req = format!(
+            "GET /serverinfo HTTP/1.0\r\nHost: 127.0.0.1:{base_port}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+        let mut buf = Vec::with_capacity(2048);
+        let mut limited = stream.take(MAX_SERVERINFO_BODY_BYTES);
+        limited.read_to_end(&mut buf).await?;
+        Ok::<Vec<u8>, std::io::Error>(buf)
+    })
+    .await
+    .ok()?
+    .ok()?;
+
+    let status_end = raw.iter().position(|&b| b == b'\n').unwrap_or(raw.len());
+    let status_line = std::str::from_utf8(&raw[..status_end]).ok()?.trim();
+    let mut status_parts = status_line.split_whitespace();
+    let proto = status_parts.next()?;
+    let code = status_parts.next()?;
+    if !proto.starts_with("HTTP/1.") || code != "200" {
+        return None;
+    }
+
+    let body = if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        &raw[idx + 4..]
+    } else {
+        let idx = raw.windows(2).position(|w| w == b"\n\n")?;
+        &raw[idx + 2..]
+    };
+    extract_unique_id_from_serverinfo(body)
+}
+
+struct UniqueIdCacheEntry {
+    id: String,
+    fetched_at: Instant,
+}
+
+struct LocalUniqueIdCache {
+    base_port: u16,
+    ttl: Duration,
+    cached: Mutex<Option<UniqueIdCacheEntry>>,
+}
+
+impl LocalUniqueIdCache {
+    fn new(base_port: u16, ttl: Duration) -> Self {
+        Self {
+            base_port,
+            ttl,
+            cached: Mutex::new(None),
+        }
+    }
+
+    async fn get(&self) -> Option<String> {
+        self.get_with(Instant::now(), || fetch_local_server_unique_id(self.base_port))
+            .await
+    }
+
+    async fn get_with<F, Fut>(&self, now: Instant, fetch: F) -> Option<String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<String>>,
+    {
+        {
+            let guard = self.cached.lock().await;
+            if let Some(entry) = guard.as_ref()
+                && now.saturating_duration_since(entry.fetched_at) < self.ttl
+            {
+                return Some(entry.id.clone());
+            }
+        }
+        let fetched = fetch().await.and_then(|raw| sanitize_unique_id(&raw))?;
+        let mut guard = self.cached.lock().await;
+        *guard = Some(UniqueIdCacheEntry {
+            id: fetched.clone(),
+            fetched_at: now,
+        });
+        Some(fetched)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -404,13 +538,7 @@ async fn run_discovery_listener(
     base_port: u16,
     cancel: CancellationToken,
 ) {
-    let mut body = serde_json::to_vec(&HostDiscoveryInfo {
-        base_port,
-        version: 1,
-    })
-    .unwrap_or_default();
-    body.push(b'\n');
-    let body = Arc::new(body);
+    let uid_cache = Arc::new(LocalUniqueIdCache::new(base_port, UNIQUE_ID_CACHE_TTL));
 
     let mut handlers = JoinSet::new();
     loop {
@@ -424,7 +552,7 @@ async fn run_discovery_listener(
             break;
         };
         while handlers.try_join_next().is_some() {}
-        let body = body.clone();
+        let uid_cache = uid_cache.clone();
         let conn_cancel = cancel.child_token();
         handlers.spawn(async move {
             let mut req_buf = [0u8; 1024];
@@ -442,20 +570,30 @@ async fn run_discovery_listener(
                 .next()
                 .unwrap_or("");
             let method = req_line.split_whitespace().next().unwrap_or("");
-            let resp = if method.eq_ignore_ascii_case("GET") {
+            let resp = if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")
+            {
+                let unique_id = tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => return,
+                    id = uid_cache.get() => id,
+                };
+                let mut body = serde_json::to_vec(&HostDiscoveryInfo {
+                    base_port,
+                    version: 1,
+                    unique_id,
+                })
+                .unwrap_or_default();
+                body.push(b'\n');
+
                 let mut out = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 )
                 .into_bytes();
-                out.extend_from_slice(&body);
+                if method.eq_ignore_ascii_case("GET") {
+                    out.extend_from_slice(&body);
+                }
                 out
-            } else if method.eq_ignore_ascii_case("HEAD") {
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                )
-                .into_bytes()
             } else {
                 b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     .to_vec()
@@ -931,13 +1069,36 @@ pub async fn probe_host_tcp(
     Ok(())
 }
 
+fn parse_discovery_response(raw: &[u8]) -> std::result::Result<PeerDiscoveryResult, DiscoveryError> {
+    let body = if let Some(idx) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        &raw[idx + 4..]
+    } else if let Some(idx) = raw.windows(2).position(|w| w == b"\n\n") {
+        &raw[idx + 2..]
+    } else {
+        raw
+    };
+
+    let trimmed = std::str::from_utf8(body)
+        .map_err(|e| DiscoveryError::ActiveRefusal(format!("invalid discovery utf8: {e}")))?
+        .trim();
+    let info: HostDiscoveryInfo = serde_json::from_str(trimmed)
+        .map_err(|e| DiscoveryError::ActiveRefusal(format!("invalid discovery json: {e}")))?;
+    allowed_ports(info.base_port)
+        .map_err(|e| DiscoveryError::ActiveRefusal(format!("invalid discovery basePort: {e}")))?;
+    Ok(PeerDiscoveryResult {
+        base_port: info.base_port,
+        unique_id: info.unique_id.as_deref().and_then(sanitize_unique_id),
+    })
+}
+
 /// Queries a SideLantern EasyTier peer's virtual discovery port (`47980`) to learn its
-/// configured GameStream `basePort`.
-pub async fn query_peer_base_port(
+/// configured GameStream `basePort` and optional Sunshine `uniqueId`.
+/// Backward-compatible with older hosts that omit `uniqueId`.
+pub async fn query_peer_discovery(
     instance: &NativeCoreInstance,
     target_ip: Ipv4Addr,
     timeout: Duration,
-) -> std::result::Result<u16, DiscoveryError> {
+) -> std::result::Result<PeerDiscoveryResult, DiscoveryError> {
     if target_ip.is_unspecified() {
         return Err(DiscoveryError::Transient(format!(
             "invalid target IP address {target_ip}"
@@ -978,20 +1139,152 @@ pub async fn query_peer_base_port(
     .map_err(|_| DiscoveryError::Transient("discovery read timeout".to_string()))?
     .map_err(|e| DiscoveryError::Transient(e.to_string()))?;
 
-    let body = if let Some(idx) = io_res.windows(4).position(|w| w == b"\r\n\r\n") {
-        &io_res[idx + 4..]
-    } else if let Some(idx) = io_res.windows(2).position(|w| w == b"\n\n") {
-        &io_res[idx + 2..]
-    } else {
-        &io_res[..]
-    };
+    parse_discovery_response(&io_res)
+}
 
-    let trimmed = std::str::from_utf8(body)
-        .map_err(|e| DiscoveryError::ActiveRefusal(format!("invalid discovery utf8: {e}")))?
-        .trim();
-    let info: HostDiscoveryInfo = serde_json::from_str(trimmed)
-        .map_err(|e| DiscoveryError::ActiveRefusal(format!("invalid discovery json: {e}")))?;
-    allowed_ports(info.base_port)
-        .map_err(|e| DiscoveryError::ActiveRefusal(format!("invalid discovery basePort: {e}")))?;
-    Ok(info.base_port)
+/// Queries a SideLantern EasyTier peer's virtual discovery port (`47980`) to learn its
+/// configured GameStream `basePort`.
+pub async fn query_peer_base_port(
+    instance: &NativeCoreInstance,
+    target_ip: Ipv4Addr,
+    timeout: Duration,
+) -> std::result::Result<u16, DiscoveryError> {
+    query_peer_discovery(instance, target_ip, timeout)
+        .await
+        .map(|info| info.base_port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_unique_id_from_serverinfo_handles_valid_and_edge_cases() {
+        assert_eq!(
+            extract_unique_id_from_serverinfo(
+                br#"<?xml version="1.0"?><root status_code="200"><hostname>StudioPC</hostname><uniqueid>ABCDEF-1234</uniqueid></root>"#
+            ),
+            Some("ABCDEF-1234".to_string())
+        );
+        // Non-ASCII UTF-8 before tag preserves byte indices and exact casing
+        assert_eq!(
+            extract_unique_id_from_serverinfo(
+                "<root><hostname>我的台式机</hostname><UniqueID attr=\"1\">  Host-Id-99  </UniqueID></root>".as_bytes()
+            ),
+            Some("Host-Id-99".to_string())
+        );
+        // Skips similarly prefixed tag <uniqueid2>
+        assert_eq!(
+            extract_unique_id_from_serverinfo(
+                b"<root><uniqueid2>WRONG</uniqueid2><uniqueid>RIGHT</uniqueid></root>"
+            ),
+            Some("RIGHT".to_string())
+        );
+        // Rejects empty, missing, control chars, and overlong values
+        assert_eq!(
+            extract_unique_id_from_serverinfo(b"<root><uniqueid>   </uniqueid></root>"),
+            None
+        );
+        assert_eq!(
+            extract_unique_id_from_serverinfo(b"<root><hostname>PC</hostname></root>"),
+            None
+        );
+        assert_eq!(
+            extract_unique_id_from_serverinfo(b"<root><uniqueid>abc\ndef</uniqueid></root>"),
+            None
+        );
+        let overlong = format!("<root><uniqueid>{}</uniqueid></root>", "A".repeat(129));
+        assert_eq!(extract_unique_id_from_serverinfo(overlong.as_bytes()), None);
+    }
+
+    #[test]
+    fn parse_discovery_response_supports_unique_id_and_legacy_json() {
+        let modern = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"basePort\":48989,\"version\":1,\"uniqueId\":\"  UID-001  \"}\n";
+        let res = parse_discovery_response(modern).expect("modern response should parse");
+        assert_eq!(
+            res,
+            PeerDiscoveryResult {
+                base_port: 48989,
+                unique_id: Some("UID-001".to_string()),
+            }
+        );
+
+        let legacy = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"basePort\":47989,\"version\":1}\n";
+        let res_legacy = parse_discovery_response(legacy).expect("legacy response should parse");
+        assert_eq!(
+            res_legacy,
+            PeerDiscoveryResult {
+                base_port: 47989,
+                unique_id: None,
+            }
+        );
+
+        let invalid = b"HTTP/1.1 200 OK\r\n\r\n{\"basePort\":80,\"version\":1}\n";
+        assert!(parse_discovery_response(invalid).unwrap_err().is_active_refusal());
+    }
+
+    #[tokio::test]
+    async fn local_unique_id_cache_ttl_and_unavailable_fallback() {
+        let cache = LocalUniqueIdCache::new(47989, Duration::from_secs(30));
+        let t0 = Instant::now();
+
+        // Unavailable initially -> returns None and does NOT cache failure
+        assert_eq!(cache.get_with(t0, || async { None }).await, None);
+
+        // Available next -> returns ID and caches it
+        assert_eq!(
+            cache
+                .get_with(t0 + Duration::from_secs(1), || async {
+                    Some("  UID-1  ".to_string())
+                })
+                .await,
+            Some("UID-1".to_string())
+        );
+
+        // Within TTL -> returns cached value without invoking fetcher
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = called.clone();
+        assert_eq!(
+            cache
+                .get_with(t0 + Duration::from_secs(15), move || async move {
+                    called_clone.store(true, Ordering::SeqCst);
+                    Some("SHOULD-NOT-RUN".to_string())
+                })
+                .await,
+            Some("UID-1".to_string())
+        );
+        assert!(!called.load(Ordering::SeqCst));
+
+        // After TTL expiry -> refreshes uniqueId
+        assert_eq!(
+            cache
+                .get_with(t0 + Duration::from_secs(35), || async {
+                    Some("UID-2".to_string())
+                })
+                .await,
+            Some("UID-2".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn fetch_local_server_unique_id_reads_loopback_http_and_handles_unavailable() {
+        let ln = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = ln.accept().await {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req).await;
+                let resp = "HTTP/1.0 200 OK\r\nContent-Type: application/xml\r\n\r\n<root status_code=\"200\"><hostname>PC</hostname><uniqueid>LOOPBACK-UID-42</uniqueid></root>";
+                let _ = s.write_all(resp.as_bytes()).await;
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let got = fetch_local_server_unique_id(port).await;
+        assert_eq!(got.as_deref(), Some("LOOPBACK-UID-42"));
+        let _ = srv.await;
+
+        // After server closes, returns None cleanly without erroring
+        assert_eq!(fetch_local_server_unique_id(port).await, None);
+    }
 }

@@ -729,3 +729,69 @@ test('createEasyTierProvider exposes MeshProvider contract, CIDR matching, overl
   assert.equal(mergedBothRelay.length, 1);
   assert.equal(mergedBothRelay[0].providerId, 'tailscale');
 });
+
+test('createEasyTierController normalizes and propagates peer uniqueId', async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'sl-et-uid-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const spawned = [];
+  const controller = createEasyTierController({
+    binaryPath: '/fake/side-lantern-easytier',
+    stateDirectory: dir,
+    port: 47989,
+    hostname: 'ClientMac',
+    spawn: () => {
+      const p = createFakeProcess();
+      spawned.push(p);
+      return p;
+    }
+  });
+
+  await controller.load();
+  await controller.setCustomPeers(['tcp://relay.example.com:11010']);
+  await controller.setEnabled(true);
+  await nextTurn();
+
+  const proc = spawned[0];
+  proc.emitEvent({
+    type: 'state',
+    phase: 'running',
+    signalingConnected: true,
+    ip: '10.126.126.2',
+    cidr: '10.126.126.0/24',
+    connectionMode: 'direct'
+  });
+  proc.emitEvent({
+    type: 'peers',
+    peers: [
+      {
+        id: '101',
+        hostname: 'HomePC-sl-server',
+        ip: '10.126.126.1',
+        online: true,
+        sideLanternHost: true,
+        basePort: 48989,
+        uniqueId: '  ET-HOST-UID-9  ',
+        connectionMode: 'direct',
+        directIpFamily: 'ipv4',
+        rttMs: 12
+      },
+      {
+        id: '102',
+        hostname: 'LegacyHost-sl-server',
+        ip: '10.126.126.3',
+        online: true,
+        sideLanternHost: true,
+        basePort: 47989,
+        connectionMode: 'relay'
+      }
+    ]
+  });
+  await nextTurn();
+
+  assert.equal(controller.getState().peers[0].uniqueId, 'ET-HOST-UID-9');
+  assert.equal(controller.getState().peers[0].basePort, 48989);
+  assert.equal(controller.getState().peers[1].uniqueId, '');
+
+  await controller.teardown();
+});

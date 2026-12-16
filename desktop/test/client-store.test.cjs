@@ -171,3 +171,74 @@ test('supports valid custom resolutions, rejects odd/out-of-range/malformed valu
   const state = await reloaded.load();
   assert.equal(state.streamSettings.resolution, '3024x1964');
 });
+
+test('markHostPaired deduplicates existing saved host with same uniqueId (case-insensitive) and remaps recentHostId', async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'sl-cstore-dedup-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const store = createClientStore({ dataDirectory: dir });
+  await store.load();
+
+  // Original host paired over Tailscale and marked as recent + manual
+  const tsHost = await store.upsertHost({
+    id: 'ts:100.64.0.21:47989',
+    name: 'StudioPC',
+    address: '100.64.0.21',
+    port: 47989,
+    route: 'tailscale',
+    providerId: 'tailscale',
+    uniqueId: 'HOST-UUID-ABC',
+    platform: 'windows',
+    manual: true
+  });
+  await store.markHostPaired(tsHost.id, {
+    serverCertPem: '-----BEGIN CERTIFICATE-----\nORIG\n-----END CERTIFICATE-----',
+    uniqueId: 'HOST-UUID-ABC'
+  });
+  await store.markRecentHost(tsHost.id);
+  const originalLastConnectedAt = store.getState().hosts[0].lastConnectedAt;
+
+  // A separate entry added without uniqueId (e.g. before discovery advertised uniqueId)
+  const etHost = await store.upsertHost({
+    id: 'mesh:easytier:10.126.126.1:47989',
+    name: '10.126.126.1',
+    address: '10.126.126.1',
+    port: 47989,
+    route: 'remote',
+    providerId: 'easytier',
+    uniqueId: ''
+  });
+  assert.equal(store.getState().hosts.length, 2);
+
+  // Pairing the EasyTier entry discovers the same uniqueId (different case) -> deduplicates cleanly
+  const paired = await store.markHostPaired(etHost.id, {
+    serverCertPem: '-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----',
+    uniqueId: 'host-uuid-abc',
+    hostname: 'StudioPC'
+  });
+
+  const state = store.getState();
+  assert.equal(state.hosts.length, 1);
+  assert.equal(paired.id, etHost.id);
+  assert.equal(paired.paired, true);
+  assert.equal(paired.serverCertPem, '-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----');
+  assert.equal(paired.manual, true);
+  assert.equal(paired.platform, 'windows');
+  assert.equal(paired.name, 'StudioPC');
+  assert.equal(paired.lastConnectedAt, originalLastConnectedAt);
+  assert.equal(state.recentHostId, etHost.id);
+
+  // Subsequent upsertHost with same uniqueId in different case matches the single host
+  const upserted = await store.upsertHost({
+    id: 'lan:192.168.1.50:47989',
+    name: 'StudioPC',
+    address: '192.168.1.50',
+    port: 47989,
+    route: 'lan',
+    uniqueId: 'HOST-UUID-ABC'
+  });
+  assert.equal(store.getState().hosts.length, 1);
+  assert.equal(upserted.id, etHost.id);
+  assert.equal(upserted.paired, true);
+  assert.equal(upserted.serverCertPem, '-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----');
+});

@@ -20,7 +20,9 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 use uuid::Uuid;
 
-use crate::forward::{InboundProxy, OutboundProxy, probe_host_tcp, query_peer_base_port};
+use crate::forward::{
+    InboundProxy, OutboundProxy, PeerDiscoveryResult, probe_host_tcp, query_peer_discovery,
+};
 use crate::protocol::{
     Command, DEFAULT_BASE_PORT, Event, MAX_WAIT_DIRECT_TIMEOUT_MS, PeerInfo, allowed_ports,
     direct_addr_ip_family, is_sidelantern_hostname, sanitize_hostname, sort_peers,
@@ -75,7 +77,7 @@ struct HelperState {
     unreachable_threshold: Duration,
     last_state_json: String,
     last_peers_json: String,
-    peer_base_ports: HashMap<Ipv4Addr, u16>,
+    peer_discovery: HashMap<Ipv4Addr, PeerDiscoveryResult>,
     peer_port_last_probe: HashMap<Ipv4Addr, Instant>,
     warmup_last_probe: HashMap<Ipv4Addr, Instant>,
     burst_cancel: Option<CancellationToken>,
@@ -113,7 +115,7 @@ impl EasyTierHelper {
                 unreachable_threshold,
                 last_state_json: String::new(),
                 last_peers_json: String::new(),
-                peer_base_ports: HashMap::new(),
+                peer_discovery: HashMap::new(),
                 peer_port_last_probe: HashMap::new(),
                 warmup_last_probe: HashMap::new(),
                 burst_cancel: None,
@@ -316,7 +318,7 @@ impl EasyTierHelper {
             guard.last_connect_error = None;
             guard.last_state_json = starting_json;
             guard.last_peers_json.clear();
-            guard.peer_base_ports.clear();
+            guard.peer_discovery.clear();
             guard.peer_port_last_probe.clear();
             guard.warmup_last_probe.clear();
             guard.burst_cancel = None;
@@ -382,7 +384,7 @@ impl EasyTierHelper {
             guard.last_connect_error = None;
             guard.last_state_json.clear();
             guard.last_peers_json.clear();
-            guard.peer_base_ports.clear();
+            guard.peer_discovery.clear();
             guard.peer_port_last_probe.clear();
             guard.warmup_last_probe.clear();
             guard.burst_targets.clear();
@@ -621,11 +623,17 @@ impl EasyTierHelper {
                             return;
                         };
                         // Lightweight non-disruptive overlay touch to nudge route/hole-punch traffic
-                        // and refresh cached discovery port if available.
-                        tokio::select! {
+                        // and refresh cached discovery port / uniqueId if available.
+                        let res = tokio::select! {
                             biased;
                             _ = task_cancel.cancelled() => return,
-                            _ = query_peer_base_port(&inst, ip, Duration::from_millis(800)) => {}
+                            r = query_peer_discovery(&inst, ip, Duration::from_millis(800)) => r,
+                        };
+                        if let Ok(info) = res {
+                            let mut g = helper.inner.lock().await;
+                            if g.instance.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &inst)) {
+                                g.peer_discovery.insert(ip, info);
+                            }
                         }
                         if !task_cancel.is_cancelled() {
                             helper.refresh_state_and_peers(false, false).await;
@@ -1004,9 +1012,10 @@ impl EasyTierHelper {
             }
             for peer in &mut peers {
                 if let Ok(ip) = peer.ip.parse::<Ipv4Addr>()
-                    && let Some(&port) = guard.peer_base_ports.get(&ip)
+                    && let Some(info) = guard.peer_discovery.get(&ip)
                 {
-                    peer.base_port = port;
+                    peer.base_port = info.base_port;
+                    peer.unique_id = info.unique_id.clone();
                 }
             }
             if has_active_conn {
@@ -1188,19 +1197,19 @@ impl EasyTierHelper {
                 let res = tokio::select! {
                     biased;
                     _ = task_cancel.cancelled() => return,
-                    r = query_peer_base_port(&inst, ip, PEER_PORT_TIMEOUT) => r,
+                    r = query_peer_discovery(&inst, ip, PEER_PORT_TIMEOUT) => r,
                 };
                 if task_cancel.is_cancelled() {
                     return;
                 }
                 match res {
-                    Ok(port) => {
+                    Ok(info) => {
                         let changed = {
                             let mut g = helper.inner.lock().await;
                             if g.instance.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &inst))
-                                && g.peer_base_ports.get(&ip).copied() != Some(port)
+                                && g.peer_discovery.get(&ip) != Some(&info)
                             {
-                                g.peer_base_ports.insert(ip, port);
+                                g.peer_discovery.insert(ip, info);
                                 true
                             } else {
                                 false
@@ -1214,7 +1223,7 @@ impl EasyTierHelper {
                         let cleared = {
                             let mut g = helper.inner.lock().await;
                             if g.instance.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &inst)) {
-                                g.peer_base_ports.remove(&ip).is_some()
+                                g.peer_discovery.remove(&ip).is_some()
                             } else {
                                 false
                             }
@@ -1463,6 +1472,7 @@ pub fn extract_peers(
             os: String::new(),
             online: true,
             base_port: 0,
+            unique_id: None,
             connection_mode,
             direct_ip_family,
             relay,

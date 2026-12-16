@@ -112,3 +112,190 @@ test('mergeRemoteDevices uses advertised custom basePort for Tailscale peers and
   assert.equal(legacy.port, 47989);
   assert.equal(legacy.httpsPort, 47984);
 });
+
+test('mergeRemoteDevices merges Tailscale paired host with EasyTier peer sharing uniqueId (Tailscale off, EasyTier on)', () => {
+  const devices = mergeRemoteDevices({
+    localAddresses: ['192.168.1.36', '10.126.126.2'],
+    localPort: 47989,
+    savedHosts: [
+      {
+        id: 'ts:100.64.0.21:47989',
+        name: 'StudioPC',
+        address: '100.64.0.21',
+        port: 47989,
+        httpsPort: 47984,
+        route: 'tailscale',
+        providerId: 'tailscale',
+        uniqueId: 'ABC-123-HOST',
+        platform: 'windows',
+        paired: true,
+        lastConnectedAt: 500
+      }
+    ],
+    providerPeers: [
+      {
+        providerId: 'tailscale',
+        enabled: false,
+        relayPreferenceRank: 100,
+        peers: []
+      },
+      {
+        providerId: 'easytier',
+        enabled: true,
+        relayPreferenceRank: 50,
+        peers: [
+          {
+            id: '42',
+            hostname: 'StudioPC-sl-server',
+            ip: '10.126.126.1',
+            online: true,
+            sideLanternHost: true,
+            basePort: 47989,
+            uniqueId: 'abc-123-host',
+            connectionMode: 'direct',
+            directIpFamily: 'ipv4',
+            rttMs: 14
+          }
+        ]
+      }
+    ]
+  });
+
+  assert.equal(devices.length, 1);
+  assert.equal(devices[0].id, 'ts:100.64.0.21:47989');
+  assert.equal(devices[0].paired, true);
+  assert.equal(devices[0].online, true);
+  assert.equal(devices[0].providerId, 'easytier');
+  assert.equal(devices[0].route, 'remote');
+  assert.equal(devices[0].address, '10.126.126.1');
+  assert.equal(devices[0].port, 47989);
+  assert.equal(devices[0].connectionMode, 'direct');
+  assert.equal(devices[0].rttMs, 14);
+});
+
+test('mergeRemoteDevices arbitrates best route when both Tailscale and EasyTier peers share uniqueId', () => {
+  const devices = mergeRemoteDevices({
+    localAddresses: ['100.64.0.10', '10.126.126.2'],
+    localPort: 47989,
+    savedHosts: [
+      {
+        id: 'ts:100.64.0.21:47989',
+        name: 'StudioPC',
+        address: '100.64.0.21',
+        port: 47989,
+        route: 'tailscale',
+        providerId: 'tailscale',
+        uniqueId: 'HOST-UUID-77',
+        paired: true
+      }
+    ],
+    providerPeers: [
+      {
+        providerId: 'tailscale',
+        enabled: true,
+        relayPreferenceRank: 100,
+        peers: [
+          {
+            id: 'ts-1',
+            hostname: 'StudioPC-sl-server',
+            ip: '100.64.0.21',
+            os: 'windows',
+            online: true,
+            sideLanternHost: true,
+            basePort: 47989,
+            uniqueId: 'HOST-UUID-77',
+            connectionMode: 'relay',
+            rttMs: 65
+          }
+        ]
+      },
+      {
+        providerId: 'easytier',
+        enabled: true,
+        relayPreferenceRank: 50,
+        peers: [
+          {
+            id: 'et-1',
+            hostname: 'StudioPC-sl-server',
+            ip: '10.126.126.1',
+            online: true,
+            sideLanternHost: true,
+            basePort: 47989,
+            uniqueId: 'host-uuid-77',
+            connectionMode: 'direct',
+            directIpFamily: 'ipv6',
+            rttMs: 16
+          }
+        ]
+      }
+    ]
+  });
+
+  assert.equal(devices.length, 1);
+  assert.equal(devices[0].id, 'ts:100.64.0.21:47989');
+  assert.equal(devices[0].paired, true);
+  assert.equal(devices[0].online, true);
+  assert.equal(devices[0].providerId, 'easytier');
+  assert.equal(devices[0].address, '10.126.126.1');
+  assert.equal(devices[0].connectionMode, 'direct');
+  assert.equal(devices[0].directIpFamily, 'ipv6');
+  assert.equal(devices[0].rttMs, 16);
+});
+
+test('mergeRemoteDevices deduplicates legacy savedHosts entries sharing uniqueId and preserves paired id', () => {
+  const devices = mergeRemoteDevices({
+    savedHosts: [
+      {
+        id: 'mesh:easytier:10.126.126.1:47989',
+        name: '10.126.126.1',
+        address: '10.126.126.1',
+        port: 47989,
+        route: 'remote',
+        providerId: 'easytier',
+        uniqueId: 'LEGACY-UID-1',
+        paired: false,
+        lastConnectedAt: 100
+      },
+      {
+        id: 'ts:100.64.0.21:47989',
+        name: 'StudioPC',
+        address: '100.64.0.21',
+        port: 47989,
+        route: 'tailscale',
+        providerId: 'tailscale',
+        uniqueId: 'legacy-uid-1',
+        paired: true,
+        lastConnectedAt: 300
+      }
+    ],
+    providerPeers: [
+      {
+        providerId: 'easytier',
+        enabled: true,
+        relayPreferenceRank: 50,
+        peers: [
+          {
+            id: 'et-1',
+            hostname: 'StudioPC-sl-server',
+            ip: '10.126.126.1',
+            online: true,
+            sideLanternHost: true,
+            basePort: 47989,
+            uniqueId: 'LEGACY-UID-1',
+            connectionMode: 'direct',
+            rttMs: 12
+          }
+        ]
+      }
+    ]
+  });
+
+  assert.equal(devices.length, 1);
+  assert.equal(devices[0].id, 'ts:100.64.0.21:47989');
+  assert.equal(devices[0].name, 'StudioPC');
+  assert.equal(devices[0].paired, true);
+  assert.equal(devices[0].online, true);
+  assert.equal(devices[0].providerId, 'easytier');
+  assert.equal(devices[0].address, '10.126.126.1');
+  assert.equal(devices[0].lastConnectedAt, 300);
+});

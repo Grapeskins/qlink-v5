@@ -523,9 +523,16 @@ function findRemoteDevice(hostId) {
   const devices = getMergedRemoteDevices();
   const found = devices.find(d => d.id === hostId);
   if (!found) throw new Error('找不到指定的远程设备。');
-  const saved = clientStore.getState().hosts.find(
-    h => h.id === found.id || (h.address.toLowerCase() === found.address.toLowerCase() && h.port === found.port)
+  const hosts = clientStore.getState().hosts;
+  const foundUid = typeof found.uniqueId === 'string' ? found.uniqueId.trim().toLowerCase() : '';
+  const matchingSaved = hosts.filter(
+    h => h.id === found.id ||
+      (foundUid && h.uniqueId && h.uniqueId.trim().toLowerCase() === foundUid) ||
+      (h.address.toLowerCase() === found.address.toLowerCase() && h.port === found.port)
   );
+  const saved = matchingSaved.find(h => Boolean(h.serverCertPem)) ||
+    matchingSaved.find(h => h.id === found.id) ||
+    matchingSaved[0];
   return {
     ...found,
     serverCertPem: saved?.serverCertPem || ''
@@ -1019,13 +1026,41 @@ function registerIpc() {
         endpoint = await resolveEndpointForDevice(device);
         const info = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 5000, signal: controller.signal}).catch(() => null);
         const pairEndpoint = info?.httpsPort && !endpoint.isOverlay ? {...endpoint, httpsPort: info.httpsPort} : endpoint;
+        if (info?.pairStatus === true && info.uniqueId) {
+          const infoUidLower = info.uniqueId.trim().toLowerCase();
+          const existingPaired = clientStore.getState().hosts.find(
+            h => h.paired && h.serverCertPem && h.uniqueId && h.uniqueId.trim().toLowerCase() === infoUidLower
+          );
+          if (existingPaired) {
+            const verifiedInfo = await gamestream.fetchServerInfo(
+              {...pairEndpoint, serverCertPem: existingPaired.serverCertPem},
+              identity,
+              {timeoutMs: 5000, signal: controller.signal}
+            ).catch(() => null);
+            if (
+              verifiedInfo?.pairStatus === true &&
+              verifiedInfo.uniqueId &&
+              verifiedInfo.uniqueId.trim().toLowerCase() === infoUidLower
+            ) {
+              await clientStore.markHostPaired(saved.id, {
+                serverCertPem: existingPaired.serverCertPem,
+                uniqueId: verifiedInfo.uniqueId,
+                hostname: verifiedInfo.hostname || '',
+                platform: verifiedInfo.hostPlatform || '',
+                httpsPort: verifiedInfo.httpsPort || saved.httpsPort
+              });
+              logDesktop(`reused existing verified pairing for remote host name=${device.name} address=${device.address} uniqueId=${verifiedInfo.uniqueId}`);
+              return state();
+            }
+          }
+        }
         const result = await gamestream.pairHost(pairEndpoint, identity, pin, {
           deviceName: os.hostname().replace(/\.local\.?$/i, '') || 'SideLantern',
           signal: controller.signal
         });
         await clientStore.markHostPaired(saved.id, {
           serverCertPem: result.serverCertPem,
-          uniqueId: info?.uniqueId || '',
+          uniqueId: info?.uniqueId || device.uniqueId || '',
           hostname: info?.hostname || '',
           platform: info?.hostPlatform || '',
           httpsPort: info?.httpsPort || saved.httpsPort

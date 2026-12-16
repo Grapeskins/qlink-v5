@@ -133,7 +133,7 @@ function mergeRemoteDevices({
     }
   };
 
-  const addOrMerge = (addrKey, entry, overlayCandidate = null) => {
+  const addOrMerge = (addrKey, entry, overlayCandidate = null, isSavedHost = false) => {
     const existing = findExisting(addrKey, entry.uniqueId);
     if (!existing) {
       if (entry.route === 'lan' && entry.online) {
@@ -148,6 +148,16 @@ function mergeRemoteDevices({
       return;
     }
 
+    if (isSavedHost) {
+      // When savedHosts contains legacy duplicates sharing the same uniqueId, prefer the paired
+      // entry's canonical ID so clientStore lookups recover serverCertPem cleanly.
+      if (!existing.paired && entry.paired) {
+        existing.id = entry.id;
+      }
+      if (existing.name === existing.address && entry.name && entry.name !== entry.address) {
+        existing.name = entry.name;
+      }
+    }
     existing.online = existing.online || entry.online;
     existing.paired = existing.paired || entry.paired;
     existing.manual = existing.manual || entry.manual;
@@ -197,7 +207,7 @@ function mergeRemoteDevices({
       route,
       providerId,
       platform: normalizePlatform(host.platform),
-      uniqueId: host.uniqueId || '',
+      uniqueId: typeof host.uniqueId === 'string' ? host.uniqueId.trim() : '',
       paired: Boolean(host.paired),
       manual: Boolean(host.manual),
       online: route === 'manual' ? true : false,
@@ -207,7 +217,7 @@ function mergeRemoteDevices({
       rttMs: 0,
       dnsName: '',
       lastConnectedAt: Number(host.lastConnectedAt || 0)
-    });
+    }, null, true);
   }
 
   // 2. LAN mDNS discovered hosts (skip local machine's own port)
@@ -225,7 +235,7 @@ function mergeRemoteDevices({
       route: 'lan',
       providerId: '',
       platform: normalizePlatform(host.txt?.platform),
-      uniqueId: host.txt?.uniqueid || '',
+      uniqueId: typeof host.txt?.uniqueid === 'string' ? host.txt.uniqueid.trim() : '',
       paired: false,
       manual: false,
       online: true,

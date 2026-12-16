@@ -196,6 +196,8 @@ pub struct PeerInfo {
     pub side_lantern_host: bool,
     #[serde(skip_serializing_if = "is_zero_u16", default)]
     pub base_port: u16,
+    #[serde(rename = "uniqueId", default, skip_serializing_if = "Option::is_none")]
+    pub unique_id: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty", default)]
     pub connection_mode: String,
     #[serde(skip_serializing_if = "String::is_empty", default)]

@@ -7,13 +7,16 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -735,4 +738,213 @@ func TestPortProxyConcurrentStartAndCloseNoRace(t *testing.T) {
 	}
 	wg.Wait()
 	_ = proxy.Close()
+}
+
+func TestExtractUniqueIDFromServerInfo(t *testing.T) {
+	cases := []struct {
+		name string
+		xml  string
+		want string
+	}{
+		{
+			name: "standard sunshine serverinfo",
+			xml:  `<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>StudioPC</hostname><uniqueid>ABCDEF12-3456-7890-ABCD-EF1234567890</uniqueid></root>`,
+			want: "ABCDEF12-3456-7890-ABCD-EF1234567890",
+		},
+		{
+			name: "non-ascii hostname before uniqueid preserves exact bytes and casing",
+			xml:  `<root status_code="200"><hostname>我的台式机</hostname><UniqueID attr="1">  Host-Id-99  </UniqueID></root>`,
+			want: "Host-Id-99",
+		},
+		{
+			name: "skips similar tag prefix uniqueid2",
+			xml:  `<root><uniqueid2>WRONG</uniqueid2><uniqueid>RIGHT-ID</uniqueid></root>`,
+			want: "RIGHT-ID",
+		},
+		{
+			name: "empty tag",
+			xml:  `<root><uniqueid>   </uniqueid></root>`,
+			want: "",
+		},
+		{
+			name: "missing tag",
+			xml:  `<root><hostname>PC</hostname></root>`,
+			want: "",
+		},
+		{
+			name: "control character rejected",
+			xml:  "<root><uniqueid>abc\ndef</uniqueid></root>",
+			want: "",
+		},
+		{
+			name: "overlong uniqueId rejected",
+			xml:  "<root><uniqueid>" + strings.Repeat("A", 129) + "</uniqueid></root>",
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractUniqueIDFromServerInfo([]byte(tc.xml)); got != tc.want {
+				t.Fatalf("extractUniqueIDFromServerInfo = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLocalUniqueIDCacheTTLAndFallback(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	var calls atomic.Int32
+	var returnID string
+	var returnErr error
+
+	cache := newLocalUniqueIDCache(47989, 30*time.Second, func(ctx context.Context, basePort int) (string, error) {
+		calls.Add(1)
+		return returnID, returnErr
+	})
+	cache.now = func() time.Time { return now }
+
+	// When Sunshine is unavailable initially, returns empty without caching the failure.
+	returnErr = errors.New("connection refused")
+	if got := cache.Get(context.Background()); got != "" {
+		t.Fatalf("expected empty uniqueId when unavailable, got %q", got)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 fetch call, got %d", calls.Load())
+	}
+
+	// Once Sunshine starts, next call immediately picks up uniqueId.
+	returnErr = nil
+	returnID = "  HOST-UID-001  "
+	if got := cache.Get(context.Background()); got != "HOST-UID-001" {
+		t.Fatalf("expected HOST-UID-001, got %q", got)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 fetch calls, got %d", calls.Load())
+	}
+
+	// Within TTL, cached value is returned without re-fetching.
+	now = now.Add(10 * time.Second)
+	returnID = "SHOULD-NOT-BE-READ"
+	if got := cache.Get(context.Background()); got != "HOST-UID-001" {
+		t.Fatalf("expected cached HOST-UID-001, got %q", got)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected cache hit (2 calls), got %d", calls.Load())
+	}
+
+	// After TTL expires, fetches updated uniqueId.
+	now = now.Add(25 * time.Second)
+	returnID = "HOST-UID-002"
+	if got := cache.Get(context.Background()); got != "HOST-UID-002" {
+		t.Fatalf("expected refreshed HOST-UID-002, got %q", got)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("expected 3 fetch calls after TTL expiry, got %d", calls.Load())
+	}
+}
+
+func TestPortProxyDiscoveryAdvertisesUniqueIDFromLoopbackServerInfo(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Bind a local mock Sunshine HTTP server on an ephemeral valid basePort.
+	var mockLn net.Listener
+	var basePort int
+	for candidate := 49100; candidate < 49200; candidate++ {
+		if containsPort([]int{candidate - 5, candidate, candidate + 21}, DiscoveryPort) {
+			continue
+		}
+		ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", candidate))
+		if err == nil {
+			mockLn = ln
+			basePort = candidate
+			break
+		}
+	}
+	if mockLn == nil {
+		t.Fatalf("failed to bind local mock serverinfo port")
+	}
+
+	var serveEnabled atomic.Bool
+	mockSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !serveEnabled.Load() || r.URL.Path != "/serverinfo" {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<root status_code="200"><hostname>TestHost</hostname><uniqueid>SUNSHINE-UUID-ABC</uniqueid></root>`)
+		}),
+	}
+	go func() { _ = mockSrv.Serve(mockLn) }()
+	defer mockSrv.Close()
+
+	srv := &realLoopbackDiscoveryServer{}
+	proxy := &PortProxy{}
+	if err := proxy.Start(ctx, srv, basePort, []string{"100.64.0.10"}); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer proxy.Close()
+
+	srv.mu.Lock()
+	discAddr := srv.discoveryLn.Addr().String()
+	srv.mu.Unlock()
+
+	dialer := testDialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address == fmt.Sprintf("100.64.0.10:%d", DiscoveryPort) {
+			return net.DialTimeout("tcp4", discAddr, time.Second)
+		}
+		return nil, fmt.Errorf("unexpected dial %s", address)
+	})
+
+	// Before Sunshine is ready (503), discovery still succeeds with basePort and empty uniqueId.
+	info1, err := QueryPeerDiscovery(ctx, dialer, "100.64.0.10", time.Second)
+	if err != nil {
+		t.Fatalf("QueryPeerDiscovery (unavailable serverinfo) failed: %v", err)
+	}
+	if info1.BasePort != basePort || info1.UniqueID != "" {
+		t.Fatalf("got %+v, want BasePort=%d UniqueID=\"\"", info1, basePort)
+	}
+
+	// Once Sunshine serves /serverinfo, discovery includes uniqueId.
+	serveEnabled.Store(true)
+	info2, err := QueryPeerDiscovery(ctx, dialer, "100.64.0.10", time.Second)
+	if err != nil {
+		t.Fatalf("QueryPeerDiscovery (ready serverinfo) failed: %v", err)
+	}
+	if info2.BasePort != basePort || info2.UniqueID != "SUNSHINE-UUID-ABC" {
+		t.Fatalf("got %+v, want BasePort=%d UniqueID=\"SUNSHINE-UUID-ABC\"", info2, basePort)
+	}
+}
+
+func TestQueryPeerDiscoveryBackwardCompatibleWithLegacyJSON(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen legacy discovery mock: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 256)
+		_, _ = conn.Read(buf)
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"basePort\":48989,\"version\":1}\n")
+	}()
+
+	dialer := testDialerFunc(func(ctx context.Context, network, address string) (net.Conn, error) {
+		return net.DialTimeout("tcp4", ln.Addr().String(), time.Second)
+	})
+
+	info, err := QueryPeerDiscovery(context.Background(), dialer, "100.64.0.22", time.Second)
+	if err != nil {
+		t.Fatalf("QueryPeerDiscovery failed on legacy JSON: %v", err)
+	}
+	if info.BasePort != 48989 || info.UniqueID != "" {
+		t.Fatalf("got %+v, want BasePort=48989 UniqueID=\"\"", info)
+	}
 }

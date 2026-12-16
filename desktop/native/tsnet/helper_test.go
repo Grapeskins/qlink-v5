@@ -1290,3 +1290,83 @@ func TestHelperFastStatusBurstMergesOverlappingTargets(t *testing.T) {
 
 	h.stop()
 }
+
+func TestHelperPeerDiscoveryPropagatesBasePortAndUniqueID(t *testing.T) {
+	discLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock discovery: %v", err)
+	}
+	defer discLn.Close()
+
+	go func() {
+		for {
+			conn, err := discLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 256)
+				_, _ = c.Read(buf)
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"basePort\":48989,\"version\":1,\"uniqueId\":\"PEER-UID-XYZ\"}\n")
+			}(conn)
+		}
+	}()
+
+	var outBuf syncBuffer
+	h := newHelper(newEmitterWithWriter(&outBuf))
+	h.peerPortCooldown = 50 * time.Millisecond
+	h.peerPortTimeout = time.Second
+
+	kPeer := key.NewNode().Public()
+	lc := &mockStatusClient{
+		status: &ipnstate.Status{
+			BackendState: "Running",
+			TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.10")},
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				kPeer: {
+					ID:           tailcfg.StableNodeID("peer-1"),
+					HostName:     "studio-pc-sl-server",
+					Online:       true,
+					Active:       true,
+					CurAddr:      "203.0.113.5:41642",
+					TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.25")},
+				},
+			},
+		},
+	}
+
+	node := &mockBidirectionalNode{
+		fakeDialer: fakeDialer{
+			tcpPorts: map[string]string{
+				"100.64.0.25:" + strconv.Itoa(DiscoveryPort): discLn.Addr().String(),
+			},
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.ctx = ctx
+	h.cancel = cancel
+	h.server = node
+	h.lc = lc
+	h.basePort = 47989
+
+	h.handleCommand(Command{Type: "refresh_peers"})
+
+	waitForHelperCond(t, 2*time.Second, func() bool {
+		for _, ev := range outBuf.events(t) {
+			if ev.Type != "peers" || ev.Peers == nil {
+				continue
+			}
+			for _, p := range *ev.Peers {
+				if p.IP == "100.64.0.25" && p.BasePort == 48989 && p.UniqueID == "PEER-UID-XYZ" {
+					return true
+				}
+			}
+		}
+		return false
+	}, "peers event with discovered basePort=48989 and uniqueId=PEER-UID-XYZ")
+
+	h.stop()
+}

@@ -318,6 +318,7 @@ function createEasyTierController({
       online: Boolean(peer?.online),
       sideLanternHost: Boolean(peer?.sideLanternHost),
       basePort,
+      uniqueId: typeof peer?.uniqueId === 'string' ? peer.uniqueId.trim() : '',
       connectionMode,
       directIpFamily: connectionMode === 'direct' ? normalizeDirectIpFamily(peer?.directIpFamily) : '',
       relay: typeof peer?.relay === 'string' ? peer.relay : '',

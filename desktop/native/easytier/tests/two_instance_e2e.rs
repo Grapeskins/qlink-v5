@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use side_lantern_easytier::engine::EasyTierHelper;
-use side_lantern_easytier::forward::query_peer_base_port;
+use side_lantern_easytier::forward::{query_peer_base_port, query_peer_discovery};
 use side_lantern_easytier::protocol::{Command, DISCOVERY_PORT, Event, LocalPorts};
 use side_lantern_easytier::rtsp::{build_encrypted_rtsp_iv, parse_rtsp_key_hex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -120,7 +120,8 @@ async fn two_instance_no_tun_end_to_end_forwarding_discovery_and_security() {
     let host_listen_port = reserve_free_tcp_port();
 
     // Local mock GameStream services on 127.0.0.1
-    // 1) Whitelisted HTTP TCP server on base_port
+    // 1) Whitelisted HTTP TCP server on base_port (answers /serverinfo XML for 47980 discovery, echoes otherwise)
+    let expected_unique_id = "E2E-HOST-UID-9876";
     let http_ln = TcpListener::bind((Ipv4Addr::LOCALHOST, base_port))
         .await
         .unwrap();
@@ -130,13 +131,20 @@ async fn two_instance_no_tun_end_to_end_forwarding_discovery_and_security() {
                 break;
             };
             tokio::spawn(async move {
-                let mut buf = [0u8; 256];
+                let mut buf = [0u8; 512];
                 if let Ok(n) = s.read(&mut buf).await
                     && n > 0
                 {
-                    let mut reply = b"echo:".to_vec();
-                    reply.extend_from_slice(&buf[..n]);
-                    let _ = s.write_all(&reply).await;
+                    if buf[..n].starts_with(b"GET /serverinfo") {
+                        let resp = format!(
+                            "HTTP/1.0 200 OK\r\nContent-Type: application/xml\r\n\r\n<root status_code=\"200\"><hostname>HomePC</hostname><uniqueid>{expected_unique_id}</uniqueid></root>"
+                        );
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    } else {
+                        let mut reply = b"echo:".to_vec();
+                        reply.extend_from_slice(&buf[..n]);
+                        let _ = s.write_all(&reply).await;
+                    }
                     let _ = s.shutdown().await;
                 }
             });
@@ -301,6 +309,7 @@ async fn two_instance_no_tun_end_to_end_forwarding_discovery_and_security() {
         .unwrap();
     assert_eq!(discovered_peer.connection_mode, "direct");
     assert_eq!(discovered_peer.base_port, base_port);
+    assert_eq!(discovered_peer.unique_id.as_deref(), Some(expected_unique_id));
     assert_eq!(discovered_peer.direct_ip_family, "ipv4");
 
     // Verify RTT is populated once peer heartbeat completes (poll briefly if initial 0us).
@@ -333,11 +342,16 @@ async fn two_instance_no_tun_end_to_end_forwarding_discovery_and_security() {
         "expected positive rttMs for direct peer, got {got_rtt:?}"
     );
 
-    // Direct 47980 discovery check
+    // Direct 47980 discovery check (basePort + uniqueId)
     let queried_port = query_peer_base_port(&client_inst, host_ip, Duration::from_secs(3))
         .await
         .expect("47980 discovery query should succeed");
     assert_eq!(queried_port, base_port);
+    let queried_info = query_peer_discovery(&client_inst, host_ip, Duration::from_secs(3))
+        .await
+        .expect("47980 discovery query_peer_discovery should succeed");
+    assert_eq!(queried_info.base_port, base_port);
+    assert_eq!(queried_info.unique_id.as_deref(), Some(expected_unique_id));
 
     // Verify wait_for_direct reports direct immediately.
     client

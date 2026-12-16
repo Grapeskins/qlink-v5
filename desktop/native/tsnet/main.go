@@ -101,7 +101,7 @@ type helper struct {
 	lastAuth          string
 	lastStatusJSON    string
 	lastPeersJSON     string
-	peerBasePorts     map[string]int
+	peerDiscovery     map[string]PeerDiscoveryInfo
 	peerPortLastProbe map[string]time.Time
 	peerPortSem       chan struct{}
 	warmupLastPing    map[string]time.Time
@@ -184,7 +184,7 @@ func (h *helper) start(cmd Command) {
 	h.lastAuth = ""
 	h.lastStatusJSON = ""
 	h.lastPeersJSON = ""
-	h.peerBasePorts = nil
+	h.peerDiscovery = nil
 	h.peerPortLastProbe = nil
 	h.peerPortSem = nil
 	h.warmupLastPing = nil
@@ -326,7 +326,7 @@ func (h *helper) logout() {
 	hostingEnabled := h.hostingEnabled
 	h.lastAuth = ""
 	h.lastPeersJSON = ""
-	h.peerBasePorts = nil
+	h.peerDiscovery = nil
 	h.peerPortLastProbe = nil
 	h.mu.Unlock()
 
@@ -430,13 +430,18 @@ func (h *helper) refreshPeers(forceEmit bool) {
 	h.emitPeersFromStatus(st, forceEmit)
 }
 
-func (h *helper) applyPeerBasePortsLocked(peers []PeerInfo) {
-	if len(h.peerBasePorts) == 0 {
+func (h *helper) applyPeerDiscoveryLocked(peers []PeerInfo) {
+	if len(h.peerDiscovery) == 0 {
 		return
 	}
 	for i := range peers {
-		if port, ok := h.peerBasePorts[peers[i].IP]; ok && port > 0 {
-			peers[i].BasePort = port
+		if info, ok := h.peerDiscovery[peers[i].IP]; ok {
+			if info.BasePort > 0 {
+				peers[i].BasePort = info.BasePort
+			}
+			if info.UniqueID != "" {
+				peers[i].UniqueID = info.UniqueID
+			}
 		}
 	}
 }
@@ -509,7 +514,7 @@ func (h *helper) schedulePeerPortDiscovery(peers []PeerInfo, force bool) {
 					<-sem
 					return
 				}
-				port, err := QueryPeerBasePort(ctx, srv, ip, timeout)
+				info, err := QueryPeerDiscovery(ctx, srv, ip, timeout)
 				<-sem
 				if ctx.Err() != nil {
 					return
@@ -520,9 +525,9 @@ func (h *helper) schedulePeerPortDiscovery(peers []PeerInfo, force bool) {
 					}
 					cleared := false
 					h.mu.Lock()
-					if h.ctx == ctx && h.server == srv && h.peerBasePorts != nil {
-						if _, existed := h.peerBasePorts[ip]; existed {
-							delete(h.peerBasePorts, ip)
+					if h.ctx == ctx && h.server == srv && h.peerDiscovery != nil {
+						if _, existed := h.peerDiscovery[ip]; existed {
+							delete(h.peerDiscovery, ip)
 							cleared = true
 						}
 					}
@@ -535,11 +540,11 @@ func (h *helper) schedulePeerPortDiscovery(peers []PeerInfo, force bool) {
 				changed := false
 				h.mu.Lock()
 				if h.ctx == ctx && h.server == srv {
-					if h.peerBasePorts == nil {
-						h.peerBasePorts = make(map[string]int)
+					if h.peerDiscovery == nil {
+						h.peerDiscovery = make(map[string]PeerDiscoveryInfo)
 					}
-					if h.peerBasePorts[ip] != port {
-						h.peerBasePorts[ip] = port
+					if prev, existed := h.peerDiscovery[ip]; !existed || prev != info {
+						h.peerDiscovery[ip] = info
 						changed = true
 					}
 				}
@@ -556,7 +561,7 @@ func (h *helper) emitPeersFromStatus(st *ipnstate.Status, forceEmit bool) {
 	peers := extractPeers(st)
 
 	h.mu.Lock()
-	h.applyPeerBasePortsLocked(peers)
+	h.applyPeerDiscoveryLocked(peers)
 	encoded, _ := json.Marshal(peers)
 	serialized := string(encoded)
 	changed := serialized != h.lastPeersJSON
@@ -773,7 +778,7 @@ func (h *helper) refreshStatusIfChanged() (*ipnstate.Status, []PeerInfo) {
 		h.mu.Unlock()
 		return nil, nil
 	}
-	h.applyPeerBasePortsLocked(peers)
+	h.applyPeerDiscoveryLocked(peers)
 	peersEncoded, _ := json.Marshal(peers)
 	peersSerialized := string(peersEncoded)
 	ev := statusToEvent(st, h.hostname, h.hostingEnabled)
@@ -1365,7 +1370,7 @@ func (h *helper) stop() {
 	h.lastAuth = ""
 	h.lastStatusJSON = ""
 	h.lastPeersJSON = ""
-	h.peerBasePorts = nil
+	h.peerDiscovery = nil
 	h.peerPortLastProbe = nil
 	h.mu.Unlock()
 
