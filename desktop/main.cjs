@@ -15,6 +15,7 @@ const { createSunshineClient } = require('./lib/sunshine-api.cjs');
 const { createVirtualDisplay } = require('./lib/virtual-display.cjs');
 const { createNetworkRouter } = require('./lib/network-router.cjs');
 const { createTailscaleProvider, formatTailscaleHostname } = require('./lib/providers/tailscale-provider.cjs');
+const { createEasyTierProvider, formatEasyTierHostname } = require('./lib/providers/easytier-provider.cjs');
 const { isOverlayRoute } = require('./lib/client-store.cjs');
 const { createMacPngConverter, createWindowsPngConverter, ensurePngCover } = require('./lib/cover-image.cjs');
 const { exportSunshineProfile, restoreSunshineProfile } = require('./lib/migration.cjs');
@@ -83,6 +84,8 @@ let activePairAbort = null;
 let activeRemoteSession = null;
 let previousTailscalePhase = 'stopped';
 let pendingInitialPeerWarmup = false;
+let previousEasyTierPhase = 'stopped';
+let pendingInitialEasyTierWarmup = false;
 const lastWarmupByIp = new Map();
 let powerMonitorRegistered = false;
 
@@ -182,7 +185,9 @@ const tailscaleProvider = createTailscaleProvider({
       warmupKnownOverlayHosts('tailscale-running');
     } else if (ts.phase !== 'running') {
       pendingInitialPeerWarmup = false;
-      lastWarmupByIp.clear();
+      for (const key of [...lastWarmupByIp.keys()]) {
+        if (key.startsWith('tailscale:')) lastWarmupByIp.delete(key);
+      }
     } else if (pendingInitialPeerWarmup && Array.isArray(ts.peers) && ts.peers.length > 0) {
       pendingInitialPeerWarmup = false;
       warmupKnownOverlayHosts('tailscale-peers-ready');
@@ -191,8 +196,50 @@ const tailscaleProvider = createTailscaleProvider({
   }
 });
 
+const easytierBinary = isMac
+  ? (installed
+      ? path.join(process.resourcesPath, 'engine', 'MacOS', 'side-lantern-easytier')
+      : (process.env.SIDELANTERN_EASYTIER_BIN || path.join(__dirname, 'native', 'easytier', 'bin', 'side-lantern-easytier')))
+  : isWin
+    ? (installed
+        ? path.join(process.resourcesPath, 'engine', 'side-lantern-easytier.exe')
+        : (process.env.SIDELANTERN_EASYTIER_BIN || path.join(__dirname, 'native', 'easytier', 'bin', 'side-lantern-easytier.exe')))
+    : '';
+const easytierProvider = createEasyTierProvider({
+  available: (isMac || isWin) && existsSync(easytierBinary),
+  binaryPath: easytierBinary,
+  stateDirectory: path.join(dataDir, 'easytier'),
+  port: hostPort,
+  hostname: formatEasyTierHostname(os.hostname()),
+  initialHostingEnabled: false,
+  onLog: (data, isChunk) => {
+    if (isChunk) void diagnosticsLog.appendChunk('easytier', data);
+    else void diagnosticsLog.append('easytier', data);
+  },
+  onChange: () => {
+    const et = easytierProvider.getState();
+    const becameRunning = previousEasyTierPhase !== 'running' && et.phase === 'running';
+    previousEasyTierPhase = et.phase;
+    void syncRemoteAccessToEngine();
+    if (becameRunning) {
+      const hasPeers = Array.isArray(et.peers) && et.peers.length > 0;
+      pendingInitialEasyTierWarmup = !hasPeers;
+      warmupKnownOverlayHosts('easytier-running');
+    } else if (et.phase !== 'running') {
+      pendingInitialEasyTierWarmup = false;
+      for (const key of [...lastWarmupByIp.keys()]) {
+        if (key.startsWith('easytier:')) lastWarmupByIp.delete(key);
+      }
+    } else if (pendingInitialEasyTierWarmup && Array.isArray(et.peers) && et.peers.length > 0) {
+      pendingInitialEasyTierWarmup = false;
+      warmupKnownOverlayHosts('easytier-peers-ready');
+    }
+    publish();
+  }
+});
+
 const networkRouter = createNetworkRouter({
-  providers: [tailscaleProvider]
+  providers: [tailscaleProvider, easytierProvider]
 });
 
 function getKnownOverlayHostIpsByProvider() {
@@ -227,7 +274,7 @@ function getKnownOverlayHostIpsByProvider() {
     if (!saved.address) continue;
     const matchedProvider = saved.providerId
       ? networkRouter.getProvider(saved.providerId)
-      : (isOverlayRoute(saved.route) ? tailscaleProvider : networkRouter.resolveProviderForAddress(saved.address));
+      : (networkRouter.resolveProviderForAddress(saved.address) || (saved.route === 'tailscale' ? tailscaleProvider : null));
     if (!matchedProvider) continue;
     const ipLower = String(saved.address).trim().toLowerCase();
     if (peerOnlineByKey.get(`${matchedProvider.id}:${ipLower}`) === false) continue;
@@ -399,9 +446,11 @@ function state() {
   const localIps = getLocalIPv4Addresses();
   const address = localIps[0];
   const ts = tailscaleProvider.getState();
+  const et = easytierProvider.getState();
   const cs = clientStore.getState();
   const showExplicitPort = hostPort !== DEFAULT_HOST_PORT || !installed;
   const displayAddress = ts.phase === 'running' && ts.ip ? (showExplicitPort ? `${ts.ip}:${hostPort}` : ts.ip) : '';
+  const easytierDisplayAddress = et.phase === 'running' && et.ip ? (showExplicitPort ? `${et.ip}:${hostPort}` : et.ip) : '';
   const localDeviceName = os.hostname().replace(/\.local\.?$/i, '') || 'SideLantern';
   return {
     ...host.getState(),
@@ -409,6 +458,7 @@ function state() {
     preferences: {...preferences, pairingPopupEnabled: resolvePairingPopupEnabled(preferences)},
     display,
     remoteAccess: {...ts, displayAddress, providers: networkRouter.getState().providers},
+    easytier: {...et, displayAddress: easytierDisplayAddress},
     allowRemoteControl: cs.allowRemoteControl,
     migratedFromLegacyHost: cs.migratedFromLegacyHost,
     clientSettings: cs.streamSettings,
@@ -485,7 +535,9 @@ function findRemoteDevice(hostId) {
 async function resolveEndpointForDevice(device) {
   const isOverlay = isOverlayRoute(device.route);
   if (isOverlay) {
-    const providerId = device.providerId || 'tailscale';
+    const providerId = device.providerId ||
+      networkRouter.resolveProviderForAddress(device.address)?.id ||
+      'tailscale';
     if (isPlayerActive() && activeRemoteSession?.isOverlay) {
       if (
         activeRemoteSession.providerId === providerId &&
@@ -687,6 +739,10 @@ async function exportLogs() {
     tailscalePhase: snapshot.remoteAccess?.phase || 'stopped',
     tailscaleMode: snapshot.remoteAccess?.connectionMode || '',
     tailscaleDirectIpFamily: snapshot.remoteAccess?.directIpFamily || '',
+    easytierPhase: snapshot.easytier?.phase || 'stopped',
+    easytierMode: snapshot.easytier?.connectionMode || '',
+    easytierIp: snapshot.easytier?.ip || '',
+    easytierPeerCount: Array.isArray(snapshot.easytier?.peers) ? snapshot.easytier.peers.length : 0,
     playerPhase: snapshot.player?.phase || 'idle',
     clientResolution: snapshot.clientSettings?.resolution,
     clientFps: snapshot.clientSettings?.fps,
@@ -829,9 +885,17 @@ function registerIpc() {
     setRemoteAccessEnabled: async value => {await tailscaleProvider.setEnabled(Boolean(value)); await syncRemoteAccessToEngine(); return state();},
     loginRemoteAccess: async () => {await tailscaleProvider.login(); await syncRemoteAccessToEngine(); return state();},
     logoutRemoteAccess: async () => {await tailscaleProvider.logout(); await syncRemoteAccessToEngine(); return state();},
+    'easytier:set-enabled': async value => {await easytierProvider.setEnabled(Boolean(value)); await syncRemoteAccessToEngine(); return state();},
+    'easytier:get-invite': async () => easytierProvider.getInviteToken(),
+    'easytier:import-invite': async value => {await easytierProvider.importInviteToken(String(value ?? '')); await syncRemoteAccessToEngine(); return state();},
+    'easytier:regenerate': async () => {await easytierProvider.regenerateCredentials(); await syncRemoteAccessToEngine(); return state();},
+    'easytier:set-peers': async value => {await easytierProvider.setCustomPeers(value); await syncRemoteAccessToEngine(); return state();},
     probeTailscaleHost: async value => {
+      const providerId = value?.providerId ||
+        networkRouter.resolveProviderForAddress(value?.targetIp)?.id ||
+        'tailscale';
       try {
-        const result = await networkRouter.probeHost('tailscale', value || {});
+        const result = await networkRouter.probeHost(providerId, value || {});
         if (result && result.ok === false && result.error) {
           const rawError = result.error;
           const formatted = formatRemoteError(rawError, {
@@ -842,10 +906,10 @@ function registerIpc() {
             translate
           });
           if (formatted && formatted !== rawError) {
-            logDesktop(`probeTailscaleHost failed (${value?.targetIp || 'unknown'}): ${formatted} (raw: ${rawError})`);
+            logDesktop(`probeHost[${providerId}] failed (${value?.targetIp || 'unknown'}): ${formatted} (raw: ${rawError})`);
             return {...result, error: formatted};
           }
-          logDesktop(`probeTailscaleHost failed (${value?.targetIp || 'unknown'}): ${rawError}`);
+          logDesktop(`probeHost[${providerId}] failed (${value?.targetIp || 'unknown'}): ${rawError}`);
         }
         return result;
       } catch (error) {
@@ -1026,7 +1090,9 @@ function registerIpc() {
       const clientSettings = clientStore.getState().streamSettings;
       const {width, height} = parseResolution(clientSettings.resolution);
       const isOverlay = isOverlayRoute(device.route);
-      const providerId = isOverlay ? (device.providerId || 'tailscale') : '';
+      const providerId = isOverlay
+        ? (device.providerId || networkRouter.resolveProviderForAddress(device.address)?.id || 'tailscale')
+        : '';
       const configuredBitrateKbps = resolveStreamBitrateKbps(
         clientSettings,
         device.route

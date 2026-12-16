@@ -101,6 +101,7 @@ function mergeRemoteDevices({
       entry.providerId = '';
       entry.connectionMode = '';
       entry.directIpFamily = '';
+      entry.rttMs = 0;
       if (entry._lanEndpoint) {
         entry.address = entry._lanEndpoint.address;
         entry.port = entry._lanEndpoint.port;
@@ -125,6 +126,7 @@ function mergeRemoteDevices({
         entry.httpsPort = winner.httpsPort;
         entry.connectionMode = decision.route === ROUTE_MESH_DIRECT ? 'direct' : (winner.connectionMode || '');
         entry.directIpFamily = entry.connectionMode === 'direct' ? normalizeDirectIpFamily(winner.directIpFamily) : '';
+        entry.rttMs = Number.isFinite(winner.rttMs) && winner.rttMs > 0 ? Math.round(winner.rttMs) : 0;
         if (winner.dnsName) entry.dnsName = winner.dnsName;
         entry.online = true;
       }
@@ -202,6 +204,7 @@ function mergeRemoteDevices({
       sideLanternHost: false,
       connectionMode: '',
       directIpFamily: '',
+      rttMs: 0,
       dnsName: '',
       lastConnectedAt: Number(host.lastConnectedAt || 0)
     });
@@ -229,6 +232,7 @@ function mergeRemoteDevices({
       sideLanternHost: true,
       connectionMode: '',
       directIpFamily: '',
+      rttMs: 0,
       dnsName: '',
       lastConnectedAt: 0
     });
@@ -266,6 +270,7 @@ function mergeRemoteDevices({
 
       const connectionMode = typeof peer.connectionMode === 'string' ? peer.connectionMode : '';
       const directIpFamily = connectionMode === 'direct' ? normalizeDirectIpFamily(peer.directIpFamily) : '';
+      const rttMs = Number.isFinite(peer.rttMs) && peer.rttMs > 0 ? Math.round(peer.rttMs) : 0;
       const candidate = {
         providerId,
         address: peer.ip,
@@ -275,7 +280,7 @@ function mergeRemoteDevices({
         connectionMode,
         directIpFamily,
         dnsName: peer.dnsName || '',
-        rttMs: Number.isFinite(peer.rttMs) ? peer.rttMs : 0,
+        rttMs,
         relayPreferenceRank
       };
 
@@ -295,6 +300,7 @@ function mergeRemoteDevices({
         sideLanternHost: Boolean(peer.sideLanternHost),
         connectionMode,
         directIpFamily,
+        rttMs,
         dnsName: peer.dnsName || '',
         lastConnectedAt: 0
       }, candidate);

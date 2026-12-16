@@ -39,6 +39,12 @@ const REMOTE_ACCESS_PHASES = {
   running: 'remoteAccessRunning',
   error: 'remoteAccessError'
 };
+const EASYTIER_PHASES = {
+  stopped: 'easytierPhaseStopped',
+  starting: 'easytierPhaseStarting',
+  running: 'easytierPhaseRunning',
+  error: 'easytierPhaseError'
+};
 const displayReasons = new Map([
   'displayProbeError',
   'displayDriverMissing',
@@ -154,6 +160,8 @@ let clientSettingsFeedback = { key: '', text: '', isError: false };
 let currentLogSource = 'all';
 let logsLoading = false;
 let currentLogText = '';
+let easytierPeersDirty = false;
+let easytierFeedback = { key: '', text: '', isError: false };
 
 function t(key, values) {
   return translate(language, key, values);
@@ -174,6 +182,9 @@ function updateLanguage() {
   }
   if (clientSettingsFeedback.key) {
     setStatusMessage('client-settings-feedback', t(clientSettingsFeedback.key));
+  }
+  if (easytierFeedback.key) {
+    setEasyTierFeedback('', { key: easytierFeedback.key, isError: easytierFeedback.isError });
   }
   const notice = byId('action-notice');
   if (activeNoticeKey && notice && !notice.hidden) {
@@ -309,6 +320,22 @@ function formatRemoteAccessDetail(ts) {
 }
 
 function routeLabel(device) {
+  if (device.providerId === 'easytier' || (device.route === 'remote' && device.providerId === 'easytier')) {
+    const rtt = Number.isFinite(device.rttMs) && device.rttMs > 0 ? Math.round(device.rttMs) : 0;
+    if (device.online !== false && device.connectionMode === 'direct') {
+      return {
+        text: rtt > 0 ? t('routeEasyTierDirectRtt', { rtt }) : t('routeEasyTierDirect'),
+        style: ' direct'
+      };
+    }
+    if (device.online !== false && device.connectionMode === 'relay') {
+      return {
+        text: rtt > 0 ? t('routeEasyTierRelayRtt', { rtt }) : t('routeEasyTierRelay'),
+        style: ' relay'
+      };
+    }
+    return { text: t('routeEasyTier'), style: '' };
+  }
   if (device.route === 'tailscale') {
     if (device.online !== false && device.connectionMode === 'direct') {
       return { text: t(directFamilyKey(device.directIpFamily, 'routeDirect')), style: ' direct' };
@@ -321,7 +348,11 @@ function routeLabel(device) {
 }
 
 function isDeviceAvailable(device, snapshot) {
-  if (device.route === 'tailscale') {
+  if (device.providerId === 'easytier') {
+    const etReady = snapshot.easytier?.enabled === true && snapshot.easytier?.phase === 'running';
+    return etReady && device.online !== false;
+  }
+  if (device.route === 'tailscale' || device.providerId === 'tailscale') {
     const tsReady = snapshot.remoteAccess?.enabled === true && snapshot.remoteAccess?.phase === 'running';
     return tsReady && device.online !== false;
   }
@@ -443,14 +474,18 @@ function renderDevicesDashboard(snapshot) {
     if (recentApps) recentApps.hidden = true;
   }
 
-  // Tailscale summary card on Remote Devices page
+  // EasyTier & Tailscale summary cards on Remote Devices page
+  renderEasyTierSummaryCard(snapshot);
   renderTailscaleSummaryCard(snapshot);
 
   // Filter & search remote devices
   const query = (byId('device-search')?.value || '').trim().toLowerCase();
   const filtered = devices.filter((device) => {
-    const matchesFilter = deviceFilter === 'all' || device.route === deviceFilter;
-    const matchesQuery = !query || [device.name, device.address, device.platform, device.dnsName]
+    const matchesFilter = deviceFilter === 'all' ||
+      (deviceFilter === 'easytier'
+        ? device.providerId === 'easytier'
+        : device.route === deviceFilter);
+    const matchesQuery = !query || [device.name, device.address, device.platform, device.dnsName, device.providerId]
       .some((field) => String(field || '').toLowerCase().includes(query));
     return matchesFilter && matchesQuery;
   });
@@ -462,7 +497,7 @@ function renderDevicesDashboard(snapshot) {
 
   const list = byId('remote-device-list');
   if (list) {
-    const renderKey = JSON.stringify([language, busy, snapshot.remoteAccess?.phase, filtered]);
+    const renderKey = JSON.stringify([language, busy, snapshot.remoteAccess?.phase, snapshot.easytier?.phase, filtered]);
     if (listData.get(list) !== renderKey) {
       list.replaceChildren();
       if (!filtered.length) {
@@ -540,6 +575,86 @@ function renderDevicesDashboard(snapshot) {
   }
 }
 
+function setEasyTierFeedback(message, { isError = false, key = '' } = {}) {
+  easytierFeedback = { key, text: message, isError };
+  const target = byId('easytier-feedback');
+  if (!target) return;
+  target.className = isError ? 'inline-message error easytier-feedback' : 'inline-message easytier-feedback';
+  setStatusMessage('easytier-feedback', key ? t(key) : message);
+}
+
+function formatEasyTierDetail(et) {
+  const target = et.displayAddress || et.ip;
+  const modeKey = et.connectionMode === 'direct'
+    ? 'easytierModeDirect'
+    : et.connectionMode === 'relay'
+      ? 'easytierModeRelay'
+      : 'easytierModeIdle';
+  return t(modeKey, { target });
+}
+
+function renderEasyTierSummaryCard(snapshot) {
+  const card = byId('easytier-summary-card');
+  if (!card) return;
+  const et = snapshot.easytier || {};
+  const available = et.available === true;
+  const enabled = et.enabled === true;
+  const phase = et.phase || 'stopped';
+  const onlinePeers = Array.isArray(et.peers) ? et.peers.filter((p) => p && p.online).length : 0;
+
+  const statusPill = byId('easytier-summary-status');
+  if (statusPill) {
+    statusPill.textContent = t(EASYTIER_PHASES[phase] ?? 'easytierPhaseStopped');
+    const cls = phase === 'running' ? ' on' : phase === 'error' ? ' error' : phase === 'starting' ? ' warn' : '';
+    statusPill.className = `status-pill${cls}`;
+  }
+
+  let detail = available ? t('easytierCardHelp') : t('easytierNotAvailable');
+  if (available && phase === 'running' && (et.displayAddress || et.ip)) {
+    detail = formatEasyTierDetail(et);
+  }
+  setText('easytier-summary-detail', detail);
+  setStatusMessage('easytier-summary-error', et.error || '');
+  setText('easytier-summary-ip', phase === 'running' ? (et.displayAddress || et.ip || '') : '');
+
+  const peerBadge = byId('easytier-summary-peers');
+  if (peerBadge) {
+    peerBadge.hidden = phase !== 'running';
+    if (phase === 'running') {
+      peerBadge.textContent = t('easytierPeerCount', { count: onlinePeers });
+    }
+  }
+
+  const etSwitch = byId('easytier-summary-switch');
+  if (etSwitch) {
+    etSwitch.setAttribute('aria-checked', String(enabled));
+    etSwitch.disabled = busy || !available;
+  }
+
+  const controls = byId('easytier-controls');
+  if (controls) {
+    controls.hidden = !available;
+  }
+  const copyBtn = byId('easytier-copy-invite');
+  if (copyBtn) copyBtn.disabled = busy || !available;
+  const regenBtn = byId('easytier-regenerate');
+  if (regenBtn) regenBtn.disabled = busy || !available;
+  const inviteInput = byId('easytier-invite-input');
+  if (inviteInput) inviteInput.disabled = busy || !available;
+  const importBtn = byId('easytier-import-invite');
+  if (importBtn) importBtn.disabled = busy || !available;
+  const peersInput = byId('easytier-peers-input');
+  if (peersInput) {
+    peersInput.disabled = busy || !available;
+    if (!easytierPeersDirty) {
+      const nextText = Array.isArray(et.customPeers) ? et.customPeers.join('\n') : '';
+      if (peersInput.value !== nextText) peersInput.value = nextText;
+    }
+  }
+  const savePeersBtn = byId('easytier-save-peers');
+  if (savePeersBtn) savePeersBtn.disabled = busy || !available;
+}
+
 function renderTailscaleSummaryCard(snapshot) {
   const card = byId('tailscale-summary-card');
   if (!card) return;
@@ -609,7 +724,10 @@ function renderHost(snapshot) {
   setText('hostname', snapshot.localDeviceName || snapshot.hostname || 'SideLantern');
   setText('address-value', snapshot.address || '');
   byId('host-address').hidden = !snapshot.address;
-  const remoteAddress = snapshot.remoteAccess?.displayAddress || '';
+  const remoteAddress = [
+    snapshot.remoteAccess?.displayAddress,
+    snapshot.easytier?.displayAddress
+  ].filter(Boolean).join(' · ');
   setText('remote-address-value', remoteAddress);
   byId('host-remote-address').hidden = !remoteAddress;
   const conflict = snapshot.portConflict;
@@ -707,7 +825,50 @@ function renderHost(snapshot) {
   });
   byId('approve-pin').disabled = busy || !running;
   renderPermissions(snapshot);
+  renderEasyTierHostCard(snapshot);
   renderRemoteAccess(snapshot);
+}
+
+function renderEasyTierHostCard(snapshot) {
+  const card = byId('easytier-host-card');
+  if (!card) return;
+  const et = snapshot.easytier;
+  const visible = (snapshot.platform === 'darwin' || snapshot.platform === 'win32') && et?.available === true;
+  card.hidden = !visible;
+  if (!visible) return;
+
+  const phase = et.phase || 'stopped';
+  const badge = byId('easytier-host-status');
+  if (badge) {
+    badge.dataset.phase = phase;
+    badge.textContent = t(EASYTIER_PHASES[phase] ?? 'easytierPhaseStopped');
+  }
+
+  let detailText = t('easytierCardHelp');
+  if (phase === 'running' && (et.displayAddress || et.ip)) {
+    const onlinePeers = Array.isArray(et.peers) ? et.peers.filter((p) => p && p.online).length : 0;
+    detailText = `${formatEasyTierDetail(et)} · ${t('easytierPeerCount', { count: onlinePeers })}`;
+  }
+  setText('easytier-host-detail', detailText);
+  setStatusMessage('easytier-host-error', et.error || '');
+
+  const enabled = et.enabled === true;
+  const toggleBtn = byId('easytier-host-toggle');
+  if (toggleBtn) {
+    toggleBtn.disabled = busy;
+    toggleBtn.textContent = t(enabled ? 'easytierDisable' : 'easytierEnable');
+    toggleBtn.className = enabled ? 'button' : 'button primary';
+  }
+  const copyBtn = byId('easytier-host-copy-invite');
+  if (copyBtn) {
+    copyBtn.hidden = !enabled;
+    copyBtn.disabled = busy;
+  }
+  const regenBtn = byId('easytier-host-regenerate');
+  if (regenBtn) {
+    regenBtn.hidden = !enabled;
+    regenBtn.disabled = busy;
+  }
 }
 
 function renderRemoteAccess(snapshot) {
@@ -1728,6 +1889,90 @@ byId('stop-remote-stream')?.addEventListener('click', () => {
 
 byId('summary-host-switch')?.addEventListener('click', toggleAllowRemoteControl);
 byId('host-allow-switch')?.addEventListener('click', toggleAllowRemoteControl);
+
+// EasyTier summary & host card controls
+async function copyEasyTierInviteToken(report = (msg, isError) => setEasyTierFeedback(msg, { isError })) {
+  if (!state || busy || !api?.getEasyTierInvite || !api?.copyText) return;
+  await run(async () => {
+    const token = await api.getEasyTierInvite();
+    await api.copyText(token);
+    setEasyTierFeedback('', { key: 'easytierInviteCopied', isError: false });
+    showNotice(t('easytierInviteCopied'), { tone: 'info', key: 'easytierInviteCopied' });
+    return state;
+  }, (msg) => report(msg, true));
+}
+
+function promptRegenerateEasyTier() {
+  if (!state || busy || !api?.regenerateEasyTier) return;
+  ask({
+    title: 'easytierRegenerateTitle',
+    detail: 'easytierRegenerateDetail',
+    label: 'easytierRegenerate',
+    command: async () => {
+      const ok = await run(() => api.regenerateEasyTier(), (msg) => setEasyTierFeedback(msg, { isError: true }));
+      if (ok) {
+        setEasyTierFeedback('', { key: 'easytierRegenerated', isError: false });
+      }
+    }
+  });
+}
+
+byId('easytier-summary-switch')?.addEventListener('click', () => {
+  if (!state || busy || state.easytier?.available !== true || !api?.setEasyTierEnabled) return;
+  setEasyTierFeedback('', { isError: false });
+  void run(() => api.setEasyTierEnabled(state.easytier.enabled !== true), (msg) => setEasyTierFeedback(msg, { isError: true }));
+});
+byId('easytier-copy-invite')?.addEventListener('click', () => {
+  void copyEasyTierInviteToken();
+});
+byId('easytier-regenerate')?.addEventListener('click', () => {
+  promptRegenerateEasyTier();
+});
+byId('easytier-import-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!state || busy || !api?.importEasyTierInvite) return;
+  const input = byId('easytier-invite-input');
+  const rawToken = String(input?.value || '').trim();
+  const ok = await run(
+    () => api.importEasyTierInvite(rawToken),
+    (msg) => setEasyTierFeedback(msg, { isError: true })
+  );
+  if (ok) {
+    if (input) input.value = '';
+    easytierPeersDirty = false;
+    setEasyTierFeedback('', { key: 'easytierImportSuccess', isError: false });
+  }
+});
+byId('easytier-peers-input')?.addEventListener('input', () => {
+  easytierPeersDirty = true;
+});
+byId('easytier-peers-form')?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (!state || busy || !api?.setEasyTierPeers) return;
+  const rawPeers = String(byId('easytier-peers-input')?.value || '');
+  const ok = await run(
+    () => api.setEasyTierPeers(rawPeers),
+    (msg) => setEasyTierFeedback(msg, { isError: true })
+  );
+  if (ok) {
+    easytierPeersDirty = false;
+    const isEmpty = !rawPeers.trim();
+    setEasyTierFeedback('', {
+      key: isEmpty ? 'easytierPeersResetDefault' : 'easytierPeersSaved',
+      isError: false
+    });
+  }
+});
+byId('easytier-host-toggle')?.addEventListener('click', () => {
+  if (!state || busy || state.easytier?.available !== true || !api?.setEasyTierEnabled) return;
+  void run(() => api.setEasyTierEnabled(state.easytier.enabled !== true));
+});
+byId('easytier-host-copy-invite')?.addEventListener('click', () => {
+  void copyEasyTierInviteToken((msg) => showError(msg));
+});
+byId('easytier-host-regenerate')?.addEventListener('click', () => {
+  promptRegenerateEasyTier();
+});
 
 // Tailscale summary card controls
 byId('tailscale-summary-switch')?.addEventListener('click', () => {

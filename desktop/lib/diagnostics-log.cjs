@@ -3,8 +3,8 @@ const path = require('node:path');
 
 const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024;
 const READ_TAIL_WINDOW_BYTES = 512 * 1024;
-const MANAGED_SOURCES = Object.freeze(['desktop', 'player', 'tsnet']);
-const LOG_SOURCES = Object.freeze(['desktop', 'player', 'tsnet', 'sunshine']);
+const MANAGED_SOURCES = Object.freeze(['desktop', 'player', 'tsnet', 'easytier']);
+const LOG_SOURCES = Object.freeze(['desktop', 'player', 'tsnet', 'easytier', 'sunshine']);
 
 const BEGIN_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
 const END_PRIVATE_KEY_RE = /-----END [A-Z0-9 ]*PRIVATE KEY-----/;
@@ -26,6 +26,9 @@ function redactLogLine(text) {
   result = result.replace(/(\bpin\s*=\s*)\d+/gi, '$1[REDACTED]');
   result = result.replace(/("pin"\s*:\s*")\d+(")/gi, '$1[REDACTED]$2');
   result = result.replace(/(\bAuthorization\s*:\s*(?:Basic|Bearer)\s+)[^\s"']+/gi, '$1[REDACTED]');
+  result = result.replace(/("networkSecret"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[REDACTED]$3');
+  result = result.replace(/(\bnetworkSecret\s*[:=]\s*)[^\s&;,'"]+/gi, '$1[REDACTED]');
+  result = result.replace(/sl-et:\/\/v1\/[A-Za-z0-9_-]+/g, 'sl-et://v1/[REDACTED]');
   return result;
 }
 

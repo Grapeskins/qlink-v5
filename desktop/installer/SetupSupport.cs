@@ -21,6 +21,8 @@ internal static class SetupSupport
     private const string TcpRule = "SideLantern-Host-In-TCP";
     private const string UdpRule = "SideLantern-Host-In-UDP";
     private const string TsnetUdpRule = "SideLantern-Tsnet-In-UDP";
+    private const string EasytierUdpRule = "SideLantern-EasyTier-In-UDP";
+    private const string EasytierTcpRule = "SideLantern-EasyTier-In-TCP";
     private const string DesktopMdnsRule = "SideLantern-Desktop-In-UDP-5353";
     private const string DesktopMdnsBlockRule = "SideLantern-Desktop-Block-Public-UDP-5353";
     private const string TsnetUdpPorts = "41642-41649";
@@ -37,6 +39,7 @@ internal static class SetupSupport
     private static readonly string ServicePath = Path.Combine(InstallPath, "resources", "SideLanternService.exe");
     private static readonly string EnginePath = Path.Combine(InstallPath, "resources", "engine", "sunshine.exe");
     private static readonly string TsnetPath = Path.Combine(InstallPath, "resources", "engine", "side-lantern-tsnet.exe");
+    private static readonly string EasytierPath = Path.Combine(InstallPath, "resources", "engine", "side-lantern-easytier.exe");
     private static readonly string SetupPath = Path.Combine(InstallPath, "resources", "SetupSupport.exe");
     private static readonly string ViGemInstaller = Path.Combine(InstallPath, "resources", "ViGEmBusSetup.exe");
 
@@ -485,6 +488,7 @@ internal static class SetupSupport
         StopProcessesUnder(full, "SideLantern");
         StopProcessesUnder(full, "sunshine");
         StopProcessesUnder(full, "side-lantern-tsnet");
+        StopProcessesUnder(full, "side-lantern-easytier");
         StopProcessesUnder(full, "sidelantern-player");
     }
 
@@ -516,9 +520,12 @@ internal static class SetupSupport
         bool hasTcpRule = VerifyRule(rules, TcpRule, isUpgrade);
         bool hasUdpRule = VerifyRule(rules, UdpRule, isUpgrade);
         bool hasTsnetRule = VerifyAppRule(rules, TsnetUdpRule, TsnetPath, isUpgrade);
+        bool hasEasytierUdpRule = VerifyAppRule(rules, EasytierUdpRule, EasytierPath, isUpgrade);
+        bool hasEasytierTcpRule = VerifyAppRule(rules, EasytierTcpRule, EasytierPath, isUpgrade);
         bool hasDesktopMdnsRule = VerifyAppRule(rules, DesktopMdnsRule, AppPath, isUpgrade);
         bool hasDesktopMdnsBlockRule = VerifyAppRule(rules, DesktopMdnsBlockRule, AppPath, isUpgrade);
         bool createdService = false, createdTcp = false, createdUdp = false, createdTsnet = false,
+            createdEasytierUdp = false, createdEasytierTcp = false,
             createdDesktopMdns = false, createdDesktopMdnsBlock = false, createdMarker = false;
         try
         {
@@ -557,6 +564,16 @@ internal static class SetupSupport
                 AddAppRule(rules, TsnetUdpRule, TsnetPath, 17, TsnetUdpPorts);
                 createdTsnet = true;
             }
+            if (!hasEasytierUdpRule && File.Exists(EasytierPath))
+            {
+                AddAppRule(rules, EasytierUdpRule, EasytierPath, 17, "*");
+                createdEasytierUdp = true;
+            }
+            if (!hasEasytierTcpRule && File.Exists(EasytierPath))
+            {
+                AddAppRule(rules, EasytierTcpRule, EasytierPath, 6, "*");
+                createdEasytierTcp = true;
+            }
             if (!hasDesktopMdnsRule)
             {
                 AddDesktopMdnsRule(rules, AppPath);
@@ -573,6 +590,8 @@ internal static class SetupSupport
             bool rolledBack = true;
             if (createdDesktopMdnsBlock) rolledBack &= TryCleanup(() => rules.Remove(DesktopMdnsBlockRule));
             if (createdDesktopMdns) rolledBack &= TryCleanup(() => rules.Remove(DesktopMdnsRule));
+            if (createdEasytierTcp) rolledBack &= TryCleanup(() => rules.Remove(EasytierTcpRule));
+            if (createdEasytierUdp) rolledBack &= TryCleanup(() => rules.Remove(EasytierUdpRule));
             if (createdTsnet) rolledBack &= TryCleanup(() => rules.Remove(TsnetUdpRule));
             if (createdUdp) rolledBack &= TryCleanup(() => rules.Remove(UdpRule));
             if (createdTcp) rolledBack &= TryCleanup(() => rules.Remove(TcpRule));
@@ -622,6 +641,8 @@ internal static class SetupSupport
         bool hasTcpRule = VerifyRule(rules, TcpRule, true);
         bool hasUdpRule = VerifyRule(rules, UdpRule, true);
         bool hasTsnetRule = VerifyAppRule(rules, TsnetUdpRule, TsnetPath, true);
+        bool hasEasytierUdpRule = VerifyAppRule(rules, EasytierUdpRule, EasytierPath, true);
+        bool hasEasytierTcpRule = VerifyAppRule(rules, EasytierTcpRule, EasytierPath, true);
         bool hasDesktopMdnsRule = VerifyAppRule(rules, DesktopMdnsRule, AppPath, true);
         bool hasDesktopMdnsBlockRule = VerifyAppRule(rules, DesktopMdnsBlockRule, AppPath, true);
         if (image != null)
@@ -636,9 +657,13 @@ internal static class SetupSupport
             }
             Sc("delete", ServiceName);
         }
+        StopProcessesUnder(InstallPath, "side-lantern-tsnet");
+        StopProcessesUnder(InstallPath, "side-lantern-easytier");
         if (hasTcpRule) rules.Remove(TcpRule);
         if (hasUdpRule) rules.Remove(UdpRule);
         if (hasTsnetRule) rules.Remove(TsnetUdpRule);
+        if (hasEasytierUdpRule) rules.Remove(EasytierUdpRule);
+        if (hasEasytierTcpRule) rules.Remove(EasytierTcpRule);
         if (hasDesktopMdnsRule) rules.Remove(DesktopMdnsRule);
         if (hasDesktopMdnsBlockRule) rules.Remove(DesktopMdnsBlockRule);
         Registry.LocalMachine.DeleteSubKey(SetupKey, false);

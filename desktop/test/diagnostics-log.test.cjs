@@ -31,6 +31,14 @@ test('redactLogLine scrubs rikey, riKeyHex, password, pin, and PEM private keys'
     redactLogLine('{"pin":"9876"}'),
     '{"pin":"[REDACTED]"}'
   );
+  assert.equal(
+    redactLogLine('invite token sl-et://v1/eyJuIjoic2wtYWJjZCIsInMiOiJzZWNyZXQifQ copied'),
+    'invite token sl-et://v1/[REDACTED] copied'
+  );
+  assert.equal(
+    redactLogLine('{"networkName":"sl-1","networkSecret":"deadbeef01234567"}'),
+    '{"networkName":"sl-1","networkSecret":"[REDACTED]"}'
+  );
 
   const pem = [
     'key dump:',

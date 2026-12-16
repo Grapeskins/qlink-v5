@@ -72,6 +72,21 @@ jobs:
           $env:GOARCH = 'amd64'
           go build -mod=readonly -trimpath -ldflags='-s -w' -o 'bin/side-lantern-tsnet.exe' .
 
+      - name: Test and Build Embedded EasyTier (side-lantern-easytier.exe)
+        shell: pwsh
+        working-directory: desktop/native/easytier
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install -y protoc --no-progress
+          $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+          protoc --version
+          rustup toolchain install stable-x86_64-pc-windows-msvc
+          rustup default stable-x86_64-pc-windows-msvc
+          cargo test --locked
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Path 'bin' -Force | Out-Null
+          Copy-Item -LiteralPath 'target\x86_64-pc-windows-msvc\release\side-lantern-easytier.exe' -Destination 'bin\side-lantern-easytier.exe' -Force
+
       - name: Build and Stage Sunshine Engine (x64)
         shell: msys2 {0}
         run: |
@@ -211,6 +226,7 @@ jobs:
             -ElectronDirectory (Join-Path $toolsDir 'electron-win32-x64') `
             -EngineDirectory (Join-Path $PWD 'build\sunshine-stage') `
             -TsnetExecutable (Join-Path $PWD 'desktop\native\tsnet\bin\side-lantern-tsnet.exe') `
+            -EasytierExecutable (Join-Path $PWD 'desktop\native\easytier\bin\side-lantern-easytier.exe') `
             -PlayerExecutable (Join-Path $PWD 'cmake-build-player\stage\sidelantern-player.exe') `
             -Makensis $makensis `
             -ResourceEditor (Join-Path $toolsDir 'rcedit-x64.exe') `

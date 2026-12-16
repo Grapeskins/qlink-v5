@@ -18,6 +18,7 @@
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></symbol>
     <symbol id="i-tailscale" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M6 4a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM6 10a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4ZM6 16a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Zm6 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4Z"/></symbol>
+    <symbol id="i-easytier" viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.2"/><circle cx="18" cy="7" r="2.2"/><circle cx="12" cy="17.5" r="2.2"/><path d="M8 7h8M7.2 8.9l3.7 6.7M16.8 8.9l-3.7 6.7"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
   </svg>
@@ -126,6 +127,7 @@
                 <div class="filters" role="group" aria-label="筛选连接方式">
                   <button type="button" class="filter" data-filter="all" aria-pressed="true" data-i18n="filterAll">全部</button>
                   <button type="button" class="filter" data-filter="lan" aria-pressed="false" data-i18n="filterLan">局域网</button>
+                  <button type="button" class="filter" data-filter="easytier" aria-pressed="false" data-i18n="filterEasyTier">EasyTier</button>
                   <button type="button" class="filter" data-filter="tailscale" aria-pressed="false" data-i18n="filterTailscale">Tailscale</button>
                   <button type="button" class="filter" data-filter="manual" aria-pressed="false" data-i18n="filterManual">手动添加</button>
                 </div>
@@ -163,6 +165,51 @@
                   <span data-i18n="manageThisHost">管理主机设置</span>
                   <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
                 </button>
+              </section>
+
+              <section class="card side-card network-card easytier-card" id="easytier-summary-card" aria-labelledby="easytier-summary-heading">
+                <div class="card-heading">
+                  <div class="network-title">
+                    <svg class="icon" aria-hidden="true"><use href="#i-easytier"/></svg>
+                    <h2 id="easytier-summary-heading" data-i18n="easytierCardTitle">免账号远程直连（EasyTier）</h2>
+                  </div>
+                  <span class="status-pill" id="easytier-summary-status" data-i18n="easytierPhaseStopped">未开启</span>
+                </div>
+                <p class="aside-note" id="easytier-summary-detail" data-i18n="easytierCardHelp">零注册跨网 P2P 打洞，默认免费公共节点。</p>
+                <p class="host-error notice" id="easytier-summary-error" role="status" hidden></p>
+                <div class="network-controls">
+                  <div class="easytier-meta">
+                    <span class="muted small-text" id="easytier-summary-ip"></span>
+                    <span class="muted small-text" id="easytier-summary-peers" hidden></span>
+                  </div>
+                  <button type="button" class="switch" role="switch" id="easytier-summary-switch" aria-checked="false" aria-label="开启免账号远程直连（EasyTier）" data-i18n-label="easytierToggleLabel"></button>
+                </div>
+                <div class="easytier-section" id="easytier-controls">
+                  <div class="easytier-block">
+                    <span class="easytier-label" data-i18n="easytierInviteHeading">组网口令（跨网互联）</span>
+                    <div class="inline-controls">
+                      <button type="button" class="button small primary" id="easytier-copy-invite" data-i18n="easytierCopyInvite">复制组网口令</button>
+                      <button type="button" class="button small" id="easytier-regenerate" data-i18n="easytierRegenerate">重新生成</button>
+                    </div>
+                  </div>
+                  <form class="easytier-block" id="easytier-import-form">
+                    <label class="easytier-label" for="easytier-invite-input" data-i18n="easytierJoinHeading">加入已有网络</label>
+                    <div class="easytier-input-row">
+                      <input id="easytier-invite-input" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="easytierInvitePlaceholder" placeholder="粘贴其他设备的 sl-et://v1/... 口令">
+                      <button type="submit" class="button small" id="easytier-import-invite" data-i18n="easytierImportInvite">粘贴加入</button>
+                    </div>
+                  </form>
+                  <details class="easytier-peers-details" id="easytier-peers-details">
+                    <summary data-i18n="easytierCustomPeersHeading">自定义节点（可选）</summary>
+                    <form class="easytier-peers-form" id="easytier-peers-form">
+                      <textarea id="easytier-peers-input" rows="2" spellcheck="false" data-i18n-placeholder="easytierCustomPeersPlaceholder" placeholder="每行或逗号分隔，如 tcp://host:11010；留空使用免费公共节点"></textarea>
+                      <div class="inline-controls">
+                        <button type="submit" class="button small" id="easytier-save-peers" data-i18n="easytierSavePeers">保存节点</button>
+                      </div>
+                    </form>
+                  </details>
+                  <p class="inline-message easytier-feedback" id="easytier-feedback" role="status" hidden></p>
+                </div>
               </section>
 
               <section class="card side-card network-card" id="tailscale-summary-card" aria-labelledby="tailscale-summary-heading">
@@ -257,6 +304,20 @@
               </div>
               <p class="empty-text" id="permissions-note" data-i18n="systemPermissionsHelp">开启录屏与辅助功能权限后，远端客户端即可正常观看画面、收听系统声音并操作键鼠。</p>
               <ul class="item-list" id="permissions-list"></ul>
+            </section>
+
+            <section class="card" id="easytier-host-card" aria-labelledby="easytier-host-heading" hidden>
+              <div class="card-heading">
+                <h2 id="easytier-host-heading" data-i18n="easytierHostTitle">免账号远程直连（EasyTier）</h2>
+                <span class="status-label" id="easytier-host-status" data-phase="stopped"></span>
+              </div>
+              <p class="empty-text" id="easytier-host-detail" data-i18n="easytierCardHelp">零注册跨网 P2P 打洞，默认免费公共节点。</p>
+              <p class="host-error notice" id="easytier-host-error" role="status" hidden></p>
+              <div class="inline-controls">
+                <button type="button" class="button primary" id="easytier-host-toggle"></button>
+                <button type="button" class="button" id="easytier-host-copy-invite" hidden data-i18n="easytierCopyInvite">复制组网口令</button>
+                <button type="button" class="button" id="easytier-host-regenerate" hidden data-i18n="easytierRegenerate">重新生成</button>
+              </div>
             </section>
 
             <section class="card" id="remote-access-card" aria-labelledby="remote-access-heading" hidden>
@@ -733,6 +794,7 @@
         <button type="button" class="filter" data-log-source="desktop" aria-pressed="false" data-i18n="logsSourceDesktop">应用</button>
         <button type="button" class="filter" data-log-source="player" aria-pressed="false" data-i18n="logsSourcePlayer">播放器</button>
         <button type="button" class="filter" data-log-source="tsnet" aria-pressed="false" data-i18n="logsSourceTsnet">Tailscale</button>
+        <button type="button" class="filter" data-log-source="easytier" aria-pressed="false" data-i18n="logsSourceEasyTier">EasyTier</button>
         <button type="button" class="filter" data-log-source="sunshine" aria-pressed="false" data-i18n="logsSourceSunshine">主机引擎</button>
       </div>
     </div>
