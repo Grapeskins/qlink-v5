@@ -79,6 +79,7 @@
 		AABB00182026121100000003 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
 		AABB00182026121100000004 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
 		AABB00182026121100000007 /* OnScreenControlsEditorView.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000006 /* OnScreenControlsEditorView.m */; };
+		AABB00192026121600000003 /* SLKeyboardFrameTracker.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00192026121600000002 /* SLKeyboardFrameTracker.m */; };
 		BA4CEEC8850892FE3C4B7D75 /* FileTransferManager.m in Sources */ = {isa = PBXBuildFile; fileRef = 808D4E48CAD045040D174CC3 /* FileTransferManager.m */; };
 		DC1F5A07206436B20037755F /* ConnectionHelper.m in Sources */ = {isa = PBXBuildFile; fileRef = DC1F5A06206436B20037755F /* ConnectionHelper.m */; };
 		DF738CE1A94B68D90FDE4563 /* DeviceBrowserViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 8D3F41CFB6A1B678B2D5DACA /* DeviceBrowserViewController.m */; };
@@ -286,6 +287,8 @@
 		AABB00052026112000000002 /* StreamSettingsButton.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = StreamSettingsButton.m; sourceTree = "<group>"; };
 		AABB00062026112000000001 /* StreamSettingsContainerViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = StreamSettingsContainerViewController.h; sourceTree = "<group>"; };
 		AABB00062026112000000002 /* StreamSettingsContainerViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = StreamSettingsContainerViewController.m; sourceTree = "<group>"; };
+		AABB00192026121600000001 /* SLKeyboardFrameTracker.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLKeyboardFrameTracker.h; sourceTree = "<group>"; };
+		AABB00192026121600000002 /* SLKeyboardFrameTracker.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLKeyboardFrameTracker.m; sourceTree = "<group>"; };
 		AABB00072026112000000001 /* StreamWorkspaceViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = StreamWorkspaceViewController.h; sourceTree = "<group>"; };
 		AABB00072026112000000002 /* StreamWorkspaceViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = StreamWorkspaceViewController.m; sourceTree = "<group>"; };
 		AABB00082026112000000001 /* ManualVideoSettings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ManualVideoSettings.h; sourceTree = "<group>"; };
@@ -743,6 +746,8 @@
 				AABB00042026112000000002 /* SettingsSidebar.m */,
 				AABB00062026112000000001 /* StreamSettingsContainerViewController.h */,
 				AABB00062026112000000002 /* StreamSettingsContainerViewController.m */,
+				AABB00192026121600000001 /* SLKeyboardFrameTracker.h */,
+				AABB00192026121600000002 /* SLKeyboardFrameTracker.m */,
 				AABB00072026112000000001 /* StreamWorkspaceViewController.h */,
 				AABB00072026112000000002 /* StreamWorkspaceViewController.m */,
 				AABB00032026112000000001 /* SettingsChoiceView.h */,
@@ -1122,6 +1127,7 @@
 				AABB00052026112000000003 /* StreamSettingsButton.m in Sources */,
 				AABB00042026112000000003 /* SettingsSidebar.m in Sources */,
 				AABB00062026112000000003 /* StreamSettingsContainerViewController.m in Sources */,
+				AABB00192026121600000003 /* SLKeyboardFrameTracker.m in Sources */,
 				AABB00072026112000000003 /* StreamWorkspaceViewController.m in Sources */,
 				AABB00082026112000000003 /* ManualVideoSettings.m in Sources */,
 				AABB00172026120800000003 /* TailscaleState.m in Sources */,

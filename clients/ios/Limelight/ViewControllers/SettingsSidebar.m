@@ -1,4 +1,5 @@
 #import "SettingsSidebar.h"
+#import "SLKeyboardFrameTracker.h"
 #import "StreamSettingsContainerViewController.h"
 
 // Coordinates presentation; all region layout and containment belongs to the container VC.
@@ -14,6 +15,7 @@
 
 - (instancetype)initWithParent:(UIViewController *)parent overlayParent:(UIViewController *)overlayParent {
     if ((self = [super init])) {
+        [SLKeyboardFrameTracker sharedTracker];
         _parent = parent;
         _overlayParent = overlayParent;
         _onScreenControlsAvailable = YES;

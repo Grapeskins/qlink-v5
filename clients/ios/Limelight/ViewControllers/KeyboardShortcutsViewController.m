@@ -1,4 +1,5 @@
 #import "KeyboardShortcutsViewController.h"
+#import "SLKeyboardFrameTracker.h"
 
 static NSString *ShortcutText(NSString *key) { return NSLocalizedStringFromTable(key, @"KeyboardShortcuts", nil); }
 static void PinShortcutView(UIView *view, UIView *parent) {
@@ -21,6 +22,7 @@ static void PinShortcutView(UIView *view, UIView *parent) {
     UILabel *_combinationLabel;
     UILabel *_errorLabel;
     UIScrollView *_formScroll;
+    NSLayoutConstraint *_scrollBottomConstraint;
     unsigned short _keyCode;
     KeyboardShortcutModifiers _modifiers;
 }
@@ -59,8 +61,8 @@ static void PinShortcutView(UIView *view, UIView *parent) {
     scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     [self.view addSubview:scroll];
-    NSLayoutConstraint *keyboardBottom = [scroll.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor];
-    keyboardBottom.priority = UILayoutPriorityDefaultHigh;
+    _scrollBottomConstraint = [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor];
+    _scrollBottomConstraint.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[[header.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:8],
         [header.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
         [header.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
@@ -68,7 +70,12 @@ static void PinShortcutView(UIView *view, UIView *parent) {
         [scroll.topAnchor constraintEqualToAnchor:header.bottomAnchor constant:8],
         [scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        keyboardBottom, [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:0]]];
+        _scrollBottomConstraint, [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:0]]];
+    [SLKeyboardFrameTracker sharedTracker];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(keyboardFrameDidChange:)
+                                               name:SLKeyboardFrameDidChangeNotification
+                                             object:nil];
     UIStackView *form = [[UIStackView alloc] init]; form.axis = UILayoutConstraintAxisVertical; form.spacing = 14;
     form.translatesAutoresizingMaskIntoConstraints = NO; [scroll addSubview:form];
     [NSLayoutConstraint activateConstraints:@[[form.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:12],
@@ -127,9 +134,26 @@ static void PinShortcutView(UIView *view, UIView *parent) {
     label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
     label.adjustsFontForContentSizeCategory = YES; label.numberOfLines = 0; return label;
 }
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+- (void)keyboardFrameDidChange:(NSNotification *)notification {
+    if (!self.isViewLoaded) return;
+    [self updateKeyboardAvoidance];
+    [self.view setNeedsLayout];
+}
+- (void)updateKeyboardAvoidance {
+    if (_scrollBottomConstraint == nil || !self.isViewLoaded) return;
+    CGFloat target = -[SLKeyboardFrameTracker.sharedTracker bottomObstructionInView:self.view];
+    if (fabs(_scrollBottomConstraint.constant - target) > 0.5) {
+        _scrollBottomConstraint.constant = target;
+        [self.view setNeedsLayout];
+    }
+}
 - (void)toggleModifier:(UIButton *)button { _modifiers ^= button.tag; [self updateCombination]; }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    [self updateKeyboardAvoidance];
     if (_nameField.isFirstResponder && _formScroll.bounds.size.height > 0) {
         [_formScroll scrollRectToVisible:[_nameField convertRect:_nameField.bounds toView:_formScroll] animated:NO];
     }
@@ -174,6 +198,7 @@ static void PinShortcutView(UIView *view, UIView *parent) {
     NSArray<KeyboardShortcut *> *_builtIn;
     NSArray<KeyboardShortcut *> *_custom;
     UITableView *_table;
+    NSLayoutConstraint *_tableBottomConstraint;
     UIButton *_addButton;
     KeyboardShortcutEditorViewController *_editor;
 }
@@ -200,14 +225,41 @@ static void PinShortcutView(UIView *view, UIView *parent) {
     _table.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     _table.delegate = self; _table.dataSource = self; _table.rowHeight = UITableViewAutomaticDimension; _table.estimatedRowHeight = 56;
     _table.accessibilityIdentifier = @"shortcut-list"; [self.view addSubview:_table];
+    _tableBottomConstraint = [_table.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor];
+    _tableBottomConstraint.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[[_addButton.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:12],
         [_addButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:16],
         [_addButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-16],
         [_addButton.heightAnchor constraintGreaterThanOrEqualToConstant:44],
         [_table.topAnchor constraintEqualToAnchor:_addButton.bottomAnchor constant:8],
         [_table.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor], [_table.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [_table.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor]]];
+        _tableBottomConstraint, [_table.heightAnchor constraintGreaterThanOrEqualToConstant:0]]];
+    [SLKeyboardFrameTracker sharedTracker];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(keyboardFrameDidChange:)
+                                               name:SLKeyboardFrameDidChangeNotification
+                                             object:nil];
     [self reloadShortcuts];
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+- (void)keyboardFrameDidChange:(NSNotification *)notification {
+    if (!self.isViewLoaded) return;
+    [self updateKeyboardAvoidance];
+    [self.view setNeedsLayout];
+}
+- (void)updateKeyboardAvoidance {
+    if (_tableBottomConstraint == nil || !self.isViewLoaded) return;
+    CGFloat target = -[SLKeyboardFrameTracker.sharedTracker bottomObstructionInView:self.view];
+    if (fabs(_tableBottomConstraint.constant - target) > 0.5) {
+        _tableBottomConstraint.constant = target;
+        [self.view setNeedsLayout];
+    }
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self updateKeyboardAvoidance];
 }
 - (void)reloadShortcuts { _custom = _store.customShortcuts; [_table reloadData]; }
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
