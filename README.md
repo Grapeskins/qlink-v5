@@ -92,6 +92,12 @@ git clone --recursive https://github.com/Xu-Perry/SideLantern.git
 
 ---
 
+## Contributing
+
+Contributions—including pull requests, bug reports, fixes, documentation, localization, and cross-platform testing—are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) ([简体中文](CONTRIBUTING.zh-CN.md)) for the monorepo layout, module build/test commands, compatibility guidelines, and pull request conventions.
+
+---
+
 ## Upstream & License
 
 Derived from [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine), [moonlight-stream/moonlight-ios](https://github.com/moonlight-stream/moonlight-ios), and [moonlight-stream/moonlight-android](https://github.com/moonlight-stream/moonlight-android), licensed under the **GNU General Public License v3.0**. See [LICENSE](LICENSE).
