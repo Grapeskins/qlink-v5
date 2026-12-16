@@ -93,6 +93,12 @@ git clone --recursive https://github.com/Xu-Perry/SideLantern.git
 
 ---
 
+## 参与贡献
+
+欢迎提交 Pull Request、反馈或修复问题、完善文档、参与中英文本地化及跨平台测试。仓库结构、各模块构建与测试命令、兼容性准则以及 PR 规范请查阅 [CONTRIBUTING.zh-CN.md](CONTRIBUTING.zh-CN.md)（[English](CONTRIBUTING.md)）。
+
+---
+
 ## 上游与协议
 
 基于 [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine)、[moonlight-stream/moonlight-ios](https://github.com/moonlight-stream/moonlight-ios) 与 [moonlight-stream/moonlight-android](https://github.com/moonlight-stream/moonlight-android) 开发，遵循 **GNU General Public License v3.0** 协议，详见 [LICENSE](LICENSE)。
