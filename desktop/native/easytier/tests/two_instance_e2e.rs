@@ -827,8 +827,8 @@ async fn unreachable_peer_never_reports_running_and_real_listener_transitions_to
     client
         .handle_command(Command {
             kind: "start".to_string(),
-            network_name: net_name,
-            network_secret: net_secret,
+            network_name: net_name.clone(),
+            network_secret: net_secret.clone(),
             peers: Some(vec![format!("tcp://127.0.0.1:{host_listen_port}")]),
             listeners: Some(vec![]),
             state_dir: client_dir.path().to_string_lossy().to_string(),
@@ -850,6 +850,59 @@ async fn unreachable_peer_never_reports_running_and_real_listener_transitions_to
     assert_eq!(running_ev.phase.as_deref(), Some("running"));
     assert_eq!(running_ev.signaling_connected, Some(true));
     assert_eq!(running_ev.message, None);
+
+    // 3) Stop the signaling Host -> Client MUST drop out of "running" into "reconnecting"
+    //    with signalingConnected=false (stale OSPF routes must NOT keep phase="running").
+    tokio::time::timeout(Duration::from_secs(5), host.stop())
+        .await
+        .expect("host stop timed out");
+
+    let reconnecting_ev = client_rec
+        .wait_for(Duration::from_secs(15), |ev| {
+            ev.kind == "state"
+                && ev.phase.as_deref() == Some("reconnecting")
+                && ev.signaling_connected == Some(false)
+        })
+        .await;
+    assert_eq!(reconnecting_ev.phase.as_deref(), Some("reconnecting"));
+    assert_eq!(reconnecting_ev.signaling_connected, Some(false));
+
+    // 4) Restart the signaling Host on the same port -> Client MUST recover to phase="running".
+    let before_recover_len = client_rec.events.lock().unwrap().len();
+    host.handle_command(Command {
+        kind: "start".to_string(),
+        network_name: net_name,
+        network_secret: net_secret,
+        peers: Some(vec![]),
+        listeners: Some(vec![format!("tcp://127.0.0.1:{host_listen_port}")]),
+        state_dir: host_dir.path().to_string_lossy().to_string(),
+        hostname: "RealHub-sl-server".to_string(),
+        hosting_enabled: Some(false),
+        ..Default::default()
+    })
+    .await;
+
+    let recover_deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let recovered = {
+            let guard = client_rec.events.lock().unwrap();
+            guard[before_recover_len..].iter().any(|ev| {
+                ev.kind == "state"
+                    && ev.phase.as_deref() == Some("running")
+                    && ev.signaling_connected == Some(true)
+                    && ev.message.is_none()
+            })
+        };
+        if recovered {
+            break;
+        }
+        assert!(
+            Instant::now() < recover_deadline,
+            "client did not recover from reconnecting -> running; events: {:#?}",
+            &client_rec.events.lock().unwrap()[before_recover_len..]
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     tokio::time::timeout(Duration::from_secs(5), client.stop())
         .await

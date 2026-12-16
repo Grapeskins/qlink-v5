@@ -983,7 +983,7 @@ impl EasyTierHelper {
         let routes = instance.route_snapshots().await;
         let peer_snaps = instance.peer_snapshots().await;
 
-        let has_active_conn = has_active_connection(&node, &routes, &peer_snaps);
+        let has_active_conn = has_active_connection(&node, &peer_snaps);
         let mut peers = extract_peers(&node, &routes, &peer_snaps);
 
         // Apply cached discovered basePorts and update signaling connectivity tracking.
@@ -1010,7 +1010,9 @@ impl EasyTierHelper {
                 }
             }
             if has_active_conn {
-                guard.was_connected = true;
+                if node.ipv4_addr.is_some() {
+                    guard.was_connected = true;
+                }
                 guard.disconnected_since = None;
                 guard.last_connect_error = None;
             } else if guard.requires_signaling && guard.disconnected_since.is_none() {
@@ -1519,20 +1521,14 @@ fn positive_i32_to_u32(val: i32) -> Option<u32> {
     if val > 0 { Some(val as u32) } else { None }
 }
 
-/// Reports whether at least one remote signaling/peer connection or remote route is active.
-pub fn has_active_connection(
-    node: &NodeSnapshot,
-    routes: &[Route],
-    peer_snaps: &[PeerSnapshot],
-) -> bool {
-    let has_open_conn = peer_snaps
+/// Reports whether at least one remote signaling/peer tunnel connection is currently open.
+/// Intentionally ignores OSPF routes alone so stale routes after `PeerConnRemoved` never
+/// keep `phase="running"` alive when zero active tunnels exist.
+pub fn has_active_connection(node: &NodeSnapshot, peer_snaps: &[PeerSnapshot]) -> bool {
+    peer_snaps
         .iter()
         .filter(|snap| snap.peer_id != node.peer_id)
-        .any(|snap| snap.conns.iter().any(|conn| !conn.is_closed));
-    if has_open_conn {
-        return true;
-    }
-    routes.iter().any(|route| route.peer_id != node.peer_id)
+        .any(|snap| snap.conns.iter().any(|conn| !conn.is_closed))
 }
 
 fn format_connect_error(dst: &str, err_msg: &str) -> String {
@@ -1614,7 +1610,7 @@ fn build_state_event(inputs: StateEventInputs<'_>) -> Event {
     let (phase, message) = if is_running {
         ("running".to_string(), None)
     } else if requires_signaling {
-        let phase = if was_connected {
+        let phase = if was_connected && !has_active_conn {
             "reconnecting".to_string()
         } else {
             "starting".to_string()
@@ -1863,7 +1859,7 @@ mod tests {
             ipv6_public_addr_prefix: None,
         };
 
-        // Closed connections do NOT count as active signaling connectivity.
+        // Closed connections (even if stale routes exist elsewhere) do NOT count as active connectivity.
         let closed_snap = vec![PeerSnapshot {
             peer_id: 99,
             default_conn_id: None,
@@ -1873,7 +1869,7 @@ mod tests {
                 ..Default::default()
             }],
         }];
-        assert!(!has_active_connection(&node_with_ip, &[], &closed_snap));
+        assert!(!has_active_connection(&node_with_ip, &closed_snap));
 
         // Open connection to signaling/relay peer DOES count as active signaling connectivity.
         let open_snap = vec![PeerSnapshot {
@@ -1885,7 +1881,25 @@ mod tests {
                 ..Default::default()
             }],
         }];
-        assert!(has_active_connection(&node_with_ip, &[], &open_snap));
+        assert!(has_active_connection(&node_with_ip, &open_snap));
+
+        // Connected tunnel BEFORE DHCP assigns an IPv4 must stay "starting", never "reconnecting".
+        let mut node_without_ip = node_with_ip.clone();
+        node_without_ip.ipv4_addr = None;
+        let pre_dhcp_ev = build_state_event(StateEventInputs {
+            node: &node_without_ip,
+            peers: &[],
+            fallback_hostname: "self-sl-desktop",
+            hosting_enabled: true,
+            base_port: DEFAULT_BASE_PORT,
+            requires_signaling: true,
+            has_active_conn: true,
+            was_connected: false,
+            unreachable_msg: None,
+            inbound_err: None,
+        });
+        assert_eq!(pre_dhcp_ev.phase.as_deref(), Some("starting"));
+        assert_eq!(pre_dhcp_ev.signaling_connected, Some(true));
 
         // Local DHCP IP alone with requires_signaling == true MUST NOT report running!
         let starting_ev = build_state_event(StateEventInputs {
