@@ -1,4 +1,5 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,7 +49,12 @@ impl EventRecorder {
 }
 
 fn find_free_base_port() -> u16 {
-    for candidate in (52100u16..59000u16).step_by(40) {
+    static NEXT_CANDIDATE: AtomicU16 = AtomicU16::new(52100);
+    for _ in 0..170 {
+        let candidate = NEXT_CANDIDATE.fetch_add(40, Ordering::Relaxed);
+        if candidate >= 59000 {
+            break;
+        }
         let tcp_ports = [candidate - 5, candidate, candidate + 1, candidate + 21];
         let udp_ports = [candidate + 9, candidate + 10, candidate + 11];
         let mut ok = true;
