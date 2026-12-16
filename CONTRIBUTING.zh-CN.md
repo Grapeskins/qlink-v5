@@ -81,7 +81,7 @@ cd desktop/native/tsnet-mobile
 
 ### 主机串流引擎（`src/`）
 
-所有 CMake 构建目录请统一以 `cmake-build-` 为前缀。
+所有 CMake 构建目录请统一以 `cmake-build-` 为前缀。本地 CMake 构建会通过 [cmake/prep/build_version.cmake](cmake/prep/build_version.cmake) 自动从 Git 推导版本信息；仅在 CI 或发布构建中同时设置 `BUILD_VERSION`、`BRANCH` 与 `COMMIT` 时才会显式写入版本号。
 
 #### macOS（arm64，macOS 15.0+）
 
@@ -102,7 +102,6 @@ opus_root="$(brew --prefix opus)"
 export CPPFLAGS="${CPPFLAGS:+${CPPFLAGS} }-I${icu4c_root}/include"
 export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-L${icu4c_root}/lib"
 export LIBRARY_PATH="${icu4c_root}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}"
-export BUILD_VERSION="$(node -p "require('./desktop/package.json').version")"
 
 cmake \
   -B cmake-build-ci \
@@ -145,11 +144,9 @@ pacman -S --needed \
   mingw-w64-ucrt-x86_64-toolchain
 ```
 
-配置并构建：
+配置并构建（Windows CI 使用 `-DBUILD_TESTS=OFF` 构建主机引擎；本地构建可如下开启 `-DBUILD_TESTS=ON` 以编译并运行 `test_sunshine.exe`）：
 
 ```bash
-export BUILD_VERSION="$(node -p "require('./desktop/package.json').version")"
-
 cmake \
   -B cmake-build-ci \
   -G Ninja \
@@ -249,10 +246,15 @@ Gradle 会自动下载并校验 `tsnet-mobile.aar`；如需使用本地编译的
 ## 工程与兼容性准则
 
 - **保持与原版 Moonlight 的开放兼容**：SideLantern 必须持续兼容原版 Moonlight 客户端和标准 Sunshine 主机。新增的接口、参数、请求头或返回字段都必须保持向后兼容，并在对端不支持 SideLantern 扩展时优雅降级。
+- **主机自定义端口与 Sunshine 共存**：主机端口处理必须遵循 [docs/superpowers/specs/2026-12-14-custom-host-port.md](docs/superpowers/specs/2026-12-14-custom-host-port.md) 中的不变量：
+  - 默认主机基础端口保持为 `47989`，确保与原版 Moonlight 客户端零配置兼容。
+  - 共存 / 开发预设端口为 `48989`，便于与上游 Sunshine 或其他分支在同一台机器上并行运行。
+  - 合法的自定义基础端口范围为 `1029–65514`（含端点，确保派生端口落在 `1024–65535` 之间）。
+  - 内置 `tsnet` 在 Tailnet 虚拟网卡上保留只读发现端口 `47980`，因此桌面端端口校验需排除 `{47959, 47980, 47985}`（其派生 TCP 端口会与 `47980` 冲突）。
 - **跨端协议与状态机保持同步**：涉及协议、配对、显示模式、文件传输、路由选择或生命周期状态机的改动，需与 [docs/superpowers/specs/](docs/superpowers/specs/) 中的设计规范保持一致；如变更跨端契约，请同步更新对应规范文档或新增说明。
 - **中英文本地化**：SideLantern 直接在 PR 中维护**英文**与**简体中文**文案（不使用外部翻译平台）。新增或修改面向用户的界面文案时，请在同一个 PR 中同步更新中英文：
   - **桌面端**：`desktop/renderer/i18n.js`
-  - **iOS / iPadOS**：`clients/ios/Limelight/zh-Hans.lproj`（及对应的英文基准文案）
+  - **iOS / iPadOS**：`clients/ios/Limelight/en.lproj` 与 `clients/ios/Limelight/zh-Hans.lproj`
   - **Android**：`clients/android/app/src/main/res/values-zh-rCN/`（及默认 `values/` 文案）
 
 ---
@@ -291,7 +293,7 @@ Gradle 会自动下载并校验 `tsnet-mobile.aar`；如需使用本地编译的
 | **Go (tsnet & tsnet-mobile) Tests**（`go-tests`） | `ubuntu-latest` | 在 `desktop/native/tsnet/` 与 `desktop/native/tsnet-mobile/` 中执行 `go test -mod=readonly -race ./...`。 |
 | **Android Unit Tests**（`android-unit-tests`） | `ubuntu-latest` | Temurin JDK 21，在 `clients/android/` 中执行 `./gradlew testNonRootDebugUnitTest --stacktrace`。 |
 | **macOS Host & Player Build / Tests**（`macos-build-and-test`） | `macos-15` | 构建主机引擎（`arm64`、`-Werror`）并运行 `test_sunshine`，构建原生播放器并运行 `ctest`。 |
-| **Windows x64 Host & Player Build**（`windows-build`） | `windows-latest` | MSYS2 UCRT64 构建主机引擎（`x64`、`-Werror`），构建原生播放器并运行 `ctest`。 |
+| **Windows x64 Host & Player Build**（`windows-build`） | `windows-latest` | MSYS2 UCRT64 构建主机引擎（`x64`、`-Werror`、`-DBUILD_TESTS=OFF`），构建原生播放器并运行 `ctest`。 |
 
 ### 开源协议
 

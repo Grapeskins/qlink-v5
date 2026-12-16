@@ -81,7 +81,7 @@ This writes `clients/ios/Frameworks/TsnetMobile.xcframework` and `clients/androi
 
 ### Host Engine (`src/`)
 
-Always prefix CMake build directories with `cmake-build-`.
+Always prefix CMake build directories with `cmake-build-`. Local CMake builds automatically derive version metadata from Git via [cmake/prep/build_version.cmake](cmake/prep/build_version.cmake); explicit `BUILD_VERSION` stamping is only used in CI and release builds when `BRANCH` and `COMMIT` are set alongside it.
 
 #### macOS (arm64, macOS 15.0+)
 
@@ -102,7 +102,6 @@ opus_root="$(brew --prefix opus)"
 export CPPFLAGS="${CPPFLAGS:+${CPPFLAGS} }-I${icu4c_root}/include"
 export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-L${icu4c_root}/lib"
 export LIBRARY_PATH="${icu4c_root}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}"
-export BUILD_VERSION="$(node -p "require('./desktop/package.json').version")"
 
 cmake \
   -B cmake-build-ci \
@@ -145,11 +144,9 @@ pacman -S --needed \
   mingw-w64-ucrt-x86_64-toolchain
 ```
 
-Configure and build:
+Configure and build (Windows CI configures the host engine with `-DBUILD_TESTS=OFF`; local builds can enable `-DBUILD_TESTS=ON` as shown below to build and run `test_sunshine.exe`):
 
 ```bash
-export BUILD_VERSION="$(node -p "require('./desktop/package.json').version")"
-
 cmake \
   -B cmake-build-ci \
   -G Ninja \
@@ -249,10 +246,15 @@ Gradle automatically downloads and verifies `tsnet-mobile.aar`. Pass `-x fetchTs
 ## Engineering & Compatibility Guidelines
 
 - **Open Compatibility with Standard Moonlight Clients**: SideLantern must remain compatible with standard Moonlight clients and standard Sunshine hosts. New API endpoints, query parameters, headers, or payload fields must preserve backward compatibility and degrade gracefully when either peer does not implement SideLantern extensions.
+- **Host Custom Port & Sunshine Coexistence**: Keep host port handling aligned with [docs/superpowers/specs/2026-12-14-custom-host-port.md](docs/superpowers/specs/2026-12-14-custom-host-port.md):
+  - The default host base port remains `47989` for zero-config compatibility with standard Moonlight clients.
+  - The coexistence / development preset is `48989` for running alongside upstream Sunshine or another fork.
+  - Valid custom base ports are `1029–65514` (inclusive, guaranteeing derived ports stay within `1024–65535`).
+  - Embedded `tsnet` reserves read-only discovery port `47980` on the Tailnet virtual interface, so desktop port validation excludes `{47959, 47980, 47985}` (whose derived TCP ports collide with `47980`).
 - **Cross-Platform Specs**: Protocol, pairing, display-mode, file-transfer, routing, and lifecycle state-machine changes must stay aligned with the design documents in [docs/superpowers/specs/](docs/superpowers/specs/). Update the corresponding specification (or add a new one) when changing cross-platform contracts.
 - **Localization (English & Simplified Chinese)**: SideLantern maintains **English** and **Simplified Chinese** directly in pull requests—no external translation service is used. When adding or modifying user-facing UI strings, update both languages in the same PR:
   - **Desktop**: `desktop/renderer/i18n.js`
-  - **iOS / iPadOS**: `clients/ios/Limelight/zh-Hans.lproj` (alongside the English base strings)
+  - **iOS / iPadOS**: `clients/ios/Limelight/en.lproj` and `clients/ios/Limelight/zh-Hans.lproj`
   - **Android**: `clients/android/app/src/main/res/values-zh-rCN/` (alongside default `values/` strings)
 
 ---
@@ -291,7 +293,7 @@ Every pull request targeting `master` runs the following 5 jobs defined in [.git
 | **Go (tsnet & tsnet-mobile) Tests** (`go-tests`) | `ubuntu-latest` | `go test -mod=readonly -race ./...` in `desktop/native/tsnet/` and `desktop/native/tsnet-mobile/`. |
 | **Android Unit Tests** (`android-unit-tests`) | `ubuntu-latest` | Temurin JDK 21, `./gradlew testNonRootDebugUnitTest --stacktrace` in `clients/android/`. |
 | **macOS Host & Player Build / Tests** (`macos-build-and-test`) | `macos-15` | Host engine (`arm64`, `-Werror`) + `test_sunshine`, native player + `ctest`. |
-| **Windows x64 Host & Player Build** (`windows-build`) | `windows-latest` | MSYS2 UCRT64 host engine (`x64`, `-Werror`), native player + `ctest`. |
+| **Windows x64 Host & Player Build** (`windows-build`) | `windows-latest` | MSYS2 UCRT64 host engine (`x64`, `-Werror`, `-DBUILD_TESTS=OFF`), native player + `ctest`. |
 
 ### License
 
