@@ -9,6 +9,7 @@
 
 // standard includes
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -74,6 +75,21 @@ namespace {
         .m_hdr_state = std::nullopt,
       },
     };
+  }
+
+  /**
+   * @brief Build a synthetic CoreGraphics display name guaranteed not to collide with the live main display ID.
+   *
+   * @param base_id Candidate sentinel numeric display ID.
+   * @return Decimal display name distinct from `platf::macos::lock_screen::main_online_display_name()`.
+   */
+  std::string make_sentinel_display_name(std::uint32_t base_id) {
+    const auto live_main = platf::macos::lock_screen::main_online_display_name();
+    auto candidate = std::to_string(base_id);
+    if (candidate == live_main) {
+      candidate = std::to_string(base_id + 100U);
+    }
+    return candidate;
   }
 
   /**
@@ -267,25 +283,27 @@ TEST_F(LockScreenHttpsTest, LegacyLockScreenEndpointsAreNotRegistered) {
 }
 
 TEST(MacOsLockScreenTest, ValidateStreamRequestWakesAsleepDisplayAndRetriesUntilActive) {
-  display_wake_test_guard_t guard;
-  config::video.output_name = "edid-ext";
-
+  const auto main_display_name = make_sentinel_display_name(999901);
+  const auto ext_display_name = make_sentinel_display_name(999902);
   std::atomic<int> wake_count {0};
   std::atomic<bool> wake_triggered {false};
   std::atomic<int> post_wake_polls {0};
+
+  display_wake_test_guard_t guard;
+  config::video.output_name = "edid-ext";
 
   const auto persistence = display_device::test_make_watched_persistence();
   auto manager = std::make_unique<wake_test_settings_manager_t>([&]() -> display_device::EnumeratedDeviceList {
     // Simulate CoreGraphics taking one additional poll after wake to flip CGDisplayIsActive to 1.
     if (wake_triggered.load() && post_wake_polls.fetch_add(1) >= 1) {
       return {
-        make_active_display("edid-main", "1", true, 0),
-        make_active_display("edid-ext", "2", false, 1920),
+        make_active_display("edid-main", main_display_name, true, 0),
+        make_active_display("edid-ext", ext_display_name, false, 1920),
       };
     }
     return {
-      make_asleep_online_display("edid-main", "1"),
-      make_asleep_online_display("edid-ext", "2"),
+      make_asleep_online_display("edid-main", main_display_name),
+      make_asleep_online_display("edid-ext", ext_display_name),
     };
   });
   display_device::test_install_settings_manager(std::move(manager), persistence);
@@ -307,7 +325,7 @@ TEST(MacOsLockScreenTest, ValidateStreamRequestWakesAsleepDisplayAndRetriesUntil
     const auto result = nvhttp::test_support::validate_stream_request({{"sidelantern_mode", "primary"}}, tree);
     EXPECT_TRUE(result.accepted);
     EXPECT_EQ(result.device_id, "edid-main");
-    EXPECT_EQ(result.display_name, "1");
+    EXPECT_EQ(result.display_name, main_display_name);
     EXPECT_TRUE(result.display_woken);
     EXPECT_EQ(wake_count.load(), 1);
     EXPECT_GE(post_wake_polls.load(), 2);
@@ -323,7 +341,7 @@ TEST(MacOsLockScreenTest, ValidateStreamRequestWakesAsleepDisplayAndRetriesUntil
     const auto result = nvhttp::test_support::validate_stream_request({{"sidelantern_mode", "extend"}}, tree);
     EXPECT_TRUE(result.accepted);
     EXPECT_EQ(result.device_id, "edid-ext");
-    EXPECT_EQ(result.display_name, "2");
+    EXPECT_EQ(result.display_name, ext_display_name);
     EXPECT_TRUE(result.display_woken);
     EXPECT_EQ(wake_count.load(), 1);
     EXPECT_GE(post_wake_polls.load(), 2);
@@ -351,13 +369,132 @@ TEST(MacOsLockScreenTest, ValidateStreamRequestWakesAsleepDisplayAndRetriesUntil
   }
 }
 
+TEST(MacOsLockScreenTest, ValidateStreamRequestWakesAndRetriesAsleepPhysicalSecondary) {
+  const auto main_display_name = make_sentinel_display_name(999901);
+  const auto ext_display_name = make_sentinel_display_name(999902);
+  const auto extra_display_name = make_sentinel_display_name(999903);
+  std::atomic<int> wake_count {0};
+  std::atomic<bool> wake_triggered {false};
+  std::atomic<int> post_wake_polls {0};
+  std::atomic<bool> primary_initially_active {false};
+  std::atomic<bool> secondary_never_wakes {false};
+  std::atomic<bool> include_unrelated_asleep {false};
+
+  display_wake_test_guard_t guard;
+  config::video.output_name = "edid-ext";
+
+  const auto persistence = display_device::test_make_watched_persistence();
+  auto manager = std::make_unique<wake_test_settings_manager_t>([&]() -> display_device::EnumeratedDeviceList {
+    display_device::EnumeratedDeviceList devices;
+    const bool woke = wake_triggered.load();
+    const int poll = woke ? post_wake_polls.fetch_add(1) : -1;
+
+    const bool primary_active = primary_initially_active.load() || woke;
+    if (primary_active) {
+      devices.push_back(make_active_display("edid-main", main_display_name, true, 0));
+    } else {
+      devices.push_back(make_asleep_online_display("edid-main", main_display_name));
+    }
+
+    const bool secondary_active = !secondary_never_wakes.load() && woke && poll >= 1;
+    if (secondary_active) {
+      devices.push_back(make_active_display("edid-ext", ext_display_name, false, 1920));
+    } else {
+      devices.push_back(make_asleep_online_display("edid-ext", ext_display_name));
+    }
+
+    if (include_unrelated_asleep.load()) {
+      devices.push_back(make_asleep_online_display("edid-extra", extra_display_name));
+    }
+    return devices;
+  });
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  platf::macos::lock_screen::wake_options_t opts;
+  opts.timeout_ms = 200;
+  opts.poll_interval_ms = 5;
+  opts.wake_display_fn = [&]() {
+    wake_count.fetch_add(1);
+    wake_triggered.store(true);
+  };
+  opts.is_display_asleep_fn = []() {
+    return false;
+  };
+  platf::macos::lock_screen::test_support::set_default_wake_options(opts);
+
+  // Staggered wake: both asleep -> wake -> primary wakes on poll 0 while physical secondary stays asleep -> secondary wakes on poll 1.
+  {
+    boost::property_tree::ptree tree;
+    const auto result = nvhttp::test_support::validate_stream_request({{"sidelantern_mode", "extend"}}, tree);
+    EXPECT_TRUE(result.accepted);
+    EXPECT_EQ(result.device_id, "edid-ext");
+    EXPECT_EQ(result.display_name, ext_display_name);
+    EXPECT_TRUE(result.display_woken);
+    EXPECT_EQ(wake_count.load(), 1);
+    EXPECT_GE(post_wake_polls.load(), 2);
+  }
+
+  // Primary already active while configured physical secondary is asleep (`needs_activation && !is_mttvdd`): wakes and retries until active.
+  wake_count.store(0);
+  wake_triggered.store(false);
+  post_wake_polls.store(0);
+  primary_initially_active.store(true);
+  {
+    boost::property_tree::ptree tree;
+    const auto result = nvhttp::test_support::validate_stream_request({{"sidelantern_mode", "extend"}}, tree);
+    EXPECT_TRUE(result.accepted);
+    EXPECT_EQ(result.device_id, "edid-ext");
+    EXPECT_EQ(result.display_name, ext_display_name);
+    EXPECT_TRUE(result.display_woken);
+    EXPECT_EQ(wake_count.load(), 1);
+    EXPECT_GE(post_wake_polls.load(), 2);
+  }
+
+  // Requested target already active while an unrelated physical display is asleep: must not wake or poll.
+  wake_count.store(0);
+  include_unrelated_asleep.store(true);
+  {
+    boost::property_tree::ptree tree;
+    const auto primary_result = nvhttp::test_support::validate_stream_request({{"sidelantern_mode", "primary"}}, tree);
+    EXPECT_TRUE(primary_result.accepted);
+    EXPECT_EQ(primary_result.device_id, "edid-main");
+    EXPECT_FALSE(primary_result.display_woken);
+    EXPECT_EQ(wake_count.load(), 0);
+
+    const auto extend_result = nvhttp::test_support::validate_stream_request({{"sidelantern_mode", "extend"}}, tree);
+    EXPECT_TRUE(extend_result.accepted);
+    EXPECT_EQ(extend_result.device_id, "edid-ext");
+    EXPECT_FALSE(extend_result.display_woken);
+    EXPECT_EQ(wake_count.load(), 0);
+  }
+  include_unrelated_asleep.store(false);
+
+  // Physical secondary remains asleep past wake timeout: rejects cleanly with 503 secondary_display_unavailable.
+  opts.timeout_ms = 25;
+  platf::macos::lock_screen::test_support::set_default_wake_options(opts);
+  wake_count.store(0);
+  wake_triggered.store(false);
+  post_wake_polls.store(0);
+  secondary_never_wakes.store(true);
+  {
+    boost::property_tree::ptree tree;
+    const auto result = nvhttp::test_support::validate_stream_request({{"sidelantern_mode", "extend"}}, tree);
+    EXPECT_FALSE(result.accepted);
+    EXPECT_EQ(tree.get<int>("root.<xmlattr>.status_code"), 503);
+    EXPECT_EQ(tree.get<std::string>("root.sidelantern_reason"), "secondary_display_unavailable");
+    EXPECT_EQ(wake_count.load(), 1);
+  }
+}
+
 TEST(MacOsLockScreenTest, ValidateStreamRequestDoesNotWakeForInvalidOrUnsupportedModes) {
+  const auto main_display_name = make_sentinel_display_name(999901);
+  std::atomic<int> wake_count {0};
+
   display_wake_test_guard_t guard;
 
-  std::atomic<int> wake_count {0};
   const auto persistence = display_device::test_make_watched_persistence();
-  auto manager = std::make_unique<wake_test_settings_manager_t>([]() -> display_device::EnumeratedDeviceList {
-    return {make_asleep_online_display("edid-main", "1")};
+  auto manager = std::make_unique<wake_test_settings_manager_t>([&]() -> display_device::EnumeratedDeviceList {
+    return {make_asleep_online_display("edid-main", main_display_name)};
   });
   display_device::test_install_settings_manager(std::move(manager), persistence);
 
@@ -392,12 +529,14 @@ TEST(MacOsLockScreenTest, ValidateStreamRequestDoesNotWakeForInvalidOrUnsupporte
 }
 
 TEST(MacOsLockScreenTest, ValidateStreamRequestRejects503WhenDisplayRemainsAsleepAfterWakeTimeout) {
+  const auto main_display_name = make_sentinel_display_name(999901);
+  std::atomic<int> wake_count {0};
+
   display_wake_test_guard_t guard;
 
-  std::atomic<int> wake_count {0};
   const auto persistence = display_device::test_make_watched_persistence();
-  auto manager = std::make_unique<wake_test_settings_manager_t>([]() -> display_device::EnumeratedDeviceList {
-    return {make_asleep_online_display("edid-main", "1")};
+  auto manager = std::make_unique<wake_test_settings_manager_t>([&]() -> display_device::EnumeratedDeviceList {
+    return {make_asleep_online_display("edid-main", main_display_name)};
   });
   display_device::test_install_settings_manager(std::move(manager), persistence);
 
@@ -421,6 +560,18 @@ TEST(MacOsLockScreenTest, ValidateStreamRequestRejects503WhenDisplayRemainsAslee
 }
 
 TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly) {
+  // Declare reference-captured state before guards, server, and worker thread so teardown always outlives them.
+  const auto main_display_name = make_sentinel_display_name(999901);
+  const auto ext_display_name = make_sentinel_display_name(999902);
+  std::atomic<int> wake_count {0};
+  std::atomic<bool> display_awake {false};
+  std::atomic<bool> secondary_awake {false};
+  std::atomic<bool> headless {false};
+  std::atomic<bool> single_display_only {false};
+  std::atomic<bool> stagger_secondary_wake {false};
+  std::atomic<bool> block_secondary_wake {false};
+  std::atomic<int> post_wake_polls {0};
+
   display_wake_test_guard_t display_guard;
   const int original_lan_encryption_mode = config::stream.lan_encryption_mode;
   auto restore_encryption = util::fail_guard([&]() {
@@ -428,6 +579,50 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
   });
   config::stream.lan_encryption_mode = config::ENCRYPTION_MODE_MANDATORY;
   config::video.output_name = "edid-ext";
+
+  const auto persistence = display_device::test_make_watched_persistence();
+  auto manager = std::make_unique<wake_test_settings_manager_t>([&]() -> display_device::EnumeratedDeviceList {
+    if (headless.load()) {
+      return {};
+    }
+    if (display_awake.load()) {
+      if (single_display_only.load()) {
+        return {make_active_display("edid-main", main_display_name, true, 0)};
+      }
+      bool ext_active = secondary_awake.load();
+      if (!ext_active && stagger_secondary_wake.load() && !block_secondary_wake.load() && post_wake_polls.fetch_add(1) >= 1) {
+        secondary_awake.store(true);
+        ext_active = true;
+      }
+      return {
+        make_active_display("edid-main", main_display_name, true, 0),
+        ext_active ? make_active_display("edid-ext", ext_display_name, false, 1920) : make_asleep_online_display("edid-ext", ext_display_name),
+      };
+    }
+    if (single_display_only.load()) {
+      return {make_asleep_online_display("edid-main", main_display_name)};
+    }
+    return {
+      make_asleep_online_display("edid-main", main_display_name),
+      make_asleep_online_display("edid-ext", ext_display_name),
+    };
+  });
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  platf::macos::lock_screen::wake_options_t opts;
+  opts.timeout_ms = 200;
+  opts.poll_interval_ms = 5;
+  opts.wake_display_fn = [&]() {
+    wake_count.fetch_add(1);
+    display_awake.store(true);
+    if (!stagger_secondary_wake.load() && !block_secondary_wake.load()) {
+      secondary_awake.store(true);
+    }
+  };
+  opts.is_display_asleep_fn = [&]() {
+    return !display_awake.load();
+  };
+  platf::macos::lock_screen::test_support::set_default_wake_options(opts);
 
   const auto server_creds = crypto::gen_creds("Sunshine lock-screen test host", 2048);
   const auto client_creds = test_utils::certificates::generate_ca_credentials("Sunshine lock-screen client");
@@ -464,51 +659,11 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
   const auto address = "127.0.0.1:" + std::to_string(port);
   const auto request_get = [&](const std::string &path) {
     SimpleWeb::Client<SimpleWeb::HTTPS> client {address, false, client_cert.string(), client_key.string()};
-    client.config.timeout = client.config.timeout_connect = 2;
+    client.config.timeout_connect = 5;
+    client.config.timeout = 15;
     const auto response = client.request("GET", path);
     return response->content.string();
   };
-
-  std::atomic<int> wake_count {0};
-  std::atomic<bool> display_awake {false};
-  std::atomic<bool> headless {false};
-  std::atomic<bool> single_display_only {false};
-
-  const auto persistence = display_device::test_make_watched_persistence();
-  auto manager = std::make_unique<wake_test_settings_manager_t>([&]() -> display_device::EnumeratedDeviceList {
-    if (headless.load()) {
-      return {};
-    }
-    if (display_awake.load()) {
-      if (single_display_only.load()) {
-        return {make_active_display("edid-main", "1", true, 0)};
-      }
-      return {
-        make_active_display("edid-main", "1", true, 0),
-        make_active_display("edid-ext", "2", false, 1920),
-      };
-    }
-    if (single_display_only.load()) {
-      return {make_asleep_online_display("edid-main", "1")};
-    }
-    return {
-      make_asleep_online_display("edid-main", "1"),
-      make_asleep_online_display("edid-ext", "2"),
-    };
-  });
-  display_device::test_install_settings_manager(std::move(manager), persistence);
-
-  platf::macos::lock_screen::wake_options_t opts;
-  opts.timeout_ms = 200;
-  opts.poll_interval_ms = 5;
-  opts.wake_display_fn = [&]() {
-    wake_count.fetch_add(1);
-    display_awake.store(true);
-  };
-  opts.is_display_asleep_fn = [&]() {
-    return !display_awake.load();
-  };
-  platf::macos::lock_screen::test_support::set_default_wake_options(opts);
 
   // Passive /sidelantern/v1/stream-modes probe while asleep reports primary (and extend) available without waking.
   {
@@ -566,10 +721,26 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
     EXPECT_EQ(wake_count.load(), 0);
   }
 
+  // Vanilla Moonlight /launch (no sidelantern_mode) while asleep still wakes the display.
+  {
+    auto restore_output = util::fail_guard([&]() {
+      config::video.output_name = "edid-ext";
+    });
+    config::video.output_name.clear();
+    wake_count.store(0);
+    display_awake.store(false);
+    secondary_awake.store(false);
+    const auto body = request_get("/launch?appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646");
+    EXPECT_EQ(wake_count.load(), 1) << body;
+    EXPECT_EQ(body.find("primary_display_unavailable"), std::string::npos) << body;
+    EXPECT_EQ(body.find("secondary_display_unavailable"), std::string::npos) << body;
+  }
+
   // /launch with primary and extend while asleep wakes once and advances past mode validation (hitting mandatory encryption 403, not 503).
   for (const auto *mode : {"primary", "extend"}) {
     wake_count.store(0);
     display_awake.store(false);
+    secondary_awake.store(false);
     const std::string path = std::string {"/launch?sidelantern_mode="} + mode + "&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646";
     const auto body = request_get(path);
     EXPECT_EQ(wake_count.load(), 1) << "mode=" << mode << " body=" << body;
@@ -578,7 +749,38 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
     EXPECT_NE(body.find("status_code=\"403\""), std::string::npos) << body;
   }
 
-  // /resume with a running placebo app while asleep wakes once and advances past mode validation.
+  // Staggered-wake /launch with extend: wakes and retries until physical secondary becomes active.
+  {
+    wake_count.store(0);
+    display_awake.store(false);
+    secondary_awake.store(false);
+    post_wake_polls.store(0);
+    stagger_secondary_wake.store(true);
+    const auto body = request_get("/launch?sidelantern_mode=extend&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646");
+    EXPECT_EQ(wake_count.load(), 1) << body;
+    EXPECT_GE(post_wake_polls.load(), 2);
+    EXPECT_NE(body.find("status_code=\"403\""), std::string::npos) << body;
+    stagger_secondary_wake.store(false);
+  }
+
+  // /launch with extend when physical secondary never wakes returns 503 secondary_display_unavailable.
+  {
+    opts.timeout_ms = 25;
+    platf::macos::lock_screen::test_support::set_default_wake_options(opts);
+    wake_count.store(0);
+    display_awake.store(true);
+    secondary_awake.store(false);
+    block_secondary_wake.store(true);
+    const auto body = request_get("/launch?sidelantern_mode=extend&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646");
+    EXPECT_EQ(wake_count.load(), 1) << body;
+    EXPECT_NE(body.find("status_code=\"503\""), std::string::npos) << body;
+    EXPECT_NE(body.find("secondary_display_unavailable"), std::string::npos) << body;
+    block_secondary_wake.store(false);
+    opts.timeout_ms = 200;
+    platf::macos::lock_screen::test_support::set_default_wake_options(opts);
+  }
+
+  // /launch and /resume behavior while a placebo app is already running.
   {
     auto saved_proc = std::move(proc::proc);
     auto restore_proc = util::fail_guard([&]() {
@@ -593,9 +795,33 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
     ASSERT_EQ(proc::proc.execute(42, dummy_session), 0);
     ASSERT_EQ(proc::proc.running(), 42);
 
+    // Already-running-app /launch must not wake the display.
+    {
+      wake_count.store(0);
+      display_awake.store(false);
+      secondary_awake.store(false);
+      const auto already_running = request_get("/launch?sidelantern_mode=primary&appid=0&localAudioPlayMode=1&rikeyid=1&rikey=46464646464646464646464646464646");
+      EXPECT_NE(already_running.find("status_code=\"400\""), std::string::npos) << already_running;
+      EXPECT_NE(already_running.find("An app is already running on this host"), std::string::npos) << already_running;
+      EXPECT_EQ(wake_count.load(), 0);
+    }
+
+    // Missing required parameters on /resume must not wake the display.
+    {
+      wake_count.store(0);
+      display_awake.store(false);
+      secondary_awake.store(false);
+      const auto missing_resume = request_get("/resume?sidelantern_mode=primary");
+      EXPECT_NE(missing_resume.find("status_code=\"400\""), std::string::npos) << missing_resume;
+      EXPECT_NE(missing_resume.find("Missing a required resume parameter"), std::string::npos) << missing_resume;
+      EXPECT_EQ(wake_count.load(), 0);
+    }
+
+    // /resume with a running placebo app while asleep wakes once and advances past mode validation.
     for (const auto *mode : {"primary", "extend"}) {
       wake_count.store(0);
       display_awake.store(false);
+      secondary_awake.store(false);
       const std::string path = std::string {"/resume?sidelantern_mode="} + mode + "&rikeyid=1&rikey=46464646464646464646464646464646";
       const auto body = request_get(path);
       EXPECT_EQ(wake_count.load(), 1) << "mode=" << mode << " body=" << body;

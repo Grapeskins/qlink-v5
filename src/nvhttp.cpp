@@ -1751,28 +1751,31 @@ namespace nvhttp {
     }
 
     /**
-     * @brief Check whether a macOS display-mode failure could be caused by an asleep display.
+     * @brief Check whether a macOS stream-display resolution result could be resolved by waking an asleep display.
      *
-     * @param devices Display topology snapshot that produced `reason`.
+     * @param devices Display topology snapshot that produced `display`.
      * @param virtual_targets Verified SideLantern virtual display IDs.
-     * @param reason Rejection reason returned by @ref mode_display.
-     * @return True when waking the display and re-enumerating may resolve the failure.
+     * @param display Resolution result returned by @ref mode_display.
+     * @return True when waking the display and re-enumerating may activate the requested display.
      */
     bool should_wake_and_retry_display(
       const display_device::EnumeratedDeviceList &devices,
       const display_device::StringSet &virtual_targets,
-      std::string_view reason
+      const display_device::stream_display_t &display
     ) {
-      if (reason == "primary_display_unavailable") {
+      if (display.reason.empty()) {
+        return display.needs_activation && !display.is_mttvdd;
+      }
+      if (display.reason == "primary_display_unavailable") {
         return true;
       }
-      if (reason != "secondary_display_unavailable") {
+      if (display.reason != "secondary_display_unavailable") {
         return false;
       }
       if (!has_active_primary_display(devices)) {
         return true;
       }
-      return std::ranges::any_of(devices, [&](const auto &device) {
+      return !config::video.output_name.empty() && std::ranges::any_of(devices, [&](const auto &device) {
         return is_inactive_online_physical_display(device, virtual_targets);
       });
     }
@@ -1926,7 +1929,7 @@ namespace nvhttp {
       auto display = mode_display(mode, devices, virtual_targets);
       bool display_woken = false;
 #ifdef __APPLE__
-      if (!display.reason.empty() && should_wake_and_retry_display(devices, virtual_targets, display.reason)) {
+      if (should_wake_and_retry_display(devices, virtual_targets, display)) {
         wake_display_for_stream();
         display_woken = true;
 
@@ -1936,7 +1939,7 @@ namespace nvhttp {
           const auto refreshed_targets = mode == stream_mode_e::primary ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
           const auto refreshed_devices = display_device::enumerate_stream_devices();
           display = mode_display(mode, refreshed_devices, refreshed_targets);
-          if (display.reason.empty() || !should_wake_and_retry_display(refreshed_devices, refreshed_targets, display.reason)) {
+          if (!should_wake_and_retry_display(refreshed_devices, refreshed_targets, display)) {
             break;
           }
           const auto now = std::chrono::steady_clock::now();
@@ -1946,6 +1949,9 @@ namespace nvhttp {
           const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
           std::this_thread::sleep_for(std::min(retry_interval, remaining));
         }
+      }
+      if (display.reason.empty() && display.needs_activation && !display.is_mttvdd) {
+        display.reason = "secondary_display_unavailable";
       }
 #endif
       if (!display.reason.empty()) {
