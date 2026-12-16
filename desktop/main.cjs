@@ -1032,15 +1032,16 @@ function registerIpc() {
             h => h.paired && h.serverCertPem && h.uniqueId && h.uniqueId.trim().toLowerCase() === infoUidLower
           );
           if (existingPaired) {
+            const existingUidLower = existingPaired.uniqueId.trim().toLowerCase();
             const verifiedInfo = await gamestream.fetchServerInfo(
               {...pairEndpoint, serverCertPem: existingPaired.serverCertPem},
               identity,
-              {timeoutMs: 5000, signal: controller.signal}
+              {timeoutMs: 5000, signal: controller.signal, requireHttps: true}
             ).catch(() => null);
             if (
               verifiedInfo?.pairStatus === true &&
               verifiedInfo.uniqueId &&
-              verifiedInfo.uniqueId.trim().toLowerCase() === infoUidLower
+              verifiedInfo.uniqueId.trim().toLowerCase() === existingUidLower
             ) {
               await clientStore.markHostPaired(saved.id, {
                 serverCertPem: existingPaired.serverCertPem,
@@ -1150,6 +1151,7 @@ function registerIpc() {
       }
 
       let endpoint = null;
+      let savedHost = null;
       try {
         endpoint = await resolveEndpointForDevice(device);
         logDesktop(
@@ -1197,7 +1199,7 @@ function registerIpc() {
           await networkRouter.setTargetRtspKey(session.riKeyHex, endpoint.providerId);
         }
 
-        await clientStore.upsertHost({
+        savedHost = await clientStore.upsertHost({
           id: device.id,
           name: device.name,
           address: device.address,
@@ -1211,10 +1213,10 @@ function registerIpc() {
           serverCertPem: device.serverCertPem,
           manual: device.manual
         });
-        await clientStore.markRecentHost(device.id);
+        await clientStore.markRecentHost(savedHost.id);
 
         activeRemoteSession = {
-          hostId: device.id,
+          hostId: savedHost.id,
           hostName: device.name,
           targetIp: device.address,
           basePort: device.port,
@@ -1225,7 +1227,7 @@ function registerIpc() {
         };
 
         await player.start({
-          hostId: device.id,
+          hostId: savedHost.id,
           hostName: device.name,
           appTitle,
           hostAddress: activeEndpoint.host,
@@ -1258,7 +1260,7 @@ function registerIpc() {
         return state();
       } catch (error) {
         if (endpoint?.isOverlay && !isPlayerActive()) {
-          if (activeRemoteSession?.hostId === device.id) {
+          if (activeRemoteSession?.hostId === (savedHost?.id || device.id)) {
             activeRemoteSession = null;
           }
           await networkRouter.clearTarget(endpoint.providerId).catch(() => {});

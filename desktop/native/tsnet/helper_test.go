@@ -1370,3 +1370,136 @@ func TestHelperPeerDiscoveryPropagatesBasePortAndUniqueID(t *testing.T) {
 
 	h.stop()
 }
+
+func TestHelperPeerDiscoveryPreservesUniqueIDOnTransientEmptyAndClearsOnRefusal(t *testing.T) {
+	discLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen mock discovery: %v", err)
+	}
+	discAddr := discLn.Addr().String()
+
+	var respMu sync.Mutex
+	currentBody := `{"basePort":48989,"version":1,"uniqueId":"PEER-UID-1"}`
+	var probeCount atomic.Int32
+	setBody := func(body string) {
+		respMu.Lock()
+		currentBody = body
+		respMu.Unlock()
+	}
+
+	go func() {
+		for {
+			conn, err := discLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 256)
+				_, _ = c.Read(buf)
+				respMu.Lock()
+				body := currentBody
+				respMu.Unlock()
+				probeCount.Add(1)
+				_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"+body+"\n")
+			}(conn)
+		}
+	}()
+	defer discLn.Close()
+
+	var outBuf syncBuffer
+	h := newHelper(newEmitterWithWriter(&outBuf))
+	h.peerPortCooldown = time.Millisecond
+	h.peerPortTimeout = time.Second
+
+	kPeer := key.NewNode().Public()
+	lc := &mockStatusClient{
+		status: &ipnstate.Status{
+			BackendState: "Running",
+			TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.10")},
+			Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+				kPeer: {
+					ID:           tailcfg.StableNodeID("peer-1"),
+					HostName:     "studio-pc-sl-server",
+					Online:       true,
+					Active:       true,
+					CurAddr:      "203.0.113.5:41642",
+					TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.64.0.25")},
+				},
+			},
+		},
+	}
+
+	node := &mockBidirectionalNode{
+		fakeDialer: fakeDialer{
+			tcpPorts: map[string]string{
+				"100.64.0.25:" + strconv.Itoa(DiscoveryPort): discAddr,
+			},
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.ctx = ctx
+	h.cancel = cancel
+	h.server = node
+	h.lc = lc
+	h.basePort = 47989
+
+	// 1. Initial discovery populates basePort=48989 and uniqueId=PEER-UID-1.
+	h.handleCommand(Command{Type: "refresh_peers"})
+	waitForHelperCond(t, 2*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		info, ok := h.peerDiscovery["100.64.0.25"]
+		return ok && info.BasePort == 48989 && info.UniqueID == "PEER-UID-1"
+	}, "initial discovery cached")
+
+	// 2. Transient empty uniqueId with same basePort MUST preserve PEER-UID-1.
+	beforeTransient := probeCount.Load()
+	setBody(`{"basePort":48989,"version":1}`)
+	h.handleCommand(Command{Type: "refresh_peers"})
+	waitForHelperCond(t, 2*time.Second, func() bool {
+		return probeCount.Load() > beforeTransient
+	}, "transient empty probe executed")
+	// Give worker a moment to finish cache update after sending response.
+	time.Sleep(40 * time.Millisecond)
+	h.mu.Lock()
+	afterTransient := h.peerDiscovery["100.64.0.25"]
+	h.mu.Unlock()
+	if afterTransient.BasePort != 48989 || afterTransient.UniqueID != "PEER-UID-1" {
+		t.Fatalf("transient empty uniqueId overwrote cached info: got %+v, want BasePort=48989 UniqueID=PEER-UID-1", afterTransient)
+	}
+
+	// 3. New non-empty uniqueId replaces the cached uniqueId.
+	setBody(`{"basePort":48989,"version":1,"uniqueId":"PEER-UID-2"}`)
+	h.handleCommand(Command{Type: "refresh_peers"})
+	waitForHelperCond(t, 2*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		info, ok := h.peerDiscovery["100.64.0.25"]
+		return ok && info.BasePort == 48989 && info.UniqueID == "PEER-UID-2"
+	}, "new non-empty uniqueId replaced cache")
+
+	// 4. Changed basePort with empty uniqueId clears stale uniqueId and updates basePort.
+	setBody(`{"basePort":49989,"version":1}`)
+	h.handleCommand(Command{Type: "refresh_peers"})
+	waitForHelperCond(t, 2*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		info, ok := h.peerDiscovery["100.64.0.25"]
+		return ok && info.BasePort == 49989 && info.UniqueID == ""
+	}, "changed basePort updated without carrying over stale uniqueId")
+
+	// 5. Active refusal (closed discovery port) deletes cached entry.
+	_ = discLn.Close()
+	h.handleCommand(Command{Type: "refresh_peers"})
+	waitForHelperCond(t, 2*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		_, ok := h.peerDiscovery["100.64.0.25"]
+		return !ok
+	}, "active refusal cleared cached peerDiscovery entry")
+
+	h.stop()
+}

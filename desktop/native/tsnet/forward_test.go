@@ -948,3 +948,86 @@ func TestQueryPeerDiscoveryBackwardCompatibleWithLegacyJSON(t *testing.T) {
 		t.Fatalf("got %+v, want BasePort=48989 UniqueID=\"\"", info)
 	}
 }
+
+func TestLocalUniqueIDCacheSingleFlightCoalescing(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	cache := newLocalUniqueIDCache(47989, 30*time.Second, func(ctx context.Context, basePort int) (string, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		<-release
+		return "COALESCED-UID-1", nil
+	})
+
+	const concurrency = 12
+	results := make([]string, concurrency)
+	var wg sync.WaitGroup
+	wg.Add(concurrency)
+	for i := 0; i < concurrency; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = cache.Get(context.Background())
+		}(i)
+	}
+
+	<-started
+	// A cancelled waiter must return empty immediately without wedging the in-flight probe.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := cache.Get(cancelCtx); got != "" {
+		t.Fatalf("cancelled waiter got %q, want empty", got)
+	}
+
+	close(release)
+	wg.Wait()
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("fetch calls = %d, want 1", got)
+	}
+	for i, got := range results {
+		if got != "COALESCED-UID-1" {
+			t.Fatalf("caller %d got %q, want COALESCED-UID-1", i, got)
+		}
+	}
+
+	// Panic safety: a panicking leader clears inFlight and unblocks waiters cleanly.
+	panicStarted := make(chan struct{})
+	panicRelease := make(chan struct{})
+	var shouldPanic atomic.Bool
+	shouldPanic.Store(true)
+	panicCache := newLocalUniqueIDCache(47989, 30*time.Second, func(ctx context.Context, basePort int) (string, error) {
+		if shouldPanic.Swap(false) {
+			close(panicStarted)
+			<-panicRelease
+			panic("boom")
+		}
+		return "RECOVERED-UID", nil
+	})
+
+	var panicWG sync.WaitGroup
+	panicWG.Add(2)
+	go func() {
+		defer panicWG.Done()
+		defer func() { _ = recover() }()
+		_ = panicCache.Get(context.Background())
+	}()
+	<-panicStarted
+	waiterRes := make(chan string, 1)
+	go func() {
+		defer panicWG.Done()
+		waiterRes <- panicCache.Get(context.Background())
+	}()
+	time.Sleep(15 * time.Millisecond)
+	close(panicRelease)
+	panicWG.Wait()
+
+	if got := <-waiterRes; got != "" {
+		t.Fatalf("waiter after leader panic got %q, want empty", got)
+	}
+	if got := panicCache.Get(context.Background()); got != "RECOVERED-UID" {
+		t.Fatalf("subsequent Get after leader panic got %q, want RECOVERED-UID", got)
+	}
+}

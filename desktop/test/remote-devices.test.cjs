@@ -299,3 +299,132 @@ test('mergeRemoteDevices deduplicates legacy savedHosts entries sharing uniqueId
   assert.equal(devices[0].address, '10.126.126.1');
   assert.equal(devices[0].lastConnectedAt, 300);
 });
+
+test('mergeRemoteDevices keeps coherent endpoint tuple when deduplicating offline legacy savedHosts', () => {
+  // Scenario 1: [unpaired manual 192.168.1.99, paired tailscale 100.64.0.21] (same uniqueId, offline)
+  const scenario1 = mergeRemoteDevices({
+    savedHosts: [
+      {
+        id: 'host:manual-99',
+        name: '192.168.1.99',
+        address: '192.168.1.99',
+        port: 47989,
+        httpsPort: 47984,
+        route: 'manual',
+        providerId: '',
+        uniqueId: 'SHARED-UID-A',
+        paired: false,
+        manual: true,
+        lastConnectedAt: 100
+      },
+      {
+        id: 'ts:100.64.0.21:47989',
+        name: 'StudioPC',
+        address: '100.64.0.21',
+        port: 48989,
+        httpsPort: 48984,
+        route: 'tailscale',
+        providerId: 'tailscale',
+        uniqueId: 'shared-uid-a',
+        paired: true,
+        lastConnectedAt: 200
+      }
+    ],
+    providerPeers: [
+      { providerId: 'tailscale', enabled: true, relayPreferenceRank: 100, peers: [] }
+    ]
+  });
+
+  assert.equal(scenario1.length, 1);
+  assert.equal(scenario1[0].id, 'ts:100.64.0.21:47989');
+  assert.equal(scenario1[0].name, 'StudioPC');
+  assert.equal(scenario1[0].route, 'tailscale');
+  assert.equal(scenario1[0].providerId, 'tailscale');
+  assert.equal(scenario1[0].address, '100.64.0.21');
+  assert.equal(scenario1[0].port, 48989);
+  assert.equal(scenario1[0].httpsPort, 48984);
+  assert.equal(scenario1[0].online, false);
+  assert.equal(scenario1[0].paired, true);
+  assert.equal(scenario1[0].manual, true);
+
+  // Scenario 2: [unpaired easytier 10.126.126.1, paired manual 192.168.1.50] (same uniqueId, no live peer)
+  const scenario2 = mergeRemoteDevices({
+    savedHosts: [
+      {
+        id: 'mesh:easytier:10.126.126.1:47989',
+        name: '10.126.126.1',
+        address: '10.126.126.1',
+        port: 47989,
+        httpsPort: 47984,
+        route: 'remote',
+        providerId: 'easytier',
+        uniqueId: 'SHARED-UID-B',
+        paired: false,
+        lastConnectedAt: 50
+      },
+      {
+        id: 'manual:192.168.1.50:47989',
+        name: 'HomeBox',
+        address: '192.168.1.50',
+        port: 47989,
+        httpsPort: 47984,
+        route: 'manual',
+        providerId: '',
+        uniqueId: 'shared-uid-b',
+        paired: true,
+        manual: true,
+        lastConnectedAt: 400
+      }
+    ],
+    providerPeers: [
+      { providerId: 'easytier', enabled: true, relayPreferenceRank: 50, peers: [] }
+    ]
+  });
+
+  assert.equal(scenario2.length, 1);
+  assert.equal(scenario2[0].id, 'manual:192.168.1.50:47989');
+  assert.equal(scenario2[0].name, 'HomeBox');
+  assert.equal(scenario2[0].route, 'manual');
+  assert.equal(scenario2[0].providerId, '');
+  assert.equal(scenario2[0].address, '192.168.1.50');
+  assert.equal(scenario2[0].port, 47989);
+  assert.equal(scenario2[0].httpsPort, 47984);
+  assert.equal(scenario2[0].online, true);
+  assert.equal(scenario2[0].paired, true);
+  assert.equal(scenario2[0].manual, true);
+
+  // Scenario 3 (reverse order): [paired tailscale 100.64.0.21, unpaired manual 192.168.1.99] must stay offline + tailscale
+  const scenario3 = mergeRemoteDevices({
+    savedHosts: [
+      {
+        id: 'ts:100.64.0.21:47989',
+        name: 'StudioPC',
+        address: '100.64.0.21',
+        port: 47989,
+        route: 'tailscale',
+        providerId: 'tailscale',
+        uniqueId: 'SHARED-UID-C',
+        paired: true
+      },
+      {
+        id: 'host:manual-99',
+        name: '192.168.1.99',
+        address: '192.168.1.99',
+        port: 47989,
+        route: 'manual',
+        providerId: '',
+        uniqueId: 'shared-uid-c',
+        paired: false,
+        manual: true
+      }
+    ]
+  });
+
+  assert.equal(scenario3.length, 1);
+  assert.equal(scenario3[0].id, 'ts:100.64.0.21:47989');
+  assert.equal(scenario3[0].route, 'tailscale');
+  assert.equal(scenario3[0].providerId, 'tailscale');
+  assert.equal(scenario3[0].address, '100.64.0.21');
+  assert.equal(scenario3[0].online, false);
+  assert.equal(scenario3[0].paired, true);
+});

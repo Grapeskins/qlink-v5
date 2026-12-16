@@ -21,7 +21,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::forward::{
-    InboundProxy, OutboundProxy, PeerDiscoveryResult, probe_host_tcp, query_peer_discovery,
+    DiscoveryError, InboundProxy, OutboundProxy, PeerDiscoveryResult, probe_host_tcp,
+    query_peer_discovery,
 };
 use crate::protocol::{
     Command, DEFAULT_BASE_PORT, Event, MAX_WAIT_DIRECT_TIMEOUT_MS, PeerInfo, allowed_ports,
@@ -632,7 +633,7 @@ impl EasyTierHelper {
                         if let Ok(info) = res {
                             let mut g = helper.inner.lock().await;
                             if g.instance.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &inst)) {
-                                g.peer_discovery.insert(ip, info);
+                                update_peer_discovery_cache(&mut g.peer_discovery, ip, info);
                             }
                         }
                         if !task_cancel.is_cancelled() {
@@ -1202,37 +1203,16 @@ impl EasyTierHelper {
                 if task_cancel.is_cancelled() {
                     return;
                 }
-                match res {
-                    Ok(info) => {
-                        let changed = {
-                            let mut g = helper.inner.lock().await;
-                            if g.instance.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &inst))
-                                && g.peer_discovery.get(&ip) != Some(&info)
-                            {
-                                g.peer_discovery.insert(ip, info);
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if changed {
-                            let _ = helper.refresh_state_and_peers_core(false, false).await;
-                        }
+                let changed = {
+                    let mut g = helper.inner.lock().await;
+                    if g.instance.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &inst)) {
+                        apply_peer_discovery_outcome(&mut g.peer_discovery, ip, &res)
+                    } else {
+                        false
                     }
-                    Err(err) if err.is_active_refusal() => {
-                        let cleared = {
-                            let mut g = helper.inner.lock().await;
-                            if g.instance.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &inst)) {
-                                g.peer_discovery.remove(&ip).is_some()
-                            } else {
-                                false
-                            }
-                        };
-                        if cleared {
-                            let _ = helper.refresh_state_and_peers_core(false, false).await;
-                        }
-                    }
-                    Err(_) => {}
+                };
+                if changed {
+                    let _ = helper.refresh_state_and_peers_core(false, false).await;
                 }
             });
         }
@@ -1248,6 +1228,48 @@ impl EasyTierHelper {
             warmup_sem: self.warmup_sem.clone(),
             wait_direct_sem: self.wait_direct_sem.clone(),
         }
+    }
+}
+
+fn merge_peer_discovery(
+    prev: Option<&PeerDiscoveryResult>,
+    mut incoming: PeerDiscoveryResult,
+) -> PeerDiscoveryResult {
+    if let Some(prev) = prev
+        && incoming.base_port == prev.base_port
+        && incoming.unique_id.is_none()
+        && prev.unique_id.is_some()
+    {
+        incoming.unique_id = prev.unique_id.clone();
+    }
+    incoming
+}
+
+/// Updates `cache[ip]` with `incoming`, preserving a cached `unique_id` when `base_port`
+/// is unchanged and `incoming.unique_id` is transiently `None`. Returns `true` if changed.
+fn update_peer_discovery_cache(
+    cache: &mut HashMap<Ipv4Addr, PeerDiscoveryResult>,
+    ip: Ipv4Addr,
+    incoming: PeerDiscoveryResult,
+) -> bool {
+    let merged = merge_peer_discovery(cache.get(&ip), incoming);
+    if cache.get(&ip) == Some(&merged) {
+        return false;
+    }
+    cache.insert(ip, merged);
+    true
+}
+
+/// Applies a discovery probe outcome to `cache`. Returns `true` if `cache` changed.
+fn apply_peer_discovery_outcome(
+    cache: &mut HashMap<Ipv4Addr, PeerDiscoveryResult>,
+    ip: Ipv4Addr,
+    outcome: &std::result::Result<PeerDiscoveryResult, DiscoveryError>,
+) -> bool {
+    match outcome {
+        Ok(info) => update_peer_discovery_cache(cache, ip, info.clone()),
+        Err(err) if err.is_active_refusal() => cache.remove(&ip).is_some(),
+        Err(_) => false,
     }
 }
 
@@ -2232,5 +2254,80 @@ mod tests {
         }
 
         helper.stop().await;
+    }
+
+    #[test]
+    fn peer_discovery_cache_preserves_unique_id_on_transient_empty_and_clears_on_refusal() {
+        let mut cache: HashMap<Ipv4Addr, PeerDiscoveryResult> = HashMap::new();
+        let ip = Ipv4Addr::new(10, 126, 126, 5);
+
+        // 1. Initial discovery stores base_port and unique_id.
+        let initial = Ok(PeerDiscoveryResult {
+            base_port: 48989,
+            unique_id: Some("HOST-UID-1".to_string()),
+        });
+        assert!(apply_peer_discovery_outcome(&mut cache, ip, &initial));
+        assert_eq!(
+            cache.get(&ip),
+            Some(&PeerDiscoveryResult {
+                base_port: 48989,
+                unique_id: Some("HOST-UID-1".to_string()),
+            })
+        );
+
+        // 2. Transient empty unique_id with unchanged base_port MUST preserve cached unique_id.
+        let transient_empty = Ok(PeerDiscoveryResult {
+            base_port: 48989,
+            unique_id: None,
+        });
+        assert!(!apply_peer_discovery_outcome(
+            &mut cache,
+            ip,
+            &transient_empty
+        ));
+        assert_eq!(
+            cache.get(&ip),
+            Some(&PeerDiscoveryResult {
+                base_port: 48989,
+                unique_id: Some("HOST-UID-1".to_string()),
+            })
+        );
+
+        // 3. New non-empty unique_id replaces cached unique_id.
+        let updated_uid = Ok(PeerDiscoveryResult {
+            base_port: 48989,
+            unique_id: Some("HOST-UID-2".to_string()),
+        });
+        assert!(apply_peer_discovery_outcome(&mut cache, ip, &updated_uid));
+        assert_eq!(
+            cache.get(&ip),
+            Some(&PeerDiscoveryResult {
+                base_port: 48989,
+                unique_id: Some("HOST-UID-2".to_string()),
+            })
+        );
+
+        // 4. Changed base_port with empty unique_id does NOT carry over stale unique_id.
+        let port_changed = Ok(PeerDiscoveryResult {
+            base_port: 49989,
+            unique_id: None,
+        });
+        assert!(apply_peer_discovery_outcome(&mut cache, ip, &port_changed));
+        assert_eq!(
+            cache.get(&ip),
+            Some(&PeerDiscoveryResult {
+                base_port: 49989,
+                unique_id: None,
+            })
+        );
+
+        // 5. Transient network error leaves cache untouched; active refusal deletes it.
+        let transient_err = Err(DiscoveryError::Transient("timeout".to_string()));
+        assert!(!apply_peer_discovery_outcome(&mut cache, ip, &transient_err));
+        assert!(cache.contains_key(&ip));
+
+        let active_refusal = Err(DiscoveryError::ActiveRefusal("connection refused".to_string()));
+        assert!(apply_peer_discovery_outcome(&mut cache, ip, &active_refusal));
+        assert!(!cache.contains_key(&ip));
     }
 }

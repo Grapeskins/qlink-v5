@@ -10,7 +10,7 @@ use easytier_core::gateway::{DataPlaneErrorKind, DataPlaneTcpListener, DataPlane
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +33,7 @@ const SERVERINFO_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_SERVERINFO_BODY_BYTES: u64 = 64 * 1024;
 const UNIQUE_ID_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_UNIQUE_ID_LENGTH: usize = 128;
+const MAX_CONCURRENT_DISCOVERY_CONNS: usize = 16;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -128,10 +129,64 @@ struct UniqueIdCacheEntry {
     fetched_at: Instant,
 }
 
+struct UniqueIdCacheState {
+    entry: Option<UniqueIdCacheEntry>,
+    in_flight: Option<(u64, watch::Receiver<Option<Option<String>>>)>,
+    next_gen: u64,
+}
+
+struct LeaderGuard<'a> {
+    state: &'a std::sync::Mutex<UniqueIdCacheState>,
+    gen_id: u64,
+    tx: Option<watch::Sender<Option<Option<String>>>>,
+}
+
+impl LeaderGuard<'_> {
+    fn finish(mut self, result: Option<String>, fetched_at: Instant) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref id) = result {
+                guard.entry = Some(UniqueIdCacheEntry {
+                    id: id.clone(),
+                    fetched_at,
+                });
+            }
+            if guard
+                .in_flight
+                .as_ref()
+                .is_some_and(|(g, _)| *g == self.gen_id)
+            {
+                guard.in_flight = None;
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .in_flight
+                    .as_ref()
+                    .is_some_and(|(g, _)| *g == self.gen_id)
+                {
+                    guard.in_flight = None;
+                }
+            }
+            drop(tx);
+        }
+    }
+}
+
 struct LocalUniqueIdCache {
     base_port: u16,
     ttl: Duration,
-    cached: Mutex<Option<UniqueIdCacheEntry>>,
+    state: std::sync::Mutex<UniqueIdCacheState>,
 }
 
 impl LocalUniqueIdCache {
@@ -139,7 +194,11 @@ impl LocalUniqueIdCache {
         Self {
             base_port,
             ttl,
-            cached: Mutex::new(None),
+            state: std::sync::Mutex::new(UniqueIdCacheState {
+                entry: None,
+                in_flight: None,
+                next_gen: 0,
+            }),
         }
     }
 
@@ -153,21 +212,49 @@ impl LocalUniqueIdCache {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Option<String>>,
     {
-        {
-            let guard = self.cached.lock().await;
-            if let Some(entry) = guard.as_ref()
-                && now.saturating_duration_since(entry.fetched_at) < self.ttl
-            {
-                return Some(entry.id.clone());
+        let mut fetch = Some(fetch);
+        loop {
+            let action = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = guard.entry.as_ref()
+                    && now.saturating_duration_since(entry.fetched_at) < self.ttl
+                {
+                    return Some(entry.id.clone());
+                }
+                if let Some((_, rx)) = guard.in_flight.as_ref() {
+                    Ok(rx.clone())
+                } else {
+                    guard.next_gen = guard.next_gen.wrapping_add(1);
+                    let gen_id = guard.next_gen;
+                    let (tx, rx) = watch::channel(None);
+                    guard.in_flight = Some((gen_id, rx));
+                    Err(LeaderGuard {
+                        state: &self.state,
+                        gen_id,
+                        tx: Some(tx),
+                    })
+                }
+            };
+
+            match action {
+                Ok(mut rx) => loop {
+                    if let Some(res) = rx.borrow_and_update().clone() {
+                        return res;
+                    }
+                    if rx.changed().await.is_err() {
+                        // Leader was cancelled/dropped before finishing; loop around so a waiter
+                        // can promote itself to leader or join the new leader cleanly.
+                        break;
+                    }
+                },
+                Err(leader_guard) => {
+                    let fetch_fn = fetch.take().expect("fetch only invoked once per call");
+                    let fetched = fetch_fn().await.and_then(|raw| sanitize_unique_id(&raw));
+                    leader_guard.finish(fetched.clone(), now);
+                    return fetched;
+                }
             }
         }
-        let fetched = fetch().await.and_then(|raw| sanitize_unique_id(&raw))?;
-        let mut guard = self.cached.lock().await;
-        *guard = Some(UniqueIdCacheEntry {
-            id: fetched.clone(),
-            fetched_at: now,
-        });
-        Some(fetched)
     }
 }
 
@@ -539,9 +626,19 @@ async fn run_discovery_listener(
     cancel: CancellationToken,
 ) {
     let uid_cache = Arc::new(LocalUniqueIdCache::new(base_port, UNIQUE_ID_CACHE_TTL));
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_DISCOVERY_CONNS));
 
     let mut handlers = JoinSet::new();
     loop {
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = handlers.join_next(), if !handlers.is_empty() => continue,
+            res = conn_sem.clone().acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
         let accepted = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
@@ -555,6 +652,7 @@ async fn run_discovery_listener(
         let uid_cache = uid_cache.clone();
         let conn_cancel = cancel.child_token();
         handlers.spawn(async move {
+            let _permit = permit;
             let mut req_buf = [0u8; 1024];
             let read_res = tokio::select! {
                 biased;
@@ -1286,5 +1384,92 @@ mod tests {
 
         // After server closes, returns None cleanly without erroring
         assert_eq!(fetch_local_server_unique_id(port).await, None);
+    }
+
+    #[tokio::test]
+    async fn local_unique_id_cache_coalesces_concurrent_misses() {
+        let cache = Arc::new(LocalUniqueIdCache::new(47989, Duration::from_secs(30)));
+        let now = Instant::now();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let mut tasks = JoinSet::new();
+        for _ in 0..12 {
+            let cache = cache.clone();
+            let calls = calls.clone();
+            let started = started.clone();
+            let release = release.clone();
+            tasks.spawn(async move {
+                cache
+                    .get_with(now, move || async move {
+                        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                            started.notify_one();
+                        }
+                        release.notified().await;
+                        Some("COALESCED-UID-42".to_string())
+                    })
+                    .await
+            });
+        }
+
+        started.notified().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_waiters();
+
+        while let Some(res) = tasks.join_next().await {
+            assert_eq!(res.unwrap(), Some("COALESCED-UID-42".to_string()));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn local_unique_id_cache_leader_cancel_unblocks_waiters() {
+        let cache = Arc::new(LocalUniqueIdCache::new(47989, Duration::from_secs(30)));
+        let now = Instant::now();
+        let leader_started = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        // Spawn leader whose fetch never completes, then abort it while a waiter is subscribed.
+        let leader_cache = cache.clone();
+        let leader_started_clone = leader_started.clone();
+        let leader_calls = calls.clone();
+        let leader_handle = tokio::spawn(async move {
+            leader_cache
+                .get_with(now, move || async move {
+                    leader_calls.fetch_add(1, Ordering::SeqCst);
+                    leader_started_clone.notify_one();
+                    std::future::pending::<Option<String>>().await
+                })
+                .await
+        });
+
+        leader_started.notified().await;
+
+        let waiter_cache = cache.clone();
+        let waiter_calls = calls.clone();
+        let waiter_handle = tokio::spawn(async move {
+            waiter_cache
+                .get_with(now, move || async move {
+                    waiter_calls.fetch_add(1, Ordering::SeqCst);
+                    Some("RECOVERED-AFTER-CANCEL".to_string())
+                })
+                .await
+        });
+
+        // Give waiter time to subscribe to the leader's in-flight watch channel.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Cancel/drop leader mid-flight: Drop guard must clear in_flight and wake waiter.
+        leader_handle.abort();
+        let _ = leader_handle.await;
+
+        let waiter_res = tokio::time::timeout(Duration::from_secs(2), waiter_handle)
+            .await
+            .expect("waiter must not hang when leader is cancelled")
+            .expect("waiter task should succeed");
+        assert_eq!(waiter_res, Some("RECOVERED-AFTER-CANCEL".to_string()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

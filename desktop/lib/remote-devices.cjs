@@ -149,14 +149,35 @@ function mergeRemoteDevices({
     }
 
     if (isSavedHost) {
-      // When savedHosts contains legacy duplicates sharing the same uniqueId, prefer the paired
-      // entry's canonical ID so clientStore lookups recover serverCertPem cleanly.
+      // When savedHosts contains legacy duplicates sharing the same uniqueId, keep the winning
+      // saved entry's endpoint tuple (id/address/port/httpsPort/route/providerId/online) coherent
+      // instead of producing hybrid mismatched endpoints; live LAN/overlay steps 2 & 3 will set
+      // online: true and the active endpoint when actually reachable.
       if (!existing.paired && entry.paired) {
+        const existingHadRawIpName = existing.name === existing.address;
         existing.id = entry.id;
-      }
-      if (existing.name === existing.address && entry.name && entry.name !== entry.address) {
+        existing.address = entry.address;
+        existing.port = entry.port;
+        existing.httpsPort = entry.httpsPort;
+        existing.route = entry.route;
+        existing.providerId = entry.providerId;
+        existing.online = entry.online;
+        if (existingHadRawIpName && entry.name && entry.name !== entry.address) {
+          existing.name = entry.name;
+        }
+      } else if (existing.name === existing.address && entry.name && entry.name !== entry.address) {
         existing.name = entry.name;
       }
+      existing.paired = existing.paired || entry.paired;
+      existing.manual = existing.manual || entry.manual;
+      if (!existing.platform && entry.platform) existing.platform = entry.platform;
+      if (!existing.uniqueId && entry.uniqueId) {
+        existing.uniqueId = entry.uniqueId;
+      }
+      if (!existing.dnsName && entry.dnsName) existing.dnsName = entry.dnsName;
+      if (entry.lastConnectedAt > existing.lastConnectedAt) existing.lastConnectedAt = entry.lastConnectedAt;
+      indexEntry(existing, addrKey);
+      return;
     }
     existing.online = existing.online || entry.online;
     existing.paired = existing.paired || entry.paired;

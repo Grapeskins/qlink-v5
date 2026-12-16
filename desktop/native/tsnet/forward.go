@@ -771,6 +771,11 @@ func fetchLocalServerUniqueID(parent context.Context, basePort int) (string, err
 	return extractUniqueIDFromServerInfo(body), nil
 }
 
+type uniqueIDCall struct {
+	done chan struct{}
+	id   string
+}
+
 type localUniqueIDCache struct {
 	mu        sync.Mutex
 	basePort  int
@@ -779,6 +784,7 @@ type localUniqueIDCache struct {
 	fetch     func(ctx context.Context, basePort int) (string, error)
 	cachedID  string
 	fetchedAt time.Time
+	inFlight  *uniqueIDCall
 }
 
 func newLocalUniqueIDCache(
@@ -808,21 +814,38 @@ func (c *localUniqueIDCache) Get(ctx context.Context) string {
 		c.mu.Unlock()
 		return id
 	}
+	if call := c.inFlight; call != nil {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.id
+		case <-ctx.Done():
+			return ""
+		}
+	}
+	call := &uniqueIDCall{done: make(chan struct{})}
+	c.inFlight = call
 	c.mu.Unlock()
 
-	id, err := c.fetch(ctx, c.basePort)
-	if err != nil {
-		return ""
-	}
-	id = sanitizeUniqueID(id)
-	if id == "" {
-		return ""
-	}
+	var id string
+	defer func() {
+		c.mu.Lock()
+		if id != "" {
+			c.cachedID = id
+			c.fetchedAt = c.now()
+		}
+		call.id = id
+		if c.inFlight == call {
+			c.inFlight = nil
+		}
+		c.mu.Unlock()
+		close(call.done)
+	}()
 
-	c.mu.Lock()
-	c.cachedID = id
-	c.fetchedAt = c.now()
-	c.mu.Unlock()
+	raw, err := c.fetch(ctx, c.basePort)
+	if err == nil {
+		id = sanitizeUniqueID(raw)
+	}
 	return id
 }
 

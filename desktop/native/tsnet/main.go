@@ -430,6 +430,13 @@ func (h *helper) refreshPeers(forceEmit bool) {
 	h.emitPeersFromStatus(st, forceEmit)
 }
 
+func mergePeerDiscoveryInfo(prev PeerDiscoveryInfo, hasPrev bool, incoming PeerDiscoveryInfo) PeerDiscoveryInfo {
+	if hasPrev && incoming.BasePort == prev.BasePort && incoming.UniqueID == "" && prev.UniqueID != "" {
+		incoming.UniqueID = prev.UniqueID
+	}
+	return incoming
+}
+
 func (h *helper) applyPeerDiscoveryLocked(peers []PeerInfo) {
 	if len(h.peerDiscovery) == 0 {
 		return
@@ -543,8 +550,10 @@ func (h *helper) schedulePeerPortDiscovery(peers []PeerInfo, force bool) {
 					if h.peerDiscovery == nil {
 						h.peerDiscovery = make(map[string]PeerDiscoveryInfo)
 					}
-					if prev, existed := h.peerDiscovery[ip]; !existed || prev != info {
-						h.peerDiscovery[ip] = info
+					prev, existed := h.peerDiscovery[ip]
+					merged := mergePeerDiscoveryInfo(prev, existed, info)
+					if !existed || prev != merged {
+						h.peerDiscovery[ip] = merged
 						changed = true
 					}
 				}
