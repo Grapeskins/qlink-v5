@@ -66,6 +66,8 @@ venv/
 !/desktop/native/tsnet/go.mod
 !/desktop/native/tsnet-mobile/go.mod
 desktop/native/tsnet/bin/
+desktop/native/easytier/target/
+desktop/native/easytier/bin/
 desktop/dist/
 
 # Monorepo prebuilt iOS static libraries
