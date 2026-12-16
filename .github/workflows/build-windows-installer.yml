@@ -77,6 +77,7 @@ jobs:
         working-directory: desktop/native/easytier
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           choco install -y protoc --no-progress
           $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
           protoc --version

@@ -107,6 +107,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           choco install -y protoc --no-progress
           "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
@@ -122,6 +123,7 @@ jobs:
         working-directory: desktop/native/easytier
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           cargo clippy --all-targets -- -D warnings
           cargo test --locked
 
