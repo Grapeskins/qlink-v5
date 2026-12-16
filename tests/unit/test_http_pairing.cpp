@@ -10,7 +10,9 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <filesystem>
 #include <format>
+#include <fstream>
 #include <future>
 #include <mutex>
 #include <sstream>
@@ -18,11 +20,14 @@
 #include <vector>
 
 // lib includes
+#include <boost/asio/ssl.hpp>
+#include <openssl/ssl.h>
 #include <Simple-Web-Server/client_http.hpp>
 #include <Simple-Web-Server/server_http.hpp>
 
 // local includes
 #include <src/config.h>
+#include <src/crypto.h>
 #include <src/nvhttp.h>
 
 using namespace nvhttp;
@@ -421,12 +426,11 @@ namespace {
       original_ping_timeout_ = config::stream.ping_timeout;
       config::sunshine.flags[config::flag::PIN_STDIN] = false;
 
-      server_ = std::make_unique<SimpleWeb::Server<SimpleWeb::HTTP>>();
+      server_ = nvhttp::test_support::make_http_server();
       server_->config.port = 0;
       server_->config.reuse_address = true;
       server_->config.timeout_request = 5;
       server_->config.timeout_content = 5;
-      server_->resource["^/pair$"]["GET"] = nvhttp::test_support::pair_http;
       server_thread_ = std::jthread([this]() {
         server_->start([this](const unsigned short assigned_port) {
           port_ = assigned_port;
@@ -510,6 +514,30 @@ namespace {
     }
 
     /**
+     * @brief Open a raw HTTP/1.1 GET request and leave the socket open for the caller.
+     *
+     * @param io Boost.Asio I/O context owning the returned socket.
+     * @param target Request target including query parameters.
+     * @return Connected TCP socket after writing the HTTP request headers.
+     */
+    boost::asio::ip::tcp::socket open_raw_request(
+      boost::asio::io_context &io,
+      const std::string_view target,
+      const std::string_view connection_header = "close"
+    ) {
+      boost::asio::ip::tcp::socket socket {io};
+      socket.connect({boost::asio::ip::make_address_v4("127.0.0.1"), port_.load()});
+      const std::string raw_request = std::format(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: {}\r\n\r\n",
+        target,
+        port_.load(),
+        connection_header
+      );
+      boost::asio::write(socket, boost::asio::buffer(raw_request));
+      return socket;
+    }
+
+    /**
      * @brief Wait for a request to enter the pending pairing registry.
      *
      * @return The operator-facing pairing identifier, or an empty string on timeout.
@@ -524,8 +552,23 @@ namespace {
       return {};
     }
 
+    /**
+     * @brief Wait for all pending pairing sessions to be cleared.
+     *
+     * @return `true` if pending pairings became empty within the timeout.
+     */
+    static bool wait_for_no_pending_pairings() {
+      for (int attempt = 0; attempt < 100; ++attempt) {
+        if (get_pending_pairings().empty()) {
+          return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds {10});
+      }
+      return get_pending_pairings().empty();
+    }
+
   private:
-    std::unique_ptr<SimpleWeb::Server<SimpleWeb::HTTP>> server_;  ///< Local pairing HTTP server.
+    std::unique_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTP>> server_;  ///< Local pairing HTTP server.
     std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTP>> client_;  ///< Client connected to the local server.
     std::jthread server_thread_;  ///< Thread running the local server event loop.
     std::atomic<unsigned short> port_ {0};  ///< Ephemeral port assigned to the local server.
@@ -754,6 +797,340 @@ TEST_F(PairingHttpHandlerTest, RetriedGetservercertReplacesAbandonedHandshake) {
   EXPECT_FALSE(pin_result.get());  // The evicted handshake's waiter is woken with failure.
   EXPECT_TRUE(cancel_pairing(second_pairing_id));
   EXPECT_NE(retry_response.get().find("cancelled by operator"), std::string::npos);
+}
+
+TEST_F(PairingHttpHandlerTest, ClientDisconnectEvictsPendingPairingAndAllowsImmediateRetry) {
+  boost::asio::io_context io;
+  auto first_socket = open_raw_request(io, server_certificate_target("disconnect-retry"));
+
+  const auto first_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(first_pairing_id.empty());
+
+  // Simulate client timeout or cancellation closing its TCP connection.
+  boost::system::error_code close_ec;
+  first_socket.close(close_ec);
+
+  ASSERT_TRUE(wait_for_no_pending_pairings());
+
+  // An immediate retry with the same uniqueid must succeed instead of returning HTTP 409.
+  std::packaged_task<std::string()> retry_request_task {[this]() {
+    return request(server_certificate_target("disconnect-retry"));
+  }};
+  auto retry_response = retry_request_task.get_future();
+  std::jthread retry_request_thread {std::move(retry_request_task)};
+
+  const auto second_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(second_pairing_id.empty());
+  EXPECT_NE(second_pairing_id, first_pairing_id);
+
+  config::stream.ping_timeout = std::chrono::seconds {2};
+  std::packaged_task<bool()> pin_task {[&second_pairing_id]() {
+    return pin(second_pairing_id, "5338", "Test client");
+  }};
+  auto pin_result = pin_task.get_future();
+  std::jthread pin_thread {std::move(pin_task)};
+
+  EXPECT_NE(retry_response.get().find("status_code=\"200\""), std::string::npos);
+  EXPECT_TRUE(nvhttp::test_support::complete_pairing(second_pairing_id, true));
+  EXPECT_TRUE(pin_result.get());
+}
+
+TEST_F(PairingHttpHandlerTest, LiveConnectedSessionStillRejectsConcurrentDuplicateWith409) {
+  boost::asio::io_context io;
+  auto live_socket = open_raw_request(io, server_certificate_target("live-duplicate"));
+
+  const auto live_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(live_pairing_id.empty());
+
+  // While the first client is still connected and waiting, a concurrent duplicate must return 409.
+  const auto duplicate_response = request(server_certificate_target("live-duplicate"));
+  EXPECT_NE(duplicate_response.find("status_code=\"409\""), std::string::npos);
+
+  const auto pending = get_pending_pairings();
+  ASSERT_EQ(pending.size(), 1);
+  EXPECT_EQ(pending.front().id, live_pairing_id);
+
+  // Approving the original live session still succeeds cleanly after cancelling its disconnect watcher.
+  config::stream.ping_timeout = std::chrono::seconds {2};
+  std::packaged_task<bool()> pin_task {[&live_pairing_id]() {
+    return pin(live_pairing_id, "5338", "Live client");
+  }};
+  auto pin_result = pin_task.get_future();
+  std::jthread pin_thread {std::move(pin_task)};
+
+  std::string raw_response;
+  boost::system::error_code read_ec;
+  boost::asio::read(live_socket, boost::asio::dynamic_buffer(raw_response), read_ec);
+  EXPECT_NE(raw_response.find("status_code=\"200\""), std::string::npos);
+  EXPECT_TRUE(nvhttp::test_support::complete_pairing(live_pairing_id, true));
+  EXPECT_TRUE(pin_result.get());
+}
+
+TEST_F(PairingHttpHandlerTest, OutOfOrderRequestWhileParkedClosesOriginalResponseAndErasesSession) {
+  boost::asio::io_context io;
+  auto parked_socket = open_raw_request(io, server_certificate_target("parked-ooo"), "keep-alive");
+
+  const auto first_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(first_pairing_id.empty());
+
+  // Connection 2 sends an out-of-order clientchallenge for the same uniqueid while Connection 1 is parked.
+  const auto ooo_response = request("/pair?uniqueid=parked-ooo&clientchallenge=00"sv);
+  EXPECT_NE(ooo_response.find("status_code=\"400\""), std::string::npos);
+  EXPECT_NE(ooo_response.find("Out of order"), std::string::npos);
+
+  EXPECT_TRUE(wait_for_no_pending_pairings());
+
+  // Connection 1 must receive a clean error response and close instead of hanging or racing on keep-alive.
+  std::string parked_response;
+  boost::system::error_code read_ec;
+  boost::asio::read(parked_socket, boost::asio::dynamic_buffer(parked_response), read_ec);
+  EXPECT_NE(parked_response.find("status_code=\"400\""), std::string::npos);
+  EXPECT_NE(parked_response.find("aborted by out-of-order request"), std::string::npos);
+
+  // Subsequent fresh getservercert for the same uniqueid succeeds cleanly.
+  std::packaged_task<std::string()> retry_task {[this]() {
+    return request(server_certificate_target("parked-ooo"));
+  }};
+  auto retry_response = retry_task.get_future();
+  std::jthread retry_thread {std::move(retry_task)};
+
+  const auto retry_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(retry_pairing_id.empty());
+  EXPECT_NE(retry_pairing_id, first_pairing_id);
+  EXPECT_TRUE(cancel_pairing(retry_pairing_id));
+  EXPECT_NE(retry_response.get().find("cancelled by operator"), std::string::npos);
+}
+
+namespace {
+  /**
+   * @brief Exercise the production pairing dispatcher through a local HTTPS (TLS) server.
+   */
+  class PairingHttpsHandlerTest: public BaseTest {
+  protected:
+    void SetUp() override {
+      BaseTest::SetUp();
+      expire_pair_sessions(std::chrono::steady_clock::time_point::max());
+      original_pin_stdin_ = config::sunshine.flags[config::flag::PIN_STDIN];
+      original_ping_timeout_ = config::stream.ping_timeout;
+      config::sunshine.flags[config::flag::PIN_STDIN] = false;
+
+      const auto credentials = crypto::gen_creds("Sunshine HTTPS pairing test", 2048);
+      certificate_file_ = std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / "https_pairing_cert.pem";
+      private_key_file_ = std::filesystem::path {SUNSHINE_TEST_BIN_DIR} / "https_pairing_key.pem";
+      std::ofstream {certificate_file_} << credentials.x509;
+      std::ofstream {private_key_file_} << credentials.pkey;
+
+      server_ = nvhttp::test_support::make_https_server(certificate_file_.string(), private_key_file_.string(), handler_scope_);
+      server_->config.address = "127.0.0.1";
+      server_->config.port = 0;
+      server_->config.reuse_address = true;
+      server_->config.timeout_request = 5;
+      server_->config.timeout_content = 5;
+      server_thread_ = std::jthread([this]() {
+        server_->start([this](const unsigned short assigned_port) {
+          port_ = assigned_port;
+        });
+      });
+
+      for (int attempt = 0; attempt < 100 && port_ == 0; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds {10});
+      }
+      ASSERT_NE(port_, 0) << "HTTPS pairing test server failed to start";
+    }
+
+    void TearDown() override {
+      expire_pair_sessions(std::chrono::steady_clock::time_point::max());
+      if (server_) {
+        server_->stop();
+      }
+      if (server_thread_.joinable()) {
+        server_thread_.join();
+      }
+      server_.reset();
+      handler_scope_.reset();
+      std::error_code cleanup_ec;
+      std::filesystem::remove(certificate_file_, cleanup_ec);
+      std::filesystem::remove(private_key_file_, cleanup_ec);
+      config::sunshine.flags[config::flag::PIN_STDIN] = original_pin_stdin_;
+      config::stream.ping_timeout = original_ping_timeout_;
+      BaseTest::TearDown();
+    }
+
+    static std::string server_certificate_target(const std::string_view unique_id, const std::string_view salt = "ff5dc6eda99339a8a0793e216c4257c4") {
+      return std::format(
+        "/pair?uniqueid={}&phrase=getservercert&clientcert={}&salt={}&devicename=TlsTestClient",
+        unique_id,
+        util::hex_vec(PUBLIC_CERT, true),
+        salt
+      );
+    }
+
+    std::unique_ptr<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>> open_tls_request(
+      boost::asio::io_context &io,
+      boost::asio::ssl::context &ctx,
+      const std::string_view target,
+      const std::string_view connection_header = "keep-alive"
+    ) {
+      auto stream = std::make_unique<boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>(io, ctx);
+      stream->lowest_layer().connect({boost::asio::ip::make_address_v4("127.0.0.1"), port_.load()});
+      stream->handshake(boost::asio::ssl::stream_base::client);
+      const std::string raw_request = std::format(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: {}\r\n\r\n",
+        target,
+        port_.load(),
+        connection_header
+      );
+      boost::asio::write(*stream, boost::asio::buffer(raw_request));
+      return stream;
+    }
+
+    static std::string wait_for_pending_pairing() {
+      for (int attempt = 0; attempt < 100; ++attempt) {
+        if (const auto pending = get_pending_pairings(); !pending.empty()) {
+          return pending.front().id;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds {10});
+      }
+      return {};
+    }
+
+    static bool wait_for_no_pending_pairings() {
+      for (int attempt = 0; attempt < 100; ++attempt) {
+        if (get_pending_pairings().empty()) {
+          return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds {10});
+      }
+      return get_pending_pairings().empty();
+    }
+
+  private:
+    std::filesystem::path certificate_file_;
+    std::filesystem::path private_key_file_;
+    std::shared_ptr<SimpleWeb::ScopeRunner> handler_scope_;
+    std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> server_;
+    std::jthread server_thread_;
+    std::atomic<unsigned short> port_ {0};
+    bool original_pin_stdin_;
+    std::chrono::milliseconds original_ping_timeout_;
+  };
+}  // namespace
+
+TEST_F(PairingHttpsHandlerTest, Tls13GracefulShutdownEvictsPendingPairingBeforeTcpClose) {
+  boost::asio::io_context io;
+  boost::asio::ssl::context ctx {boost::asio::ssl::context::tls_client};
+  ctx.set_verify_mode(boost::asio::ssl::verify_none);
+  ASSERT_EQ(SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_3_VERSION), 1);
+  ASSERT_EQ(SSL_CTX_set_max_proto_version(ctx.native_handle(), TLS1_3_VERSION), 1);
+
+  auto first_stream = open_tls_request(io, ctx, server_certificate_target("tls13-shutdown"));
+  ASSERT_EQ(SSL_version(first_stream->native_handle()), TLS1_3_VERSION);
+
+  const auto first_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(first_pairing_id.empty());
+
+  // Send TLS 1.3 close_notify (wrapped in outer record 0x17 application_data) WITHOUT
+  // closing the underlying TCP socket yet; server must still evict the parked session.
+  first_stream->async_shutdown([](const boost::system::error_code &) {});
+  io.run_for(std::chrono::milliseconds {50});
+
+  ASSERT_TRUE(wait_for_no_pending_pairings());
+
+  boost::system::error_code close_ec;
+  first_stream->lowest_layer().close(close_ec);
+
+  // An immediate retry over TLS 1.3 with the same uniqueid succeeds and can be approved.
+  boost::asio::io_context retry_io;
+  auto retry_stream = open_tls_request(retry_io, ctx, server_certificate_target("tls13-shutdown"));
+  ASSERT_EQ(SSL_version(retry_stream->native_handle()), TLS1_3_VERSION);
+
+  const auto second_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(second_pairing_id.empty());
+  EXPECT_NE(second_pairing_id, first_pairing_id);
+
+  config::stream.ping_timeout = std::chrono::seconds {2};
+  std::packaged_task<bool()> pin_task {[&second_pairing_id]() {
+    return pin(second_pairing_id, "5338", "TLS 1.3 client");
+  }};
+  auto pin_result = pin_task.get_future();
+  std::jthread pin_thread {std::move(pin_task)};
+
+  std::string raw_response;
+  boost::system::error_code read_ec;
+  boost::asio::read(*retry_stream, boost::asio::dynamic_buffer(raw_response), read_ec);
+  EXPECT_NE(raw_response.find("status_code=\"200\""), std::string::npos);
+  EXPECT_TRUE(nvhttp::test_support::complete_pairing(second_pairing_id, true));
+  EXPECT_TRUE(pin_result.get());
+}
+
+TEST_F(PairingHttpsHandlerTest, Tls12GracefulShutdownAndAbruptDisconnectEvictPendingPairing) {
+  // TLS 1.2 graceful close_notify (outer record 0x15) while TCP stays open.
+  {
+    boost::asio::io_context io;
+    boost::asio::ssl::context ctx {boost::asio::ssl::context::tls_client};
+    ctx.set_verify_mode(boost::asio::ssl::verify_none);
+    ASSERT_EQ(SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_2_VERSION), 1);
+    ASSERT_EQ(SSL_CTX_set_max_proto_version(ctx.native_handle(), TLS1_2_VERSION), 1);
+
+    auto stream = open_tls_request(io, ctx, server_certificate_target("tls12-shutdown"));
+    ASSERT_EQ(SSL_version(stream->native_handle()), TLS1_2_VERSION);
+    ASSERT_FALSE(wait_for_pending_pairing().empty());
+
+    stream->async_shutdown([](const boost::system::error_code &) {});
+    io.run_for(std::chrono::milliseconds {50});
+    ASSERT_TRUE(wait_for_no_pending_pairings());
+
+    boost::system::error_code close_ec;
+    stream->lowest_layer().close(close_ec);
+  }
+
+  // TLS 1.3 abrupt TCP close without close_notify.
+  {
+    boost::asio::io_context io;
+    boost::asio::ssl::context ctx {boost::asio::ssl::context::tls_client};
+    ctx.set_verify_mode(boost::asio::ssl::verify_none);
+    ASSERT_EQ(SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_3_VERSION), 1);
+    ASSERT_EQ(SSL_CTX_set_max_proto_version(ctx.native_handle(), TLS1_3_VERSION), 1);
+
+    auto stream = open_tls_request(io, ctx, server_certificate_target("tls13-abrupt"));
+    ASSERT_FALSE(wait_for_pending_pairing().empty());
+
+    boost::system::error_code close_ec;
+    stream->lowest_layer().close(close_ec);
+    ASSERT_TRUE(wait_for_no_pending_pairings());
+  }
+}
+
+TEST_F(PairingHttpsHandlerTest, OutOfOrderRequestWhileParkedOverHttpsClosesOriginalResponse) {
+  boost::asio::io_context io;
+  boost::asio::ssl::context ctx {boost::asio::ssl::context::tls_client};
+  ctx.set_verify_mode(boost::asio::ssl::verify_none);
+  ASSERT_EQ(SSL_CTX_set_min_proto_version(ctx.native_handle(), TLS1_3_VERSION), 1);
+  ASSERT_EQ(SSL_CTX_set_max_proto_version(ctx.native_handle(), TLS1_3_VERSION), 1);
+
+  auto parked_stream = open_tls_request(io, ctx, server_certificate_target("https-ooo"));
+  ASSERT_FALSE(wait_for_pending_pairing().empty());
+
+  {
+    auto ooo_stream = open_tls_request(io, ctx, "/pair?uniqueid=https-ooo&clientchallenge=00"sv, "close");
+    std::string ooo_response;
+    boost::system::error_code ooo_ec;
+    boost::asio::read(*ooo_stream, boost::asio::dynamic_buffer(ooo_response), ooo_ec);
+    EXPECT_NE(ooo_response.find("status_code=\"400\""), std::string::npos);
+    EXPECT_NE(ooo_response.find("Out of order"), std::string::npos);
+    boost::system::error_code close_ec;
+    ooo_stream->lowest_layer().close(close_ec);
+  }
+
+  EXPECT_TRUE(wait_for_no_pending_pairings());
+
+  std::string parked_response;
+  boost::system::error_code parked_ec;
+  boost::asio::read(*parked_stream, boost::asio::dynamic_buffer(parked_response), parked_ec);
+  EXPECT_NE(parked_response.find("status_code=\"400\""), std::string::npos);
+  EXPECT_NE(parked_response.find("aborted by out-of-order request"), std::string::npos);
+  boost::system::error_code parked_close_ec;
+  parked_stream->lowest_layer().close(parked_close_ec);
 }
 
 TEST_F(PairingHttpHandlerTest, ConsolePinCompletesOrRejectsTheCertificatePhase) {

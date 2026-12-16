@@ -5,6 +5,7 @@ const https = require('node:https');
 const { test } = require('node:test');
 const { extractX509SignatureBytes, generateSelfSignedIdentity } = require('../lib/client-identity.cjs');
 const {
+  DEFAULT_PAIR_PIN_TIMEOUT_MS,
   aes128EcbDecrypt,
   aes128EcbEncrypt,
   cancelApp,
@@ -341,4 +342,8 @@ test('TLS certificate pinning aborts during handshake before sending HTTP bytes 
     /certificate|self-signed|unable to verify|SIDELANTERN_CERT_MISMATCH|paired identity/i
   );
   assert.equal(receivedHttpRequests, 0, 'rogue server must never receive HTTP request or rikey');
+});
+
+test('DEFAULT_PAIR_PIN_TIMEOUT_MS matches host 5-minute pairing session timeout', () => {
+  assert.equal(DEFAULT_PAIR_PIN_TIMEOUT_MS, 300000);
 });
