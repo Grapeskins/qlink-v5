@@ -1771,16 +1771,31 @@ test('EasyTier BYO node UX prompts when enabling without nodes, supports Save & 
   });
   await nextTurn();
 
-  // Initial stopped state with Save & Connect CTA
+  // Initial stopped state: EasyTier details start collapsed below Tailscale to keep Tailscale primary
+  const rawHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  assert.ok(
+    rawHtml.indexOf('data-filter="tailscale"') < rawHtml.indexOf('data-filter="easytier"'),
+    'Tailscale filter tab should appear before EasyTier'
+  );
+  assert.ok(
+    rawHtml.indexOf('id="tailscale-summary-card"') < rawHtml.indexOf('id="easytier-summary-card"'),
+    'Tailscale summary card should appear above EasyTier'
+  );
+  assert.ok(
+    rawHtml.indexOf('id="remote-access-card"') < rawHtml.indexOf('id="easytier-host-card"'),
+    'Host Tailscale card should appear above Host EasyTier card'
+  );
+  assert.equal(Boolean(renderer.element('easytier-details').open), false);
   assert.equal(renderer.element('easytier-summary-status').textContent, '未开启');
   assert.equal(renderer.element('easytier-summary-status').className, 'status-pill');
   assert.equal(renderer.element('easytier-save-peers').textContent, '保存并连接');
 
-  // Toggling switch ON with no node configured focuses input and shows clear inline prompt (no API call)
+  // Toggling switch ON with no node configured opens details, focuses input, and shows clear inline prompt (no API call)
   let focused = false;
   renderer.element('easytier-peers-input').focus = () => { focused = true; };
   renderer.element('easytier-summary-switch').handlers.get('click')();
   await nextTurn();
+  assert.equal(renderer.element('easytier-details').open, true);
   assert.equal(focused, true);
   assert.equal(calls.length, 0);
   assert.match(renderer.element('easytier-feedback').textContent, /请先在上方填写至少一个节点地址/);

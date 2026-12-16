@@ -83,6 +83,7 @@
     easytierPhaseRunning: ['Connected', '已连接'],
     easytierPhaseError: ['Error', '连接异常'],
     easytierPeerCount: ['{count} peer(s) online', '{count} 台在线'],
+    easytierConfigureSummary: ['Configure nodes & invite token', '展开配置（节点与口令）'],
     easytierInviteHeading: ['Network Invite Token', '组网口令（跨网互联）'],
     easytierCopyInvite: ['Copy Invite Token', '复制组网口令'],
     easytierInviteCopied: ['Invite token copied to clipboard.', '已复制组网口令到剪贴板。'],

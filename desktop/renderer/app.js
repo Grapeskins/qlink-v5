@@ -677,6 +677,13 @@ function renderEasyTierSummaryCard(snapshot) {
     etSwitch.disabled = busy || !available;
   }
 
+  const details = byId('easytier-details');
+  if (details) {
+    details.hidden = !available;
+    if (enabled || Boolean(et.error)) {
+      details.open = true;
+    }
+  }
   const controls = byId('easytier-controls');
   if (controls) {
     controls.hidden = !available;
@@ -684,7 +691,7 @@ function renderEasyTierSummaryCard(snapshot) {
   const copyBtn = byId('easytier-copy-invite');
   if (copyBtn) {
     copyBtn.disabled = busy || !available;
-    copyBtn.className = enabled && hasNodes ? 'button small primary' : 'button small';
+    copyBtn.className = 'button small';
   }
   const regenBtn = byId('easytier-regenerate');
   if (regenBtn) regenBtn.disabled = busy || !available;
@@ -704,7 +711,7 @@ function renderEasyTierSummaryCard(snapshot) {
   if (savePeersBtn) {
     savePeersBtn.disabled = busy || !available;
     savePeersBtn.textContent = t(enabled ? 'easytierSavePeers' : 'easytierSaveAndConnect');
-    savePeersBtn.className = enabled ? 'button small' : 'button small primary';
+    savePeersBtn.className = 'button small';
   }
 }
 
@@ -1982,6 +1989,8 @@ byId('easytier-summary-switch')?.addEventListener('click', () => {
   const nextEnabled = state.easytier.enabled !== true;
   const configuredPeers = Array.isArray(state.easytier.customPeers) ? state.easytier.customPeers : [];
   if (nextEnabled && configuredPeers.length === 0) {
+    const details = byId('easytier-details');
+    if (details) details.open = true;
     byId('easytier-peers-input')?.focus?.();
     setEasyTierFeedback('', { key: 'easytierNodeRequiredPrompt', isError: true });
     return;

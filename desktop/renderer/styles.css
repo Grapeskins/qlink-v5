@@ -316,8 +316,19 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .network-title .icon { color: var(--green); }
 .network-controls { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; }
 .network-actions { margin-top: 8px; }
+.secondary-network-card { opacity: 0.94; }
+.secondary-network-card .network-title .icon { color: var(--muted); }
+.easytier-details { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--stroke); }
+.easytier-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+}
+.easytier-details > summary:hover { color: var(--ink); }
 .easytier-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
-.easytier-section { display: grid; gap: 10px; margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--stroke); }
+.easytier-section { display: grid; gap: 10px; margin-top: 10px; }
 .easytier-block { display: grid; gap: 6px; }
 .easytier-label { font-size: 12px; font-weight: 600; color: var(--ink); }
 .easytier-input-row { display: flex; align-items: center; gap: 6px; }
