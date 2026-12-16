@@ -1588,3 +1588,119 @@ test('main pairing prompt buffers before initial getState, avoids stacking over 
   promptListener({ pairingId: p1.id, forceFocus: false });
   assert.equal(Boolean(renderer.element('pair-dialog').open), false);
 });
+
+test('startClientPairing clears and hides #client-pair-pin when pairRemoteHost fails and restores it on retry', async () => {
+  let attemptCount = 0;
+  let resolveRetry;
+  const host = {
+    id: 'host:1',
+    name: 'STUDIO-PC',
+    address: '192.168.1.28',
+    port: 47989,
+    route: 'lan',
+    platform: 'windows',
+    paired: false,
+    online: true
+  };
+  const base = getState({ recentHostId: 'host:1', remoteDevices: [host] });
+
+  const renderer = mount(base, undefined, undefined, {
+    async pairRemoteHost() {
+      attemptCount++;
+      if (attemptCount === 1) {
+        throw new Error('A pairing session with this uniqueid already exists');
+      }
+      return new Promise((resolve) => { resolveRetry = () => resolve({ ...base, remoteDevices: [{ ...host, paired: true }] }); });
+    }
+  });
+  await nextTurn();
+
+  // First attempt fails with 409 -> error is shown and invalid PIN is cleared & hidden
+  renderer.element('recent-connect').handlers.get('click')();
+  await nextTurn();
+  await nextTurn();
+  assert.equal(renderer.element('client-pair-dialog').open, true);
+  assert.equal(renderer.element('client-pair-pin').textContent, '----');
+  assert.equal(renderer.element('client-pair-pin').hidden, true);
+  assert.equal(renderer.element('client-pair-error').hidden, false);
+  assert.match(renderer.element('client-pair-error').textContent, /already exists/);
+  assert.equal(renderer.element('client-pair-status').textContent, '');
+
+  // Closing and starting a fresh attempt shows a valid 4-digit PIN again
+  renderer.element('client-pair-dialog').close();
+  renderer.element('recent-connect').handlers.get('click')();
+  await nextTurn();
+  assert.equal(renderer.element('client-pair-dialog').open, true);
+  assert.equal(renderer.element('client-pair-pin').hidden, false);
+  assert.match(renderer.element('client-pair-pin').textContent, /^[0-9]{4}$/);
+  assert.equal(renderer.element('client-pair-error').hidden, true);
+
+  resolveRetry();
+  await nextTurn();
+  await nextTurn();
+  assert.equal(renderer.element('client-pair-dialog').open, false);
+});
+
+test('host pairing modal auto-closes when pending pairing disappears on disconnect/expiry and auto-advances when another remains', async () => {
+  let promptListener = null;
+  const p1 = {
+    id: '0123456789abcdef0123456789abcdef',
+    name: 'iPad',
+    address: '192.168.1.20',
+    expiresInMs: 240000,
+    viaOverlay: false,
+    overlayProvider: ''
+  };
+  const p2 = {
+    id: 'fedcba9876543210fedcba9876543210',
+    name: 'MacBook',
+    address: '192.168.1.21',
+    expiresInMs: 290000,
+    viaOverlay: false,
+    overlayProvider: ''
+  };
+  const stateFor = (pairings) => getState({
+    phase: 'running',
+    pairings,
+    preferences: { theme: 'system', launchAtLogin: false, language: 'zh-CN', pairingPopupEnabled: false }
+  });
+
+  const renderer = mount(stateFor([p1, p2]), async () => { throw new Error('PIN mismatch'); }, undefined, {
+    onOpenPairingPrompt: (cb) => {
+      promptListener = cb;
+      return () => { promptListener = null; };
+    }
+  });
+  await nextTurn();
+  await nextTurn();
+
+  // Open modal for p1
+  promptListener({ pairingId: p1.id, forceFocus: false });
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.equal(renderer.element('pair-name').value, 'iPad');
+
+  // p1 disconnects/expires while p2 is still pending -> modal auto-advances cleanly to p2
+  renderer.publish(stateFor([p2]));
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.equal(renderer.element('pair-name').value, 'MacBook');
+  assert.equal(renderer.element('pair-pin').disabled, false);
+
+  // p2 disconnects/expires leaving no pending pairings -> modal auto-closes cleanly
+  renderer.publish(stateFor([]));
+  assert.equal(renderer.element('pair-dialog').open, false);
+
+  // If user submits a wrong PIN and the host removes the session on next poll, modal stays open showing the error
+  renderer.publish(stateFor([p1]));
+  promptListener({ pairingId: p1.id, forceFocus: false });
+  assert.equal(renderer.element('pair-dialog').open, true);
+  renderer.element('pair-pin').value = '9999';
+  await renderer.element('pin-form').handlers.get('submit')(submit);
+  await nextTurn();
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.match(renderer.element('pair-feedback').textContent, /PIN 不匹配或配对超时/);
+
+  renderer.publish(stateFor([]));
+  assert.equal(renderer.element('pair-dialog').open, true);
+  assert.equal(renderer.element('pair-pin').disabled, true);
+  assert.match(renderer.element('pair-feedback').textContent, /PIN 不匹配或配对超时/);
+});

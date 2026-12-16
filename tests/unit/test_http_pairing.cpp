@@ -421,12 +421,11 @@ namespace {
       original_ping_timeout_ = config::stream.ping_timeout;
       config::sunshine.flags[config::flag::PIN_STDIN] = false;
 
-      server_ = std::make_unique<SimpleWeb::Server<SimpleWeb::HTTP>>();
+      server_ = nvhttp::test_support::make_http_server();
       server_->config.port = 0;
       server_->config.reuse_address = true;
       server_->config.timeout_request = 5;
       server_->config.timeout_content = 5;
-      server_->resource["^/pair$"]["GET"] = nvhttp::test_support::pair_http;
       server_thread_ = std::jthread([this]() {
         server_->start([this](const unsigned short assigned_port) {
           port_ = assigned_port;
@@ -510,6 +509,25 @@ namespace {
     }
 
     /**
+     * @brief Open a raw HTTP/1.1 GET request and leave the socket open for the caller.
+     *
+     * @param io Boost.Asio I/O context owning the returned socket.
+     * @param target Request target including query parameters.
+     * @return Connected TCP socket after writing the HTTP request headers.
+     */
+    boost::asio::ip::tcp::socket open_raw_request(boost::asio::io_context &io, const std::string_view target) {
+      boost::asio::ip::tcp::socket socket {io};
+      socket.connect({boost::asio::ip::make_address_v4("127.0.0.1"), port_.load()});
+      const std::string raw_request = std::format(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+        target,
+        port_.load()
+      );
+      boost::asio::write(socket, boost::asio::buffer(raw_request));
+      return socket;
+    }
+
+    /**
      * @brief Wait for a request to enter the pending pairing registry.
      *
      * @return The operator-facing pairing identifier, or an empty string on timeout.
@@ -524,8 +542,23 @@ namespace {
       return {};
     }
 
+    /**
+     * @brief Wait for all pending pairing sessions to be cleared.
+     *
+     * @return `true` if pending pairings became empty within the timeout.
+     */
+    static bool wait_for_no_pending_pairings() {
+      for (int attempt = 0; attempt < 100; ++attempt) {
+        if (get_pending_pairings().empty()) {
+          return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds {10});
+      }
+      return get_pending_pairings().empty();
+    }
+
   private:
-    std::unique_ptr<SimpleWeb::Server<SimpleWeb::HTTP>> server_;  ///< Local pairing HTTP server.
+    std::unique_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTP>> server_;  ///< Local pairing HTTP server.
     std::unique_ptr<SimpleWeb::Client<SimpleWeb::HTTP>> client_;  ///< Client connected to the local server.
     std::jthread server_thread_;  ///< Thread running the local server event loop.
     std::atomic<unsigned short> port_ {0};  ///< Ephemeral port assigned to the local server.
@@ -754,6 +787,73 @@ TEST_F(PairingHttpHandlerTest, RetriedGetservercertReplacesAbandonedHandshake) {
   EXPECT_FALSE(pin_result.get());  // The evicted handshake's waiter is woken with failure.
   EXPECT_TRUE(cancel_pairing(second_pairing_id));
   EXPECT_NE(retry_response.get().find("cancelled by operator"), std::string::npos);
+}
+
+TEST_F(PairingHttpHandlerTest, ClientDisconnectEvictsPendingPairingAndAllowsImmediateRetry) {
+  boost::asio::io_context io;
+  auto first_socket = open_raw_request(io, server_certificate_target("disconnect-retry"));
+
+  const auto first_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(first_pairing_id.empty());
+
+  // Simulate client timeout or cancellation closing its TCP connection.
+  boost::system::error_code close_ec;
+  first_socket.close(close_ec);
+
+  ASSERT_TRUE(wait_for_no_pending_pairings());
+
+  // An immediate retry with the same uniqueid must succeed instead of returning HTTP 409.
+  std::packaged_task<std::string()> retry_request_task {[this]() {
+    return request(server_certificate_target("disconnect-retry"));
+  }};
+  auto retry_response = retry_request_task.get_future();
+  std::jthread retry_request_thread {std::move(retry_request_task)};
+
+  const auto second_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(second_pairing_id.empty());
+  EXPECT_NE(second_pairing_id, first_pairing_id);
+
+  config::stream.ping_timeout = std::chrono::seconds {2};
+  std::packaged_task<bool()> pin_task {[&second_pairing_id]() {
+    return pin(second_pairing_id, "5338", "Test client");
+  }};
+  auto pin_result = pin_task.get_future();
+  std::jthread pin_thread {std::move(pin_task)};
+
+  EXPECT_NE(retry_response.get().find("status_code=\"200\""), std::string::npos);
+  EXPECT_TRUE(nvhttp::test_support::complete_pairing(second_pairing_id, true));
+  EXPECT_TRUE(pin_result.get());
+}
+
+TEST_F(PairingHttpHandlerTest, LiveConnectedSessionStillRejectsConcurrentDuplicateWith409) {
+  boost::asio::io_context io;
+  auto live_socket = open_raw_request(io, server_certificate_target("live-duplicate"));
+
+  const auto live_pairing_id = wait_for_pending_pairing();
+  ASSERT_FALSE(live_pairing_id.empty());
+
+  // While the first client is still connected and waiting, a concurrent duplicate must return 409.
+  const auto duplicate_response = request(server_certificate_target("live-duplicate"));
+  EXPECT_NE(duplicate_response.find("status_code=\"409\""), std::string::npos);
+
+  const auto pending = get_pending_pairings();
+  ASSERT_EQ(pending.size(), 1);
+  EXPECT_EQ(pending.front().id, live_pairing_id);
+
+  // Approving the original live session still succeeds cleanly after cancelling its disconnect watcher.
+  config::stream.ping_timeout = std::chrono::seconds {2};
+  std::packaged_task<bool()> pin_task {[&live_pairing_id]() {
+    return pin(live_pairing_id, "5338", "Live client");
+  }};
+  auto pin_result = pin_task.get_future();
+  std::jthread pin_thread {std::move(pin_task)};
+
+  std::string raw_response;
+  boost::system::error_code read_ec;
+  boost::asio::read(live_socket, boost::asio::dynamic_buffer(raw_response), read_ec);
+  EXPECT_NE(raw_response.find("status_code=\"200\""), std::string::npos);
+  EXPECT_TRUE(nvhttp::test_support::complete_pairing(live_pairing_id, true));
+  EXPECT_TRUE(pin_result.get());
 }
 
 TEST_F(PairingHttpHandlerTest, ConsolePinCompletesOrRejectsTheCertificatePhase) {

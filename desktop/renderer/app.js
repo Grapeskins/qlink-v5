@@ -126,6 +126,7 @@ let currentPairing;
 let pairValidationFailed = false;
 let pairExpired = false;
 let pairSubmitting = false;
+let pairSubmitFailed = false;
 let pairingsSyncedAt = Date.now();
 let pendingPairingPrompt = null;
 const failedPairingIds = new Set();
@@ -1386,24 +1387,33 @@ function generateFourDigitPin() {
 async function startClientPairing(device) {
   if (busy || !api?.pairRemoteHost || !clientPairDialog) return;
   const pin = generateFourDigitPin();
-  activeClientPair = { device, pin };
+  const attempt = { device, pin };
+  activeClientPair = attempt;
+  const pinEl = byId('client-pair-pin');
   setText('client-pair-heading', t('clientPairTitle', { device: device.name }));
   setText('client-pair-pin', pin);
+  if (pinEl) pinEl.hidden = false;
   setText('client-pair-status', t('clientPairWaiting'));
   setStatusMessage('client-pair-error', '');
   clientPairDialog.showModal();
 
   try {
     const nextState = await api.pairRemoteHost({ hostId: device.id, pin });
+    if (activeClientPair !== attempt) return;
     receiveState(nextState);
     if (clientPairDialog.open) clientPairDialog.close();
   } catch (error) {
+    if (activeClientPair !== attempt) return;
+    setText('client-pair-pin', '----');
+    if (pinEl) pinEl.hidden = true;
     if (clientPairDialog.open) {
       setStatusMessage('client-pair-error', errorText(error));
       setText('client-pair-status', '');
     }
   } finally {
-    activeClientPair = null;
+    if (activeClientPair === attempt) {
+      activeClientPair = null;
+    }
   }
 }
 
@@ -1526,8 +1536,19 @@ function renderPairing() {
   const activePairings = state?.phase === 'running' ? (state.pairings ?? []) : [];
   const isLegacy = currentPairing.id === null;
   const live = isLegacy ? currentPairing : activePairings.find(p => p.id === currentPairing.id);
-  const failedPreviously = !isLegacy && failedPairingIds.has(currentPairing.id);
-  if ((!isLegacy && !live && !pairSubmitting) || failedPreviously) {
+  const failedPreviously = !isLegacy && (pairSubmitFailed || failedPairingIds.has(currentPairing.id));
+  if (!isLegacy && !live && !pairSubmitting) {
+    if (!failedPreviously) {
+      if (activePairings.length > 0 && !busy) {
+        openPairing(activePairings[0]);
+      } else if (activePairings.length === 0) {
+        if (pairDialog.open) pairDialog.close();
+        else currentPairing = undefined;
+      }
+      return;
+    }
+    pairExpired = true;
+  } else if (failedPreviously) {
     pairExpired = true;
   } else if (live) {
     currentPairing = live;
@@ -1602,6 +1623,7 @@ function openPairing(pairing) {
   currentPairing = pairing;
   pairExpired = false;
   pairSubmitting = false;
+  pairSubmitFailed = false;
   byId('pair-name').value = pairing.name || 'Moonlight';
   byId('pair-pin').value = '';
   pairValidationFailed = false;
@@ -1685,6 +1707,9 @@ byId('client-pair-cancel')?.addEventListener('click', () => {
   clientPairDialog?.close();
 });
 clientPairDialog?.addEventListener('close', () => {
+  const pinEl = byId('client-pair-pin');
+  setText('client-pair-pin', '----');
+  if (pinEl) pinEl.hidden = false;
   if (activeClientPair) {
     activeClientPair = null;
     void api?.cancelRemotePairing?.();
@@ -1949,6 +1974,7 @@ pairDialog.addEventListener('close', () => {
   pairValidationFailed = false;
   pairExpired = false;
   pairSubmitting = false;
+  pairSubmitFailed = false;
   byId('pair-pin').value = '';
 });
 byId('pin-form').addEventListener('submit', async (event) => {
@@ -1971,6 +1997,7 @@ byId('pin-form').addEventListener('submit', async (event) => {
     name
   }), () => {
     if (submittedId !== null) failedPairingIds.add(submittedId);
+    pairSubmitFailed = submittedId !== null;
     pairExpired = submittedId !== null;
     setStatusMessage('pair-feedback', t('pairingPopupWrongPin'));
   });

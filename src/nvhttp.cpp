@@ -8,11 +8,13 @@
 // standard includes
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -258,6 +260,67 @@ namespace nvhttp {
   }  // namespace
 
   /**
+   * @brief Tracks active SimpleWeb transport connections by their local/remote TCP endpoints
+   * without extending connection lifetime.
+   */
+  template<class Connection>
+  class connection_registry_t {
+  public:
+    using endpoint_t = boost::asio::ip::tcp::endpoint;
+
+    /**
+     * @brief Register a newly accepted connection for endpoint lookup.
+     *
+     * @param connection Accepted SimpleWeb connection.
+     */
+    void remember(const std::shared_ptr<Connection> &connection) {
+      SimpleWeb::error_code error;
+      const auto &socket = connection->socket->lowest_layer();
+      const auto local = socket.local_endpoint(error);
+      if (error) {
+        return;
+      }
+      const auto remote = socket.remote_endpoint(error);
+      if (error) {
+        return;
+      }
+
+      std::lock_guard lock {mutex_};
+      std::erase_if(connections_, [](const auto &entry) {
+        return entry.second.expired();
+      });
+      connections_.insert_or_assign({local, remote}, connection);
+    }
+
+    /**
+     * @brief Look up a live connection matching the request's TCP endpoint pair.
+     *
+     * @param local Local TCP endpoint reported by the request.
+     * @param remote Remote TCP endpoint reported by the request.
+     * @return Live connection handle, or null if not found or already closed.
+     */
+    std::shared_ptr<Connection> find(const endpoint_t &local, const endpoint_t &remote) {
+      if (local.port() == 0 || remote.port() == 0) {
+        return {};
+      }
+      std::lock_guard lock {mutex_};
+      const auto it = connections_.find({local, remote});
+      if (it == connections_.end()) {
+        return {};
+      }
+      auto conn = it->second.lock();
+      if (!conn) {
+        connections_.erase(it);
+      }
+      return conn;
+    }
+
+  private:
+    std::mutex mutex_;  ///< Guards the endpoint-to-connection registry.
+    std::map<std::pair<endpoint_t, endpoint_t>, std::weak_ptr<Connection>> connections_;  ///< Live connections indexed by endpoint pair.
+  };
+
+  /**
    * @brief HTTPS server backend that adds Sunshine's client-certificate verification.
    */
   class SunshineHTTPSServer: public SimpleWeb::ServerBase<SunshineHTTPS> {
@@ -293,6 +356,16 @@ namespace nvhttp {
         return {};
       }
       return identity->second.certificate;
+    }
+
+    /**
+     * @brief Retrieve the live transport connection serving the given request.
+     *
+     * @param request Active HTTPS request.
+     * @return Live connection handle, or null if unavailable.
+     */
+    std::shared_ptr<Connection> find_connection(const Request &request) {
+      return connection_registry.find(request.local_endpoint(), request.remote_endpoint());
     }
 
   protected:
@@ -354,6 +427,7 @@ namespace nvhttp {
             boost::asio::ip::tcp::no_delay option(true);
             SimpleWeb::error_code option_error;
             session->connection->socket->lowest_layer().set_option(option, option_error);
+            connection_registry.remember(session->connection);
 
             session->connection->set_timeout(config.timeout_request);
             session->connection->socket->async_handshake(boost::asio::ssl::stream_base::server, [this, session](const SimpleWeb::error_code &ec) {
@@ -408,6 +482,57 @@ namespace nvhttp {
 
     std::mutex verified_connections_mutex;  ///< Guards the per-transport identity registry.
     std::map<std::pair<endpoint_t, endpoint_t>, verified_connection_t> verified_connections;  ///< Verified identities indexed by local and remote TCP endpoints.
+    connection_registry_t<Connection> connection_registry;  ///< Live HTTPS connections tracked for peer-disconnect monitoring.
+  };
+
+  /**
+   * @brief Plain-HTTP server backend that tracks active connections for pairing disconnect detection.
+   */
+  class SunshineHTTPServer: public SimpleWeb::Server<SimpleWeb::HTTP> {
+  public:
+    using SimpleWeb::Server<SimpleWeb::HTTP>::Server;
+
+    /**
+     * @brief Retrieve the live transport connection serving the given request.
+     *
+     * @param request Active HTTP request.
+     * @return Live connection handle, or null if unavailable.
+     */
+    std::shared_ptr<Connection> find_connection(const Request &request) {
+      return connection_registry.find(request.local_endpoint(), request.remote_endpoint());
+    }
+
+  protected:
+    /**
+     * @brief Accept a pending TCP connection, record it for disconnect monitoring, and begin reading requests.
+     */
+    void accept() override {
+      auto connection = create_connection(*io_service);
+
+      acceptor->async_accept(*connection->socket, [this, connection](const SimpleWeb::error_code &ec) {
+        if (auto lock = connection->handler_runner->continue_lock(); lock) {
+          if (ec != SimpleWeb::error::operation_aborted) {
+            this->accept();
+          }
+
+          auto session = std::make_shared<Session>(config.max_request_streambuf_size, connection);
+
+          if (!ec) {
+            boost::asio::ip::tcp::no_delay option(true);
+            SimpleWeb::error_code option_error;
+            session->connection->socket->set_option(option, option_error);
+            connection_registry.remember(session->connection);
+
+            this->read(session);
+          } else if (this->on_error) {
+            this->on_error(session->request, ec);
+          }
+        }
+      });
+    }
+
+  private:
+    connection_registry_t<Connection> connection_registry;  ///< Live HTTP connections tracked for peer-disconnect monitoring.
   };
 
   /**
@@ -417,7 +542,20 @@ namespace nvhttp {
   /**
    * @brief Plain HTTP server type used for GameStream endpoints without TLS.
    */
-  using http_server_t = SimpleWeb::Server<SimpleWeb::HTTP>;
+  using http_server_t = SunshineHTTPServer;
+
+  template<class T>
+  struct server_for_socket;
+
+  template<>
+  struct server_for_socket<SimpleWeb::HTTP> {
+    using type = SunshineHTTPServer;
+  };
+
+  template<>
+  struct server_for_socket<SunshineHTTPS> {
+    using type = SunshineHTTPSServer;
+  };
 
   /**
    * @brief Internal HTTPS credential paths for the configuration server.
@@ -863,6 +1001,24 @@ namespace nvhttp {
   }
 
   /**
+   * @brief Shared cancellation flag coordinating a pairing socket disconnect watcher with response writes.
+   */
+  struct disconnect_watcher_state_t {
+    std::atomic<bool> cancelled {false};  ///< True once response handling or disconnect eviction owns the session.
+  };
+
+  /**
+   * @brief Cancel any active peer-disconnect watcher registered for a parked pairing session.
+   *
+   * @param sess Pairing session whose disconnect watcher should be cancelled.
+   */
+  void cancel_disconnect_watcher(pair_session_t &sess) {
+    if (auto cancel = std::exchange(sess.async_insert_pin.cancel_disconnect_watcher, {})) {
+      cancel();
+    }
+  }
+
+  /**
    * @brief Write a completed response to the client waiting for PIN approval.
    *
    * @param sess Pairing session that owns the waiting response.
@@ -870,6 +1026,8 @@ namespace nvhttp {
    * @return `true` when a live response was available.
    */
   bool write_pairing_response(pair_session_t &sess, const pt::ptree &tree) {
+    cancel_disconnect_watcher(sess);
+
     std::ostringstream data;
     pt::write_xml(data, tree);
 
@@ -903,6 +1061,141 @@ namespace nvhttp {
       sess.completion->result = success;
     }
     sess.completion->condition.notify_all();
+  }
+
+  /**
+   * @brief Remove a pending `PAIR_PHASE::NONE` pairing session after its client disconnects.
+   *
+   * @param unique_id Client-provided pairing-session identifier.
+   * @param pairing_id Exact operator approval identifier being watched.
+   */
+  void evict_disconnected_pair_session(const std::string &unique_id, const std::string &pairing_id) {
+    util::Either<resp_http_t, resp_https_t> orphaned_response;
+    {
+      std::scoped_lock lock {map_id_sess_mutex()};
+      const auto sess_it = map_id_sess.find(unique_id);
+      if (
+        sess_it == map_id_sess.end() ||
+        sess_it->second.last_phase != PAIR_PHASE::NONE ||
+        sess_it->second.async_insert_pin.id != pairing_id
+      ) {
+        return;
+      }
+
+      BOOST_LOG(info) << "Pairing client disconnected before PIN approval; removing pending pairing session"sv;
+      sess_it->second.async_insert_pin.cancel_disconnect_watcher = {};
+      orphaned_response = std::move(sess_it->second.async_insert_pin.response);
+      sess_it->second.async_insert_pin.response = std::monostate {};
+      if (orphaned_response.has_left() && orphaned_response.left()) {
+        orphaned_response.left()->close_connection_after_response = true;
+      } else if (orphaned_response.has_right() && orphaned_response.right()) {
+        orphaned_response.right()->close_connection_after_response = true;
+      }
+      complete_pairing(sess_it->second, false);
+      map_id_sess.erase(sess_it);
+    }
+  }
+
+  template<class SocketType>
+  boost::asio::ip::tcp::socket &tcp_stream_socket(SocketType &socket) {
+    if constexpr (std::is_same_v<SocketType, SunshineHTTPS>) {
+      return socket.next_layer();
+    } else {
+      return socket;
+    }
+  }
+
+  /**
+   * @brief Monitor a parked pairing socket on its strand and evict the session if the peer disconnects.
+   *
+   * @tparam SocketType Underlying SimpleWeb socket type (`SimpleWeb::HTTP` or `SunshineHTTPS`).
+   * @tparam Connection SimpleWeb connection type.
+   * @param weak_conn Weak reference to the parked transport connection.
+   * @param state Shared cancellation flag checked before arming and on wakeups.
+   * @param unique_id Client pairing-session identifier.
+   * @param pairing_id Operator approval identifier for this specific session.
+   */
+  template<class SocketType, class Connection>
+  void arm_disconnect_watcher(
+    const std::weak_ptr<Connection> &weak_conn,
+    const std::shared_ptr<disconnect_watcher_state_t> &state,
+    std::string unique_id,
+    std::string pairing_id
+  ) {
+    auto conn = weak_conn.lock();
+    if (!conn || state->cancelled.load(std::memory_order_acquire)) {
+      return;
+    }
+
+    boost::asio::post(conn->write_strand, [weak_conn, state, unique_id = std::move(unique_id), pairing_id = std::move(pairing_id)]() mutable {
+      auto conn = weak_conn.lock();
+      if (!conn || state->cancelled.load(std::memory_order_acquire)) {
+        return;
+      }
+      auto scope_lock = conn->handler_runner->continue_lock();
+      if (!scope_lock) {
+        return;
+      }
+
+      auto &tcp_socket = tcp_stream_socket(*conn->socket);
+      tcp_socket.async_wait(
+        boost::asio::socket_base::wait_read,
+        boost::asio::bind_executor(
+          conn->write_strand,
+          [weak_conn, state, unique_id = std::move(unique_id), pairing_id = std::move(pairing_id)](const SimpleWeb::error_code &ec) mutable {
+            if (state->cancelled.load(std::memory_order_acquire)) {
+              return;
+            }
+            auto conn = weak_conn.lock();
+            if (!conn) {
+              return;
+            }
+            auto scope_lock = conn->handler_runner->continue_lock();
+            if (!scope_lock) {
+              return;
+            }
+
+            bool disconnected = static_cast<bool>(ec);
+            if (!disconnected) {
+              auto &tcp_socket = tcp_stream_socket(*conn->socket);
+              SimpleWeb::error_code peek_ec;
+              const bool was_non_blocking = tcp_socket.non_blocking();
+              if (!was_non_blocking) {
+                tcp_socket.non_blocking(true, peek_ec);
+              }
+              char peek_byte = 0;
+              const std::size_t bytes = tcp_socket.receive(
+                boost::asio::buffer(&peek_byte, 1),
+                boost::asio::socket_base::message_peek,
+                peek_ec
+              );
+              if (!was_non_blocking) {
+                SimpleWeb::error_code restore_ec;
+                tcp_socket.non_blocking(false, restore_ec);
+              }
+
+              if (peek_ec == boost::asio::error::would_block || peek_ec == boost::asio::error::try_again) {
+                arm_disconnect_watcher<SocketType>(weak_conn, state, std::move(unique_id), std::move(pairing_id));
+                return;
+              }
+              if (bytes == 0 || peek_ec) {
+                disconnected = true;
+              } else if constexpr (std::is_same_v<SocketType, SunshineHTTPS>) {
+                // TLS alert record (0x15, e.g. close_notify) indicates peer shutdown.
+                if (static_cast<unsigned char>(peek_byte) == 0x15) {
+                  disconnected = true;
+                }
+              }
+            }
+
+            if (disconnected) {
+              state->cancelled.store(true, std::memory_order_release);
+              evict_disconnected_pair_session(unique_id, pairing_id);
+            }
+          }
+        )
+      );
+    });
   }
 
   /**
@@ -959,6 +1252,7 @@ namespace nvhttp {
       return false;
     }
 
+    cancel_disconnect_watcher(sess_it->second);
     complete_pairing(sess_it->second, false);
     map_id_sess.erase(sess_it);
     return true;
@@ -1045,6 +1339,13 @@ namespace nvhttp {
   void remove_session(const pair_session_t &sess) {
     std::scoped_lock lock {map_id_sess_mutex()};
     if (const auto sess_it = map_id_sess.find(sess.client.uniqueID); sess_it != map_id_sess.end()) {
+      cancel_disconnect_watcher(sess_it->second);
+      auto &response = sess_it->second.async_insert_pin.response;
+      if (response.has_left() && response.left()) {
+        response.left()->close_connection_after_response = true;
+      } else if (response.has_right() && response.right()) {
+        response.right()->close_connection_after_response = true;
+      }
       complete_pairing(sess_it->second, false);
       map_id_sess.erase(sess_it);
     }
@@ -1322,9 +1623,19 @@ namespace nvhttp {
     const std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> &request,
     const args_t &args,
     pt::ptree &tree,
-    const std::string &unique_id
+    const std::string &unique_id,
+    typename server_for_socket<T>::type *server = nullptr
   ) {
     const bool pin_stdin = config::sunshine.flags[config::flag::PIN_STDIN];
+    const auto connection = (!pin_stdin && server) ? server->find_connection(*request) : nullptr;
+    if (!pin_stdin && server && !connection) {
+      tree.put("root.paired", 0);
+      tree.put("root.<xmlattr>.status_code", 408);
+      tree.put("root.<xmlattr>.status_message", "Pairing client disconnected");
+      return false;
+    }
+
+    std::shared_ptr<disconnect_watcher_state_t> watcher_state;
     auto make_session = [&]() {
       pair_session_t fresh_sess;
       fresh_sess.client.uniqueID = unique_id;
@@ -1342,6 +1653,27 @@ namespace nvhttp {
       fresh_sess.async_insert_pin.overlay_provider = overlay_provider;
       if (!pin_stdin) {
         fresh_sess.async_insert_pin.response = response;
+        if (connection) {
+          watcher_state = std::make_shared<disconnect_watcher_state_t>();
+          auto weak_conn = std::weak_ptr {connection};
+          fresh_sess.async_insert_pin.cancel_disconnect_watcher = [weak_conn, state = watcher_state]() {
+            if (state->cancelled.exchange(true, std::memory_order_acq_rel)) {
+              return;
+            }
+            if (auto conn = weak_conn.lock()) {
+              boost::asio::post(conn->write_strand, [weak_conn]() {
+                if (auto active_conn = weak_conn.lock()) {
+                  auto scope_lock = active_conn->handler_runner->continue_lock();
+                  if (!scope_lock) {
+                    return;
+                  }
+                  SimpleWeb::error_code ec;
+                  active_conn->socket->lowest_layer().cancel(ec);
+                }
+              });
+            }
+          };
+        }
       }
 
       BOOST_LOG(debug) << fresh_sess.client.cert;
@@ -1376,6 +1708,9 @@ namespace nvhttp {
     }
 
     if (!pin_stdin) {
+      if (connection && watcher_state) {
+        arm_disconnect_watcher<T>(std::weak_ptr {connection}, watcher_state, unique_id, pairing_id);
+      }
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
       system_tray::update_tray_require_pin();
 #endif
@@ -1410,7 +1745,11 @@ namespace nvhttp {
    * @param request HTTP request data from the client.
    */
   template<class T>
-  void pair(std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response, std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request) {
+  void pair(
+    std::shared_ptr<typename SimpleWeb::ServerBase<T>::Response> response,
+    std::shared_ptr<typename SimpleWeb::ServerBase<T>::Request> request,
+    typename server_for_socket<T>::type *server = nullptr
+  ) {
     print_req<T>(request);
 
     pt::ptree tree;
@@ -1435,7 +1774,7 @@ namespace nvhttp {
 
     const auto phrase_it = args.find("phrase");
     if (phrase_it != std::end(args) && phrase_it->second == "getservercert"sv) {
-      if (start_pairing_session<T>(response, request, args, tree, uniqID)) {
+      if (start_pairing_session<T>(response, request, args, tree, uniqID, server)) {
         fg.disable();
       }
       return;
@@ -2355,8 +2694,8 @@ namespace nvhttp {
 
     https_server.default_resource["GET"] = not_found<SunshineHTTPS>;
     https_server.resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
-    https_server.resource["^/pair$"]["GET"] = [](auto resp, auto req) {
-      pair<SunshineHTTPS>(resp, req);
+    https_server.resource["^/pair$"]["GET"] = [&https_server](auto resp, auto req) {
+      pair<SunshineHTTPS>(resp, req, &https_server);
     };
     https_server.resource["^/applist$"]["GET"] = applist;
     https_server.resource["^/appasset$"]["GET"] = appasset;
@@ -2372,8 +2711,8 @@ namespace nvhttp {
 
     http_server.default_resource["GET"] = not_found<SimpleWeb::HTTP>;
     http_server.resource["^/serverinfo$"]["GET"] = serverinfo<SimpleWeb::HTTP>;
-    http_server.resource["^/pair$"]["GET"] = [](auto resp, auto req) {
-      pair<SimpleWeb::HTTP>(resp, req);
+    http_server.resource["^/pair$"]["GET"] = [&http_server](auto resp, auto req) {
+      pair<SimpleWeb::HTTP>(resp, req, &http_server);
     };
 
     http_server.config.reuse_address = true;
@@ -2517,6 +2856,14 @@ namespace nvhttp {
       return server;
     }
 
+    std::unique_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTP>> make_http_server() {
+      auto server = std::make_unique<SunshineHTTPServer>();
+      server->resource["^/pair$"]["GET"] = [server = server.get()](auto response, auto request) {
+        pair<SimpleWeb::HTTP>(std::move(response), std::move(request), server);
+      };
+      return server;
+    }
+
     void pair_http(
       std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response> response,
       std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Request> request
@@ -2572,6 +2919,7 @@ namespace nvhttp {
         return false;
       }
 
+      cancel_disconnect_watcher(sess_it->second);
       nvhttp::complete_pairing(sess_it->second, success);
       map_id_sess.erase(sess_it);
       return true;

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -187,6 +188,7 @@ namespace nvhttp {
         std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response>,
         std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response>>
         response;  ///< Pending HTTP or HTTPS response completed after PIN approval.
+      std::function<void()> cancel_disconnect_watcher = {};  ///< Cancels peer-disconnect monitoring before sending or dropping the parked response.
       std::string salt = {};  ///< Client-provided salt used to derive the pairing key.
       std::string id = {};  ///< Unguessable identifier used by the Web UI to approve this session.
       std::string device_name = {};  ///< Untrusted device name reported by the pairing client.
@@ -458,6 +460,13 @@ namespace nvhttp {
       bool report_verified_client = false,
       const std::filesystem::path &file_transfer_settings = {}
     );
+
+    /**
+     * @brief Create the production plain-HTTP pairing server with peer-disconnect tracking.
+     *
+     * @return HTTP server with `/pair` wired to the production pairing handler.
+     */
+    std::unique_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTP>> make_http_server();
 
     /**
      * @brief Dispatch a plain-HTTP pairing request through the production handler.
