@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 
 // lib includes
@@ -1705,7 +1706,157 @@ namespace nvhttp {
       std::optional<stream_mode_e> mode;  ///< Explicit mode, if requested.
       display_device::stream_display_t display;  ///< Selected target for an explicit mode.
       std::optional<rtsp_stream::capture_display_t> current_display;  ///< Shared source and layout for a joining client.
+      bool display_woken {false};  ///< Whether @ref wake_display_for_stream already ran while validating this request.
     };
+
+    /**
+     * @brief Wake the macOS display and wait briefly for it to power on before configuring capture.
+     */
+    void wake_display_for_stream() {
+#ifdef __APPLE__
+  #ifdef SUNSHINE_TESTS
+      const auto options = platf::macos::lock_screen::test_support::active_wake_options();
+      (void) platf::macos::lock_screen::wake_display_and_wait(options);
+  #else
+      (void) platf::macos::lock_screen::wake_display_and_wait();
+  #endif
+#endif
+    }
+
+#ifdef __APPLE__
+    /**
+     * @brief Check whether a display snapshot contains an active primary display.
+     *
+     * @param devices Display topology snapshot.
+     * @return True when an active primary display with valid identity is present.
+     */
+    bool has_active_primary_display(const display_device::EnumeratedDeviceList &devices) {
+      return std::ranges::any_of(devices, [](const auto &device) {
+        return device.m_info && device.m_info->m_primary && !device.m_device_id.empty() && !device.m_display_name.empty();
+      });
+    }
+
+    /**
+     * @brief Check whether a device entry represents an online but inactive physical macOS display.
+     *
+     * @param device Enumerated display entry.
+     * @param virtual_targets Verified SideLantern virtual display IDs.
+     * @return True when the entry is an online non-virtual display without active mode info.
+     */
+    bool is_inactive_online_physical_display(
+      const display_device::EnumeratedDevice &device,
+      const display_device::StringSet &virtual_targets
+    ) {
+      return !device.m_info && !device.m_device_id.empty() && !device.m_display_name.empty() && !virtual_targets.contains(device.m_device_id);
+    }
+
+    /**
+     * @brief Check whether a macOS display-mode failure could be caused by an asleep display.
+     *
+     * @param devices Display topology snapshot that produced `reason`.
+     * @param virtual_targets Verified SideLantern virtual display IDs.
+     * @param reason Rejection reason returned by @ref mode_display.
+     * @return True when waking the display and re-enumerating may resolve the failure.
+     */
+    bool should_wake_and_retry_display(
+      const display_device::EnumeratedDeviceList &devices,
+      const display_device::StringSet &virtual_targets,
+      std::string_view reason
+    ) {
+      if (reason == "primary_display_unavailable") {
+        return true;
+      }
+      if (reason != "secondary_display_unavailable") {
+        return false;
+      }
+      if (!has_active_primary_display(devices)) {
+        return true;
+      }
+      return std::ranges::any_of(devices, [&](const auto &device) {
+        return is_inactive_online_physical_display(device, virtual_targets);
+      });
+    }
+
+    /**
+     * @brief Return the timeout and poll interval used while waiting for CoreGraphics to mark a woken display active.
+     *
+     * @return Pair of `{timeout, poll_interval}` durations.
+     */
+    std::pair<std::chrono::milliseconds, std::chrono::milliseconds> display_active_retry_timing() {
+  #ifdef SUNSHINE_TESTS
+      const auto options = platf::macos::lock_screen::test_support::active_wake_options();
+      return {
+        std::chrono::milliseconds {std::max(0, options.timeout_ms)},
+        std::chrono::milliseconds {std::max(1, options.poll_interval_ms)},
+      };
+  #else
+      return {std::chrono::milliseconds {1000}, std::chrono::milliseconds {50}};
+  #endif
+    }
+
+    /**
+     * @brief Normalize an asleep macOS display snapshot for passive stream-mode availability checks.
+     *
+     * CoreGraphics keeps sleeping displays in `CGGetOnlineDisplayList` while clearing
+     * `CGDisplayIsActive`, so `enumerate_stream_devices()` reports them without active `m_info`.
+     * When no active primary display exists but an online physical display is present, treat that
+     * display as primary for read-only `/sidelantern/v1/stream-modes` probing so clients can offer
+     * `primary` and `extend` without waking the screen prematurely; `/launch` and `/resume` wake
+     * the display before capture.
+     *
+     * @param devices Snapshot returned by `display_device::enumerate_stream_devices()`.
+     * @param virtual_targets Verified SideLantern virtual display IDs.
+     * @param preferred_main_display_name Optional CoreGraphics main display ID string used to choose the primary.
+     * @param configured_output Host-selected secondary display ID, avoided as synthetic primary when another online display exists.
+     * @return Snapshot with one online asleep physical display marked active primary when applicable.
+     */
+    display_device::EnumeratedDeviceList normalize_stream_mode_devices_for_macos(
+      display_device::EnumeratedDeviceList devices,
+      const display_device::StringSet &virtual_targets,
+      std::string_view preferred_main_display_name,
+      std::string_view configured_output
+    ) {
+      if (has_active_primary_display(devices)) {
+        return devices;
+      }
+
+      auto asleep_primary = devices.end();
+      if (!preferred_main_display_name.empty()) {
+        asleep_primary = std::ranges::find_if(devices, [&](const auto &device) {
+          return is_inactive_online_physical_display(device, virtual_targets) && device.m_display_name == preferred_main_display_name;
+        });
+      }
+      if (asleep_primary == devices.end() && !configured_output.empty()) {
+        asleep_primary = std::ranges::find_if(devices, [&](const auto &device) {
+          return is_inactive_online_physical_display(device, virtual_targets) && device.m_device_id != configured_output;
+        });
+      }
+      if (asleep_primary == devices.end()) {
+        asleep_primary = std::ranges::find_if(devices, [&](const auto &device) {
+          return is_inactive_online_physical_display(device, virtual_targets);
+        });
+      }
+      if (asleep_primary == devices.end()) {
+        return devices;
+      }
+
+      display_device::Point origin {0, 0};
+      while (std::ranges::any_of(devices, [&](const auto &device) {
+        return device.m_info && device.m_info->m_origin_point == origin;
+      })) {
+        origin.m_x -= 1;
+      }
+      asleep_primary->m_info = display_device::EnumeratedDevice::Info {
+        .m_resolution = {},
+        .m_resolution_scale = display_device::Rational {1, 1},
+        .m_refresh_rate = display_device::Rational {60, 1},
+        .m_primary = true,
+        .m_origin_point = origin,
+        .m_hdr_state = std::nullopt,
+      };
+      return devices;
+    }
+#endif
 
     /** @brief Resolve a display mode available on this host.
      * @param mode Requested mode.
@@ -1739,12 +1890,12 @@ namespace nvhttp {
       tree.put("root.resume", 0);
     }
 
-    /** @brief Validate the requested mode and reuse the current capture if one exists.
+    /** @brief Parse and validate the optional `sidelantern_mode` query parameter.
      * @param args GameStream parameters.
-     * @param tree Response document used when rejecting a request.
-     * @return Validated request, or no value when it has been rejected.
+     * @param tree Response document used when rejecting an unknown or duplicate mode.
+     * @return Parsed optional mode, or `std::nullopt` when rejected with 400 `unknown_mode`.
      */
-    std::optional<stream_request_t> validate_stream_request(const args_t &args, pt::ptree &tree) {
+    std::optional<std::optional<stream_mode_e>> parse_stream_mode(const args_t &args, pt::ptree &tree) {
       const auto [first, last] = args.equal_range("sidelantern_mode");
       const auto requested = first == last ? stream_modes.end() : std::ranges::find(stream_modes, first->second, [](const auto &item) {
         return item.first;
@@ -1753,17 +1904,55 @@ namespace nvhttp {
         reject_stream_mode(tree, 400, "unknown_mode");
         return std::nullopt;
       }
-      auto current = rtsp_stream::current_capture_display();
-      if (current || requested == stream_modes.end()) {
-        return stream_request_t {{}, {}, std::move(current)};
+      if (requested == stream_modes.end()) {
+        return std::optional<stream_mode_e> {};
       }
-      const auto virtual_targets = requested->second == stream_mode_e::primary ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
-      auto display = mode_display(requested->second, display_device::enumerate_stream_devices(), virtual_targets);
+      return std::optional<stream_mode_e> {requested->second};
+    }
+
+    /** @brief Validate the requested mode and reuse the current capture if one exists.
+     * @param requested_mode Validated explicit mode, if requested.
+     * @param tree Response document used when rejecting a request.
+     * @return Validated request, or no value when it has been rejected.
+     */
+    std::optional<stream_request_t> validate_stream_request(std::optional<stream_mode_e> requested_mode, pt::ptree &tree) {
+      auto current = rtsp_stream::current_capture_display();
+      if (current || !requested_mode) {
+        return stream_request_t {{}, {}, std::move(current), false};
+      }
+      const auto mode = *requested_mode;
+      const auto virtual_targets = mode == stream_mode_e::primary ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
+      auto devices = display_device::enumerate_stream_devices();
+      auto display = mode_display(mode, devices, virtual_targets);
+      bool display_woken = false;
+#ifdef __APPLE__
+      if (!display.reason.empty() && should_wake_and_retry_display(devices, virtual_targets, display.reason)) {
+        wake_display_for_stream();
+        display_woken = true;
+
+        const auto [retry_timeout, retry_interval] = display_active_retry_timing();
+        const auto deadline = std::chrono::steady_clock::now() + retry_timeout;
+        while (true) {
+          const auto refreshed_targets = mode == stream_mode_e::primary ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
+          const auto refreshed_devices = display_device::enumerate_stream_devices();
+          display = mode_display(mode, refreshed_devices, refreshed_targets);
+          if (display.reason.empty() || !should_wake_and_retry_display(refreshed_devices, refreshed_targets, display.reason)) {
+            break;
+          }
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= deadline) {
+            break;
+          }
+          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+          std::this_thread::sleep_for(std::min(retry_interval, remaining));
+        }
+      }
+#endif
       if (!display.reason.empty()) {
         reject_stream_mode(tree, display.reason == "unsupported_platform" ? 501 : 503, display.reason);
         return std::nullopt;
       }
-      return stream_request_t {requested->second, std::move(display), {}};
+      return stream_request_t {mode, std::move(display), {}, display_woken};
     }
 
     /** @brief Prepare the selected source and attach its lifetime to the RTSP ticket.
@@ -1800,8 +1989,18 @@ namespace nvhttp {
      */
     void stream_mode_list(const resp_https_t &response) {
       const auto joining = rtsp_stream::current_capture_display().has_value();
-      const auto devices = joining ? display_device::EnumeratedDeviceList {} : display_device::enumerate_stream_devices();
       const auto virtual_targets = joining ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
+      auto devices = joining ? display_device::EnumeratedDeviceList {} : display_device::enumerate_stream_devices();
+#ifdef __APPLE__
+      if (!joining) {
+        devices = normalize_stream_mode_devices_for_macos(
+          std::move(devices),
+          virtual_targets,
+          platf::macos::lock_screen::main_online_display_name(),
+          config::video.output_name
+        );
+      }
+#endif
       pt::ptree tree;
       auto &root = tree.add_child("root", pt::ptree {});
       root.put("<xmlattr>.status_code", 200);
@@ -1905,20 +2104,6 @@ namespace nvhttp {
       root.put("fps", snapshot.current.fps);
       root.put("bitrate_kbps", snapshot.current.bitrate_kbps);
     }
-
-    /**
-     * @brief Wake the macOS display and wait briefly for it to power on before configuring capture.
-     */
-    void wake_display_for_stream() {
-#ifdef __APPLE__
-  #ifdef SUNSHINE_TESTS
-      const auto options = platf::macos::lock_screen::test_support::active_wake_options();
-      (void) platf::macos::lock_screen::wake_display_and_wait(options);
-  #else
-      (void) platf::macos::lock_screen::wake_display_and_wait();
-  #endif
-#endif
-    }
   }  // namespace
 
   /**
@@ -1951,8 +2136,8 @@ namespace nvhttp {
     });
 
     auto args = request->parse_query_string();
-    const auto stream_request = validate_stream_request(args, tree);
-    if (!stream_request) {
+    const auto requested_mode = parse_stream_mode(args, tree);
+    if (!requested_mode) {
       return;
     }
     if (
@@ -1979,6 +2164,11 @@ namespace nvhttp {
       return;
     }
 
+    const auto stream_request = validate_stream_request(*requested_mode, tree);
+    if (!stream_request) {
+      return;
+    }
+
     host_audio = util::from_view(get_arg(args, "localAudioPlayMode"));
     auto launch_session = make_launch_session(host_audio, args, client);
     const auto overlay = resolve_overlay_host(request->local_endpoint().address(), request->header);
@@ -1987,7 +2177,9 @@ namespace nvhttp {
       launch_session->overlay_max_packetsize = overlay->max_packetsize;
     }
 
-    wake_display_for_stream();
+    if (!stream_request->display_woken) {
+      wake_display_for_stream();
+    }
     if (!stream_request->mode && !stream_request->current_display && rtsp_stream::session_count() == 0) {
       // The display should be restored in case something fails as there are no other sessions.
       revert_display_configuration = true;
@@ -2078,8 +2270,8 @@ namespace nvhttp {
     });
 
     auto args = request->parse_query_string();
-    const auto stream_request = validate_stream_request(args, tree);
-    if (!stream_request) {
+    const auto requested_mode = parse_stream_mode(args, tree);
+    if (!requested_mode) {
       return;
     }
     auto current_appid = proc::proc.running();
@@ -2102,6 +2294,11 @@ namespace nvhttp {
       return;
     }
 
+    const auto stream_request = validate_stream_request(*requested_mode, tree);
+    if (!stream_request) {
+      return;
+    }
+
     // Newer Moonlight clients send localAudioPlayMode on /resume too,
     // so we should use it if it's present in the args and there are
     // no active sessions we could be interfering with.
@@ -2116,7 +2313,9 @@ namespace nvhttp {
       launch_session->overlay_max_packetsize = overlay->max_packetsize;
     }
 
-    wake_display_for_stream();
+    if (!stream_request->display_woken) {
+      wake_display_for_stream();
+    }
     if (no_active_sessions && !stream_request->mode) {
       // We want to prepare display only if there are no active sessions at
       // the moment. This should be done before probing encoders as it could
@@ -2618,6 +2817,26 @@ namespace nvhttp {
       const boost::asio::ip::address &remote_address
     ) {
       return nvhttp::pairing_overlay_metadata(local_address, headers, remote_address);
+    }
+
+    validated_stream_request_t validate_stream_request(
+      const SimpleWeb::CaseInsensitiveMultimap &args,
+      boost::property_tree::ptree &tree
+    ) {
+      const auto requested_mode = nvhttp::parse_stream_mode(args, tree);
+      if (!requested_mode) {
+        return {};
+      }
+      const auto resolved = nvhttp::validate_stream_request(*requested_mode, tree);
+      if (!resolved) {
+        return {};
+      }
+      return validated_stream_request_t {
+        .accepted = true,
+        .device_id = resolved->display.device_id,
+        .display_name = resolved->display.display_name,
+        .display_woken = resolved->display_woken,
+      };
     }
   }  // namespace test_support
 #endif

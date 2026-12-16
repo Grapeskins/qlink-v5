@@ -556,6 +556,28 @@ namespace nvhttp {
       const SimpleWeb::CaseInsensitiveMultimap &headers,
       const boost::asio::ip::address &remote_address
     );
+
+    /**
+     * @brief Summary of validating a GameStream `sidelantern_mode` request in unit tests.
+     */
+    struct validated_stream_request_t {
+      bool accepted {false};  ///< True when the request was accepted rather than rejected into `tree`.
+      std::string device_id;  ///< Selected stable display ID when an explicit mode succeeded.
+      std::string display_name;  ///< Selected platform display name when an explicit mode succeeded.
+      bool display_woken {false};  ///< True when validation triggered a macOS display wake before retrying.
+    };
+
+    /**
+     * @brief Run production `sidelantern_mode` parsing and display validation for regression tests.
+     *
+     * @param args Query parameters from a `/launch` or `/resume` request.
+     * @param tree Response XML property tree populated on rejection.
+     * @return Validation result describing acceptance, selected display, and whether display wake ran.
+     */
+    validated_stream_request_t validate_stream_request(
+      const SimpleWeb::CaseInsensitiveMultimap &args,
+      boost::property_tree::ptree &tree
+    );
   }  // namespace test_support
 #endif
 }  // namespace nvhttp
