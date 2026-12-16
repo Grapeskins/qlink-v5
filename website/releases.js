@@ -42,7 +42,7 @@ window.SIDELANTERN_RELEASE = {
       badgeEn: "TestFlight Public Beta",
       requirementZh: "iOS / iPadOS 15.0+",
       requirementEn: "iOS / iPadOS 15.0+",
-      filename: "TestFlight · 0.0.4 (6)",
+      filename: "TestFlight · 0.0.4 (7)",
       size: "TestFlight",
       url: "https://testflight.apple.com/join/xTmRE2n1",
       secondaryUrl: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.1/SideLantern-0.0.4-rc.1-ios-unsigned.ipa",

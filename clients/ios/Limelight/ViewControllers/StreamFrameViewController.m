@@ -14,6 +14,7 @@
 #import "DataManager.h"
 #if !TARGET_OS_TV
 #import "SettingsSidebar.h"
+#import "SLKeyboardFrameTracker.h"
 #import "SideLanternNavigationController.h"
 #import "StreamSettingsButton.h"
 #import "StreamWorkspaceViewController.h"
@@ -104,7 +105,6 @@ static BOOL StreamHasTextResponder(UIView *view) {
     UIView *_controlsSurface;
     SettingsSidebar *_settingsSidebar;
     StreamWorkspaceViewController *_workspace;
-    UILayoutGuide *_keyboardViewportGuide;
     ManualVideoController *_manualVideoController;
     TailscaleRelayUpgradeController *_relayUpgradeController;
     BOOL _observingNetworkRouteForUpgrade;
@@ -441,13 +441,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
         if (controller) { [controller.view endEditing:YES]; [controller->_streamView hideKeyboard]; }
     };
     _settingsSidebar.customizeGamepadLayoutHandler = ^{ [weakSelf beginEditingGamepadLayout]; };
-    _keyboardViewportGuide = [[UILayoutGuide alloc] init];
-    [self.view addLayoutGuide:_keyboardViewportGuide];
-    [NSLayoutConstraint activateConstraints:@[
-        [_keyboardViewportGuide.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-        [_keyboardViewportGuide.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [_keyboardViewportGuide.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        [_keyboardViewportGuide.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor]]];
+    [SLKeyboardFrameTracker sharedTracker];
     _streamView.keyboardVisibilityChanged = ^(BOOL visible) {
         StreamFrameViewController *controller = weakSelf;
         if (!controller) return;
@@ -455,12 +449,10 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [controller refreshKeyboardState];
         [controller.view setNeedsLayout];
     };
-    for (NSNotificationName name in @[UIKeyboardWillShowNotification, UIKeyboardWillHideNotification, UIKeyboardWillChangeFrameNotification]) {
-        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardWillChange:) name:name object:nil];
-    }
-    for (NSNotificationName name in @[UIKeyboardDidShowNotification, UIKeyboardDidHideNotification, UIKeyboardDidChangeFrameNotification]) {
-        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardStateDidChange:) name:name object:nil];
-    }
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(keyboardFrameDidChange:)
+                                               name:SLKeyboardFrameDidChangeNotification
+                                             object:nil];
     _settingsSidebar.bitrateInteractionStartedHandler = ^{
         StreamFrameViewController *controller = weakSelf;
         if (!controller) return;
@@ -605,7 +597,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
         buttonArea.size.width = MAX(0, CGRectGetMinX([self streamSidebarFrame]));
     }
     buttonArea = CGRectIntersection(buttonArea, self.view.safeAreaLayoutGuide.layoutFrame);
-    CGRect keyboard = self.view.keyboardLayoutGuide.layoutFrame;
+    CGRect keyboard = [SLKeyboardFrameTracker.sharedTracker effectiveKeyboardLayoutFrameInView:self.view];
     if (_streamView.keyboardVisible && keyboard.size.height > self.view.safeAreaInsets.bottom + 1 &&
         CGRectIntersectsRect(buttonArea, keyboard)) {
         buttonArea.size.height = MAX(0, CGRectGetMinY(keyboard) - CGRectGetMinY(buttonArea));
@@ -740,21 +732,13 @@ static BOOL StreamHasTextResponder(UIView *view) {
 }
 
 - (void)refreshKeyboardState { _settingsSidebar.keyboardVisible = StreamHasTextResponder(self.view); }
-- (void)keyboardWillChange:(NSNotification *)notification {
-    if ([notification.name isEqualToString:UIKeyboardWillHideNotification]) {
-        _keyboardOverlap = 0;
-    }
-    else {
-        CGRect endFrame = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-        CGRect localEnd = [self.view convertRect:endFrame fromView:nil];
-        CGRect intersection = CGRectIntersection(self.view.bounds, localEnd);
-        _keyboardOverlap = CGRectIsNull(intersection) ? 0 : MAX(0, CGRectGetMaxY(self.view.bounds) - CGRectGetMinY(localEnd));
-    }
+- (void)keyboardFrameDidChange:(NSNotification *)notification {
+    _keyboardOverlap = [SLKeyboardFrameTracker.sharedTracker keyboardOverlapInView:self.view];
     NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     [self refreshKeyboardState];
     [self updateKeyboardPanAnimated:YES duration:duration];
+    [self.view setNeedsLayout];
 }
-- (void)keyboardStateDidChange:(NSNotification *)notification { [self refreshKeyboardState]; [self.view setNeedsLayout]; }
 - (void)updateScrollViewGestureState {
     if (_scrollView == nil) return;
     if (_isEditingGamepadLayout) {
@@ -780,10 +764,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     if (_streamView.keyboardVisible && !separate) {
         overlap = _keyboardOverlap;
         if (overlap <= 0) {
-            CGFloat guideTop = CGRectGetMinY(self.view.keyboardLayoutGuide.layoutFrame);
-            if (guideTop > 0 && guideTop < CGRectGetMaxY(self.view.bounds)) {
-                overlap = MAX(0, CGRectGetMaxY(self.view.bounds) - guideTop);
-            }
+            overlap = [SLKeyboardFrameTracker.sharedTracker keyboardOverlapInView:self.view];
         }
     }
     BOOL active = _streamView.keyboardVisible && !separate && overlap > self.view.safeAreaInsets.bottom + 1;

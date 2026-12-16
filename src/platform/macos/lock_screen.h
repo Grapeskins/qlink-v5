@@ -7,6 +7,7 @@
 // standard includes
 #include <functional>
 #include <optional>
+#include <string>
 
 namespace platf::macos::lock_screen {
   /** @brief Default maximum wait duration in milliseconds for the display to wake from sleep. */
@@ -40,6 +41,15 @@ namespace platf::macos::lock_screen {
    * @return True when the main display is asleep.
    */
   [[nodiscard]] bool is_display_asleep();
+
+  /**
+   * @brief Return the CoreGraphics display ID of the current main display as a string when it is online.
+   *
+   * Uses `CGMainDisplayID()` and `CGDisplayIsOnline()`.
+   *
+   * @return Decimal display ID string when the main display is online, or an empty string otherwise.
+   */
+  [[nodiscard]] std::string main_online_display_name();
 
   /**
    * @brief Wake the macOS display using an IOKit user activity assertion.

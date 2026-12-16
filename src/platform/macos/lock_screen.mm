@@ -59,6 +59,14 @@ namespace platf::macos::lock_screen {
     return CGDisplayIsAsleep(main_display) != 0;
   }
 
+  std::string main_online_display_name() {
+    const CGDirectDisplayID main_display = CGMainDisplayID();
+    if (main_display == kCGNullDirectDisplay || CGDisplayIsOnline(main_display) == 0) {
+      return {};
+    }
+    return std::to_string(main_display);
+  }
+
   void wake_display() {
     static std::mutex wake_mutex;
     static IOPMAssertionID assertion_id = kIOPMNullAssertionID;

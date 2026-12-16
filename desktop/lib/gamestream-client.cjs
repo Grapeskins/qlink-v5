@@ -6,7 +6,7 @@ const { extractX509SignatureBytes } = require('./client-identity.cjs');
 
 const DEFAULT_HTTP_PORT = 47989;
 const DEFAULT_TIMEOUT_MS = 10000;
-const DEFAULT_PAIR_PIN_TIMEOUT_MS = 120000;
+const DEFAULT_PAIR_PIN_TIMEOUT_MS = 300000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 
 function decodeXmlEntities(text) {
@@ -730,6 +730,7 @@ async function cancelApp(endpoint, identity, options = {}) {
 }
 
 module.exports = {
+  DEFAULT_PAIR_PIN_TIMEOUT_MS,
   aes128EcbDecrypt,
   aes128EcbEncrypt,
   cancelApp,

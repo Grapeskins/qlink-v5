@@ -5,6 +5,7 @@ const https = require('node:https');
 const { test } = require('node:test');
 const { extractX509SignatureBytes, generateSelfSignedIdentity } = require('../lib/client-identity.cjs');
 const {
+  DEFAULT_PAIR_PIN_TIMEOUT_MS,
   aes128EcbDecrypt,
   aes128EcbEncrypt,
   cancelApp,
@@ -468,4 +469,8 @@ test('fetchServerInfo with requireHttps: true rejects on cert mismatch or HTTPS 
   assert.equal(verified.uniqueId, 'host-uuid-1234');
   assert.equal(verified.pairStatus, true);
   assert.equal(httpFallbackHits, 0);
+});
+
+test('DEFAULT_PAIR_PIN_TIMEOUT_MS matches host 5-minute pairing session timeout', () => {
+  assert.equal(DEFAULT_PAIR_PIN_TIMEOUT_MS, 300000);
 });

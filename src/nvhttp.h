@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -187,6 +188,7 @@ namespace nvhttp {
         std::shared_ptr<typename SimpleWeb::ServerBase<SimpleWeb::HTTP>::Response>,
         std::shared_ptr<typename SimpleWeb::ServerBase<SunshineHTTPS>::Response>>
         response;  ///< Pending HTTP or HTTPS response completed after PIN approval.
+      std::function<void()> cancel_disconnect_watcher = {};  ///< Cancels peer-disconnect monitoring before sending or dropping the parked response.
       std::string salt = {};  ///< Client-provided salt used to derive the pairing key.
       std::string id = {};  ///< Unguessable identifier used by the Web UI to approve this session.
       std::string device_name = {};  ///< Untrusted device name reported by the pairing client.
@@ -460,6 +462,13 @@ namespace nvhttp {
     );
 
     /**
+     * @brief Create the production plain-HTTP pairing server with peer-disconnect tracking.
+     *
+     * @return HTTP server with `/pair` wired to the production pairing handler.
+     */
+    std::unique_ptr<SimpleWeb::ServerBase<SimpleWeb::HTTP>> make_http_server();
+
+    /**
      * @brief Dispatch a plain-HTTP pairing request through the production handler.
      *
      * @param response HTTP response object to populate.
@@ -555,6 +564,28 @@ namespace nvhttp {
       const boost::asio::ip::address &local_address,
       const SimpleWeb::CaseInsensitiveMultimap &headers,
       const boost::asio::ip::address &remote_address
+    );
+
+    /**
+     * @brief Summary of validating a GameStream `sidelantern_mode` request in unit tests.
+     */
+    struct validated_stream_request_t {
+      bool accepted {false};  ///< True when the request was accepted rather than rejected into `tree`.
+      std::string device_id;  ///< Selected stable display ID when an explicit mode succeeded.
+      std::string display_name;  ///< Selected platform display name when an explicit mode succeeded.
+      bool display_woken {false};  ///< True when validation triggered a macOS display wake before retrying.
+    };
+
+    /**
+     * @brief Run production `sidelantern_mode` parsing and display validation for regression tests.
+     *
+     * @param args Query parameters from a `/launch` or `/resume` request.
+     * @param tree Response XML property tree populated on rejection.
+     * @return Validation result describing acceptance, selected display, and whether display wake ran.
+     */
+    validated_stream_request_t validate_stream_request(
+      const SimpleWeb::CaseInsensitiveMultimap &args,
+      boost::property_tree::ptree &tree
     );
   }  // namespace test_support
 #endif
