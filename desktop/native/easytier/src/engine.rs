@@ -967,13 +967,11 @@ impl EasyTierHelper {
                 guard.last_state_json = state_json;
             }
             let peers_changed = peers_json != guard.last_peers_json;
-            if peers_changed {
+            let emit_peers = node.ipv4_addr.is_some() && (force_emit_peers || peers_changed);
+            if emit_peers {
                 guard.last_peers_json = peers_json;
             }
-            (
-                force_emit_state || state_changed,
-                node.ipv4_addr.is_some() && (force_emit_peers || peers_changed),
-            )
+            (force_emit_state || state_changed, emit_peers)
         };
 
         if let Some(err_msg) = inbound_err {
@@ -1209,8 +1207,12 @@ pub fn build_easytier_config(
     config.set_listeners(parsed_listeners);
 
     // Streaming-safe flags: no TUN, AES-GCM, IPv6 underlay hole punching, NO KCP/QUIC proxy or FEC.
+    // Because no OS TUN / system route is created (`no_tun = true`), disable `bind_device` so
+    // EasyTier lets the OS route outbound signaling/peer sockets normally (critical on Linux/Windows
+    // for loopback & multi-NIC/proxy coexistence).
     let mut flags = config.get_flags();
     flags.no_tun = true;
+    flags.bind_device = false;
     flags.enable_encryption = true;
     flags.encryption_algorithm = "aes-gcm".to_string();
     flags.enable_ipv6 = true;
