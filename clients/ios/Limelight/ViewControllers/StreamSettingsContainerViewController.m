@@ -1,4 +1,5 @@
 #import "StreamSettingsContainerViewController.h"
+#import "SLKeyboardFrameTracker.h"
 #import "SettingsViewController.h"
 #import "KeyboardShortcutsViewController.h"
 #import "KeyboardShortcut.h"
@@ -249,7 +250,7 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
     [self.view addSubview:scroll];
     [scroll addSubview:menu];
     _top = [scroll.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:8];
-    _bottom = [scroll.bottomAnchor constraintEqualToAnchor:self.view.keyboardLayoutGuide.topAnchor constant:-8];
+    _bottom = [scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:-8];
     _bottom.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
         _top, _bottom, [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:0],
@@ -263,8 +264,22 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
     _verticalConstraints = @[[menu.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-12]];
     _horizontalConstraints = @[[menu.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-12],
                                [menu.heightAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.heightAnchor]];
+    [SLKeyboardFrameTracker sharedTracker];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(keyboardFrameDidChange:)
+                                               name:SLKeyboardFrameDidChangeNotification
+                                             object:nil];
     [self applyLayoutMode];
     [self updateSelection];
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)keyboardFrameDidChange:(NSNotification *)notification {
+    if (!self.isViewLoaded) return;
+    [self.view setNeedsLayout];
 }
 
 - (void)applyLayoutMode {
@@ -295,8 +310,19 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     if (self.bottomSheetMode) {
-        _top.constant = 8;
-        _bottomToView.constant = -(8 + self.view.safeAreaInsets.bottom);
+        CGFloat bottomTarget = -(8 + self.view.safeAreaInsets.bottom);
+        BOOL updated = NO;
+        if (fabs(_top.constant - 8) > 0.5) {
+            _top.constant = 8;
+            updated = YES;
+        }
+        if (fabs(_bottomToView.constant - bottomTarget) > 0.5) {
+            _bottomToView.constant = bottomTarget;
+            updated = YES;
+        }
+        if (updated) {
+            [self.view setNeedsLayout];
+        }
         _lastViewportSize = _scroll.bounds.size;
         return;
     }
@@ -304,12 +330,24 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
     BOOL landscape = (windowSize.width > 0 && windowSize.height > 0)
         ? (windowSize.width >= windowSize.height)
         : UIInterfaceOrientationIsLandscape(self.view.window.windowScene.interfaceOrientation);
-    CGFloat availableHeight = CGRectGetMinY(self.view.keyboardLayoutGuide.layoutFrame);
+    CGFloat bottomObstruction = [SLKeyboardFrameTracker.sharedTracker bottomObstructionInView:self.view];
+    CGFloat availableHeight = MAX(0, CGRectGetHeight(self.view.bounds) - bottomObstruction);
     BOOL crampedPortrait = !landscape && self.keyboardVisible && availableHeight > 0 && availableHeight < 160;
     CGFloat topInset = self.bottomSheetMode ? 0 : MAX(self.view.safeAreaInsets.top, landscape ? 24 : 0);
-    _top.constant = crampedPortrait ? 4 : 8 + topInset;
-    // The keyboard guide already incorporates the bottom safe area.
-    _bottom.constant = crampedPortrait ? -4 : -8;
+    CGFloat topTarget = crampedPortrait ? 4 : 8 + topInset;
+    CGFloat bottomTarget = -((crampedPortrait ? 4 : 8) + bottomObstruction);
+    BOOL updated = NO;
+    if (fabs(_top.constant - topTarget) > 0.5) {
+        _top.constant = topTarget;
+        updated = YES;
+    }
+    if (fabs(_bottom.constant - bottomTarget) > 0.5) {
+        _bottom.constant = bottomTarget;
+        updated = YES;
+    }
+    if (updated) {
+        [self.view setNeedsLayout];
+    }
     CGSize size = _scroll.bounds.size;
     if (self.keyboardVisible && size.height > 0 && size.height < 144 && !CGSizeEqualToSize(size, _lastViewportSize)) {
         UIButton *keyboard = _buttons[1];
@@ -501,8 +539,30 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
     shortcuts.shortcutHandler = ^(KeyboardShortcut *shortcut) { if (weakSelf.keyboardShortcutHandler) weakSelf.keyboardShortcutHandler(shortcut); };
     shortcuts.editingHandler = ^{ if (weakSelf.shortcutEditingHandler) weakSelf.shortcutEditingHandler(); };
     _pages = @{@0:_settings, @2:shortcuts};
+    [SLKeyboardFrameTracker sharedTracker];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(keyboardFrameDidChange:)
+                                               name:SLKeyboardFrameDidChangeNotification
+                                             object:nil];
     [self selectSection:0];
     [self applyBottomSheetAppearance];
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (void)keyboardFrameDidChange:(NSNotification *)notification {
+    if (!self.isViewLoaded) return;
+    [self.view setNeedsLayout];
+    NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    if (duration > 0 && self.view.window != nil) {
+        NSInteger curve = [notification.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
+        UIViewAnimationOptions options = ((UIViewAnimationOptions)curve << 16) | UIViewAnimationOptionBeginFromCurrentState;
+        [UIView animateWithDuration:duration delay:0 options:options animations:^{
+            [self.view layoutIfNeeded];
+        } completion:nil];
+    }
 }
 
 - (void)selectSection:(NSInteger)index {
@@ -511,7 +571,8 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
         if (self.keyboardShortcutHandler) self.keyboardShortcutHandler([KeyboardShortcut showDesktopShortcutForHostPlatform:_host.hostPlatform]);
         return;
     }
-    if (index == 2 && self.keyboardVisible && CGRectGetMinY(self.view.keyboardLayoutGuide.layoutFrame) - _sidebarFrame.origin.y < 160) {
+    CGRect keyboard = [SLKeyboardFrameTracker.sharedTracker effectiveKeyboardLayoutFrameInView:self.view];
+    if (index == 2 && self.keyboardVisible && CGRectGetMinY(keyboard) - _sidebarFrame.origin.y < 160) {
         if (self.keyboardToggleHandler) self.keyboardToggleHandler();
     }
     UIViewController *page = _pages[@(index)];
@@ -533,6 +594,7 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
     _contentController = page;
     _menu.selectedIndex = index;
     _actions.sectionTitle = index == 0 ? SidebarText(@"settings.title") : page.title;
+    [self.view setNeedsLayout];
     UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, page.view);
 }
 
@@ -673,7 +735,7 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
         }
     }
     CGRect frame = _sidebarFrame;
-    CGRect keyboard = self.view.keyboardLayoutGuide.layoutFrame;
+    CGRect keyboard = [SLKeyboardFrameTracker.sharedTracker effectiveKeyboardLayoutFrameInView:self.view];
     if (keyboard.size.height > self.view.safeAreaInsets.bottom + 1 && CGRectIntersectsRect(frame, keyboard)) {
         CGFloat available = MAX(0, MIN(CGRectGetMaxY(frame), CGRectGetMinY(keyboard)) - frame.origin.y);
         if (self.bottomSheetMode && available < 240) {
@@ -687,14 +749,28 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
         }
     }
     // Keep the video geometry intact; only the settings panel avoids the keyboard.
-    // The right menu has its own keyboard guide and can still scroll/toggle
+    // The right menu tracks keyboard overlap independently and can still scroll/toggle
     // the keyboard when the fold's operation region has almost no free space.
-    SetPanelFramePreservingTransform(_panel, frame.size.height < 160 ? _sidebarFrame : frame);
+    CGRect targetPanelFrame = frame.size.height < 160 ? _sidebarFrame : frame;
+    BOOL panelFrameChanged = !CGRectEqualToRect(_panel.bounds, CGRectMake(0, 0, targetPanelFrame.size.width, targetPanelFrame.size.height)) ||
+        fabs(_panel.center.x - CGRectGetMidX(targetPanelFrame)) > 0.5 ||
+        fabs(_panel.center.y - CGRectGetMidY(targetPanelFrame)) > 0.5;
+    SetPanelFramePreservingTransform(_panel, targetPanelFrame);
     BOOL compactShortcuts = [_contentController isKindOfClass:KeyboardShortcutsViewController.class] && self.keyboardVisible && frame.size.height < 160;
-    if (_actions.view.hidden != compactShortcuts) {
+    BOOL compactChanged = (_actions.view.hidden != compactShortcuts);
+    if (compactChanged) {
         _actions.view.hidden = compactShortcuts;
         [NSLayoutConstraint deactivateConstraints:@[_contentTopAfterActions, _contentTopWithoutActions]];
         [NSLayoutConstraint activateConstraints:compactShortcuts ? @[_contentTopWithoutActions] : @[_contentTopAfterActions]];
+    }
+    if (panelFrameChanged || compactChanged) {
+        [_panel setNeedsLayout];
+        [_panel layoutIfNeeded];
+        [_menu.viewIfLoaded setNeedsLayout];
+        [_contentController.viewIfLoaded setNeedsLayout];
+        for (UIViewController *child in _contentController.childViewControllers) {
+            [child.viewIfLoaded setNeedsLayout];
+        }
     }
     _settings.usesFullBounds = UIInterfaceOrientationIsLandscape(self.view.window.windowScene.interfaceOrientation);
 }
