@@ -1,5 +1,7 @@
 #import <UIKit/UIKit.h>
 
+#if !TARGET_OS_TV
+
 NS_ASSUME_NONNULL_BEGIN
 
 /// Posted on the main thread after SLKeyboardFrameTracker updates its tracked
@@ -47,3 +49,5 @@ extern NSNotificationName const SLKeyboardFrameDidChangeNotification;
 @end
 
 NS_ASSUME_NONNULL_END
+
+#endif

@@ -449,12 +449,10 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [controller refreshKeyboardState];
         [controller.view setNeedsLayout];
     };
-    for (NSNotificationName name in @[UIKeyboardWillShowNotification, UIKeyboardWillHideNotification, UIKeyboardWillChangeFrameNotification]) {
-        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardWillChange:) name:name object:nil];
-    }
-    for (NSNotificationName name in @[UIKeyboardDidShowNotification, UIKeyboardDidHideNotification, UIKeyboardDidChangeFrameNotification]) {
-        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardStateDidChange:) name:name object:nil];
-    }
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(keyboardFrameDidChange:)
+                                               name:SLKeyboardFrameDidChangeNotification
+                                             object:nil];
     _settingsSidebar.bitrateInteractionStartedHandler = ^{
         StreamFrameViewController *controller = weakSelf;
         if (!controller) return;
@@ -734,20 +732,13 @@ static BOOL StreamHasTextResponder(UIView *view) {
 }
 
 - (void)refreshKeyboardState { _settingsSidebar.keyboardVisible = StreamHasTextResponder(self.view); }
-- (void)keyboardWillChange:(NSNotification *)notification {
-    if ([notification.name isEqualToString:UIKeyboardWillHideNotification]) {
-        _keyboardOverlap = 0;
-    }
-    else {
-        CGRect endFrame = [notification.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-        _keyboardOverlap = [SLKeyboardFrameTracker keyboardOverlapForScreenFrame:endFrame inView:self.view];
-    }
+- (void)keyboardFrameDidChange:(NSNotification *)notification {
+    _keyboardOverlap = [SLKeyboardFrameTracker.sharedTracker keyboardOverlapInView:self.view];
     NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     [self refreshKeyboardState];
     [self updateKeyboardPanAnimated:YES duration:duration];
     [self.view setNeedsLayout];
 }
-- (void)keyboardStateDidChange:(NSNotification *)notification { [self refreshKeyboardState]; [self.view setNeedsLayout]; }
 - (void)updateScrollViewGestureState {
     if (_scrollView == nil) return;
     if (_isEditingGamepadLayout) {

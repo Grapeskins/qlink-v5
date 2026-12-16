@@ -412,7 +412,122 @@ static void RunChecks(void) {
         AssertNoKeyboardLayoutGuideInSubtree(liveStreamVC.view, @"Test7-LiveStreamAfterClose");
     });
 
-    puts("Stream settings keyboard checks passed: active-parent keyboardLayoutGuide stress, portrait bottom-sheet, landscape sidebar, fold cramped mode, pre-existing keyboard, shortcuts tab + editor, floating keyboard filter, and live StreamFrameViewController toggle.");
+    // -------------------------------------------------------------------------
+    // 8: Full UIKit hide sequence (WillChangeFrame -> WillHide -> DidChangeFrame -> DidHide)
+    //    must leave keyboardVisible == NO with zero phantom overlap.
+    // -------------------------------------------------------------------------
+    OnMain(^{
+        [tracker reset];
+        ForceFullLayout(appWindow, liveStreamVC.view);
+        CGRect screenBounds = appWindow.screen.bounds;
+        CGFloat safeBottom = MAX(0.0, liveStreamVC.view.safeAreaInsets.bottom);
+
+        CGRect shownKb = CGRectMake(0, CGRectGetMaxY(screenBounds) - 300.0, CGRectGetWidth(screenBounds), 300.0);
+        PostKeyboardNotification(UIKeyboardWillChangeFrameNotification, shownKb);
+        PostKeyboardNotification(UIKeyboardWillShowNotification, shownKb);
+        PostKeyboardNotification(UIKeyboardDidChangeFrameNotification, shownKb);
+        PostKeyboardNotification(UIKeyboardDidShowNotification, shownKb);
+        Require(tracker.keyboardVisible, @"Test8: keyboard should be visible after show sequence");
+        Require(fabs([tracker keyboardOverlapInView:liveStreamVC.view] - 300.0) < 1.0,
+                [NSString stringWithFormat:@"Test8: expected ~300pt overlap, got %.1f", [tracker keyboardOverlapInView:liveStreamVC.view]]);
+
+        CGRect offscreenKb = CGRectMake(0, CGRectGetMaxY(screenBounds), CGRectGetWidth(screenBounds), 300.0);
+        NSArray<NSNotificationName> *hideSequence = @[
+            UIKeyboardWillChangeFrameNotification,
+            UIKeyboardWillHideNotification,
+            UIKeyboardDidChangeFrameNotification,
+            UIKeyboardDidHideNotification,
+        ];
+        for (NSNotificationName name in hideSequence) {
+            PostKeyboardNotification(name, offscreenKb);
+            Require(!tracker.keyboardVisible,
+                    [NSString stringWithFormat:@"Test8: keyboardVisible must be NO after %@", name]);
+            Require(CGRectIsEmpty(tracker.keyboardFrameInScreen),
+                    [NSString stringWithFormat:@"Test8: keyboardFrameInScreen must be CGRectZero after %@", name]);
+            Require([tracker keyboardOverlapInView:liveStreamVC.view] == 0.0,
+                    [NSString stringWithFormat:@"Test8: expected 0 overlap after %@, got %.1f",
+                     name, [tracker keyboardOverlapInView:liveStreamVC.view]]);
+            CGRect effective = [tracker effectiveKeyboardLayoutFrameInView:liveStreamVC.view];
+            Require(fabs(effective.size.height - safeBottom) < 0.5,
+                    [NSString stringWithFormat:@"Test8: effectiveKeyboardLayoutFrame height expected %.1f (safeAreaBottom) after %@, got %.1f",
+                     safeBottom, name, effective.size.height]);
+        }
+
+        // Verify effectiveKeyboardLayoutFrameInView: never shrinks below safeAreaInsets.bottom.
+        if (safeBottom > 12.0) {
+            CGRect tinyKb = CGRectMake(0, CGRectGetMaxY(screenBounds) - 10.0, CGRectGetWidth(screenBounds), 10.0);
+            PostKeyboardNotification(UIKeyboardWillChangeFrameNotification, tinyKb);
+            CGRect effectiveTiny = [tracker effectiveKeyboardLayoutFrameInView:liveStreamVC.view];
+            Require(fabs(effectiveTiny.size.height - safeBottom) < 0.5,
+                    [NSString stringWithFormat:@"Test8: effectiveKeyboardLayoutFrame must be at least safeAreaBottom (%.1f), got %.1f",
+                     safeBottom, effectiveTiny.size.height]);
+            PostKeyboardNotification(UIKeyboardDidChangeFrameNotification, offscreenKb);
+            Require(!tracker.keyboardVisible, @"Test8: keyboard should be hidden after tinyKb offscreen DidChangeFrame");
+        }
+    });
+
+    // -------------------------------------------------------------------------
+    // 9: Landscape-to-portrait rotation after an off-screen DidChangeFrame
+    //    must produce zero phantom overlap.
+    // -------------------------------------------------------------------------
+    if (@available(iOS 16.0, *)) {
+        OnMain(^{
+            [tracker reset];
+            UIWindowSceneGeometryPreferencesIOS *landscapePrefs =
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscapeRight];
+            [scene requestGeometryUpdateWithPreferences:landscapePrefs errorHandler:nil];
+        });
+        Require(WaitForConditionOnMain(5.0, ^BOOL {
+            CGRect bounds = appWindow.screen.bounds;
+            return bounds.size.width > bounds.size.height &&
+                appWindow.bounds.size.width > appWindow.bounds.size.height;
+        }), @"Test9: timed out rotating simulator scene to landscape");
+
+        OnMain(^{
+            ForceFullLayout(appWindow, liveStreamVC.view);
+            CGRect landscapeScreen = appWindow.screen.bounds;
+            CGRect landscapeShown = CGRectMake(0, CGRectGetMaxY(landscapeScreen) - 180.0, CGRectGetWidth(landscapeScreen), 180.0);
+            PostKeyboardNotification(UIKeyboardWillChangeFrameNotification, landscapeShown);
+            PostKeyboardNotification(UIKeyboardDidChangeFrameNotification, landscapeShown);
+            Require(tracker.keyboardVisible, @"Test9: landscape keyboard should be visible");
+            Require(fabs([tracker keyboardOverlapInView:liveStreamVC.view] - 180.0) < 1.0,
+                    [NSString stringWithFormat:@"Test9: expected ~180pt landscape overlap, got %.1f",
+                     [tracker keyboardOverlapInView:liveStreamVC.view]]);
+
+            // Post an off-screen DidChangeFrame (no DidHide!) whose height would reach
+            // the bottom edge of portrait if mistakenly retained across rotation.
+            CGFloat tallOffscreenHeight = MAX(500.0, CGRectGetWidth(landscapeScreen) - CGRectGetHeight(landscapeScreen) + 60.0);
+            CGRect landscapeOffscreen = CGRectMake(0, CGRectGetMaxY(landscapeScreen), CGRectGetWidth(landscapeScreen), tallOffscreenHeight);
+            PostKeyboardNotification(UIKeyboardDidChangeFrameNotification, landscapeOffscreen);
+            Require(!tracker.keyboardVisible, @"Test9: off-screen landscape DidChangeFrame must mark keyboard hidden");
+            Require(CGRectIsEmpty(tracker.keyboardFrameInScreen), @"Test9: off-screen landscape DidChangeFrame must clear keyboardFrameInScreen");
+
+            UIWindowSceneGeometryPreferencesIOS *portraitPrefs =
+                [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+            [scene requestGeometryUpdateWithPreferences:portraitPrefs errorHandler:nil];
+        });
+        Require(WaitForConditionOnMain(5.0, ^BOOL {
+            CGRect bounds = appWindow.screen.bounds;
+            return bounds.size.height > bounds.size.width &&
+                appWindow.bounds.size.height > appWindow.bounds.size.width;
+        }), @"Test9: timed out rotating simulator scene back to portrait");
+
+        OnMain(^{
+            ForceFullLayout(appWindow, liveStreamVC.view);
+            CGFloat portraitSafeBottom = MAX(0.0, liveStreamVC.view.safeAreaInsets.bottom);
+            Require(!tracker.keyboardVisible, @"Test9: keyboardVisible must remain NO after landscape->portrait rotation");
+            Require(CGRectIsEmpty(tracker.keyboardFrameInScreen), @"Test9: keyboardFrameInScreen must remain CGRectZero after rotation");
+            Require([tracker keyboardOverlapInView:liveStreamVC.view] == 0.0,
+                    [NSString stringWithFormat:@"Test9: phantom overlap %.1f after landscape->portrait rotation",
+                     [tracker keyboardOverlapInView:liveStreamVC.view]]);
+            CGRect effective = [tracker effectiveKeyboardLayoutFrameInView:liveStreamVC.view];
+            Require(fabs(effective.size.height - portraitSafeBottom) < 0.5,
+                    [NSString stringWithFormat:@"Test9: effectiveKeyboardLayoutFrame height expected %.1f after rotation, got %.1f",
+                     portraitSafeBottom, effective.size.height]);
+        });
+    }
+
+    puts("Stream settings keyboard checks passed: active-parent keyboardLayoutGuide stress, portrait bottom-sheet, landscape sidebar, fold cramped mode, pre-existing keyboard, shortcuts tab + editor, floating keyboard filter, live StreamFrameViewController toggle, full hide sequence, and landscape-to-portrait rotation.");
 }
 
 __attribute__((constructor)) static void StartStreamSettingsKeyboardCheck(void) {
