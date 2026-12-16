@@ -22,6 +22,9 @@ use crate::protocol::{
     Command, DEFAULT_BASE_PORT, DEFAULT_PUBLIC_PEER, Event, MAX_WAIT_DIRECT_TIMEOUT_MS, PeerInfo,
     allowed_ports, direct_addr_ip_family, is_sidelantern_hostname, sanitize_hostname, sort_peers,
 };
+use crate::rtsp::parse_rtsp_key_hex;
+
+const ALLOWED_PEER_SCHEMES: &[&str] = &["tcp", "udp"];
 
 const POLL_INTERVAL_STARTING: Duration = Duration::from_millis(250);
 const POLL_INTERVAL_RUNNING: Duration = Duration::from_secs(3);
@@ -67,6 +70,12 @@ struct HelperState {
     burst_gen: u64,
 }
 
+impl HelperState {
+    fn reap_finished_tasks(&mut self) {
+        while self.tasks.try_join_next().is_some() {}
+    }
+}
+
 impl EasyTierHelper {
     pub fn new(sink: EventSink) -> Self {
         Self {
@@ -98,6 +107,11 @@ impl EasyTierHelper {
     /// Returns the active EasyTier instance (primarily for integration tests).
     pub async fn instance(&self) -> Option<Arc<NativeCoreInstance>> {
         self.inner.lock().await.instance.clone()
+    }
+
+    /// Returns whether the outbound proxy currently has active loopback forwarders bound.
+    pub async fn has_active_target(&self) -> bool {
+        self.outbound.is_active().await
     }
 
     fn emit(&self, event: Event) {
@@ -272,6 +286,7 @@ impl EasyTierHelper {
 
             let poll_helper = self.clone_handle();
             let poll_cancel = cancel.child_token();
+            guard.reap_finished_tasks();
             guard.tasks.spawn(async move {
                 poll_helper.poll_loop(poll_cancel).await;
             });
@@ -448,6 +463,7 @@ impl EasyTierHelper {
         if guard.instance.as_ref().is_none_or(|cur| !Arc::ptr_eq(cur, &instance)) {
             return;
         }
+        guard.reap_finished_tasks();
         guard.tasks.spawn(async move {
             let res = tokio::select! {
                 biased;
@@ -511,6 +527,7 @@ impl EasyTierHelper {
             let sem = self.warmup_sem.clone();
             let mut guard = self.inner.lock().await;
             if guard.instance.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &instance)) {
+                guard.reap_finished_tasks();
                 for ip in to_probe {
                     let inst = instance.clone();
                     let helper = helper.clone();
@@ -564,6 +581,7 @@ impl EasyTierHelper {
 
         let helper = self.clone_handle();
         let mut guard = self.inner.lock().await;
+        guard.reap_finished_tasks();
         guard.tasks.spawn(async move {
             let deadline = Instant::now() + FAST_BURST_DURATION;
             let mut ticker = tokio::time::interval(FAST_BURST_INTERVAL);
@@ -643,6 +661,7 @@ impl EasyTierHelper {
         if guard.instance.as_ref().is_none_or(|cur| !Arc::ptr_eq(cur, &instance)) {
             return;
         }
+        guard.reap_finished_tasks();
         guard.tasks.spawn(async move {
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             let target_str = target_ip.to_string();
@@ -742,6 +761,20 @@ impl EasyTierHelper {
             cmd.base_port
         };
 
+        // Validate riKeyHex before binding local ports so an invalid key never leaves
+        // 6 ephemeral loopback ports bound without emitting target_selected.
+        let parsed_rtsp_key = if !cmd.ri_key_hex.trim().is_empty() {
+            match parse_rtsp_key_hex(&cmd.ri_key_hex) {
+                Ok(key) => key,
+                Err(err) => {
+                    self.emit_error(err.to_string(), req_id);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let local_ports = match self
             .outbound
             .select_target(instance, target_ip, base_port)
@@ -754,11 +787,8 @@ impl EasyTierHelper {
             }
         };
 
-        if !cmd.ri_key_hex.trim().is_empty()
-            && let Err(err) = self.outbound.set_rtsp_key_hex(&cmd.ri_key_hex)
-        {
-            self.emit_error(err.to_string(), req_id);
-            return;
+        if let Some(key) = parsed_rtsp_key {
+            self.outbound.set_rtsp_key(Some(key));
         }
 
         self.emit(Event {
@@ -924,6 +954,7 @@ impl EasyTierHelper {
 
         let (emit_state, emit_peers) = {
             let mut guard = self.inner.lock().await;
+            guard.reap_finished_tasks();
             if guard
                 .instance
                 .as_ref()
@@ -1016,6 +1047,7 @@ impl EasyTierHelper {
             return;
         }
 
+        guard.reap_finished_tasks();
         for ip in targets {
             let inst = instance.clone();
             let helper = helper.clone();
@@ -1139,6 +1171,15 @@ pub fn build_easytier_config(
     let mut parsed_peers = Vec::with_capacity(peer_urls.len());
     for raw_url in peer_urls {
         let uri = Url::parse(&raw_url).with_context(|| format!("invalid peer URL {raw_url:?}"))?;
+        if !ALLOWED_PEER_SCHEMES.contains(&uri.scheme()) {
+            anyhow::bail!(
+                "unsupported peer URL protocol {:?} in {raw_url:?} (only tcp:// and udp:// are supported)",
+                uri.scheme()
+            );
+        }
+        if uri.host_str().is_none() {
+            anyhow::bail!("peer URL {raw_url:?} is missing a host");
+        }
         parsed_peers.push(PeerConfig {
             uri,
             peer_public_key: None,
@@ -1658,5 +1699,118 @@ mod tests {
         assert_eq!(peers[3].hostname, "Tablet");
         assert_eq!(peers[3].connection_mode, "idle");
         assert_eq!(peers[3].rtt_ms, None);
+    }
+
+    #[test]
+    fn build_config_restricts_peer_protocols_to_tcp_and_udp() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().to_str().unwrap();
+
+        let ok_peers = vec![
+            "tcp://relay1.example.com:11010".to_string(),
+            "udp://relay2.example.com:11010".to_string(),
+        ];
+        let cfg = build_easytier_config(
+            "sl-test-net",
+            "sl-test-secret",
+            "homepc-sl-server",
+            Some(&ok_peers),
+            None,
+            None,
+            state_dir,
+        )
+        .unwrap();
+        assert_eq!(cfg.get_peers().len(), 2);
+
+        for unsupported in [
+            "quic://relay.example.com:11012",
+            "ws://relay.example.com:11011",
+            "wss://relay.example.com:11011",
+            "http://relay.example.com:11010",
+            "https://relay.example.com:11010",
+            "ftp://relay.example.com:21",
+            "tcp://:11010",
+        ] {
+            let err = build_easytier_config(
+                "sl-test-net",
+                "sl-test-secret",
+                "homepc-sl-server",
+                Some(&[unsupported.to_string()]),
+                None,
+                None,
+                state_dir,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported peer URL protocol")
+                    || err.to_string().contains("invalid peer URL")
+                    || err.to_string().contains("missing a host"),
+                "unexpected error for {unsupported}: {err:#}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn select_target_validates_ri_key_hex_before_binding_local_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let events: Arc<std::sync::Mutex<Vec<Event>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_clone = events.clone();
+        let helper = EasyTierHelper::new(Arc::new(move |ev| {
+            events_clone.lock().unwrap().push(ev);
+        }));
+
+        helper
+            .handle_command(Command {
+                kind: "start".to_string(),
+                network_name: format!("sl-key-val-{}", Uuid::new_v4().simple()),
+                network_secret: "sl-key-val-secret-1234567890".to_string(),
+                peers: Some(vec![]),
+                listeners: Some(vec![]),
+                ipv4: Some("10.126.126.9/24".to_string()),
+                state_dir: dir.path().to_string_lossy().to_string(),
+                hostname: "TestClient".to_string(),
+                hosting_enabled: Some(false),
+                ..Default::default()
+            })
+            .await;
+
+        assert!(!helper.has_active_target().await);
+
+        helper
+            .handle_command(Command {
+                kind: "select_target".to_string(),
+                request_id: "bad-key-req".to_string(),
+                target_ip: "10.126.126.2".to_string(),
+                base_port: DEFAULT_BASE_PORT,
+                ri_key_hex: "not-a-valid-32-hex-key".to_string(),
+                ..Default::default()
+            })
+            .await;
+
+        assert!(
+            !helper.has_active_target().await,
+            "invalid riKeyHex must not leave outbound proxy ports bound"
+        );
+        {
+            let recorded = events.lock().unwrap();
+            assert!(
+                recorded.iter().any(|ev| {
+                    ev.kind == "error"
+                        && ev.request_id.as_deref() == Some("bad-key-req")
+                        && ev
+                            .message
+                            .as_deref()
+                            .is_some_and(|m| m.contains("riKeyHex"))
+                }),
+                "expected error event for invalid riKeyHex, got: {recorded:#?}"
+            );
+            assert!(
+                !recorded.iter().any(|ev| ev.kind == "target_selected"),
+                "must not emit target_selected on invalid riKeyHex"
+            );
+        }
+
+        helper.stop().await;
     }
 }

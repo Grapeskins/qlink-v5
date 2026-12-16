@@ -26,8 +26,9 @@ function redactLogLine(text) {
   result = result.replace(/(\bpin\s*=\s*)\d+/gi, '$1[REDACTED]');
   result = result.replace(/("pin"\s*:\s*")\d+(")/gi, '$1[REDACTED]$2');
   result = result.replace(/(\bAuthorization\s*:\s*(?:Basic|Bearer)\s+)[^\s"']+/gi, '$1[REDACTED]');
-  result = result.replace(/("networkSecret"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[REDACTED]$3');
-  result = result.replace(/(\bnetworkSecret\s*[:=]\s*)[^\s&;,'"]+/gi, '$1[REDACTED]');
+  result = result.replace(/("network_?secret"\s*:\s*")((?:\\.|[^"\\])*)(")/gi, '$1[REDACTED]$3');
+  result = result.replace(/(\bnetwork_?secret\s*[:=]\s*)(["'])((?:\\.|(?!\2)[^\\\r\n])*)(\2)/gi, '$1$2[REDACTED]$4');
+  result = result.replace(/(\bnetwork_?secret\s*[:=]\s*)[^\s&;,'"]+/gi, '$1[REDACTED]');
   result = result.replace(/sl-et:\/\/v1\/[A-Za-z0-9_-]+/g, 'sl-et://v1/[REDACTED]');
   return result;
 }

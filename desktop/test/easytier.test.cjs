@@ -94,26 +94,87 @@ test('invite token codec encodes/decodes round-trip and validates malformed toke
   const tokenWithPeers = encodeInviteToken({
     networkName: 'sl-custom12345678',
     networkSecret: 'secret-value-0123456789abcdef',
-    peers: ['tcp://relay.example.com:11010', 'udp://relay2.example.com:11010', 'quic://q.example.com:11012']
+    peers: ['tcp://relay.example.com:11010', 'udp://relay2.example.com:11010']
   });
   const decodedWithPeers = decodeInviteToken(tokenWithPeers);
   assert.deepEqual(decodedWithPeers, {
     networkName: 'sl-custom12345678',
     networkSecret: 'secret-value-0123456789abcdef',
-    peers: ['tcp://relay.example.com:11010', 'udp://relay2.example.com:11010', 'quic://q.example.com:11012']
+    peers: ['tcp://relay.example.com:11010', 'udp://relay2.example.com:11010']
   });
 
   assert.throws(() => decodeInviteToken(''), /组网口令/);
   assert.throws(() => decodeInviteToken('https://example.com'), /sl-et:\/\/v1\//);
   assert.throws(() => decodeInviteToken('sl-et://v1/not!valid!base64'), /非法字符|损坏/);
   assert.throws(() => decodeInviteToken('sl-et://v1/e30'), /网络名称/);
-  const badPeerToken = `sl-et://v1/${Buffer.from(JSON.stringify({ n: 'net', s: 'sec', p: ['ftp://bad.example:21'] })).toString('base64url')}`;
-  assert.throws(() => decodeInviteToken(badPeerToken), /不支持的节点协议/);
+  for (const unsupportedUrl of [
+    'quic://q.example.com:11012',
+    'ws://w.example.com:11011',
+    'wss://w.example.com:11011',
+    'http://h.example.com:11010',
+    'https://h.example.com:11010',
+    'ftp://bad.example:21'
+  ]) {
+    const badPeerToken = `sl-et://v1/${Buffer.from(JSON.stringify({ n: 'net', s: 'sec', p: [unsupportedUrl] })).toString('base64url')}`;
+    assert.throws(() => decodeInviteToken(badPeerToken), /不支持的节点协议/);
+    assert.throws(() => normalizeCustomPeers([unsupportedUrl]), /不支持的节点协议/);
+  }
 
   assert.deepEqual(
-    normalizeCustomPeers('tcp://a.example:11010\nudp://b.example:11010, wss://c.example:11011, tcp://a.example:11010'),
-    ['tcp://a.example:11010', 'udp://b.example:11010', 'wss://c.example:11011']
+    normalizeCustomPeers('tcp://a.example:11010\nudp://b.example:11010, udp://c.example:11011, tcp://a.example:11010'),
+    ['tcp://a.example:11010', 'udp://b.example:11010', 'udp://c.example:11011']
   );
+});
+
+test('importInviteToken starting from enabled: false enables EasyTier, persists config, and spawns helper immediately', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sl-et-import-enable-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const spawned = [];
+  const controller = createEasyTierController({
+    binaryPath: '/fake/side-lantern-easytier',
+    stateDirectory: dir,
+    port: 47989,
+    hostname: 'OfficeMac',
+    initialHostingEnabled: false,
+    spawn: () => {
+      const proc = createFakeProcess();
+      spawned.push(proc);
+      return proc;
+    }
+  });
+
+  await controller.load();
+  assert.equal(controller.getState().enabled, false);
+  assert.equal(controller.getState().phase, 'stopped');
+  assert.equal(spawned.length, 0);
+
+  const token = encodeInviteToken({
+    networkName: 'sl-home-net-01',
+    networkSecret: '0123456789abcdef0123456789abcdef',
+    peers: ['udp://relay.example.com:11010']
+  });
+  await controller.importInviteToken(token);
+
+  assert.equal(controller.getState().enabled, true);
+  assert.equal(controller.getState().networkName, 'sl-home-net-01');
+  assert.deepEqual(controller.getState().customPeers, ['udp://relay.example.com:11010']);
+  assert.equal(spawned.length, 1);
+
+  await nextTurn();
+  assert.equal(spawned[0].commands[0].type, 'start');
+  assert.equal(spawned[0].commands[0].networkName, 'sl-home-net-01');
+  assert.equal(spawned[0].commands[0].networkSecret, '0123456789abcdef0123456789abcdef');
+  assert.deepEqual(spawned[0].commands[0].peers, ['udp://relay.example.com:11010']);
+
+  const persisted = JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8'));
+  assert.equal(persisted.enabled, true);
+  assert.equal(persisted.networkName, 'sl-home-net-01');
+  assert.equal(persisted.networkSecret, '0123456789abcdef0123456789abcdef');
+  assert.deepEqual(persisted.customPeers, ['udp://relay.example.com:11010']);
+
+  await controller.teardown();
+  assert.equal(controller.getState().phase, 'stopped');
 });
 
 test('createEasyTierController auto-generates credentials, persists config, handles NDJSON RPCs, and restarts on config changes', async (t) => {

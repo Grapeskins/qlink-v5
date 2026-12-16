@@ -568,3 +568,174 @@ async fn two_instance_no_tun_end_to_end_forwarding_discovery_and_security() {
     udp_srv.abort();
     rtsp_srv.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_udp_concurrent_reply_sessions_do_not_deadlock() {
+    let base_port = find_free_base_port();
+    let host_listen_port = reserve_free_tcp_port();
+
+    // Local UDP burst responder on base_port + 9: each received packet triggers 4 reply datagrams
+    // to exercise concurrent send_to pressure across multiple inbound UDP reply sessions sharing
+    // one DataPlaneUdpSocket on the Host.
+    let udp_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, base_port + 9))
+        .await
+        .unwrap();
+    let udp_srv = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        let mut reply = vec![0u8; 1024];
+        loop {
+            let Ok((n, src)) = udp_sock.recv_from(&mut buf).await else {
+                break;
+            };
+            if n < 2 {
+                continue;
+            }
+            for burst_idx in 0u8..4 {
+                reply[0] = buf[0];
+                reply[1] = buf[1];
+                reply[2] = burst_idx;
+                let _ = udp_sock.send_to(&reply, src).await;
+            }
+        }
+    });
+
+    let host_dir = tempfile::tempdir().unwrap();
+    let client_dir = tempfile::tempdir().unwrap();
+    let (host_rec, host_sink) = EventRecorder::new();
+    let (client_rec, client_sink) = EventRecorder::new();
+
+    let host = EasyTierHelper::new(host_sink);
+    let client = EasyTierHelper::new(client_sink);
+
+    let net_name = format!("sl-udp-conc-{}", uuid::Uuid::new_v4().simple());
+    let net_secret = "sl-udp-conc-secret-0123456789ab".to_string();
+
+    host.handle_command(Command {
+        kind: "start".to_string(),
+        network_name: net_name.clone(),
+        network_secret: net_secret.clone(),
+        peers: Some(vec![]),
+        listeners: Some(vec![
+            format!("tcp://127.0.0.1:{host_listen_port}"),
+            format!("udp://127.0.0.1:{host_listen_port}"),
+        ]),
+        state_dir: host_dir.path().to_string_lossy().to_string(),
+        hostname: "UdpHost-sl-server".to_string(),
+        base_port,
+        hosting_enabled: Some(true),
+        ..Default::default()
+    })
+    .await;
+
+    let host_state = host_rec
+        .wait_for(Duration::from_secs(15), |ev| {
+            ev.kind == "state"
+                && ev.phase.as_deref() == Some("running")
+                && ev.ip.as_deref().is_some_and(|ip| !ip.is_empty())
+        })
+        .await;
+    let host_ip = host_state.ip.unwrap();
+
+    client
+        .handle_command(Command {
+            kind: "start".to_string(),
+            network_name: net_name,
+            network_secret: net_secret,
+            peers: Some(vec![format!("tcp://127.0.0.1:{host_listen_port}")]),
+            listeners: Some(vec![]),
+            state_dir: client_dir.path().to_string_lossy().to_string(),
+            hostname: "UdpClient".to_string(),
+            hosting_enabled: Some(false),
+            ..Default::default()
+        })
+        .await;
+
+    let _ = client_rec
+        .wait_for(Duration::from_secs(15), |ev| {
+            ev.kind == "peers"
+                && ev.peers.as_ref().is_some_and(|list| {
+                    list.iter()
+                        .any(|p| p.ip == host_ip && p.online && p.connection_mode == "direct")
+                })
+        })
+        .await;
+
+    client
+        .handle_command(Command {
+            kind: "select_target".to_string(),
+            request_id: "sel-udp-conc".to_string(),
+            target_ip: host_ip,
+            base_port,
+            ..Default::default()
+        })
+        .await;
+    let sel_ev = client_rec
+        .wait_for(Duration::from_secs(5), |ev| {
+            ev.kind == "target_selected" && ev.request_id.as_deref() == Some("sel-udp-conc")
+        })
+        .await;
+    let video_port = sel_ev.local_ports.expect("localPorts present").video;
+
+    // Launch 6 concurrent client UDP sockets simultaneously hitting the Host's single shared
+    // DataPlaneUdpSocket for base_port + 9. Every session must receive >= 16 replies without any
+    // task hanging on a lost smoltcp send waker.
+    const SESSION_COUNT: u8 = 6;
+    const TARGET_REPLIES_PER_SESSION: usize = 16;
+
+    let mut handles = Vec::with_capacity(SESSION_COUNT as usize);
+    for sess_id in 0..SESSION_COUNT {
+        handles.push(tokio::spawn(async move {
+            let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let mut rbuf = [0u8; 2048];
+            let mut received = 0usize;
+            let mut seq = 0u8;
+            let deadline = Instant::now() + Duration::from_secs(10);
+
+            while received < TARGET_REPLIES_PER_SESSION && Instant::now() < deadline {
+                let mut pkt = [0u8; 64];
+                pkt[0] = sess_id;
+                pkt[1] = seq;
+                seq = seq.wrapping_add(1);
+                sock.send_to(&pkt, (Ipv4Addr::LOCALHOST, video_port))
+                    .await
+                    .unwrap();
+
+                // Drain available replies briefly before sending the next burst.
+                let drain_until = Instant::now() + Duration::from_millis(60);
+                while received < TARGET_REPLIES_PER_SESSION {
+                    let rem = drain_until.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(rem, sock.recv_from(&mut rbuf)).await {
+                        Ok(Ok((rn, _))) if rn >= 3 && rbuf[0] == sess_id => {
+                            received += 1;
+                        }
+                        _ => break,
+                    }
+                }
+            }
+            (sess_id, received)
+        }));
+    }
+
+    for handle in handles {
+        let (sess_id, received) = tokio::time::timeout(Duration::from_secs(12), handle)
+            .await
+            .expect("concurrent UDP session task timed out (possible smoltcp send_to deadlock)")
+            .unwrap();
+        assert!(
+            received >= TARGET_REPLIES_PER_SESSION,
+            "session {sess_id} only received {received}/{TARGET_REPLIES_PER_SESSION} replies"
+        );
+    }
+
+    // Shutdown must also complete promptly without stalled send_to tasks.
+    tokio::time::timeout(Duration::from_secs(5), client.stop())
+        .await
+        .expect("client stop timed out");
+    tokio::time::timeout(Duration::from_secs(5), host.stop())
+        .await
+        .expect("host stop timed out");
+    udp_srv.abort();
+}

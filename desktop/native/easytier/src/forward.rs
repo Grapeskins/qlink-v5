@@ -112,6 +112,7 @@ impl InboundProxy {
         Self::stop_locked(&mut guard).await;
 
         let cancel = CancellationToken::new();
+        let drop_guard = cancel.clone().drop_guard();
         let mut tasks = JoinSet::new();
         let mut alive_flags = Vec::new();
 
@@ -181,6 +182,7 @@ impl InboundProxy {
         guard.cancel = Some(cancel);
         guard.tasks = tasks;
         guard.alive_flags = alive_flags;
+        drop_guard.disarm();
         Ok(())
     }
 
@@ -217,11 +219,13 @@ async fn run_inbound_tcp_listener(
         let accepted = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = conns.join_next(), if !conns.is_empty() => continue,
             res = listener.accept() => res,
         };
         let Ok((mut src, _peer_addr)) = accepted else {
             break;
         };
+        while conns.try_join_next().is_some() {}
         let conn_cancel = cancel.child_token();
         conns.spawn(async move {
             let dst_res = tokio::select! {
@@ -264,11 +268,15 @@ async fn run_inbound_udp_forwarder(
     let epoch = Instant::now();
     let sessions: Arc<Mutex<HashMap<SocketAddr, Arc<InboundUdpSession>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    // Serialize outbound send_to calls on the shared smoltcp DataPlaneUdpSocket because
+    // tokio_smoltcp::UdpSocket only retains a single send waker per socket.
+    let dp_send_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     let mut session_tasks = JoinSet::new();
 
     // Reaper task
     let reaper_sessions = sessions.clone();
     let reaper_cancel = cancel.child_token();
+    let _reaper_guard = reaper_cancel.clone().drop_guard();
     let reaper_handle = tokio::spawn(async move {
         let interval_dur = (idle_timeout / 2).max(Duration::from_millis(25));
         let mut ticker = tokio::time::interval(interval_dur);
@@ -300,6 +308,7 @@ async fn run_inbound_udp_forwarder(
         let recv_res = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = session_tasks.join_next(), if !session_tasks.is_empty() => continue,
             res = dp_sock.recv_from(&mut buf) => res,
         };
         let Ok((n, remote_addr)) = recv_res else {
@@ -334,7 +343,9 @@ async fn run_inbound_udp_forwarder(
                 });
                 guard.insert(remote_addr, sess.clone());
 
+                while session_tasks.try_join_next().is_some() {}
                 let reply_dp = dp_sock.clone();
+                let reply_send_lock = dp_send_lock.clone();
                 let reply_sessions = sessions.clone();
                 let reply_sess = sess.clone();
                 session_tasks.spawn(async move {
@@ -352,7 +363,18 @@ async fn run_inbound_udp_forwarder(
                             reply_sess
                                 .last_active_ms
                                 .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            if reply_dp.send_to(&rbuf[..rn], remote_addr).await.is_err() {
+                            let send_guard = tokio::select! {
+                                biased;
+                                _ = sess_cancel.cancelled() => break,
+                                g = reply_send_lock.lock() => g,
+                            };
+                            let send_res = tokio::select! {
+                                biased;
+                                _ = sess_cancel.cancelled() => break,
+                                res = reply_dp.send_to(&rbuf[..rn], remote_addr) => res,
+                            };
+                            drop(send_guard);
+                            if send_res.is_err() {
                                 break;
                             }
                         }
@@ -395,11 +417,13 @@ async fn run_discovery_listener(
         let accepted = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = handlers.join_next(), if !handlers.is_empty() => continue,
             res = listener.accept() => res,
         };
         let Ok((mut stream, _)) = accepted else {
             break;
         };
+        while handlers.try_join_next().is_some() {}
         let body = body.clone();
         let conn_cancel = cancel.child_token();
         handlers.spawn(async move {
@@ -483,13 +507,17 @@ impl OutboundProxy {
         }
     }
 
-    pub fn set_rtsp_key_hex(&self, raw_hex: &str) -> Result<()> {
-        let parsed = parse_rtsp_key_hex(raw_hex)?;
+    pub fn set_rtsp_key(&self, key: Option<[u8; 16]>) {
         let mut guard = self.rtsp_key.write().unwrap();
         if let Some(prev) = guard.as_mut() {
             prev.fill(0);
         }
-        *guard = parsed;
+        *guard = key;
+    }
+
+    pub fn set_rtsp_key_hex(&self, raw_hex: &str) -> Result<()> {
+        let parsed = parse_rtsp_key_hex(raw_hex)?;
+        self.set_rtsp_key(parsed);
         Ok(())
     }
 
@@ -532,11 +560,9 @@ impl OutboundProxy {
 
         Self::stop_locked(&mut guard, &self.rtsp_key).await;
 
-        let cancel = CancellationToken::new();
-        let mut tasks = JoinSet::new();
-        let mut alive_flags = Vec::with_capacity(6);
-
-        // Bind UDP loopback forwarders first so the RTSP proxy knows the ephemeral UDP ports.
+        // Bind all 3 UDP loopback sockets and 3 TCP loopback listeners before spawning any tasks so
+        // partial bind failure never leaks forwarder or detached reaper tasks.
+        let mut udp_sockets = Vec::with_capacity(3);
         let mut udp_ports = [0u16; 3];
         for (i, remote_port) in spec.udp.iter().copied().enumerate() {
             let local_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -544,6 +570,25 @@ impl OutboundProxy {
                 .with_context(|| format!("bind loopback udp for remote {remote_port}"))?;
             let _ = tune_local_udp_socket(&local_sock);
             udp_ports[i] = local_sock.local_addr()?.port();
+            udp_sockets.push((local_sock, remote_port));
+        }
+
+        let mut tcp_listeners = Vec::with_capacity(3);
+        let mut tcp_ports = [0u16; 3];
+        for (i, remote_port) in spec.tcp.iter().copied().enumerate() {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .with_context(|| format!("bind loopback tcp for remote {remote_port}"))?;
+            tcp_ports[i] = listener.local_addr()?.port();
+            tcp_listeners.push((listener, remote_port));
+        }
+
+        let cancel = CancellationToken::new();
+        let drop_guard = cancel.clone().drop_guard();
+        let mut tasks = JoinSet::new();
+        let mut alive_flags = Vec::with_capacity(6);
+
+        for (local_sock, remote_port) in udp_sockets {
             let alive = Arc::new(AtomicBool::new(true));
             alive_flags.push(alive.clone());
             let task_cancel = cancel.child_token();
@@ -563,13 +608,7 @@ impl OutboundProxy {
             (spec.udp[2], udp_ports[2]),
         ]));
 
-        // Bind TCP loopback forwarders (https, http, rtsp).
-        let mut tcp_ports = [0u16; 3];
-        for (i, remote_port) in spec.tcp.iter().copied().enumerate() {
-            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-                .await
-                .with_context(|| format!("bind loopback tcp for remote {remote_port}"))?;
-            tcp_ports[i] = listener.local_addr()?.port();
+        for (listener, remote_port) in tcp_listeners {
             let alive = Arc::new(AtomicBool::new(true));
             alive_flags.push(alive.clone());
             let task_cancel = cancel.child_token();
@@ -602,6 +641,7 @@ impl OutboundProxy {
         guard.cancel = Some(cancel);
         guard.tasks = tasks;
         guard.alive_flags = alive_flags;
+        drop_guard.disarm();
         Ok(local_ports)
     }
 
@@ -657,11 +697,13 @@ async fn run_outbound_tcp_forwarder(
         let accepted = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = conns.join_next(), if !conns.is_empty() => continue,
             res = listener.accept() => res,
         };
         let Ok((src, _)) = accepted else {
             break;
         };
+        while conns.try_join_next().is_some() {}
         let _ = src.set_nodelay(true);
         let inst = instance.clone();
         let rtsp = rtsp_cfg.clone();
@@ -735,6 +777,7 @@ async fn run_outbound_udp_forwarder(
 
     let reaper_sessions = sessions.clone();
     let reaper_cancel = cancel.child_token();
+    let _reaper_guard = reaper_cancel.clone().drop_guard();
     let reaper_handle = tokio::spawn(async move {
         let interval_dur = (idle_timeout / 2).max(Duration::from_millis(25));
         let mut ticker = tokio::time::interval(interval_dur);
@@ -766,6 +809,7 @@ async fn run_outbound_udp_forwarder(
         let recv_res = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
+            _ = session_tasks.join_next(), if !session_tasks.is_empty() => continue,
             res = local_sock.recv_from(&mut buf) => res,
         };
         let (n, client_addr) = match recv_res {
@@ -807,6 +851,7 @@ async fn run_outbound_udp_forwarder(
                     });
                     guard.insert(client_addr, sess.clone());
 
+                    while session_tasks.try_join_next().is_some() {}
                     let reply_local = local_sock.clone();
                     let reply_sessions = sessions.clone();
                     let reply_sess = sess.clone();
@@ -840,7 +885,11 @@ async fn run_outbound_udp_forwarder(
             }
         };
         sess.last_active_ms.store(now_ms, Ordering::Relaxed);
-        let _ = sess.dp_sock.send_to(&buf[..n], target_addr).await;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = sess.dp_sock.send_to(&buf[..n], target_addr) => {}
+        }
     }
 
     alive.store(false, Ordering::Release);

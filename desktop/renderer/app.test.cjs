@@ -1707,6 +1707,23 @@ test('EasyTier panel controls and remote device cards display status, invite wor
   await nextTurn();
   assert.deepEqual(calls.at(-1), ['regenerateEasyTier']);
 
+  // Host Settings page EasyTier actions surface visible feedback on the Host page & global notice
+  await renderer.element('easytier-host-copy-invite').handlers.get('click')();
+  await nextTurn();
+  assert.match(renderer.element('easytier-host-feedback').textContent, /已复制组网口令/);
+  assert.equal(renderer.element('easytier-host-feedback').hidden, false);
+  assert.match(renderer.element('action-message').textContent, /已复制组网口令/);
+  assert.equal(renderer.element('action-notice').hidden, false);
+
+  renderer.element('easytier-host-regenerate').handlers.get('click')();
+  assert.equal(renderer.element('confirm-dialog').open, true);
+  renderer.element('confirm-action').handlers.get('click')();
+  await nextTurn();
+  assert.match(renderer.element('easytier-host-feedback').textContent, /已重新生成组网口令/);
+  assert.equal(renderer.element('easytier-host-feedback').hidden, false);
+  assert.match(renderer.element('action-message').textContent, /已重新生成组网口令/);
+  assert.equal(renderer.element('action-notice').hidden, false);
+
   // Toggle EasyTier off
   renderer.element('easytier-summary-switch').handlers.get('click')();
   await nextTurn();

@@ -17,7 +17,7 @@ const EASYTIER_HOSTNAME_SUFFIX = '-sl-server';
 const MAX_DNS_LABEL_LENGTH = 63;
 const DEFAULT_PUBLIC_PEERS = Object.freeze(['tcp://public.easytier.top:11010']);
 const INVITE_TOKEN_PREFIX = 'sl-et://v1/';
-const ALLOWED_PEER_PROTOCOLS = new Set(['tcp:', 'udp:', 'quic:', 'ws:', 'wss:', 'http:', 'https:']);
+const ALLOWED_PEER_PROTOCOLS = new Set(['tcp:', 'udp:']);
 
 function formatEasyTierHostname(rawHostname) {
   const trimmed = typeof rawHostname === 'string'
@@ -47,7 +47,7 @@ function generateCredentials() {
 
 function validatePeerUrl(rawUrl) {
   if (typeof rawUrl !== 'string') {
-    throw new Error('自定义节点地址格式无效：请填写 tcp://、udp://、quic://、ws://、wss://、http:// 或 https:// 开头的节点地址。');
+    throw new Error('自定义节点地址格式无效：请填写 tcp:// 或 udp:// 开头的节点地址。');
   }
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
@@ -58,7 +58,7 @@ function validatePeerUrl(rawUrl) {
     throw new Error(`节点地址格式无效：「${trimmed}」，请使用例如 tcp://host:11010 的格式。`);
   }
   if (!ALLOWED_PEER_PROTOCOLS.has(parsed.protocol.toLowerCase())) {
-    throw new Error(`不支持的节点协议「${parsed.protocol}」，仅支持 tcp://、udp://、quic://、ws://、wss://、http://、https://。`);
+    throw new Error(`不支持的节点协议「${parsed.protocol}」，仅支持 tcp:// 或 udp://。`);
   }
   if (!parsed.hostname) {
     throw new Error(`节点地址缺少主机名：「${trimmed}」。`);
@@ -986,6 +986,9 @@ function createEasyTierController({
       config.networkName = decoded.networkName;
       config.networkSecret = decoded.networkSecret;
       config.customPeers = [...decoded.peers];
+      if (available) {
+        config.enabled = true;
+      }
       await saveConfig();
       syncConfigToState();
       update({ error: null });

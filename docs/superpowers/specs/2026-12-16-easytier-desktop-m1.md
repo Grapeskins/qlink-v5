@@ -74,7 +74,7 @@ Each command identifies its action via `"type"` (or fallback `"cmd"`):
 
 | Command | Fields | Behavior |
 |---|---|---|
-| `start` | `networkName` (string, required), `networkSecret` (string, required), `peers?` (`string[]`, signaling URLs; defaults to `["tcp://public.easytier.top:11010"]`), `hostname?` (string), `basePort?` (int, default `47989`, range `1029..=65514`), `hostingEnabled?` (bool, default `true`), `stateDir?` (string), `ipv4?` (string, optional static CIDR e.g. `"10.126.126.1/24"`), `listeners?` (`string[]`, optional explicit underlay listener URLs; defaults to ephemeral `udp://0.0.0.0:0`, `tcp://0.0.0.0:0`) | Stops any running instance, validates inputs, persists/loads stable instance UUID in `stateDir` (if provided), starts EasyTier `CoreInstance`, emits `state` (`starting` -> `running`), binds inbound host forwarders when `hostingEnabled` and virtual IPv4 is ready, and begins peer polling & `47980` discovery. |
+| `start` | `networkName` (string, required), `networkSecret` (string, required), `peers?` (`string[]`, `tcp://` or `udp://` signaling URLs; defaults to `["tcp://public.easytier.top:11010"]`), `hostname?` (string), `basePort?` (int, default `47989`, range `1029..=65514`), `hostingEnabled?` (bool, default `true`), `stateDir?` (string), `ipv4?` (string, optional static CIDR e.g. `"10.126.126.1/24"`), `listeners?` (`string[]`, optional explicit underlay listener URLs; defaults to ephemeral `udp://0.0.0.0:0`, `tcp://0.0.0.0:0`) | Stops any running instance, validates inputs, persists/loads stable instance UUID in `stateDir` (if provided), starts EasyTier `CoreInstance`, emits `state` (`starting` -> `running`), binds inbound host forwarders when `hostingEnabled` and virtual IPv4 is ready, and begins peer polling & `47980` discovery. |
 | `stop` | *(none)* | Tears down outbound target, inbound host forwarders, background tasks, and EasyTier `CoreInstance`; emits `state` (`phase: "stopped"`), then exits cleanly. |
 | `set_hosting` | `enabled` (bool, or fallback `hostingEnabled`), `basePort?` (int, `1029..=65514`) | Dynamically starts, rebinds, or stops inbound host forwarders on the EasyTier DataPlane without restarting the overlay node. Emits updated `state`. |
 | `refresh_peers` | *(none)* | Forces immediate peer/route snapshot emission (`peers` event) and bypasses `47980` discovery cooldown for online SideLantern peers. |
@@ -245,7 +245,7 @@ sl-et://v1/<base64url-no-padding(UTF-8 JSON)>
 |---|---|---|
 | `n` | Yes | EasyTier `networkName` (1..64 printable ASCII chars; SideLantern auto-generates `sl-<random-hex>` with >= 96 bits of entropy). |
 | `s` | Yes | EasyTier `networkSecret` (1..128 chars; SideLantern auto-generates >= 192 bits of entropy). |
-| `p` | No | Optional custom signaling/relay peer URLs (`tcp://`, `udp://`). When omitted or empty, clients use the default public signaling node (`tcp://public.easytier.top:11010`). |
+| `p` | No | Optional custom signaling/relay peer URLs restricted strictly to compiled transports (`tcp://`, `udp://`; unsupported schemes such as `quic://`, `ws://`, `wss://`, `http://`, and `https://` are rejected by both Desktop JS and `side-lantern-easytier`). When omitted or empty, clients use the default public signaling node (`tcp://public.easytier.top:11010`). |
 
 ### Security & UX Rules (Part 2 Desktop Integration)
 

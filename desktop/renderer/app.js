@@ -577,10 +577,14 @@ function renderDevicesDashboard(snapshot) {
 
 function setEasyTierFeedback(message, { isError = false, key = '' } = {}) {
   easytierFeedback = { key, text: message, isError };
-  const target = byId('easytier-feedback');
-  if (!target) return;
-  target.className = isError ? 'inline-message error easytier-feedback' : 'inline-message easytier-feedback';
-  setStatusMessage('easytier-feedback', key ? t(key) : message);
+  const text = key ? t(key) : message;
+  const className = isError ? 'inline-message error easytier-feedback' : 'inline-message easytier-feedback';
+  for (const id of ['easytier-feedback', 'easytier-host-feedback']) {
+    const target = byId(id);
+    if (!target) continue;
+    target.className = className;
+    setStatusMessage(id, text);
+  }
 }
 
 function formatEasyTierDetail(et) {
@@ -1902,16 +1906,22 @@ async function copyEasyTierInviteToken(report = (msg, isError) => setEasyTierFee
   }, (msg) => report(msg, true));
 }
 
-function promptRegenerateEasyTier() {
+function promptRegenerateEasyTier({ useNotice = false } = {}) {
   if (!state || busy || !api?.regenerateEasyTier) return;
   ask({
     title: 'easytierRegenerateTitle',
     detail: 'easytierRegenerateDetail',
     label: 'easytierRegenerate',
     command: async () => {
-      const ok = await run(() => api.regenerateEasyTier(), (msg) => setEasyTierFeedback(msg, { isError: true }));
+      const ok = await run(() => api.regenerateEasyTier(), (msg) => {
+        setEasyTierFeedback(msg, { isError: true });
+        if (useNotice) showError(msg);
+      });
       if (ok) {
         setEasyTierFeedback('', { key: 'easytierRegenerated', isError: false });
+        if (useNotice) {
+          showNotice(t('easytierRegenerated'), { tone: 'info', key: 'easytierRegenerated' });
+        }
       }
     }
   });
@@ -1968,10 +1978,13 @@ byId('easytier-host-toggle')?.addEventListener('click', () => {
   void run(() => api.setEasyTierEnabled(state.easytier.enabled !== true));
 });
 byId('easytier-host-copy-invite')?.addEventListener('click', () => {
-  void copyEasyTierInviteToken((msg) => showError(msg));
+  void copyEasyTierInviteToken((msg) => {
+    setEasyTierFeedback(msg, { isError: true });
+    showError(msg);
+  });
 });
 byId('easytier-host-regenerate')?.addEventListener('click', () => {
-  promptRegenerateEasyTier();
+  promptRegenerateEasyTier({ useNotice: true });
 });
 
 // Tailscale summary card controls
