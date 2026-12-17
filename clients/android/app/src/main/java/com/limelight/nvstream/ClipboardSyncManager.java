@@ -42,22 +42,36 @@ public class ClipboardSyncManager {
     public static final class LocalClip {
         public final String text;
         public final boolean sensitive;
+        public final boolean unreadable;
 
         public LocalClip(String text, boolean sensitive) {
+            this(text, sensitive, false);
+        }
+
+        public LocalClip(String text, boolean sensitive, boolean unreadable) {
             this.text = text;
             this.sensitive = sensitive;
+            this.unreadable = unreadable;
+        }
+
+        public static LocalClip unreadable() {
+            return new LocalClip(null, false, true);
         }
 
         public static LocalClip empty() {
-            return new LocalClip(null, false);
+            return new LocalClip(null, false, false);
         }
 
         public static LocalClip sensitive() {
-            return new LocalClip(null, true);
+            return new LocalClip(null, true, false);
         }
 
         public static LocalClip ofText(String text) {
-            return new LocalClip(text, false);
+            return new LocalClip(text, false, false);
+        }
+
+        public boolean isUnreadable() {
+            return unreadable;
         }
     }
 
@@ -66,8 +80,8 @@ public class ClipboardSyncManager {
      */
     public interface LocalClipboard {
         /**
-         * Reads the current primary clip, or returns {@code null} if clipboard access is
-         * unavailable right now (for example, when unfocused on Android 10+).
+         * Reads the current primary clip, or returns {@link LocalClip#unreadable()} (or {@code null})
+         * if clipboard access is unavailable right now (for example, when unfocused on Android 10+).
          */
         LocalClip readPrimaryClip();
 
@@ -159,11 +173,14 @@ public class ClipboardSyncManager {
 
     private State state = State.STOPPED;
     private int generation = 0;
+    private long localChangeSeq = 0L;
     private boolean primed = false;
+    private boolean localBaselinePrimed = false;
     private boolean pollInFlight = false;
     private boolean pushInFlight = false;
     private String pendingPushText = null;
     private String pendingPushHash = null;
+    private String applyingHostHash = "";
     private TaskScheduler.Cancellable scheduledPoll = null;
 
     private long currentPollIntervalMs = POLL_INTERVAL_MS;
@@ -239,10 +256,10 @@ public class ClipboardSyncManager {
      */
     public static LocalClip readFromClipboardManager(ClipboardManager clipboardManager, boolean hasWindowFocus) {
         if (clipboardManager == null) {
-            return null;
+            return LocalClip.unreadable();
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasWindowFocus) {
-            return null;
+            return LocalClip.unreadable();
         }
         try {
             if (!clipboardManager.hasPrimaryClip()) {
@@ -273,9 +290,9 @@ public class ClipboardSyncManager {
             }
             return LocalClip.ofText(text);
         } catch (SecurityException e) {
-            return null;
+            return LocalClip.unreadable();
         } catch (RuntimeException e) {
-            return null;
+            return LocalClip.unreadable();
         }
     }
 
@@ -301,8 +318,9 @@ public class ClipboardSyncManager {
      */
     public void start() {
         LocalClip initialClip = safeReadLocalClip();
+        boolean initialPrimed = !initialClip.isUnreadable();
         String initialLocalHash = "";
-        if (initialClip != null && !initialClip.sensitive
+        if (initialPrimed && !initialClip.sensitive
                 && ClipboardProtocol.isValidTextPayload(initialClip.text)) {
             initialLocalHash = ClipboardProtocol.sha256Hex(initialClip.text);
         }
@@ -318,10 +336,12 @@ public class ClipboardSyncManager {
             gen = generation;
             state = State.RUNNING;
             primed = false;
+            localBaselinePrimed = initialPrimed;
             pollInFlight = true;
             pushInFlight = false;
             pendingPushText = null;
             pendingPushHash = null;
+            applyingHostHash = "";
             currentPollIntervalMs = POLL_INTERVAL_MS;
             lastHostRevision = 0L;
             lastHostHash = "";
@@ -415,15 +435,13 @@ public class ClipboardSyncManager {
         }
 
         LocalClip clip = safeReadLocalClip();
-        if (clip == null || clip.sensitive) {
-            return;
-        }
-        if (!ClipboardProtocol.isValidTextPayload(clip.text)) {
+        if (clip.isUnreadable()) {
             return;
         }
 
-        final String text = clip.text;
-        final String hash = ClipboardProtocol.sha256Hex(text);
+        final boolean hasValidText = !clip.sensitive && ClipboardProtocol.isValidTextPayload(clip.text);
+        final String text = hasValidText ? clip.text : null;
+        final String hash = hasValidText ? ClipboardProtocol.sha256Hex(text) : "";
 
         final int gen;
         final TaskScheduler activeScheduler;
@@ -431,10 +449,28 @@ public class ClipboardSyncManager {
             if (state != State.RUNNING || unsupportedByHost) {
                 return;
             }
+            if (hasValidText && hash.equals(applyingHostHash)) {
+                return;
+            }
+            if (!localBaselinePrimed) {
+                lastLocalHash = hash;
+                localBaselinePrimed = true;
+                return;
+            }
+            if (!hasValidText) {
+                if (!lastLocalHash.isEmpty() || !lastAppliedFromHostHash.isEmpty()) {
+                    lastLocalHash = "";
+                    lastAppliedFromHostHash = "";
+                    localChangeSeq++;
+                }
+                return;
+            }
             if (hash.equals(lastLocalHash) || hash.equals(lastAppliedFromHostHash)) {
                 return;
             }
+            lastAppliedFromHostHash = "";
             lastLocalHash = hash;
+            localChangeSeq++;
             gen = generation;
             if (pushInFlight) {
                 pendingPushText = text;
@@ -450,7 +486,34 @@ public class ClipboardSyncManager {
         }
     }
 
+    private static String localClipStateKey(LocalClip clip) {
+        if (clip == null || clip.isUnreadable()) {
+            return null;
+        }
+        if (clip.sensitive) {
+            return "<sensitive>";
+        }
+        if (ClipboardProtocol.isValidTextPayload(clip.text)) {
+            return ClipboardProtocol.sha256Hex(clip.text);
+        }
+        if (clip.text != null && !clip.text.isEmpty()) {
+            return "<invalid>";
+        }
+        return "";
+    }
+
     private void executePoll(final int gen, final long sinceRevision, final boolean metaOnly) {
+        final long prePollLocalChangeSeq;
+        synchronized (lock) {
+            if (gen != generation || state == State.STOPPED) {
+                pollInFlight = false;
+                return;
+            }
+            prePollLocalChangeSeq = localChangeSeq;
+        }
+
+        final String prePollLocalStateKey = metaOnly ? null : localClipStateKey(safeReadLocalClip());
+
         ClipboardProtocol.ClipboardResponse resp;
         try {
             resp = transport.getClipboard(sinceRevision, metaOnly);
@@ -461,6 +524,13 @@ public class ClipboardSyncManager {
             resp = ClipboardProtocol.ClipboardResponse.networkError();
         }
 
+        final boolean hasCandidateText = !metaOnly
+                && resp.isSuccess()
+                && resp.hasText
+                && ClipboardProtocol.isValidTextPayload(resp.text);
+        final String candidateHash = hasCandidateText ? ClipboardProtocol.sha256Hex(resp.text) : "";
+        final String postPollLocalStateKey = hasCandidateText ? localClipStateKey(safeReadLocalClip()) : null;
+
         String textToWrite = null;
         TaskScheduler gracefulShutdown = null;
 
@@ -468,12 +538,13 @@ public class ClipboardSyncManager {
             if (gen != generation) {
                 return;
             }
-            pollInFlight = false;
             if (state == State.STOPPED) {
+                pollInFlight = false;
                 return;
             }
 
             if (resp.isNotSupported()) {
+                pollInFlight = false;
                 unsupportedByHost = true;
                 stopInternalLocked();
                 gracefulShutdown = scheduler;
@@ -482,6 +553,7 @@ public class ClipboardSyncManager {
                 }
                 LimeLog.info("Clipboard sync unsupported by host (HTTP " + resp.statusCode + "); stopped");
             } else if (resp.isDisabled()) {
+                pollInFlight = false;
                 if (!hostDisabled) {
                     LimeLog.info("Clipboard sync disabled by host (HTTP 403); backing off to "
                             + DISABLED_BACKOFF_MS + " ms");
@@ -492,17 +564,19 @@ public class ClipboardSyncManager {
                     scheduleNextPollLocked(gen, currentPollIntervalMs);
                 }
             } else if (resp.isNoActiveStream()) {
+                pollInFlight = false;
                 if (state == State.RUNNING) {
                     scheduleNextPollLocked(gen, currentPollIntervalMs);
                 }
             } else if (resp.isNotModified()) {
+                pollInFlight = false;
                 if (hostDisabled) {
                     LimeLog.info("Clipboard sync re-enabled by host");
                 }
                 hostDisabled = false;
                 currentPollIntervalMs = POLL_INTERVAL_MS;
                 if (resp.revision > 0L) {
-                    lastHostRevision = resp.revision;
+                    lastHostRevision = Math.max(lastHostRevision, resp.revision);
                 }
                 if (state == State.RUNNING) {
                     scheduleNextPollLocked(gen, currentPollIntervalMs);
@@ -515,38 +589,60 @@ public class ClipboardSyncManager {
                 currentPollIntervalMs = POLL_INTERVAL_MS;
 
                 if (metaOnly) {
+                    pollInFlight = false;
                     primed = true;
-                    lastHostRevision = resp.revision;
-                    lastHostHash = resp.hasText ? resp.hash : "";
+                    if (resp.revision >= lastHostRevision) {
+                        lastHostRevision = Math.max(lastHostRevision, resp.revision);
+                        lastHostHash = resp.hasText ? resp.hash : "";
+                    }
                     LimeLog.info("Clipboard baseline primed (rev=" + resp.revision + ", hasText=" + resp.hasText + ")");
+                    if (state == State.RUNNING) {
+                        scheduleNextPollLocked(gen, currentPollIntervalMs);
+                    }
                 } else if (state == State.RUNNING) {
-                    lastHostRevision = resp.revision;
-                    String remoteHash = resp.hash;
-                    if ((remoteHash == null || remoteHash.isEmpty())
-                            && resp.hasText && resp.text != null && !resp.text.isEmpty()) {
-                        remoteHash = ClipboardProtocol.sha256Hex(resp.text);
+                    boolean staleOrRaced = pushInFlight
+                            || resp.revision < lastHostRevision
+                            || localChangeSeq != prePollLocalChangeSeq;
+                    boolean localChangedDuringGet = false;
+                    if (postPollLocalStateKey != null) {
+                        if (prePollLocalStateKey != null) {
+                            localChangedDuringGet = !postPollLocalStateKey.equals(prePollLocalStateKey);
+                        } else if (localBaselinePrimed) {
+                            localChangedDuringGet = !postPollLocalStateKey.equals(lastLocalHash);
+                        }
                     }
-                    lastHostHash = resp.hasText && remoteHash != null ? remoteHash : "";
 
-                    if (resp.hasText
-                            && ClipboardProtocol.isValidTextPayload(resp.text)
-                            && remoteHash != null && !remoteHash.isEmpty()
-                            && !remoteHash.equals(lastSentHash)
-                            && !remoteHash.equals(lastLocalHash)
-                            && !remoteHash.equals(lastAppliedFromHostHash)) {
-                        lastAppliedFromHostHash = remoteHash;
-                        lastLocalHash = remoteHash;
-                        textToWrite = resp.text;
-                        LimeLog.info("Clipboard pull applied (rev=" + resp.revision
-                                + ", bytes=" + ClipboardProtocol.utf8ByteLength(resp.text) + ")");
+                    if (staleOrRaced || localChangedDuringGet) {
+                        pollInFlight = false;
+                        scheduleNextPollLocked(gen, currentPollIntervalMs);
+                    } else if (hasCandidateText && !candidateHash.isEmpty()) {
+                        boolean isDuplicateOrEcho = candidateHash.equals(lastSentHash)
+                                || candidateHash.equals(lastLocalHash)
+                                || candidateHash.equals(lastAppliedFromHostHash);
+                        if (isDuplicateOrEcho) {
+                            pollInFlight = false;
+                            lastHostRevision = Math.max(lastHostRevision, resp.revision);
+                            lastHostHash = candidateHash;
+                            scheduleNextPollLocked(gen, currentPollIntervalMs);
+                        } else {
+                            applyingHostHash = candidateHash;
+                            textToWrite = resp.text;
+                        }
+                    } else {
+                        pollInFlight = false;
+                        if (!resp.hasText && resp.revision > lastHostRevision) {
+                            lastSentHash = "";
+                        }
+                        lastHostRevision = Math.max(lastHostRevision, resp.revision);
+                        lastHostHash = "";
+                        scheduleNextPollLocked(gen, currentPollIntervalMs);
                     }
-                }
-
-                if (state == State.RUNNING) {
-                    scheduleNextPollLocked(gen, currentPollIntervalMs);
+                } else {
+                    pollInFlight = false;
                 }
             } else {
-                // Transient error (network 0, 5xx, 401, etc.)
+                // Transient error (network 0, 5xx, 401, malformed 200 JSON, etc.)
+                pollInFlight = false;
                 if (resp.statusCode == 401) {
                     currentPollIntervalMs = DISABLED_BACKOFF_MS;
                 }
@@ -560,7 +656,30 @@ public class ClipboardSyncManager {
             gracefulShutdown.shutdownGracefully();
         }
         if (textToWrite != null) {
-            safeWriteLocalClip(textToWrite);
+            boolean wrote = safeWriteLocalClip(textToWrite);
+            synchronized (lock) {
+                applyingHostHash = "";
+                if (gen != generation) {
+                    return;
+                }
+                pollInFlight = false;
+                if (state == State.STOPPED) {
+                    return;
+                }
+                if (wrote) {
+                    lastHostRevision = Math.max(lastHostRevision, resp.revision);
+                    lastHostHash = candidateHash;
+                    lastAppliedFromHostHash = candidateHash;
+                    lastLocalHash = candidateHash;
+                    localBaselinePrimed = true;
+                    lastSentHash = "";
+                    LimeLog.info("Clipboard pull applied (rev=" + resp.revision
+                            + ", bytes=" + ClipboardProtocol.utf8ByteLength(textToWrite) + ")");
+                }
+                if (state == State.RUNNING) {
+                    scheduleNextPollLocked(gen, currentPollIntervalMs);
+                }
+            }
         }
     }
 
@@ -585,6 +704,7 @@ public class ClipboardSyncManager {
                 return;
             }
             pushInFlight = false;
+            localChangeSeq++;
             if (state == State.STOPPED) {
                 return;
             }
@@ -612,9 +732,9 @@ public class ClipboardSyncManager {
                 currentPollIntervalMs = POLL_INTERVAL_MS;
                 lastSentHash = hash;
                 if (resp.revision > 0L) {
-                    lastHostRevision = resp.revision;
+                    lastHostRevision = Math.max(lastHostRevision, resp.revision);
                 }
-                lastHostHash = (resp.hash != null && !resp.hash.isEmpty()) ? resp.hash : hash;
+                lastHostHash = hash;
                 LimeLog.info("Clipboard push ok (rev=" + resp.revision
                         + ", bytes=" + ClipboardProtocol.utf8ByteLength(text)
                         + ", applied=" + resp.applied + ")");
@@ -629,6 +749,7 @@ public class ClipboardSyncManager {
                 pendingPushText = null;
                 pendingPushHash = null;
                 pushInFlight = true;
+                localChangeSeq++;
                 activeScheduler = scheduler;
             }
         }
@@ -678,21 +799,24 @@ public class ClipboardSyncManager {
         pushInFlight = false;
         pendingPushText = null;
         pendingPushHash = null;
+        applyingHostHash = "";
         cancelScheduledPollLocked();
     }
 
     private LocalClip safeReadLocalClip() {
         try {
-            return localClipboard.readPrimaryClip();
+            LocalClip clip = localClipboard.readPrimaryClip();
+            return clip != null ? clip : LocalClip.unreadable();
         } catch (RuntimeException e) {
-            return null;
+            return LocalClip.unreadable();
         }
     }
 
-    private void safeWriteLocalClip(String text) {
+    private boolean safeWriteLocalClip(String text) {
         try {
-            localClipboard.writePrimaryClip(text);
-        } catch (RuntimeException ignored) {
+            return localClipboard.writePrimaryClip(text);
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 
@@ -753,6 +877,12 @@ public class ClipboardSyncManager {
     public String getLastAppliedFromHostHash() {
         synchronized (lock) {
             return lastAppliedFromHostHash;
+        }
+    }
+
+    public boolean isLocalBaselinePrimed() {
+        synchronized (lock) {
+            return localBaselinePrimed;
         }
     }
 }

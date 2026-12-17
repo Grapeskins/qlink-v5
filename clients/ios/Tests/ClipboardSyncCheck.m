@@ -484,6 +484,274 @@ static void CheckLocalizationKeys(void) {
     }
 }
 
+static void CheckStaleInFlightGetAfterPutAndLocalHashVerification(void) {
+    __block uint64_t hostRev = 10;
+    __block NSString *hostText = @"baseline-host";
+    __block NSUInteger getCount = 0;
+    __block NSUInteger readerCalls = 0;
+    __block BOOL holdNextNormalGet = YES;
+    __block void (^heldGetCompletion)(SLClipboardResponse *) = nil;
+    __block BOOL sendStaleLowerRevOnNextGet = NO;
+    __block BOOL sendEchoWithBogusHashOnNextGet = NO;
+    __block BOOL sendNewTextWithBogusHashOnNextGet = NO;
+    NSMutableArray<NSString *> *writtenTexts = [NSMutableArray array];
+
+    SLClipboardSyncManager *manager = [[SLClipboardSyncManager alloc] initWithTransport:^SLClipboardCancelBlock _Nullable(
+        NSString *method, uint64_t sinceRevision, BOOL metaOnly, NSString * _Nullable text, void (^completion)(SLClipboardResponse *)) {
+        if ([method isEqualToString:@"GET"]) {
+            getCount++;
+            if (metaOnly) {
+                NSData *body = JSONData(@{
+                    @"version": @1,
+                    @"enabled": @YES,
+                    @"revision": @(hostRev),
+                    @"has_text": @YES,
+                    @"hash": SLClipboardSHA256HexForString(hostText).uppercaseString,
+                });
+                completion([SLClipboardResponse parseWithStatusCode:200 headers:nil data:body error:nil]);
+                return nil;
+            }
+            if (holdNextNormalGet) {
+                holdNextNormalGet = NO;
+                heldGetCompletion = [completion copy];
+                return nil;
+            }
+            if (sendStaleLowerRevOnNextGet) {
+                sendStaleLowerRevOnNextGet = NO;
+                NSData *body = JSONData(@{
+                    @"version": @1,
+                    @"enabled": @YES,
+                    @"revision": @9,
+                    @"has_text": @YES,
+                    @"hash": SLClipboardSHA256HexForString(@"older-rev-text"),
+                    @"text": @"older-rev-text",
+                });
+                completion([SLClipboardResponse parseWithStatusCode:200 headers:nil data:body error:nil]);
+                return nil;
+            }
+            if (sendEchoWithBogusHashOnNextGet) {
+                sendEchoWithBogusHashOnNextGet = NO;
+                NSData *body = JSONData(@{
+                    @"version": @1,
+                    @"enabled": @YES,
+                    @"revision": @12,
+                    @"has_text": @YES,
+                    @"hash": @"BOGUS_UPPERCASE_SERVER_HASH",
+                    @"text": @"ios-fresh",
+                });
+                completion([SLClipboardResponse parseWithStatusCode:200 headers:nil data:body error:nil]);
+                return nil;
+            }
+            if (sendNewTextWithBogusHashOnNextGet) {
+                sendNewTextWithBogusHashOnNextGet = NO;
+                NSData *body = JSONData(@{
+                    @"version": @1,
+                    @"enabled": @YES,
+                    @"revision": @13,
+                    @"has_text": @YES,
+                    @"hash": @"ANOTHER_BOGUS_SERVER_HASH",
+                    @"text": @"host-after-bogus",
+                });
+                completion([SLClipboardResponse parseWithStatusCode:200 headers:nil data:body error:nil]);
+                return nil;
+            }
+            completion([SLClipboardResponse parseWithStatusCode:304
+                                                        headers:@{@"X-Clipboard-Revision": @(sinceRevision > hostRev ? sinceRevision : hostRev).stringValue}
+                                                           data:nil
+                                                          error:nil]);
+            return nil;
+        } else {
+            hostText = [text copy];
+            hostRev = 11;
+            NSData *body = JSONData(@{
+                @"version": @1,
+                @"enabled": @YES,
+                @"revision": @(hostRev),
+                @"hash": @"UPPERCASE_WRONG_PUT_HASH",
+                @"applied": @YES,
+            });
+            completion([SLClipboardResponse parseWithStatusCode:200 headers:nil data:body error:nil]);
+            return nil;
+        }
+    } pasteboardWriter:^(NSString *text) {
+        [writtenTexts addObject:text];
+    } pasteboardReader:^NSString * _Nullable {
+        readerCalls++;
+        return @"never-read";
+    } callbackQueue:dispatch_get_main_queue()];
+
+    manager.pollInterval = 0.02;
+    [manager start];
+    // Wait until the first post-baseline GET is in flight and held.
+    WaitUntil(^BOOL { return heldGetCompletion != nil; }, 2.0);
+    assert(manager.lastHostRevision == 10);
+
+    // Issue PUT while GET is in flight.
+    __block BOOL sendDone = NO;
+    __block SLClipboardSendResult sendResult = SLClipboardSendResultFailed;
+    [manager sendTextToHost:@"ios-fresh" completion:^(SLClipboardSendResult result) {
+        sendResult = result;
+        sendDone = YES;
+    }];
+    WaitUntil(^BOOL { return sendDone; }, 2.0);
+    assert(sendResult == SLClipboardSendResultSent);
+    assert(manager.lastHostRevision == 11);
+    assert([manager.lastSentHash isEqualToString:SLClipboardSHA256HexForString(@"ios-fresh")]);
+
+    // Now complete the older in-flight GET with stale pre-PUT text (even at rev 10 or rev 11).
+    void (^completeStaleGet)(SLClipboardResponse *) = heldGetCompletion;
+    heldGetCompletion = nil;
+    NSData *staleBody = JSONData(@{
+        @"version": @1,
+        @"enabled": @YES,
+        @"revision": @10,
+        @"has_text": @YES,
+        @"hash": SLClipboardSHA256HexForString(@"stale-host-text"),
+        @"text": @"stale-host-text",
+    });
+    completeStaleGet([SLClipboardResponse parseWithStatusCode:200 headers:nil data:staleBody error:nil]);
+
+    // Wait for polling to continue cleanly; stale GET must NOT clobber pasteboard or regress revision.
+    NSUInteger getsBefore = getCount;
+    WaitUntil(^BOOL { return getCount >= getsBefore + 1; }, 2.0);
+    assert(writtenTexts.count == 0);
+    assert(manager.lastHostRevision == 11);
+
+    // Out-of-order GET with revision < _lastHostRevision must be ignored.
+    sendStaleLowerRevOnNextGet = YES;
+    getsBefore = getCount;
+    WaitUntil(^BOOL { return !sendStaleLowerRevOnNextGet && getCount >= getsBefore + 2; }, 2.0);
+    assert(writtenTexts.count == 0);
+    assert(manager.lastHostRevision == 11);
+
+    // Server returns our sent text with bogus hash -> local SHA-256 still prevents echo.
+    sendEchoWithBogusHashOnNextGet = YES;
+    getsBefore = getCount;
+    WaitUntil(^BOOL { return !sendEchoWithBogusHashOnNextGet && getCount >= getsBefore + 2; }, 2.0);
+    assert(writtenTexts.count == 0);
+    assert(manager.lastHostRevision == 12);
+
+    // Server returns genuinely new text with bogus hash -> applied, and lastAppliedHash is local SHA-256.
+    sendNewTextWithBogusHashOnNextGet = YES;
+    WaitUntil(^BOOL { return writtenTexts.count == 1; }, 2.0);
+    assert([writtenTexts[0] isEqualToString:@"host-after-bogus"]);
+    assert(manager.lastHostRevision == 13);
+    assert([manager.lastAppliedHash isEqualToString:SLClipboardSHA256HexForString(@"host-after-bogus")]);
+    assert(readerCalls == 0);
+
+    [manager invalidate];
+}
+
+static void CheckRecopyABABothDirections(void) {
+    __block uint64_t hostRev = 10;
+    __block NSString *hostText = @"initial-host";
+    __block NSUInteger readerCalls = 0;
+    NSMutableArray<NSString *> *writtenTexts = [NSMutableArray array];
+
+    SLClipboardSyncManager *manager = [[SLClipboardSyncManager alloc] initWithTransport:^SLClipboardCancelBlock _Nullable(
+        NSString *method, uint64_t sinceRevision, BOOL metaOnly, NSString * _Nullable text, void (^completion)(SLClipboardResponse *)) {
+        if ([method isEqualToString:@"GET"]) {
+            if (metaOnly) {
+                NSData *body = JSONData(@{
+                    @"version": @1,
+                    @"enabled": @YES,
+                    @"revision": @(hostRev),
+                    @"has_text": @YES,
+                    @"hash": SLClipboardSHA256HexForString(hostText),
+                });
+                completion([SLClipboardResponse parseWithStatusCode:200 headers:nil data:body error:nil]);
+                return nil;
+            }
+            if (sinceRevision > 0 && sinceRevision == hostRev) {
+                completion([SLClipboardResponse parseWithStatusCode:304
+                                                            headers:@{@"X-Clipboard-Revision": @(hostRev).stringValue}
+                                                               data:nil
+                                                              error:nil]);
+                return nil;
+            }
+            NSData *body = JSONData(@{
+                @"version": @1,
+                @"enabled": @YES,
+                @"revision": @(hostRev),
+                @"has_text": @YES,
+                @"hash": SLClipboardSHA256HexForString(hostText),
+                @"text": hostText,
+            });
+            completion([SLClipboardResponse parseWithStatusCode:200 headers:nil data:body error:nil]);
+            return nil;
+        } else {
+            hostText = [text copy];
+            hostRev++;
+            NSData *body = JSONData(@{
+                @"version": @1,
+                @"enabled": @YES,
+                @"revision": @(hostRev),
+                @"hash": SLClipboardSHA256HexForString(text),
+                @"applied": @YES,
+            });
+            completion([SLClipboardResponse parseWithStatusCode:200 headers:nil data:body error:nil]);
+            return nil;
+        }
+    } pasteboardWriter:^(NSString *text) {
+        [writtenTexts addObject:text];
+    } pasteboardReader:^NSString * _Nullable {
+        readerCalls++;
+        return @"never-read";
+    } callbackQueue:dispatch_get_main_queue()];
+
+    manager.pollInterval = 0.02;
+    [manager start];
+    WaitUntil(^BOOL { return manager.lastHostRevision == 10; }, 2.0);
+
+    // Sequence 1: A (iOS -> Host) -> B (Host -> iOS) -> A (Host -> iOS)
+    __block BOOL sendDone = NO;
+    [manager sendTextToHost:@"A" completion:^(SLClipboardSendResult result) {
+        assert(result == SLClipboardSendResultSent);
+        sendDone = YES;
+    }];
+    WaitUntil(^BOOL { return sendDone; }, 2.0);
+    assert(manager.lastHostRevision == 11);
+    assert([manager.lastSentHash isEqualToString:SLClipboardSHA256HexForString(@"A")]);
+    assert(manager.lastAppliedHash == nil);
+
+    hostText = @"B";
+    hostRev = 12;
+    WaitUntil(^BOOL { return writtenTexts.count == 1; }, 2.0);
+    assert([writtenTexts[0] isEqualToString:@"B"]);
+    assert(manager.lastSentHash == nil);
+    assert([manager.lastAppliedHash isEqualToString:SLClipboardSHA256HexForString(@"B")]);
+
+    hostText = @"A";
+    hostRev = 13;
+    WaitUntil(^BOOL { return writtenTexts.count == 2; }, 2.0);
+    assert([writtenTexts[1] isEqualToString:@"A"]);
+    assert([manager.lastAppliedHash isEqualToString:SLClipboardSHA256HexForString(@"A")]);
+
+    // Sequence 2: B (Host -> iOS) -> C (iOS -> Host) -> B (Host -> iOS)
+    hostText = @"B";
+    hostRev = 14;
+    WaitUntil(^BOOL { return writtenTexts.count == 3; }, 2.0);
+    assert([writtenTexts[2] isEqualToString:@"B"]);
+
+    sendDone = NO;
+    [manager sendTextToHost:@"C" completion:^(SLClipboardSendResult result) {
+        assert(result == SLClipboardSendResultSent);
+        sendDone = YES;
+    }];
+    WaitUntil(^BOOL { return sendDone; }, 2.0);
+    assert(manager.lastHostRevision == 15);
+    assert(manager.lastAppliedHash == nil);
+    assert([manager.lastSentHash isEqualToString:SLClipboardSHA256HexForString(@"C")]);
+
+    hostText = @"B";
+    hostRev = 16;
+    WaitUntil(^BOOL { return writtenTexts.count == 4; }, 2.0);
+    assert([writtenTexts[3] isEqualToString:@"B"]);
+    assert(readerCalls == 0);
+
+    [manager invalidate];
+}
+
 int main(void) {
     @autoreleasepool {
         CheckProtocol();
@@ -491,6 +759,8 @@ int main(void) {
         CheckSettingsDefaults();
         CheckBaselineHostToIOSAndExplicitSend();
         CheckStatusTransitions403_409_404();
+        CheckStaleInFlightGetAfterPutAndLocalHashVerification();
+        CheckRecopyABABothDirections();
         CheckLocalizationKeys();
         puts("Clipboard sync protocol, state machine, anti-loop, and localization checks passed.");
     }

@@ -272,7 +272,10 @@ public final class ClipboardProtocol {
                 if (json == null) {
                     return new ClipboardResponse(200, 0L, false, "", null, "invalid_response", false, true);
                 }
-                long revision = parseNonNegativeLong(json.opt("revision"), 0L);
+                long revision = parseNonNegativeLong(json.opt("revision"), -1L);
+                if (revision < 0L) {
+                    return new ClipboardResponse(200, 0L, false, "", null, "invalid_response", false, true);
+                }
                 Object enabledObj = json.opt("enabled");
                 boolean enabled = (enabledObj instanceof Boolean) ? (Boolean) enabledObj : true;
                 Object hasTextObj = json.opt("has_text");
@@ -318,7 +321,8 @@ public final class ClipboardProtocol {
         }
 
         public boolean isSuccess() {
-            return statusCode == 200;
+            return statusCode >= 200 && statusCode < 300
+                    && (errorCode == null || errorCode.isEmpty());
         }
 
         public boolean isNotModified() {

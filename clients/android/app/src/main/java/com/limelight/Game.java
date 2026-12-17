@@ -3927,7 +3927,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
             @Override
             public boolean writePrimaryClip(final String text) {
-                mainHandler.post(() -> {
+                if (androidClipboardManager == null) {
+                    return false;
+                }
+                return mainHandler.post(() -> {
                     if (clipboardSyncManager == null || !clipboardSyncManager.isRunning() || androidClipboardManager == null) {
                         return;
                     }
@@ -3938,7 +3941,6 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                         applyingRemoteClipboard = false;
                     }
                 });
-                return true;
             }
         };
 

@@ -483,12 +483,299 @@ public class ClipboardSyncTest {
         mgr.stop();
     }
 
+    @Test
+    public void inFlightGetDoesNotClobberLocalPushOrFreshLocalChange() {
+        FakeLocalClipboard local = new FakeLocalClipboard(ClipboardSyncManager.LocalClip.ofText("initial"));
+        FakeTransport transport = new FakeTransport();
+        FakeScheduler scheduler = new FakeScheduler();
+
+        ClipboardSyncManager mgr = new ClipboardSyncManager(local, transport, scheduler);
+        local.onWriteCallback = mgr::onLocalClipboardChanged;
+
+        // Baseline prime at revision 10
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 10L, false, "", null, null, false, true));
+        mgr.start();
+        scheduler.runAllImmediate();
+        assertEquals(10L, mgr.getLastHostRevision());
+
+        // 1. Local clipboard changes & starts push WHILE GET is in flight -> GET must not clobber local clipboard
+        transport.onGetHook = () -> {
+            local.currentClip = ClipboardSyncManager.LocalClip.ofText("local-fresh");
+            mgr.onLocalClipboardChanged();
+        };
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 11L, true, ClipboardProtocol.sha256Hex("stale-host"), "stale-host", null, false, true));
+        transport.enqueuePut(new ClipboardProtocol.ClipboardResponse(
+                200, 12L, false, ClipboardProtocol.sha256Hex("local-fresh"), null, null, true, true));
+
+        scheduler.fireNextScheduled();
+        transport.onGetHook = null;
+        assertEquals("Stale GET must not overwrite local clipboard while push is in flight",
+                0, local.writes.size());
+        assertEquals("Skipped stale GET must not advance lastHostRevision",
+                10L, mgr.getLastHostRevision());
+
+        // Drain queued push -> advances lastHostRevision to 12
+        scheduler.runAllImmediate();
+        assertEquals(1, transport.putCalls.size());
+        assertEquals("local-fresh", transport.putCalls.get(0));
+        assertEquals(12L, mgr.getLastHostRevision());
+
+        // 2. Local clipboard changes during GET WITHOUT listener firing yet -> fresh read differs from pre-fetch
+        transport.onGetHook = () -> {
+            local.currentClip = ClipboardSyncManager.LocalClip.ofText("unnotified-local-edit");
+        };
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 13L, true, ClipboardProtocol.sha256Hex("stale-host-2"), "stale-host-2", null, false, true));
+        scheduler.fireNextScheduled();
+        transport.onGetHook = null;
+        assertEquals("GET must skip write when fresh focused read differs from pre-fetch hash",
+                0, local.writes.size());
+        assertEquals(12L, mgr.getLastHostRevision());
+
+        // Restore local clip so pre/post match
+        local.currentClip = ClipboardSyncManager.LocalClip.ofText("local-fresh");
+
+        // 3. Out-of-order GET with revision < lastHostRevision -> ignored, never regresses revision
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 9L, true, ClipboardProtocol.sha256Hex("older-rev"), "older-rev", null, false, true));
+        scheduler.fireNextScheduled();
+        assertEquals(0, local.writes.size());
+        assertEquals(12L, mgr.getLastHostRevision());
+
+        // 4. Echo with bogus/uppercase server hash -> local SHA-256 of response.text still prevents echo
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 13L, true, "BOGUS_SERVER_HASH", "local-fresh", null, false, true));
+        scheduler.fireNextScheduled();
+        assertEquals(0, local.writes.size());
+        assertEquals(13L, mgr.getLastHostRevision());
+
+        // 5. Failed writePrimaryClip must NOT advance lastHostRevision; retry succeeds & stores local SHA-256
+        local.writeShouldSucceed = false;
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 14L, true, "WRONG_UPPERCASE_HASH", "host-retry-text", null, false, true));
+        scheduler.fireNextScheduled();
+        assertEquals("lastHostRevision must not advance when writePrimaryClip fails",
+                13L, mgr.getLastHostRevision());
+        assertEquals(0, local.writes.size());
+
+        local.writeShouldSucceed = true;
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 14L, true, "WRONG_UPPERCASE_HASH", "host-retry-text", null, false, true));
+        scheduler.fireNextScheduled();
+        assertEquals(1, local.writes.size());
+        assertEquals("host-retry-text", local.writes.get(0));
+        assertEquals(14L, mgr.getLastHostRevision());
+        assertEquals(ClipboardProtocol.sha256Hex("host-retry-text"), mgr.getLastAppliedFromHostHash());
+    }
+
+    @Test
+    public void recopyABASequenceWorksInBothDirectionsAndAfterClear() {
+        FakeLocalClipboard local = new FakeLocalClipboard(ClipboardSyncManager.LocalClip.ofText("init"));
+        FakeTransport transport = new FakeTransport();
+        FakeScheduler scheduler = new FakeScheduler();
+
+        ClipboardSyncManager mgr = new ClipboardSyncManager(local, transport, scheduler);
+        local.onWriteCallback = mgr::onLocalClipboardChanged;
+
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 10L, false, "", null, null, false, true));
+        mgr.start();
+        scheduler.runAllImmediate();
+
+        // Direction 1: Android sends A -> Host copies B -> Android copies A again
+        local.currentClip = ClipboardSyncManager.LocalClip.ofText("A");
+        transport.enqueuePut(new ClipboardProtocol.ClipboardResponse(
+                200, 11L, false, ClipboardProtocol.sha256Hex("A"), null, null, true, true));
+        mgr.onLocalClipboardChanged();
+        scheduler.runAllImmediate();
+        assertEquals(1, transport.putCalls.size());
+        assertEquals("A", transport.putCalls.get(0));
+        assertEquals(ClipboardProtocol.sha256Hex("A"), mgr.getLastSentHash());
+
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 12L, true, ClipboardProtocol.sha256Hex("B"), "B", null, false, true));
+        scheduler.fireNextScheduled();
+        assertEquals(1, local.writes.size());
+        assertEquals("B", local.writes.get(0));
+        assertEquals("Applying different host text must clear stale lastSentHash", "", mgr.getLastSentHash());
+
+        local.currentClip = ClipboardSyncManager.LocalClip.ofText("A");
+        transport.enqueuePut(new ClipboardProtocol.ClipboardResponse(
+                200, 13L, false, ClipboardProtocol.sha256Hex("A"), null, null, true, true));
+        mgr.onLocalClipboardChanged();
+        scheduler.runAllImmediate();
+        assertEquals(2, transport.putCalls.size());
+        assertEquals("A", transport.putCalls.get(1));
+
+        // Direction 2: Host copies X -> Android copies Y -> Host copies X again
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 14L, true, ClipboardProtocol.sha256Hex("X"), "X", null, false, true));
+        scheduler.fireNextScheduled();
+        assertEquals(2, local.writes.size());
+        assertEquals("X", local.writes.get(1));
+        assertEquals(ClipboardProtocol.sha256Hex("X"), mgr.getLastAppliedFromHostHash());
+
+        local.currentClip = ClipboardSyncManager.LocalClip.ofText("Y");
+        transport.enqueuePut(new ClipboardProtocol.ClipboardResponse(
+                200, 15L, false, ClipboardProtocol.sha256Hex("Y"), null, null, true, true));
+        mgr.onLocalClipboardChanged();
+        scheduler.runAllImmediate();
+        assertEquals(3, transport.putCalls.size());
+        assertEquals("Y", transport.putCalls.get(2));
+        assertEquals("Local transition must clear stale lastAppliedFromHostHash",
+                "", mgr.getLastAppliedFromHostHash());
+
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 16L, true, ClipboardProtocol.sha256Hex("X"), "X", null, false, true));
+        scheduler.fireNextScheduled();
+        assertEquals(3, local.writes.size());
+        assertEquals("X", local.writes.get(2));
+
+        // Direction 3: Android sends M -> Host copies N -> Host copies M again
+        local.currentClip = ClipboardSyncManager.LocalClip.ofText("M");
+        transport.enqueuePut(new ClipboardProtocol.ClipboardResponse(
+                200, 17L, false, ClipboardProtocol.sha256Hex("M"), null, null, true, true));
+        mgr.onLocalClipboardChanged();
+        scheduler.runAllImmediate();
+        assertEquals(4, transport.putCalls.size());
+        assertEquals("M", transport.putCalls.get(3));
+
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 18L, true, ClipboardProtocol.sha256Hex("N"), "N", null, false, true));
+        scheduler.fireNextScheduled();
+        assertEquals(4, local.writes.size());
+        assertEquals("N", local.writes.get(3));
+
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 19L, true, ClipboardProtocol.sha256Hex("M"), "M", null, false, true));
+        scheduler.fireNextScheduled();
+        assertEquals(5, local.writes.size());
+        assertEquals("M", local.writes.get(4));
+
+        // Direction 4: Local clipboard clears after host pull -> re-copying same text pushes again
+        local.currentClip = ClipboardSyncManager.LocalClip.empty();
+        mgr.onLocalClipboardChanged();
+        assertEquals("", mgr.getLastAppliedFromHostHash());
+        assertEquals("", mgr.getLastLocalHash());
+
+        local.currentClip = ClipboardSyncManager.LocalClip.ofText("M");
+        transport.enqueuePut(new ClipboardProtocol.ClipboardResponse(
+                200, 20L, false, ClipboardProtocol.sha256Hex("M"), null, null, true, true));
+        mgr.onLocalClipboardChanged();
+        scheduler.runAllImmediate();
+        assertEquals(5, transport.putCalls.size());
+        assertEquals("M", transport.putCalls.get(4));
+    }
+
+    @Test
+    public void unfocusedStartPreservesConnectTimeBaselineUntilFirstFocus() {
+        // Case A: start() runs while unfocused -> LocalClip.unreadable()
+        FakeLocalClipboard local = new FakeLocalClipboard(ClipboardSyncManager.LocalClip.unreadable());
+        FakeTransport transport = new FakeTransport();
+        FakeScheduler scheduler = new FakeScheduler();
+
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 10L, true, ClipboardProtocol.sha256Hex("host-initial"), null, null, false, true));
+
+        ClipboardSyncManager mgr = new ClipboardSyncManager(local, transport, scheduler);
+        mgr.start();
+        scheduler.runAllImmediate();
+        assertFalse("Unfocused start must leave localBaselinePrimed false", mgr.isLocalBaselinePrimed());
+        assertEquals(0, transport.putCalls.size());
+
+        // Still unfocused on early callback -> remains unprimed, zero PUTs
+        mgr.onWindowFocusGained();
+        scheduler.runAllImmediate();
+        assertFalse(mgr.isLocalBaselinePrimed());
+        assertEquals(0, transport.putCalls.size());
+
+        // Activity gains focus for the first time with pre-existing clipboard text -> snapshot only, NO PUT!
+        local.currentClip = ClipboardSyncManager.LocalClip.ofText("preexisting-before-connect");
+        mgr.onWindowFocusGained();
+        scheduler.runAllImmediate();
+        assertTrue("First focused read must prime localBaselinePrimed", mgr.isLocalBaselinePrimed());
+        assertEquals(ClipboardProtocol.sha256Hex("preexisting-before-connect"), mgr.getLastLocalHash());
+        assertEquals("First focus after unfocused start must NOT push pre-existing clipboard text",
+                0, transport.putCalls.size());
+
+        // Subsequent new copy pushes normally
+        local.currentClip = ClipboardSyncManager.LocalClip.ofText("copied-after-focus");
+        transport.enqueuePut(new ClipboardProtocol.ClipboardResponse(
+                200, 11L, false, ClipboardProtocol.sha256Hex("copied-after-focus"), null, null, true, true));
+        mgr.onLocalClipboardChanged();
+        scheduler.runAllImmediate();
+        assertEquals(1, transport.putCalls.size());
+        assertEquals("copied-after-focus", transport.putCalls.get(0));
+
+        // Case B: start() while focused with EMPTY clipboard DOES count as primed
+        FakeLocalClipboard emptyLocal = new FakeLocalClipboard(ClipboardSyncManager.LocalClip.empty());
+        FakeTransport transport2 = new FakeTransport();
+        FakeScheduler scheduler2 = new FakeScheduler();
+        transport2.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 1L, false, "", null, null, false, true));
+
+        ClipboardSyncManager mgr2 = new ClipboardSyncManager(emptyLocal, transport2, scheduler2);
+        mgr2.start();
+        scheduler2.runAllImmediate();
+        assertTrue("Empty clipboard when focused must count as localBaselinePrimed", mgr2.isLocalBaselinePrimed());
+
+        emptyLocal.currentClip = ClipboardSyncManager.LocalClip.ofText("first-copy-from-empty");
+        transport2.enqueuePut(new ClipboardProtocol.ClipboardResponse(
+                200, 2L, false, ClipboardProtocol.sha256Hex("first-copy-from-empty"), null, null, true, true));
+        mgr2.onLocalClipboardChanged();
+        scheduler2.runAllImmediate();
+        assertEquals(1, transport2.putCalls.size());
+        assertEquals("first-copy-from-empty", transport2.putCalls.get(0));
+    }
+
+    @Test
+    public void malformed200JsonIsNotSuccessAndDoesNotResetLastHostRevision() {
+        ClipboardProtocol.ClipboardResponse badJson = ClipboardProtocol.ClipboardResponse.parse(200, "{not-valid-json");
+        assertEquals(200, badJson.statusCode);
+        assertEquals("invalid_response", badJson.errorCode);
+        assertFalse("Malformed 200 JSON must not be treated as success", badJson.isSuccess());
+
+        assertFalse(ClipboardProtocol.ClipboardResponse.parse(200, "").isSuccess());
+        assertFalse(ClipboardProtocol.ClipboardResponse.parse(200, "{}").isSuccess());
+        assertFalse(ClipboardProtocol.ClipboardResponse.parse(200, "{\"revision\":\"oops\"}").isSuccess());
+        assertFalse(ClipboardProtocol.ClipboardResponse.parse(
+                200, "{\"version\":1,\"revision\":5,\"error\":\"internal_error\"}").isSuccess());
+
+        // Verify state machine preserves lastHostRevision (never resets to 0) on malformed 200 JSON
+        FakeLocalClipboard local = new FakeLocalClipboard(ClipboardSyncManager.LocalClip.ofText("baseline"));
+        FakeTransport transport = new FakeTransport();
+        FakeScheduler scheduler = new FakeScheduler();
+
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 42L, false, "", null, null, false, true));
+
+        ClipboardSyncManager mgr = new ClipboardSyncManager(local, transport, scheduler);
+        mgr.start();
+        scheduler.runAllImmediate();
+        assertEquals(42L, mgr.getLastHostRevision());
+
+        // Malformed 200 response arrives
+        transport.enqueueGet(ClipboardProtocol.ClipboardResponse.parse(200, "not-json-at-all"));
+        scheduler.fireNextScheduled();
+        assertEquals("Malformed 200 JSON must never reset lastHostRevision to 0", 42L, mgr.getLastHostRevision());
+        assertTrue(mgr.isRunning());
+
+        // Next poll still passes since=42
+        transport.enqueueGet(ClipboardProtocol.ClipboardResponse.parse(304, "", "42"));
+        scheduler.fireNextScheduled();
+        assertEquals(42L, transport.getCalls.get(2).sinceRevision);
+        assertEquals(42L, mgr.getLastHostRevision());
+    }
+
     // --- Test fakes ---
 
     private static final class FakeLocalClipboard implements ClipboardSyncManager.LocalClipboard {
         ClipboardSyncManager.LocalClip currentClip;
         final List<String> writes = new ArrayList<>();
         Runnable onWriteCallback;
+        boolean writeShouldSucceed = true;
 
         FakeLocalClipboard(ClipboardSyncManager.LocalClip initial) {
             this.currentClip = initial;
@@ -501,6 +788,9 @@ public class ClipboardSyncTest {
 
         @Override
         public boolean writePrimaryClip(String text) {
+            if (!writeShouldSucceed) {
+                return false;
+            }
             writes.add(text);
             currentClip = ClipboardSyncManager.LocalClip.ofText(text);
             if (onWriteCallback != null) {
@@ -525,6 +815,7 @@ public class ClipboardSyncTest {
         final List<String> putCalls = new ArrayList<>();
         final Queue<ClipboardProtocol.ClipboardResponse> getResponses = new ArrayDeque<>();
         final Queue<ClipboardProtocol.ClipboardResponse> putResponses = new ArrayDeque<>();
+        Runnable onGetHook;
         boolean cancelAllCalled = false;
 
         void enqueueGet(ClipboardProtocol.ClipboardResponse resp) {
@@ -538,6 +829,9 @@ public class ClipboardSyncTest {
         @Override
         public ClipboardProtocol.ClipboardResponse getClipboard(long sinceRevision, boolean metaOnly) {
             getCalls.add(new GetCall(sinceRevision, metaOnly));
+            if (onGetHook != null) {
+                onGetHook.run();
+            }
             ClipboardProtocol.ClipboardResponse resp = getResponses.poll();
             return resp != null ? resp : ClipboardProtocol.ClipboardResponse.parse(304, "");
         }

@@ -15,6 +15,8 @@ static const NSTimeInterval SLClipboardDefaultDisabledBackoffInterval = 5.0;
     dispatch_queue_t _callbackQueue;
 
     uint64_t _generation;
+    uint64_t _sendGeneration;
+    NSUInteger _inFlightSendCount;
     BOOL _active;
     BOOL _paused;
     BOOL _invalidated;
@@ -223,6 +225,8 @@ static const NSTimeInterval SLClipboardDefaultDisabledBackoffInterval = 5.0;
         self->_active = NO;
         self->_paused = NO;
         self->_generation++;
+        self->_sendGeneration++;
+        self->_inFlightSendCount = 0;
         [self cancelTimerAndPollOnQueue];
         NSArray<SLClipboardCancelBlock> *sends = [self->_inFlightSendCancels copy];
         [self->_inFlightSendCancels removeAllObjects];
@@ -296,6 +300,8 @@ static const NSTimeInterval SLClipboardDefaultDisabledBackoffInterval = 5.0;
             }
             return;
         }
+        strongSelf->_sendGeneration++;
+        strongSelf->_inFlightSendCount++;
         [strongSelf->_inFlightSentHashes addObject:sentHash];
 
         __block SLClipboardCancelBlock cancelBlock = nil;
@@ -307,6 +313,10 @@ static const NSTimeInterval SLClipboardDefaultDisabledBackoffInterval = 5.0;
             }
             dispatch_async(inner->_queue, ^{
                 finished = YES;
+                if (inner->_inFlightSendCount > 0) {
+                    inner->_inFlightSendCount--;
+                }
+                inner->_sendGeneration++;
                 if (cancelBlock != nil) {
                     [inner->_inFlightSendCancels removeObjectIdenticalTo:cancelBlock];
                     cancelBlock = nil;
@@ -332,12 +342,12 @@ static const NSTimeInterval SLClipboardDefaultDisabledBackoffInterval = 5.0;
 
     switch (response.statusCode) {
         case 200: {
-            if (response.revision > _lastHostRevision) {
-                _lastHostRevision = response.revision;
+            _lastHostRevision = MAX(_lastHostRevision, response.revision);
+            _lastSentHash = [sentHash copy];
+            _lastHostHash = [sentHash copy];
+            if (![_lastAppliedHash isEqualToString:sentHash]) {
+                _lastAppliedHash = nil;
             }
-            NSString *effectiveHash = response.contentHash.length > 0 ? response.contentHash : sentHash;
-            _lastSentHash = [effectiveHash copy];
-            _lastHostHash = [effectiveHash copy];
             _baselinePrimed = YES;
 #ifdef Limelight_Logger_h
             Log(LOG_I, @"Clipboard PUT succeeded (rev=%llu, applied=%d)",
@@ -452,7 +462,8 @@ static const NSTimeInterval SLClipboardDefaultDisabledBackoffInterval = 5.0;
     }
 
     _pollInFlight = YES;
-    uint64_t generation = _generation;
+    uint64_t sessionGeneration = _generation;
+    uint64_t sendGeneration = _sendGeneration;
     BOOL metaOnly = !_baselinePrimed;
     uint64_t sinceRev = _baselinePrimed ? _lastHostRevision : 0;
 
@@ -465,72 +476,108 @@ static const NSTimeInterval SLClipboardDefaultDisabledBackoffInterval = 5.0;
         }
         dispatch_async(strongSelf->_queue, ^{
             finished = YES;
-            if (generation != strongSelf->_generation || !strongSelf->_active || strongSelf->_paused || strongSelf->_invalidated) {
+            if (sessionGeneration != strongSelf->_generation || !strongSelf->_active || strongSelf->_paused || strongSelf->_invalidated) {
                 return;
             }
             strongSelf->_pollInFlight = NO;
             strongSelf->_inFlightPollCancel = nil;
-            [strongSelf handlePollResponseOnQueue:response wasBaseline:metaOnly];
+            BOOL staleForSend = (sendGeneration != strongSelf->_sendGeneration) || (strongSelf->_inFlightSendCount > 0);
+            [strongSelf handlePollResponseOnQueue:response wasBaseline:metaOnly staleForSend:staleForSend];
         });
     });
 
-    if (!finished && generation == _generation) {
+    if (!finished && sessionGeneration == _generation) {
         _inFlightPollCancel = cancel;
     }
 }
 
-- (void)handlePollResponseOnQueue:(SLClipboardResponse *)response wasBaseline:(BOOL)wasBaseline {
+- (void)handlePollResponseOnQueue:(SLClipboardResponse *)response
+                      wasBaseline:(BOOL)wasBaseline
+                     staleForSend:(BOOL)staleForSend {
     if (response == nil || !response.valid) {
+        [self scheduleNextPollOnQueueWithDelay:self.pollInterval];
+        return;
+    }
+
+    if (staleForSend) {
+        if (response.statusCode == 404) {
+#ifdef Limelight_Logger_h
+            Log(LOG_I, @"Clipboard endpoint unsupported on host (404); stopping sync for session");
+#endif
+            _active = NO;
+            _paused = NO;
+            _generation++;
+            [self cancelTimerAndPollOnQueue];
+            [self transitionStateOnQueue:SLClipboardSyncStateUnsupported];
+            return;
+        }
         [self scheduleNextPollOnQueueWithDelay:self.pollInterval];
         return;
     }
 
     switch (response.statusCode) {
         case 304: {
-            if (response.revision > _lastHostRevision) {
-                _lastHostRevision = response.revision;
-            }
+            _lastHostRevision = MAX(_lastHostRevision, response.revision);
             [self transitionStateOnQueue:SLClipboardSyncStateRunning];
             [self scheduleNextPollOnQueueWithDelay:self.pollInterval];
             return;
         }
         case 200: {
             [self transitionStateOnQueue:SLClipboardSyncStateRunning];
-            if (response.revision >= _lastHostRevision) {
-                _lastHostRevision = response.revision;
+            if (response.revision < _lastHostRevision) {
+                [self scheduleNextPollOnQueueWithDelay:self.pollInterval];
+                return;
             }
-            _lastHostHash = response.contentHash.copy;
+            uint64_t previousRevision = _lastHostRevision;
+            _lastHostRevision = MAX(_lastHostRevision, response.revision);
 
             if (wasBaseline) {
+                NSString *normalizedHash = nil;
+                if (response.hasText) {
+                    if (response.text.length > 0) {
+                        normalizedHash = SLClipboardSHA256HexForString(response.text);
+                    } else if (response.contentHash.length > 0) {
+                        normalizedHash = [[response.contentHash stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+                    }
+                }
+                _lastHostHash = normalizedHash.length > 0 ? [normalizedHash copy] : nil;
                 _baselinePrimed = YES;
-                if (response.hasText && response.contentHash.length > 0) {
-                    _lastAppliedHash = response.contentHash.copy;
+                if (response.hasText && normalizedHash.length > 0) {
+                    _lastAppliedHash = [normalizedHash copy];
                 }
 #ifdef Limelight_Logger_h
                 Log(LOG_I, @"Clipboard baseline primed (rev=%llu, hasText=%d)",
                     (unsigned long long)_lastHostRevision, response.hasText ? 1 : 0);
 #endif
             } else if (response.hasText && response.text.length > 0) {
-                NSString *effectiveHash = response.contentHash.length > 0
-                    ? response.contentHash
-                    : SLClipboardSHA256HexForString(response.text);
-                BOOL isEchoFromSend = (_lastSentHash.length > 0 && [effectiveHash isEqualToString:_lastSentHash]) ||
-                                      [_inFlightSentHashes countForObject:effectiveHash] > 0;
-                BOOL isAlreadyApplied = (_lastAppliedHash.length > 0 && [effectiveHash isEqualToString:_lastAppliedHash]);
-                if (!isEchoFromSend && !isAlreadyApplied) {
-                    _lastAppliedHash = [effectiveHash copy];
-                    NSString *textToWrite = [response.text copy];
-                    SLClipboardPasteboardWriteBlock writer = _pasteboardWriter;
+                NSString *effectiveHash = SLClipboardSHA256HexForString(response.text);
+                if (effectiveHash.length > 0) {
+                    _lastHostHash = [effectiveHash copy];
+                    BOOL isEchoFromSend = (_lastSentHash.length > 0 && [effectiveHash isEqualToString:_lastSentHash]) ||
+                                          [_inFlightSentHashes countForObject:effectiveHash] > 0;
+                    BOOL isAlreadyApplied = (_lastAppliedHash.length > 0 && [effectiveHash isEqualToString:_lastAppliedHash]);
+                    if (!isEchoFromSend && !isAlreadyApplied) {
+                        _lastAppliedHash = [effectiveHash copy];
+                        _lastSentHash = nil;
+                        NSString *textToWrite = [response.text copy];
+                        SLClipboardPasteboardWriteBlock writer = _pasteboardWriter;
 #ifdef Limelight_Logger_h
-                    Log(LOG_I, @"Clipboard synced from host (rev=%llu, bytes=%lu)",
-                        (unsigned long long)_lastHostRevision,
-                        (unsigned long)[textToWrite lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+                        Log(LOG_I, @"Clipboard synced from host (rev=%llu, bytes=%lu)",
+                            (unsigned long long)_lastHostRevision,
+                            (unsigned long)[textToWrite lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
 #endif
-                    if (writer != nil) {
-                        dispatch_async(_callbackQueue, ^{
-                            writer(textToWrite);
-                        });
+                        if (writer != nil) {
+                            dispatch_async(_callbackQueue, ^{
+                                writer(textToWrite);
+                            });
+                        }
                     }
+                }
+            } else {
+                _lastHostHash = nil;
+                if (!response.hasText && response.revision > previousRevision) {
+                    _lastSentHash = nil;
+                    _lastAppliedHash = nil;
                 }
             }
 
