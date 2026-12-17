@@ -100,6 +100,68 @@ static NSString * _Nullable SLEasyTierConsumeCString(char *ptr) {
     return self;
 }
 
+- (nullable NSURL *)fallbackFileURLForAccount:(NSString *)account {
+    if (account.length == 0) {
+        return nil;
+    }
+    NSURL *appSupport = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+                                                             inDomains:NSUserDomainMask].firstObject;
+    if (!appSupport) {
+        return nil;
+    }
+    NSURL *dir = [[appSupport URLByAppendingPathComponent:@"SideLantern" isDirectory:YES]
+                  URLByAppendingPathComponent:@"easytier" isDirectory:YES];
+    NSString *safeName = [[account componentsSeparatedByCharactersInSet:
+                           [NSCharacterSet characterSetWithCharactersInString:@"/\\:"]] componentsJoinedByString:@"_"];
+    return [dir URLByAppendingPathComponent:[NSString stringWithFormat:@"secret-%@.dat", safeName] isDirectory:NO];
+}
+
+- (nullable NSString *)loadFallbackSecretForAccount:(NSString *)account status:(OSStatus * _Nullable)statusOut {
+    NSURL *url = [self fallbackFileURLForAccount:account];
+    if (!url || ![NSFileManager.defaultManager fileExistsAtPath:url.path]) {
+        if (statusOut) *statusOut = errSecItemNotFound;
+        return nil;
+    }
+    NSError *readErr = nil;
+    NSString *secret = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:&readErr];
+    secret = [secret stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (readErr || secret.length == 0) {
+        if (statusOut) *statusOut = readErr ? errSecIO : errSecItemNotFound;
+        return nil;
+    }
+    if (statusOut) *statusOut = errSecSuccess;
+    return secret;
+}
+
+- (BOOL)saveFallbackSecret:(NSString *)secret forAccount:(NSString *)account {
+    NSURL *url = [self fallbackFileURLForAccount:account];
+    if (!url) {
+        return NO;
+    }
+    NSURL *dir = [url URLByDeletingLastPathComponent];
+    NSError *err = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtURL:dir
+                                withIntermediateDirectories:YES
+                                                 attributes:@{NSFilePosixPermissions: @(0700)}
+                                                      error:&err]) {
+        return NO;
+    }
+    NSData *data = [secret dataUsingEncoding:NSUTF8StringEncoding];
+    if (data.length == 0) {
+        return NO;
+    }
+    NSDataWritingOptions opts = NSDataWritingAtomic;
+#if TARGET_OS_IOS
+    opts |= NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication;
+#endif
+    if (![data writeToURL:url options:opts error:&err]) {
+        return NO;
+    }
+    [NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions: @(0600)} ofItemAtPath:url.path error:nil];
+    [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    return YES;
+}
+
 - (nullable NSString *)loadSecretForAccount:(NSString *)account status:(OSStatus * _Nullable)statusOut {
     if (account.length == 0) {
         if (statusOut) *statusOut = errSecParam;
@@ -114,6 +176,12 @@ static NSString * _Nullable SLEasyTierConsumeCString(char *ptr) {
     };
     CFTypeRef result = NULL;
     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status == errSecMissingEntitlement) {
+        if (result != NULL) {
+            CFRelease(result);
+        }
+        return [self loadFallbackSecretForAccount:account status:statusOut];
+    }
     if (statusOut) {
         *statusOut = status;
     }
@@ -152,6 +220,9 @@ static NSString * _Nullable SLEasyTierConsumeCString(char *ptr) {
     if (status == errSecSuccess) {
         return YES;
     }
+    if (status == errSecMissingEntitlement) {
+        return [self saveFallbackSecret:secret forAccount:account];
+    }
     if (status != errSecItemNotFound) {
         return NO;
     }
@@ -161,6 +232,9 @@ static NSString * _Nullable SLEasyTierConsumeCString(char *ptr) {
     addQuery[(__bridge id)kSecAttrAccessible] = (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
 #endif
     status = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
+    if (status == errSecMissingEntitlement) {
+        return [self saveFallbackSecret:secret forAccount:account];
+    }
     return status == errSecSuccess;
 }
 
@@ -174,6 +248,10 @@ static NSString * _Nullable SLEasyTierConsumeCString(char *ptr) {
         (__bridge id)kSecAttrAccount: account,
     };
     SecItemDelete((__bridge CFDictionaryRef)query);
+    NSURL *fallbackURL = [self fallbackFileURLForAccount:account];
+    if (fallbackURL) {
+        [NSFileManager.defaultManager removeItemAtURL:fallbackURL error:nil];
+    }
 }
 
 @end
