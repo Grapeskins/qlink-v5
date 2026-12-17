@@ -2,4 +2,6 @@
 <full-backup-content>
     <!-- Don't sync preferences because it often contains device-specific data -->
     <exclude domain="sharedpref" path="."/>
+    <!-- Don't back up exported diagnostic logs -->
+    <exclude domain="file" path="SideLanternTransfers/diagnostics"/>
 </full-backup-content>

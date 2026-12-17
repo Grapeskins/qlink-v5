@@ -15,21 +15,32 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import com.limelight.BuildConfig;
+import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.utils.DiagnosticsLogExporter;
 import com.limelight.utils.UiHelper;
+
+import java.io.File;
 
 /**
  * SideLantern App Settings screen:
- * In-app language switcher (Follow System / Simplified Chinese / English) and
- * About section displaying app version and build git commit hash.
+ * In-app language switcher (Follow System / Simplified Chinese / English),
+ * Diagnostics log export, and About section displaying app version and build git commit hash.
  */
 public class AppSettingsActivity extends Activity {
+
+    private boolean isExportingLogs = false;
+    private View exportLogsRow;
+    private TextView exportLogsSubtitleTv;
+    private TextView exportLogsChevronTv;
+    private ProgressBar exportLogsProgressBar;
 
     @Override
     protected void attachBaseContext(Context newBase) {
@@ -143,7 +154,19 @@ public class AppSettingsActivity extends Activity {
         langCardLp.bottomMargin = dp(22);
         contentStack.addView(langCard, langCardLp);
 
-        // Section 2: About
+        // Section 2: Diagnostics
+        contentStack.addView(createSectionHeader(R.string.sl_app_settings_diagnostics, secondary));
+
+        LinearLayout diagnosticsCard = createCardContainer(surface);
+        diagnosticsCard.addView(createExportLogsRow(primary, secondary));
+
+        LinearLayout.LayoutParams diagCardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        diagCardLp.bottomMargin = dp(22);
+        contentStack.addView(diagnosticsCard, diagCardLp);
+        updateExportLogsRowState();
+
+        // Section 3: About
         contentStack.addView(createSectionHeader(R.string.sl_app_settings_about, secondary));
 
         LinearLayout aboutCard = createCardContainer(surface);
@@ -248,6 +271,129 @@ public class AppSettingsActivity extends Activity {
             }
         });
         return row;
+    }
+
+    private View createExportLogsRow(int primaryColor, int secondaryColor) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(60));
+        row.setPadding(dp(16), dp(14), dp(16), dp(14));
+        applySelectableBackground(row);
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(R.string.sl_app_settings_export_logs);
+        titleTv.setTextColor(primaryColor);
+        titleTv.setTextSize(16);
+        textCol.addView(titleTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView subtitleTv = new TextView(this);
+        subtitleTv.setText(R.string.sl_app_settings_export_logs_summary);
+        subtitleTv.setTextColor(secondaryColor);
+        subtitleTv.setTextSize(13);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLp.topMargin = dp(3);
+        textCol.addView(subtitleTv, subLp);
+
+        LinearLayout.LayoutParams textColLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        textColLp.rightMargin = dp(12);
+        row.addView(textCol, textColLp);
+
+        ProgressBar progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+        progressBar.setIndeterminate(true);
+        progressBar.setVisibility(View.GONE);
+        row.addView(progressBar, new LinearLayout.LayoutParams(dp(20), dp(20)));
+
+        TextView chevronTv = new TextView(this);
+        chevronTv.setText("›");
+        chevronTv.setTextColor(secondaryColor);
+        chevronTv.setTextSize(22);
+        chevronTv.setGravity(Gravity.CENTER);
+        row.addView(chevronTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        row.setOnClickListener(v -> triggerExportLogs());
+
+        this.exportLogsRow = row;
+        this.exportLogsSubtitleTv = subtitleTv;
+        this.exportLogsChevronTv = chevronTv;
+        this.exportLogsProgressBar = progressBar;
+        return row;
+    }
+
+    private void updateExportLogsRowState() {
+        if (exportLogsRow == null) {
+            return;
+        }
+        exportLogsRow.setEnabled(!isExportingLogs);
+        exportLogsRow.setClickable(!isExportingLogs);
+        exportLogsRow.setAlpha(isExportingLogs ? 0.6f : 1f);
+        if (exportLogsSubtitleTv != null) {
+            exportLogsSubtitleTv.setText(isExportingLogs
+                    ? R.string.sl_app_settings_export_logs_exporting
+                    : R.string.sl_app_settings_export_logs_summary);
+        }
+        if (exportLogsProgressBar != null) {
+            exportLogsProgressBar.setVisibility(isExportingLogs ? View.VISIBLE : View.GONE);
+        }
+        if (exportLogsChevronTv != null) {
+            exportLogsChevronTv.setVisibility(isExportingLogs ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private void triggerExportLogs() {
+        if (isExportingLogs) {
+            return;
+        }
+        isExportingLogs = true;
+        updateExportLogsRowState();
+
+        final Context appContext = getApplicationContext();
+        Thread exportThread = new Thread(() -> {
+            File exportedFile = null;
+            Throwable failure = null;
+            try {
+                exportedFile = DiagnosticsLogExporter.exportLogs(appContext);
+            } catch (Throwable t) {
+                failure = t;
+                LimeLog.warning("Diagnostics log export failed: " + t.getMessage());
+            }
+
+            final File resultFile = exportedFile;
+            final Throwable resultError = failure;
+            runOnUiThread(() -> {
+                isExportingLogs = false;
+                updateExportLogsRowState();
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (resultError != null || resultFile == null) {
+                    Toast.makeText(
+                            AppSettingsActivity.this,
+                            R.string.sl_app_settings_export_logs_failed,
+                            Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                boolean launched = DiagnosticsLogExporter.shareLogFile(
+                        AppSettingsActivity.this,
+                        resultFile,
+                        getString(R.string.sl_app_settings_export_logs_chooser));
+                if (!launched) {
+                    Toast.makeText(
+                            AppSettingsActivity.this,
+                            R.string.sl_app_settings_export_logs_failed,
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+        }, "DiagnosticsLogExport");
+        exportThread.setDaemon(true);
+        exportThread.start();
     }
 
     private View createInfoRow(String label, String value, boolean monospace,
