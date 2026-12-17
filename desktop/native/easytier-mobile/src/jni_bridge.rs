@@ -36,17 +36,20 @@ pub extern "system" fn Java_com_limelight_easytier_EasyTierNative_nativeCreate<'
                 (Ok(vm), Ok(global_ref)) => {
                     let cb: StateCallback = Box::new(move |json: &str| {
                         if let Ok(mut guard) = vm.attach_current_thread() {
-                            if let Ok(j_json) = guard.new_string(json) {
-                                let _ = guard.call_method(
-                                    &global_ref,
-                                    "onStateChanged",
-                                    "(Ljava/lang/String;)V",
-                                    &[JValue::Object(&j_json)],
-                                );
-                            }
-                            if guard.exception_check().unwrap_or(false) {
-                                let _ = guard.exception_clear();
-                            }
+                            let _ = guard.with_local_frame(8, |env| -> jni::errors::Result<()> {
+                                if let Ok(j_json) = env.new_string(json) {
+                                    let _ = env.call_method(
+                                        &global_ref,
+                                        "onStateChanged",
+                                        "(Ljava/lang/String;)V",
+                                        &[JValue::Object(&j_json)],
+                                    );
+                                }
+                                if env.exception_check().unwrap_or(false) {
+                                    let _ = env.exception_clear();
+                                }
+                                Ok(())
+                            });
                         }
                     });
                     Some(cb)
@@ -88,7 +91,7 @@ pub extern "system" fn Java_com_limelight_easytier_EasyTierNative_nativeStart<'l
         }
     }));
 
-    res.unwrap_or(ptr::null_mut())
+    res.unwrap_or_else(|_| string_to_jstring(&mut env, "internal panic in nativeStart"))
 }
 
 #[unsafe(no_mangle)]
@@ -254,7 +257,7 @@ pub extern "system" fn Java_com_limelight_easytier_EasyTierNative_nativeSelectTa
         }
     }));
 
-    res.unwrap_or(ptr::null_mut())
+    res.unwrap_or_else(|_| string_to_jstring(&mut env, "internal panic in nativeSelectTarget"))
 }
 
 #[unsafe(no_mangle)]

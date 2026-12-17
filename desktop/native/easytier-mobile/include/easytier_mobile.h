@@ -10,10 +10,16 @@ extern "C" {
 /**
  * Callback invoked whenever the normalized MobileState JSON snapshot changes.
  *
- * Threading:
- *   May be invoked on a background worker thread. Implementations MUST NOT
- *   retain `state_json` after returning (copy it if dispatching asynchronously)
- *   and MUST NOT call `sl_et_destroy` synchronously from inside this callback.
+ * Threading & Reentrancy:
+ *   May be invoked concurrently on background worker threads. Implementations
+ *   MUST NOT retain `state_json` after returning (copy it if dispatching
+ *   asynchronously) and MUST NOT synchronously call blocking control functions
+ *   (`sl_et_start`, `sl_et_stop`, `sl_et_destroy`, `sl_et_select_target`,
+ *   `sl_et_clear_target`, `sl_et_refresh_peers`, `sl_et_warmup_peers`,
+ *   `sl_et_wait_for_direct`, `sl_et_probe_host`, `sl_et_is_proxying_loopback`)
+ *   from inside this callback; always dispatch asynchronously to your own
+ *   thread/queue. Only `sl_et_state_json` (and `sl_et_string_free`) is safe to
+ *   call synchronously from inside this callback.
  *
  * Lifetime guarantee:
  *   Once `sl_et_destroy(handle)` returns, this callback is guaranteed NEVER to

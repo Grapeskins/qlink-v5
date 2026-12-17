@@ -231,6 +231,16 @@ impl MobileLoopbackProxy {
         Self::stop_locked(&mut guard).await;
     }
 
+    pub async fn clear_if_instance(&self, instance: &Arc<NativeCoreInstance>) {
+        let mut guard = self.inner.lock().await;
+        if guard
+            .bound_key
+            .is_some_and(|(ptr, _, _)| ptr == Arc::as_ptr(instance) as usize)
+        {
+            Self::stop_locked(&mut guard).await;
+        }
+    }
+
     async fn stop_locked(guard: &mut MobileLoopbackProxyInner) {
         if let Some(cancel) = guard.cancel.take() {
             cancel.cancel();
@@ -258,8 +268,18 @@ async fn run_mobile_tcp_forwarder(
             _ = conns.join_next(), if !conns.is_empty() => continue,
             res = listener.accept() => res,
         };
-        let Ok((mut src, _)) = accepted else {
-            break;
+        let (mut src, _) = match accepted {
+            Ok(pair) => pair,
+            Err(_) => {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => continue,
+                }
+            }
         };
         while conns.try_join_next().is_some() {}
         let _ = src.set_nodelay(true);

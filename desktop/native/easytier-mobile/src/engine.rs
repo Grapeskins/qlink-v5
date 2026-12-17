@@ -49,23 +49,25 @@ const MAX_CONCURRENT_WAIT_DIRECT: usize = 8;
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Owned state-change callback invoked with each normalized `MobileState` JSON string.
-pub type StateCallback = Box<dyn Fn(&str) + Send + 'static>;
+pub type StateCallback = Box<dyn Fn(&str) + Send + Sync + 'static>;
 
 /// Thread-safe callback slot guaranteeing that once cleared during `destroy`,
 /// no callback is currently executing and no future callback can ever be invoked.
+/// Uses an `RwLock` so concurrent state emissions never serialize or deadlock
+/// against each other while preserving a hard write-lock barrier for `take()`.
 struct CallbackSlot {
-    cb: std::sync::Mutex<Option<StateCallback>>,
+    cb: std::sync::RwLock<Option<StateCallback>>,
 }
 
 impl CallbackSlot {
     fn new(cb: Option<StateCallback>) -> Self {
         Self {
-            cb: std::sync::Mutex::new(cb),
+            cb: std::sync::RwLock::new(cb),
         }
     }
 
     fn emit(&self, state_json: &str) {
-        let guard = self.cb.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.cb.read().unwrap_or_else(|e| e.into_inner());
         if let Some(ref f) = *guard {
             f(state_json);
         }
@@ -74,7 +76,7 @@ impl CallbackSlot {
     /// Atomically removes and returns the callback closure. Acts as a synchronization barrier
     /// against any in-flight `emit` call.
     fn take(&self) -> Option<StateCallback> {
-        let mut guard = self.cb.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.cb.write().unwrap_or_else(|e| e.into_inner());
         guard.take()
     }
 }
@@ -209,7 +211,7 @@ impl MobileEngine {
     pub fn destroy(mut self) {
         let taken_cb = self.callback.take();
         if let Some(rt) = self.runtime.take() {
-            rt.block_on(self.core.stop_internal(false));
+            rt.block_on(self.core.stop_without_emit());
             rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
         drop(taken_cb);
@@ -220,7 +222,7 @@ impl Drop for MobileEngine {
     fn drop(&mut self) {
         let taken_cb = self.callback.take();
         if let Some(rt) = self.runtime.take() {
-            rt.block_on(self.core.stop_internal(false));
+            rt.block_on(self.core.stop_without_emit());
             rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
         }
         drop(taken_cb);
@@ -232,6 +234,8 @@ struct EngineCore {
     state_dir: String,
     callback: Arc<CallbackSlot>,
     latest_state_json: Arc<RwLock<String>>,
+    lifecycle_lock: Arc<Mutex<()>>,
+    refresh_lock: Arc<Mutex<()>>,
     inner: Arc<Mutex<EngineState>>,
     proxy: Arc<MobileLoopbackProxy>,
     port_probe_sem: Arc<Semaphore>,
@@ -251,6 +255,7 @@ struct EngineState {
     last_connect_error: Option<String>,
     unreachable_threshold: Duration,
     last_state_json: String,
+    state_epoch: u64,
     peer_discovery: HashMap<Ipv4Addr, PeerDiscoveryResult>,
     peer_port_last_probe: HashMap<Ipv4Addr, Instant>,
     warmup_last_probe: HashMap<Ipv4Addr, Instant>,
@@ -277,6 +282,8 @@ impl EngineCore {
             state_dir,
             callback,
             latest_state_json: Arc::new(RwLock::new(initial_json.clone())),
+            lifecycle_lock: Arc::new(Mutex::new(())),
+            refresh_lock: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(EngineState {
                 instance: None,
                 cancel: None,
@@ -289,6 +296,7 @@ impl EngineCore {
                 last_connect_error: None,
                 unreachable_threshold,
                 last_state_json: initial_json,
+                state_epoch: 0,
                 peer_discovery: HashMap::new(),
                 peer_port_last_probe: HashMap::new(),
                 warmup_last_probe: HashMap::new(),
@@ -322,6 +330,11 @@ impl EngineCore {
     }
 
     async fn start(&self, cfg: StartConfig) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.start_locked(cfg).await
+    }
+
+    async fn start_locked(&self, cfg: StartConfig) -> Result<()> {
         // Validate BYO Node config BEFORE tearing down any existing running instance.
         let network_name =
             validate_credential_field(&cfg.network_name, "networkName", MAX_NETWORK_NAME_LEN)?;
@@ -342,10 +355,19 @@ impl EngineCore {
             &self.state_dir,
         )?;
 
-        self.stop_internal(false).await;
+        self.stop_locked(false).await;
 
         let starting_json = MobileState::starting(&hostname).to_json_string();
-        self.publish_state_json(starting_json.clone());
+        {
+            let _refresh = self.refresh_lock.lock().await;
+            {
+                let mut guard = self.inner.lock().await;
+                guard.hostname = hostname.clone();
+                guard.state_epoch = guard.state_epoch.wrapping_add(1);
+                guard.last_state_json = starting_json.clone();
+            }
+            self.publish_state_json(starting_json.clone());
+        }
 
         let instance = match create_native_instance(toml_cfg) {
             Ok(inst) => inst,
@@ -353,11 +375,15 @@ impl EngineCore {
                 let msg = format!("create easytier instance: {err:#}");
                 let err_json = MobileState::error(&hostname, &msg).to_json_string();
                 {
-                    let mut guard = self.inner.lock().await;
-                    guard.hostname = hostname;
-                    guard.last_state_json = err_json.clone();
+                    let _refresh = self.refresh_lock.lock().await;
+                    {
+                        let mut guard = self.inner.lock().await;
+                        guard.hostname = hostname;
+                        guard.state_epoch = guard.state_epoch.wrapping_add(1);
+                        guard.last_state_json = err_json.clone();
+                    }
+                    self.publish_state_json(err_json);
                 }
-                self.publish_state_json(err_json);
                 bail!("{msg}");
             }
         };
@@ -366,11 +392,15 @@ impl EngineCore {
             let msg = format!("start easytier instance: {err:#}");
             let err_json = MobileState::error(&hostname, &msg).to_json_string();
             {
-                let mut guard = self.inner.lock().await;
-                guard.hostname = hostname;
-                guard.last_state_json = err_json.clone();
+                let _refresh = self.refresh_lock.lock().await;
+                {
+                    let mut guard = self.inner.lock().await;
+                    guard.hostname = hostname;
+                    guard.state_epoch = guard.state_epoch.wrapping_add(1);
+                    guard.last_state_json = err_json.clone();
+                }
+                self.publish_state_json(err_json);
             }
-            self.publish_state_json(err_json);
             bail!("{msg}");
         }
 
@@ -386,6 +416,7 @@ impl EngineCore {
             guard.disconnected_since = Some(Instant::now());
             guard.last_connect_error = None;
             guard.last_state_json = starting_json;
+            guard.state_epoch = guard.state_epoch.wrapping_add(1);
             guard.peer_discovery.clear();
             guard.peer_port_last_probe.clear();
             guard.warmup_last_probe.clear();
@@ -438,10 +469,16 @@ impl EngineCore {
     }
 
     async fn stop(&self) {
-        self.stop_internal(true).await;
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_locked(true).await;
     }
 
-    async fn stop_internal(&self, emit_stopped: bool) {
+    async fn stop_without_emit(&self) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.stop_locked(false).await;
+    }
+
+    async fn stop_locked(&self, emit_stopped: bool) {
         let (instance, cancel, mut tasks, burst_cancel, hostname) = {
             let mut guard = self.inner.lock().await;
             let tasks = std::mem::replace(&mut guard.tasks, JoinSet::new());
@@ -449,6 +486,7 @@ impl EngineCore {
             guard.is_running = false;
             guard.disconnected_since = None;
             guard.last_connect_error = None;
+            guard.state_epoch = guard.state_epoch.wrapping_add(1);
             guard.peer_discovery.clear();
             guard.peer_port_last_probe.clear();
             guard.warmup_last_probe.clear();
@@ -465,6 +503,8 @@ impl EngineCore {
         if let Some(bc) = burst_cancel {
             bc.cancel();
         }
+        // Cancelling the root token immediately aborts poll_loop, event/warmup/discovery tasks,
+        // and any in-flight `wait_for_direct` or `probe_host` calls.
         if let Some(c) = cancel {
             c.cancel();
         }
@@ -478,6 +518,7 @@ impl EngineCore {
         }
 
         let stopped_json = MobileState::stopped(&hostname).to_json_string();
+        let _refresh = self.refresh_lock.lock().await;
         let should_emit = {
             let mut guard = self.inner.lock().await;
             let changed = guard.last_state_json != stopped_json;
@@ -498,13 +539,16 @@ impl EngineCore {
     }
 
     async fn recover_if_needed(&self) -> Result<()> {
-        let (needs_restart, saved_cfg) = {
-            let guard = self.inner.lock().await;
-            let needs_restart = guard.instance.is_none() || !guard.is_running;
-            (needs_restart, guard.last_start_config.clone())
-        };
-        if needs_restart && let Some(cfg) = saved_cfg {
-            return self.start(cfg).await;
+        {
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            let (needs_restart, saved_cfg) = {
+                let guard = self.inner.lock().await;
+                let needs_restart = guard.instance.is_none() || !guard.is_running;
+                (needs_restart, guard.last_start_config.clone())
+            };
+            if needs_restart && let Some(cfg) = saved_cfg {
+                return self.start_locked(cfg).await;
+            }
         }
         self.refresh_peers().await;
         Ok(())
@@ -679,7 +723,14 @@ impl EngineCore {
             match acquired {
                 Ok(Ok(p)) => Some(p),
                 _ => {
-                    let peers = self.refresh_state_and_peers(false, false).await;
+                    if cancel.is_cancelled() {
+                        return "idle".to_string();
+                    }
+                    let peers = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return "idle".to_string(),
+                        p = self.refresh_state_and_peers(false, false) => p,
+                    };
                     return peer_mode_by_ip(&peers, &target_str);
                 }
             }
@@ -687,7 +738,11 @@ impl EngineCore {
             None
         };
 
-        let mut peers = self.refresh_state_and_peers(false, false).await;
+        let mut peers = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return "idle".to_string(),
+            p = self.refresh_state_and_peers(false, false) => p,
+        };
         let mode = peer_mode_by_ip(&peers, &target_str);
         if mode == "direct" || clamped_ms == 0 {
             return mode;
@@ -696,20 +751,35 @@ impl EngineCore {
         let mut ticker = tokio::time::interval(WAIT_DIRECT_POLL_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if cancel.is_cancelled() {
+                return "idle".to_string();
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                peers = self.refresh_state_and_peers(false, false).await;
+                peers = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return "idle".to_string(),
+                    p = self.refresh_state_and_peers(false, false) => p,
+                };
                 return peer_mode_by_ip(&peers, &target_str);
             }
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return peer_mode_by_ip(&peers, &target_str),
+                _ = cancel.cancelled() => return "idle".to_string(),
                 _ = tokio::time::sleep(remaining) => {
-                    peers = self.refresh_state_and_peers(false, false).await;
+                    peers = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return "idle".to_string(),
+                        p = self.refresh_state_and_peers(false, false) => p,
+                    };
                     return peer_mode_by_ip(&peers, &target_str);
                 }
                 _ = ticker.tick() => {
-                    peers = self.refresh_state_and_peers(false, false).await;
+                    peers = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return "idle".to_string(),
+                        p = self.refresh_state_and_peers(false, false) => p,
+                    };
                     let m = peer_mode_by_ip(&peers, &target_str);
                     if m == "direct" {
                         return m;
@@ -740,14 +810,31 @@ impl EngineCore {
             bail!("easytier service is not running");
         };
         self.proxy
-            .select_target(instance, target_ip, base_port)
+            .select_target(instance.clone(), target_ip, base_port)
             .await?;
+        {
+            let mut guard = self.inner.lock().await;
+            if guard
+                .instance
+                .as_ref()
+                .is_none_or(|cur| !Arc::ptr_eq(cur, &instance))
+            {
+                drop(guard);
+                self.proxy.clear_if_instance(&instance).await;
+                bail!("easytier service is not running");
+            }
+            guard.state_epoch = guard.state_epoch.wrapping_add(1);
+        }
         self.refresh_state_and_peers(false, false).await;
         Ok(())
     }
 
     async fn clear_target(&self) {
         self.proxy.clear().await;
+        {
+            let mut guard = self.inner.lock().await;
+            guard.state_epoch = guard.state_epoch.wrapping_add(1);
+        }
         self.refresh_state_and_peers(false, false).await;
     }
 
@@ -801,15 +888,23 @@ impl EngineCore {
         &self,
         force_emit_state: bool,
     ) -> (Option<Arc<NativeCoreInstance>>, Vec<MobilePeer>, bool) {
-        let (instance, fallback_hostname) = {
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let (instance, fallback_hostname, start_epoch) = {
             let guard = self.inner.lock().await;
-            (guard.instance.clone(), guard.hostname.clone())
+            (
+                guard.instance.clone(),
+                guard.hostname.clone(),
+                guard.state_epoch,
+            )
         };
 
         let Some(instance) = instance else {
             let stopped_json = MobileState::stopped(&fallback_hostname).to_json_string();
             let should_emit = {
                 let mut guard = self.inner.lock().await;
+                if guard.instance.is_some() || guard.state_epoch != start_epoch {
+                    return (None, Vec::new(), false);
+                }
                 let changed = guard.last_state_json != stopped_json;
                 if changed {
                     guard.last_state_json = stopped_json.clone();
@@ -825,7 +920,6 @@ impl EngineCore {
         let node = instance.node_snapshot().await;
         let routes = instance.route_snapshots().await;
         let peer_snaps = instance.peer_snapshots().await;
-        let active_target = self.proxy.active_target().await;
 
         let has_active_conn = has_active_connection(&node, &peer_snaps);
         let mut peers = extract_peers(&node, &routes, &peer_snaps);
@@ -836,6 +930,7 @@ impl EngineCore {
                 .instance
                 .as_ref()
                 .is_none_or(|cur| !Arc::ptr_eq(cur, &instance))
+                || guard.state_epoch != start_epoch
             {
                 return (None, Vec::new(), false);
             }
@@ -879,6 +974,10 @@ impl EngineCore {
             None
         };
 
+        // Re-read active target immediately before building state so a concurrent target switch
+        // is never shadowed by an older pre-switch proxy snapshot.
+        let active_target = self.proxy.active_target().await;
+
         let state = build_mobile_state(MobileStateInputs {
             node: &node,
             peers: peers.clone(),
@@ -897,6 +996,7 @@ impl EngineCore {
                 .instance
                 .as_ref()
                 .is_none_or(|cur| !Arc::ptr_eq(cur, &instance))
+                || guard.state_epoch != start_epoch
             {
                 return (None, Vec::new(), false);
             }
@@ -1698,5 +1798,229 @@ mod tests {
         );
 
         engine.destroy();
+    }
+
+    #[test]
+    fn callback_slot_allows_concurrent_emissions_and_enforces_destroy_barrier() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // 1. Two threads calling emit() concurrently MUST both enter the callback simultaneously
+        //    (a Mutex would deadlock on the 2-party Barrier; RwLock::read allows concurrency).
+        let barrier = Arc::new(Barrier::new(2));
+        let concurrent_calls = Arc::new(AtomicUsize::new(0));
+        let b_clone = barrier.clone();
+        let c_clone = concurrent_calls.clone();
+        let slot = Arc::new(CallbackSlot::new(Some(Box::new(move |_json: &str| {
+            c_clone.fetch_add(1, Ordering::SeqCst);
+            b_clone.wait();
+        }))));
+
+        let s1 = slot.clone();
+        let s2 = slot.clone();
+        let t1 = std::thread::spawn(move || s1.emit("{\"phase\":\"running\"}"));
+        let t2 = std::thread::spawn(move || s2.emit("{\"phase\":\"running\"}"));
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(concurrent_calls.load(Ordering::SeqCst), 2);
+
+        // 2. take() must wait for any in-flight emit() to finish and block all future emissions.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let post_take_calls = Arc::new(AtomicUsize::new(0));
+        let taken = Arc::new(AtomicBool::new(false));
+
+        let e_cb = entered.clone();
+        let r_cb = release.clone();
+        let pt_cb = post_take_calls.clone();
+        let tk_cb = taken.clone();
+        let slot2 = Arc::new(CallbackSlot::new(Some(Box::new(move |_json: &str| {
+            if tk_cb.load(Ordering::SeqCst) {
+                pt_cb.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            e_cb.wait();
+            r_cb.wait();
+        }))));
+
+        let s_emit = slot2.clone();
+        let emit_thread = std::thread::spawn(move || s_emit.emit("{\"phase\":\"starting\"}"));
+        entered.wait();
+
+        let s_take = slot2.clone();
+        let tk_done = taken.clone();
+        let take_thread = std::thread::spawn(move || {
+            let cb = s_take.take();
+            assert!(cb.is_some());
+            tk_done.store(true, Ordering::SeqCst);
+        });
+
+        // While emit_thread is still inside the callback, take() must not have completed yet.
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!taken.load(Ordering::SeqCst));
+
+        release.wait();
+        emit_thread.join().unwrap();
+        take_thread.join().unwrap();
+        assert!(taken.load(Ordering::SeqCst));
+
+        // Any subsequent emit() after take() is a no-op.
+        slot2.emit("{\"phase\":\"stopped\"}");
+        assert_eq!(post_take_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn concurrent_start_and_stop_are_serialized_without_leaking_instance() {
+        let ln = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let unused_port = ln.local_addr().unwrap().port();
+        drop(ln);
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            MobileEngine::new(dir.path().to_string_lossy().to_string(), None).unwrap(),
+        );
+        let cfg_json = serde_json::json!({
+            "networkName": "sl-race-test",
+            "networkSecret": "sl-race-secret-123456",
+            "peers": [format!("tcp://127.0.0.1:{unused_port}")],
+            "hostname": "Android-Race"
+        })
+        .to_string();
+
+        let mut threads = Vec::new();
+        for i in 0..4 {
+            let eng = engine.clone();
+            let cfg = cfg_json.clone();
+            threads.push(std::thread::spawn(move || {
+                for step in 0..3 {
+                    if (i + step) % 2 == 0 {
+                        let _ = eng.start(&cfg);
+                    } else {
+                        eng.stop();
+                    }
+                }
+            }));
+        }
+
+        // Also run an in-flight wait_for_direct concurrently and ensure stop cancels it cleanly.
+        let eng_wait = engine.clone();
+        let wait_thread = std::thread::spawn(move || {
+            let mode = eng_wait.wait_for_direct("10.126.126.2", 3000);
+            assert!(mode == "idle" || mode == "direct" || mode == "relay");
+        });
+
+        for t in threads {
+            t.join().unwrap();
+        }
+        engine.stop();
+        wait_thread.join().unwrap();
+
+        let final_state: MobileState = serde_json::from_str(&engine.state_json()).unwrap();
+        assert_eq!(final_state.phase, "stopped");
+        assert!(!final_state.signaling_connected);
+        let has_instance = engine.rt().block_on(async {
+            engine.core.inner.lock().await.instance.is_some()
+        });
+        assert!(!has_instance, "no NativeCoreInstance may leak after serialized stop");
+
+        Arc::try_unwrap(engine)
+            .ok()
+            .expect("unique MobileEngine ownership")
+            .destroy();
+    }
+
+    #[test]
+    fn refresh_serialization_preserves_target_ip_under_concurrent_refreshes() {
+        let ln = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let unused_port = ln.local_addr().unwrap().port();
+        drop(ln);
+
+        // Find a free base port block for loopback proxy binding.
+        let mut chosen_base = None;
+        for base in (56000u16..59000u16).step_by(40) {
+            let tcp_ok = [base - 5, base, base + 21]
+                .iter()
+                .all(|&p| std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, p)).is_ok());
+            let udp_ok = [base + 9, base + 10, base + 11]
+                .iter()
+                .all(|&p| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, p)).is_ok());
+            if tcp_ok && udp_ok {
+                chosen_base = Some(base);
+                break;
+            }
+        }
+        let base_port = chosen_base.expect("free loopback base port block");
+
+        let dir = tempfile::tempdir().unwrap();
+        let emitted: Arc<std::sync::Mutex<Vec<MobileState>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let emitted_cb = emitted.clone();
+        let engine = Arc::new(
+            MobileEngine::new(
+                dir.path().to_string_lossy().to_string(),
+                Some(Box::new(move |json: &str| {
+                    if let Ok(st) = serde_json::from_str::<MobileState>(json) {
+                        emitted_cb.lock().unwrap().push(st);
+                    }
+                })),
+            )
+            .unwrap(),
+        );
+
+        let cfg_json = serde_json::json!({
+            "networkName": "sl-refresh-test",
+            "networkSecret": "sl-refresh-secret-123456",
+            "peers": [format!("tcp://127.0.0.1:{unused_port}")],
+            "hostname": "Android-Refresh"
+        })
+        .to_string();
+        engine.start(&cfg_json).expect("engine start");
+
+        // Hammer refresh_peers concurrently while selecting a target so any stale pre-select
+        // snapshot race would overwrite targetIp back to "".
+        let stop_hammer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let eng_hammer = engine.clone();
+        let stop_flag = stop_hammer.clone();
+        let hammer = std::thread::spawn(move || {
+            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                eng_hammer.refresh_peers();
+            }
+        });
+
+        engine
+            .select_target("10.126.126.2", i32::from(base_port))
+            .expect("select_target should bind loopback ports");
+        let after_select: MobileState = serde_json::from_str(&engine.state_json()).unwrap();
+        assert_eq!(after_select.target_ip, "10.126.126.2");
+        assert_eq!(after_select.target_base_port, base_port);
+
+        // Keep refreshing after select_target and confirm targetIp NEVER regresses to "".
+        std::thread::sleep(Duration::from_millis(80));
+        stop_hammer.store(true, std::sync::atomic::Ordering::Relaxed);
+        hammer.join().unwrap();
+
+        let final_state: MobileState = serde_json::from_str(&engine.state_json()).unwrap();
+        assert_eq!(final_state.target_ip, "10.126.126.2");
+        assert_eq!(final_state.target_base_port, base_port);
+
+        // Verify no emitted snapshot AFTER the first targetIp == "10.126.126.2" reverted to "".
+        let log = emitted.lock().unwrap();
+        let first_selected_idx = log
+            .iter()
+            .position(|s| s.target_ip == "10.126.126.2")
+            .expect("should have emitted selected targetIp");
+        for later in &log[first_selected_idx..] {
+            assert_eq!(
+                later.target_ip, "10.126.126.2",
+                "stale poll snapshot must never overwrite targetIp after select_target"
+            );
+        }
+        drop(log);
+
+        engine.clear_target();
+        Arc::try_unwrap(engine)
+            .ok()
+            .expect("unique MobileEngine ownership")
+            .destroy();
     }
 }
