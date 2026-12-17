@@ -313,4 +313,17 @@
     <string name="sl_osc_editor_hidden_label">Hidden</string>
     <string name="sl_osc_editor_tap_hint">Drag to move · Tap a control to edit</string>
     <string name="sl_osc_editor_saved_toast">Gamepad layout saved</string>
+
+    <!-- App Settings & About -->
+    <string name="sl_back">Back</string>
+    <string name="sl_app_settings_title">App Settings</string>
+    <string name="sl_app_settings_language">Language</string>
+    <string name="sl_app_settings_lang_system">Follow System</string>
+    <string name="sl_app_settings_lang_zh_cn">简体中文</string>
+    <string name="sl_app_settings_lang_en">English</string>
+    <string name="sl_app_settings_about">About</string>
+    <string name="sl_app_settings_app_name">App</string>
+    <string name="sl_app_settings_version">Version</string>
+    <string name="sl_app_settings_commit">Commit</string>
+    <string name="sl_app_settings_build_copied">Copied: %1$s</string>
 </resources>

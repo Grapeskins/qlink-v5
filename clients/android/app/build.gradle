@@ -62,6 +62,36 @@ if (!hasReleaseSigning) {
             "a gitignored clients/android/keystore.properties file."
 }
 
+def resolveGitCommit = {
+    try {
+        def runGit = { List<String> args ->
+            def result = providers.exec {
+                commandLine(['git'] + args)
+                workingDir = rootProject.projectDir
+                ignoreExitValue = true
+            }
+            if (result.result.get().exitValue != 0) {
+                return null
+            }
+            return result.standardOutput.asText.get().trim()
+        }
+
+        def hash = runGit(['rev-parse', '--short', 'HEAD'])
+        if (!hash) {
+            return 'unknown'
+        }
+        def status = runGit(['status', '--porcelain', '--untracked-files=no'])
+        if (status != null && !status.isEmpty()) {
+            return "${hash}-dirty"
+        }
+        return hash
+    } catch (Exception ignored) {
+        return 'unknown'
+    }
+}
+
+def gitCommit = resolveGitCommit().replace('\\', '\\\\').replace('"', '\\"')
+
 base {
     archivesName = "SideLantern"
 }
@@ -79,6 +109,8 @@ android {
 
         versionName "0.0.4-rc.1"
         versionCode = 319
+
+        buildConfigField "String", "GIT_COMMIT", "\"${gitCommit}\""
 
         // Generate native debug symbols to allow Google Play to symbolicate our native crashes
         ndk.debugSymbolLevel = 'FULL'

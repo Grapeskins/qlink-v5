@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.app.Service;
 import android.content.ClipData;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.database.Cursor;
@@ -37,6 +38,7 @@ import android.widget.Toast;
 import com.limelight.R;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.preferences.AppLanguageManager;
 import com.limelight.ui.SideLanternTheme;
 import com.limelight.utils.UiHelper;
 
@@ -116,6 +118,11 @@ public class FileTransferActivity extends Activity implements FileTransferManage
             managerBinder = null;
         }
     };
+
+    @Override
+    protected void attachBaseContext(Context newBase) {
+        super.attachBaseContext(AppLanguageManager.wrapContext(newBase));
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

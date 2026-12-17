@@ -1,6 +1,7 @@
 package com.limelight;
 
 import android.app.Activity;
+import android.content.Context;
 import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.Bundle;
@@ -9,6 +10,7 @@ import android.webkit.WebViewClient;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import com.limelight.preferences.AppLanguageManager;
 import com.limelight.utils.SpinnerDialog;
 
 public class HelpActivity extends Activity {
@@ -18,6 +20,11 @@ public class HelpActivity extends Activity {
 
     private boolean backCallbackRegistered;
     private OnBackInvokedCallback onBackInvokedCallback;
+
+    @Override
+    protected void attachBaseContext(Context newBase) {
+        super.attachBaseContext(AppLanguageManager.wrapContext(newBase));
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

@@ -3,6 +3,7 @@ package com.limelight.files;
 import android.app.Activity;
 import android.app.Service;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.res.Configuration;
@@ -29,6 +30,7 @@ import android.widget.TextView;
 import com.limelight.R;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.preferences.AppLanguageManager;
 import com.limelight.ui.SideLanternTheme;
 import com.limelight.utils.UiHelper;
 
@@ -100,6 +102,11 @@ public class RemoteFilesActivity extends Activity {
             managerBinder = null;
         }
     };
+
+    @Override
+    protected void attachBaseContext(Context newBase) {
+        super.attachBaseContext(AppLanguageManager.wrapContext(newBase));
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

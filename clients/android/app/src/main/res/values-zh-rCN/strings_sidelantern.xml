@@ -313,4 +313,17 @@
     <string name="sl_osc_editor_hidden_label">已隐藏</string>
     <string name="sl_osc_editor_tap_hint">拖动移动位置 · 点击按键调整大小和透明度</string>
     <string name="sl_osc_editor_saved_toast">手柄布局已保存</string>
+
+    <!-- App Settings & About -->
+    <string name="sl_back">返回</string>
+    <string name="sl_app_settings_title">应用设置</string>
+    <string name="sl_app_settings_language">语言</string>
+    <string name="sl_app_settings_lang_system">跟随系统</string>
+    <string name="sl_app_settings_lang_zh_cn">简体中文</string>
+    <string name="sl_app_settings_lang_en">English</string>
+    <string name="sl_app_settings_about">关于</string>
+    <string name="sl_app_settings_app_name">应用</string>
+    <string name="sl_app_settings_version">版本号</string>
+    <string name="sl_app_settings_commit">Commit 版本</string>
+    <string name="sl_app_settings_build_copied">已复制：%1$s</string>
 </resources>
