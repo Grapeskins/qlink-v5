@@ -85,6 +85,10 @@
 		AABB00212026121800000006 /* SLAppSettingsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00212026121800000005 /* SLAppSettingsViewController.m */; };
 		AABB00222026121800000003 /* SLDiagnosticsLog.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00222026121800000002 /* SLDiagnosticsLog.m */; };
 		AABB00222026121800000005 /* OSLog.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AABB00222026121800000004 /* OSLog.framework */; settings = {ATTRIBUTES = (Weak, ); }; };
+		AABB00232026121800000005 /* SLClipboardProtocol.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000002 /* SLClipboardProtocol.m */; };
+		AABB00232026121800000006 /* SLClipboardProtocol.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000002 /* SLClipboardProtocol.m */; };
+		AABB00232026121800000007 /* SLClipboardSyncManager.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000004 /* SLClipboardSyncManager.m */; };
+		AABB00232026121800000008 /* SLClipboardSyncManager.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000004 /* SLClipboardSyncManager.m */; };
 		AABB00182026121100000003 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
 		AABB00182026121100000004 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
 		AABB00182026121100000007 /* OnScreenControlsEditorView.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000006 /* OnScreenControlsEditorView.m */; };
@@ -302,6 +306,10 @@
 		AABB00072026112000000002 /* StreamWorkspaceViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = StreamWorkspaceViewController.m; sourceTree = "<group>"; };
 		AABB00082026112000000001 /* ManualVideoSettings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ManualVideoSettings.h; sourceTree = "<group>"; };
 		AABB00082026112000000002 /* ManualVideoSettings.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ManualVideoSettings.m; sourceTree = "<group>"; };
+		AABB00232026121800000001 /* SLClipboardProtocol.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLClipboardProtocol.h; sourceTree = "<group>"; };
+		AABB00232026121800000002 /* SLClipboardProtocol.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLClipboardProtocol.m; sourceTree = "<group>"; };
+		AABB00232026121800000003 /* SLClipboardSyncManager.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLClipboardSyncManager.h; sourceTree = "<group>"; };
+		AABB00232026121800000004 /* SLClipboardSyncManager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLClipboardSyncManager.m; sourceTree = "<group>"; };
 		AABB00092026112000000001 /* ManualVideoController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ManualVideoController.h; sourceTree = "<group>"; };
 		AABB00092026112000000002 /* ManualVideoController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ManualVideoController.m; sourceTree = "<group>"; };
 		AABB00112026112100000001 /* SideLanternNavigationController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SideLanternNavigationController.h; sourceTree = "<group>"; };
@@ -848,6 +856,10 @@
 				AABB0001202611200000000C /* StreamModesResponse.m */,
 				AABB00082026112000000001 /* ManualVideoSettings.h */,
 				AABB00082026112000000002 /* ManualVideoSettings.m */,
+				AABB00232026121800000001 /* SLClipboardProtocol.h */,
+				AABB00232026121800000002 /* SLClipboardProtocol.m */,
+				AABB00232026121800000003 /* SLClipboardSyncManager.h */,
+				AABB00232026121800000004 /* SLClipboardSyncManager.m */,
 				AABB00172026120800000001 /* TailscaleState.h */,
 				AABB00172026120800000002 /* TailscaleState.m */,
 				AABB00172026120800000004 /* TailscaleManager.h */,
@@ -1139,6 +1151,8 @@
 			files = (
 				AABB0001202611200000000E /* StreamModesResponse.m in Sources */,
 				AABB00082026112000000004 /* ManualVideoSettings.m in Sources */,
+				AABB00232026121800000006 /* SLClipboardProtocol.m in Sources */,
+				AABB00232026121800000008 /* SLClipboardSyncManager.m in Sources */,
 				AABB0001202611200000000F /* StreamTargetPreferences.m in Sources */,
 				9827E7A42514366900F25707 /* HapticContext.m in Sources */,
 				9897B6A62212732C00966419 /* Controller.m in Sources */,
@@ -1213,6 +1227,8 @@
 				AABB00192026121600000003 /* SLKeyboardFrameTracker.m in Sources */,
 				AABB00072026112000000003 /* StreamWorkspaceViewController.m in Sources */,
 				AABB00082026112000000003 /* ManualVideoSettings.m in Sources */,
+				AABB00232026121800000005 /* SLClipboardProtocol.m in Sources */,
+				AABB00232026121800000007 /* SLClipboardSyncManager.m in Sources */,
 				AABB00172026120800000003 /* TailscaleState.m in Sources */,
 				AABB00172026120800000006 /* TailscaleManager.m in Sources */,
 				AABB00172026121500000003 /* SLMeshProvider.m in Sources */,

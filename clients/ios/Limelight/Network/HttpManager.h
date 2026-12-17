@@ -8,6 +8,7 @@
 
 #import "HttpResponse.h"
 #import "HttpRequest.h"
+#import "SLClipboardProtocol.h"
 #import "StreamConfiguration.h"
 #import "TemporaryHost.h"
 @class ManualVideoSettings;
@@ -37,6 +38,14 @@
 - (void) executeRequestSynchronously:(HttpRequest*)request;
 - (NSURL *)fileTransferBaseURL;
 - (NSURLSession *)newFileTransferSession;
+- (NSURL *)clipboardBaseURL;
+- (NSURLSession *)newClipboardSession;
+- (NSURLRequest *)newClipboardGetRequestSince:(uint64_t)sinceRevision metaOnly:(BOOL)metaOnly;
+- (NSURLRequest *)newClipboardPutRequestWithText:(NSString *)text
+                                validationResult:(SLClipboardPayloadValidationResult *)validationOut;
+- (NSURLSessionDataTask *)performClipboardRequest:(NSURLRequest *)request
+                                          session:(NSURLSession *)session
+                                       completion:(void (^)(SLClipboardResponse *response))completion;
 
 @end
 

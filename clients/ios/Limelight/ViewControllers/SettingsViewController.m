@@ -11,6 +11,7 @@
 #import "DataManager.h"
 #import "SWRevealViewController.h"
 #import "SettingsChoiceView.h"
+#import "SLClipboardSyncManager.h"
 
 #import <VideoToolbox/VideoToolbox.h>
 #import <AVFoundation/AVFoundation.h>
@@ -43,6 +44,12 @@
     NSMutableArray<UIStackView *> *_allSettingRows;
     NSMapTable<UIStackView *, UIControl *> *_rowControls;
     NSArray<UIStackView *> *_visibleSettingRows;
+    UISwitch *_clipboardSyncSwitch;
+    UIButton *_sendClipboardButton;
+    UILabel *_clipboardStatusLabel;
+    NSString *_clipboardStatusMessage;
+    BOOL _clipboardStatusIsError;
+    NSUInteger _clipboardFeedbackGeneration;
 }
 
 @dynamic overrideUserInterfaceStyle;
@@ -352,6 +359,7 @@ BOOL isCustomResolution(CGSize res) {
     }
     [self updateBitrateText];
     [self updateResolutionDisplayViewText];
+    _clipboardSyncEnabled = [SLClipboardSyncManager isClipboardSyncEnabled];
     [self buildSettingsLayout];
     if (_manualVideoSettings && !_manualVideoUpdating) [self applyManualVideoControls];
 }
@@ -541,7 +549,13 @@ BOOL isCustomResolution(CGSize res) {
         }
         pendingLabel = nil;
     }
+    if (!self.streaming) {
+        [self appendPreStreamClipboardRow];
+    }
     [self refreshVisibleSettingRows];
+    if (self.streaming) {
+        [stack addArrangedSubview:[self buildInStreamClipboardCard]];
+    }
     _originalSettingsY = nil;
     [self.scrollView addSubview:stack];
     _settingsLeading = [stack.leadingAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.leadingAnchor constant:16];
@@ -831,6 +845,197 @@ BOOL isCustomResolution(CGSize res) {
     [self saveSettings];
     if (self.customizeGamepadLayoutHandler) {
         self.customizeGamepadLayoutHandler();
+    }
+}
+
+- (void)appendPreStreamClipboardRow {
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.text = NSLocalizedStringFromTable(@"clipboard.title", @"StreamTarget", nil);
+    titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.numberOfLines = 0;
+    titleLabel.textColor = UIColor.labelColor;
+
+    _clipboardSyncSwitch = [[UISwitch alloc] init];
+    _clipboardSyncSwitch.onTintColor = SettingsPineAccentColor();
+    _clipboardSyncSwitch.on = _clipboardSyncEnabled;
+    _clipboardSyncSwitch.accessibilityIdentifier = @"setting-clipboard-sync";
+    _clipboardSyncSwitch.accessibilityLabel = titleLabel.text;
+    [_clipboardSyncSwitch addTarget:self action:@selector(clipboardSyncSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [_clipboardSyncSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, _clipboardSyncSwitch]];
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentCenter;
+    header.spacing = 12;
+
+    UILabel *effect = [[UILabel alloc] init];
+    effect.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    effect.adjustsFontForContentSizeCategory = YES;
+    effect.numberOfLines = 0;
+    effect.textColor = UIColor.systemGreenColor;
+    effect.text = NSLocalizedStringFromTable(@"settings.effect.live_available", @"StreamTarget", nil);
+    effect.accessibilityIdentifier = @"setting-clipboard-sync-effect";
+
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[header, effect]];
+    row.axis = UILayoutConstraintAxisVertical;
+    row.spacing = 8;
+    [_allSettingRows addObject:row];
+    [_rowControls setObject:_clipboardSyncSwitch forKey:row];
+}
+
+- (UIView *)buildInStreamClipboardCard {
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    card.layer.cornerRadius = 14;
+    card.clipsToBounds = YES;
+    card.accessibilityIdentifier = @"setting-clipboard-card";
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.text = NSLocalizedStringFromTable(@"clipboard.title", @"StreamTarget", nil);
+    titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.numberOfLines = 0;
+    titleLabel.textColor = UIColor.labelColor;
+
+    _clipboardSyncSwitch = [[UISwitch alloc] init];
+    _clipboardSyncSwitch.onTintColor = SettingsPineAccentColor();
+    _clipboardSyncSwitch.on = _clipboardSyncEnabled;
+    _clipboardSyncSwitch.accessibilityIdentifier = @"setting-clipboard-sync";
+    _clipboardSyncSwitch.accessibilityLabel = titleLabel.text;
+    [_clipboardSyncSwitch addTarget:self action:@selector(clipboardSyncSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [_clipboardSyncSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, _clipboardSyncSwitch]];
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentCenter;
+    header.spacing = 12;
+
+    UILabel *descriptionLabel = [[UILabel alloc] init];
+    descriptionLabel.text = NSLocalizedStringFromTable(@"clipboard.description", @"StreamTarget", nil);
+    descriptionLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    descriptionLabel.adjustsFontForContentSizeCategory = YES;
+    descriptionLabel.numberOfLines = 0;
+    descriptionLabel.textColor = UIColor.secondaryLabelColor;
+
+    UIButton *sendButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *btnConfig = [UIButtonConfiguration tintedButtonConfiguration];
+    btnConfig.title = NSLocalizedStringFromTable(@"clipboard.send_to_host", @"StreamTarget", nil);
+    btnConfig.image = [UIImage systemImageNamed:@"doc.on.clipboard"];
+    btnConfig.imagePadding = 6;
+    btnConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 12, 10, 12);
+    UIColor *pineAccent = SettingsPineAccentColor();
+    btnConfig.baseForegroundColor = pineAccent;
+    btnConfig.baseBackgroundColor = pineAccent;
+    btnConfig.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
+        NSMutableDictionary *updated = [attributes mutableCopy];
+        updated[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        return updated;
+    };
+    sendButton.configuration = btnConfig;
+    sendButton.titleLabel.numberOfLines = 1;
+    sendButton.titleLabel.adjustsFontSizeToFitWidth = YES;
+    sendButton.titleLabel.minimumScaleFactor = 0.8;
+    sendButton.accessibilityIdentifier = @"setting-send-clipboard";
+    sendButton.accessibilityLabel = btnConfig.title;
+    [sendButton.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [sendButton addTarget:self action:@selector(sendClipboardToHostTapped:) forControlEvents:UIControlEventTouchUpInside];
+    _sendClipboardButton = sendButton;
+
+    _clipboardStatusLabel = [[UILabel alloc] init];
+    _clipboardStatusLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    _clipboardStatusLabel.adjustsFontForContentSizeCategory = YES;
+    _clipboardStatusLabel.numberOfLines = 0;
+    _clipboardStatusLabel.accessibilityIdentifier = @"setting-clipboard-status";
+    _clipboardStatusLabel.text = _clipboardStatusMessage;
+    _clipboardStatusLabel.textColor = _clipboardStatusIsError ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+    _clipboardStatusLabel.hidden = (_clipboardStatusMessage.length == 0);
+
+    UIStackView *cardStack = [[UIStackView alloc] initWithArrangedSubviews:@[header, descriptionLabel, sendButton, _clipboardStatusLabel]];
+    cardStack.translatesAutoresizingMaskIntoConstraints = NO;
+    cardStack.axis = UILayoutConstraintAxisVertical;
+    cardStack.spacing = 12;
+    [card addSubview:cardStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [cardStack.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+        [cardStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
+        [cardStack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [cardStack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+    ]];
+    return card;
+}
+
+- (void)setClipboardSyncEnabled:(BOOL)clipboardSyncEnabled {
+    _clipboardSyncEnabled = clipboardSyncEnabled;
+    if (_clipboardSyncSwitch != nil && _clipboardSyncSwitch.isOn != clipboardSyncEnabled) {
+        [_clipboardSyncSwitch setOn:clipboardSyncEnabled animated:NO];
+    }
+}
+
+- (void)clipboardSyncSwitchChanged:(UISwitch *)sender {
+    _clipboardSyncEnabled = sender.isOn;
+    [SLClipboardSyncManager setClipboardSyncEnabled:sender.isOn];
+    if (self.clipboardSyncChangedHandler != nil) {
+        self.clipboardSyncChangedHandler(sender.isOn);
+    }
+}
+
+- (void)sendClipboardToHostTapped:(UIButton *)sender {
+    if (self.sendClipboardHandler == nil) {
+        return;
+    }
+    _clipboardFeedbackGeneration++;
+    NSUInteger generation = _clipboardFeedbackGeneration;
+    sender.enabled = NO;
+    _clipboardStatusLabel.text = NSLocalizedStringFromTable(@"clipboard.sending", @"StreamTarget", nil);
+    _clipboardStatusLabel.textColor = UIColor.secondaryLabelColor;
+    _clipboardStatusLabel.hidden = NO;
+
+    __weak typeof(self) weakSelf = self;
+    self.sendClipboardHandler(^(NSString *statusMessage, BOOL isError) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SettingsViewController *strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            strongSelf->_sendClipboardButton.enabled = YES;
+            if (strongSelf->_clipboardFeedbackGeneration != generation) {
+                return;
+            }
+            strongSelf->_clipboardStatusMessage = [statusMessage copy];
+            strongSelf->_clipboardStatusIsError = isError;
+            strongSelf->_clipboardStatusLabel.text = statusMessage;
+            strongSelf->_clipboardStatusLabel.textColor = isError ? UIColor.systemRedColor : SettingsPineAccentColor();
+            strongSelf->_clipboardStatusLabel.hidden = (statusMessage.length == 0);
+
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                SettingsViewController *delayedSelf = weakSelf;
+                if (delayedSelf == nil || delayedSelf->_clipboardFeedbackGeneration != generation) {
+                    return;
+                }
+                delayedSelf->_clipboardStatusMessage = nil;
+                delayedSelf->_clipboardStatusLabel.text = nil;
+                delayedSelf->_clipboardStatusLabel.hidden = YES;
+            });
+        });
+    });
+}
+
+- (void)updateClipboardSyncEnabled:(BOOL)enabled statusMessage:(NSString *)message isError:(BOOL)isError {
+    _clipboardSyncEnabled = enabled;
+    _clipboardStatusMessage = [message copy];
+    _clipboardStatusIsError = isError;
+    if (!self.isViewLoaded) {
+        return;
+    }
+    if (_clipboardSyncSwitch != nil && _clipboardSyncSwitch.isOn != enabled) {
+        [_clipboardSyncSwitch setOn:enabled animated:NO];
+    }
+    if (_clipboardStatusLabel != nil) {
+        _clipboardFeedbackGeneration++;
+        _clipboardStatusLabel.text = message;
+        _clipboardStatusLabel.textColor = isError ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
+        _clipboardStatusLabel.hidden = (message.length == 0);
     }
 }
 

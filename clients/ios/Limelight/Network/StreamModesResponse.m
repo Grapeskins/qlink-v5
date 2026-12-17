@@ -23,6 +23,8 @@ NSString *StreamModeFailureMessage(NSString *reason) {
     BOOL _versionSupported;
     BOOL _successStatus;
     BOOL _manualVideoSupported;
+    BOOL _clipboardSupported;
+    BOOL _clipboardEnabled;
 }
 
 - (void)parseData {
@@ -32,6 +34,8 @@ NSString *StreamModeFailureMessage(NSString *reason) {
     _versionSupported = NO;
     _successStatus = NO;
     _manualVideoSupported = NO;
+    _clipboardSupported = NO;
+    _clipboardEnabled = NO;
     self.statusCode = 0;
     self.statusMessage = NSLocalizedStringFromTable(@"target.error.discovery", @"StreamTarget", nil);
     NSXMLParser *parser = [[NSXMLParser alloc] initWithData:self.data ?: [NSData data]];
@@ -51,6 +55,8 @@ NSString *StreamModeFailureMessage(NSString *reason) {
         _successStatus = [attributes[@"status_code"] isEqualToString:@"200"];
         _versionSupported = [attributes[@"version"] isEqualToString:@"1"];
         _manualVideoSupported = [attributes[@"manual_video_version"] isEqualToString:@"1"];
+        _clipboardSupported = [attributes[@"clipboard_version"] isEqualToString:@"1"];
+        _clipboardEnabled = [attributes[@"clipboard_enabled"] isEqualToString:@"1"];
         if (attributes[@"status_message"].length > 0) {
             self.statusMessage = attributes[@"status_message"];
         }
@@ -84,6 +90,10 @@ NSString *StreamModeFailureMessage(NSString *reason) {
 }
 
 - (BOOL)supportsManualVideo { return self.supportsDisplayModes && _manualVideoSupported; }
+
+- (BOOL)supportsClipboard { return self.supportsDisplayModes && _clipboardSupported; }
+
+- (BOOL)clipboardEnabled { return self.supportsClipboard && _clipboardEnabled; }
 
 - (BOOL)isModeAvailable:(NSString *)mode {
     return self.supportsDisplayModes && [_modes[mode][@"available"] isEqualToString:@"1"];

@@ -1,4 +1,5 @@
 #import "StreamSettingsContainerViewController.h"
+#import "SLClipboardSyncManager.h"
 #import "SLKeyboardFrameTracker.h"
 #import "SettingsViewController.h"
 #import "KeyboardShortcutsViewController.h"
@@ -419,6 +420,7 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
         _settingsStoryboard = storyboard;
         _host = host;
         _onScreenControlsAvailable = YES;
+        _clipboardSyncEnabled = [SLClipboardSyncManager isClipboardSyncEnabled];
     }
     return self;
 }
@@ -528,11 +530,18 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
     _settings.streaming = YES;
     _settings.remoteRoute = self.remoteRoute;
     _settings.onScreenControlsAvailable = self.onScreenControlsAvailable;
+    _settings.clipboardSyncEnabled = self.clipboardSyncEnabled;
     _settings.changeHandler = ^{ if (weakSelf.settingsChanged) weakSelf.settingsChanged(); };
     _settings.customizeGamepadLayoutHandler = ^{ if (weakSelf.customizeGamepadLayoutHandler) weakSelf.customizeGamepadLayoutHandler(); };
     _settings.bitrateInteractionStartedHandler = ^{ if (weakSelf.bitrateInteractionStartedHandler) weakSelf.bitrateInteractionStartedHandler(); };
     _settings.videoSettingsChanged = ^(ManualVideoSettings *settings, ManualVideoFields fields) {
         if (weakSelf.videoSettingsChanged) weakSelf.videoSettingsChanged(settings, fields);
+    };
+    _settings.clipboardSyncChangedHandler = ^(BOOL enabled) {
+        if (weakSelf.clipboardSyncChangedHandler) weakSelf.clipboardSyncChangedHandler(enabled);
+    };
+    _settings.sendClipboardHandler = ^(void (^completion)(NSString *statusMessage, BOOL isError)) {
+        if (weakSelf.sendClipboardHandler) weakSelf.sendClipboardHandler(completion);
     };
     KeyboardShortcutsViewController *shortcuts = [[KeyboardShortcutsViewController alloc] initWithHostPlatform:_host.hostPlatform];
     shortcuts.title = SidebarText(@"sidebar.shortcuts");
@@ -787,6 +796,16 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
 - (void)setRemoteRoute:(BOOL)remoteRoute {
     _remoteRoute = remoteRoute;
     _settings.remoteRoute = remoteRoute;
+}
+
+- (void)setClipboardSyncEnabled:(BOOL)clipboardSyncEnabled {
+    _clipboardSyncEnabled = clipboardSyncEnabled;
+    _settings.clipboardSyncEnabled = clipboardSyncEnabled;
+}
+
+- (void)updateClipboardSyncEnabled:(BOOL)enabled statusMessage:(NSString *)message isError:(BOOL)isError {
+    _clipboardSyncEnabled = enabled;
+    [_settings updateClipboardSyncEnabled:enabled statusMessage:message isError:isError];
 }
 
 - (void)updateManualVideoSettings:(ManualVideoSettings *)settings available:(BOOL)available updating:(BOOL)updating message:(NSString *)message {
