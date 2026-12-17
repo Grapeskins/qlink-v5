@@ -1,4 +1,5 @@
 #import "SLAppSettingsViewController.h"
+#import "SLDiagnosticsLog.h"
 #import "SLLanguageManager.h"
 
 static NSString *ASLocalized(NSString *key) {
@@ -7,7 +8,12 @@ static NSString *ASLocalized(NSString *key) {
 
 typedef NS_ENUM(NSInteger, SLAppSettingsSection) {
     SLAppSettingsSectionLanguage = 0,
-    SLAppSettingsSectionAbout = 1,
+    SLAppSettingsSectionDiagnostics = 1,
+    SLAppSettingsSectionAbout = 2,
+};
+
+typedef NS_ENUM(NSInteger, SLAppSettingsDiagnosticsRow) {
+    SLAppSettingsDiagnosticsRowExportLogs = 0,
 };
 
 typedef NS_ENUM(NSInteger, SLAppSettingsAboutRow) {
@@ -19,6 +25,7 @@ typedef NS_ENUM(NSInteger, SLAppSettingsAboutRow) {
 @implementation SLAppSettingsViewController {
     NSString *_copiedFeedbackText;
     NSUInteger _copiedFeedbackGeneration;
+    BOOL _isExportingLogs;
 }
 
 - (instancetype)init {
@@ -92,16 +99,80 @@ typedef NS_ENUM(NSInteger, SLAppSettingsAboutRow) {
     });
 }
 
+- (void)exportDiagnosticLogsFromIndexPath:(NSIndexPath *)indexPath {
+    if (_isExportingLogs) {
+        return;
+    }
+    _isExportingLogs = YES;
+    [self.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+
+    __weak typeof(self) weakSelf = self;
+    [SLDiagnosticsLog exportRedactedLogFileWithCompletion:^(NSURL * _Nullable fileURL, NSError * _Nullable error) {
+        SLAppSettingsViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        strongSelf->_isExportingLogs = NO;
+        if (strongSelf.isViewLoaded &&
+            indexPath.section < strongSelf.tableView.numberOfSections &&
+            indexPath.row < [strongSelf.tableView numberOfRowsInSection:indexPath.section]) {
+            [strongSelf.tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+        }
+
+        if (strongSelf.viewIfLoaded.window == nil ||
+            strongSelf.isBeingDismissed ||
+            strongSelf.navigationController.isBeingDismissed ||
+            strongSelf.presentedViewController != nil) {
+            return;
+        }
+
+        if (error != nil || fileURL == nil) {
+            NSString *message = error.localizedDescription.length > 0
+                ? error.localizedDescription
+                : ASLocalized(@"app_settings.diagnostics.export_failed.message");
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:ASLocalized(@"app_settings.diagnostics.export_failed.title")
+                                                                           message:message
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:ASLocalized(@"ok")
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:nil]];
+            [strongSelf presentViewController:alert animated:YES completion:nil];
+            return;
+        }
+
+        UIActivityViewController *activityVC = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL]
+                                                                                 applicationActivities:nil];
+        UIPopoverPresentationController *popover = activityVC.popoverPresentationController;
+        if (popover != nil) {
+            UITableViewCell *anchorCell = [strongSelf.tableView cellForRowAtIndexPath:indexPath];
+            if (anchorCell != nil && anchorCell.window != nil) {
+                popover.sourceView = anchorCell;
+                popover.sourceRect = anchorCell.bounds;
+            } else {
+                popover.sourceView = strongSelf.view;
+                popover.sourceRect = CGRectMake(CGRectGetMidX(strongSelf.view.bounds),
+                                                CGRectGetMidY(strongSelf.view.bounds),
+                                                1.0,
+                                                1.0);
+            }
+            popover.permittedArrowDirections = UIPopoverArrowDirectionAny;
+        }
+        [strongSelf presentViewController:activityVC animated:YES completion:nil];
+    }];
+}
+
 #pragma mark - UITableViewDataSource
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 3;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch ((SLAppSettingsSection)section) {
         case SLAppSettingsSectionLanguage:
             return ASLocalized(@"app_settings.section.language");
+        case SLAppSettingsSectionDiagnostics:
+            return ASLocalized(@"app_settings.section.diagnostics");
         case SLAppSettingsSectionAbout:
             return ASLocalized(@"app_settings.section.about");
     }
@@ -112,6 +183,8 @@ typedef NS_ENUM(NSInteger, SLAppSettingsAboutRow) {
     switch ((SLAppSettingsSection)section) {
         case SLAppSettingsSectionLanguage:
             return ASLocalized(@"app_settings.language.footer");
+        case SLAppSettingsSectionDiagnostics:
+            return ASLocalized(@"app_settings.diagnostics.footer");
         case SLAppSettingsSectionAbout:
             return _copiedFeedbackText ?: ASLocalized(@"app_settings.about.footer");
     }
@@ -122,6 +195,8 @@ typedef NS_ENUM(NSInteger, SLAppSettingsAboutRow) {
     switch ((SLAppSettingsSection)section) {
         case SLAppSettingsSectionLanguage:
             return 3;
+        case SLAppSettingsSectionDiagnostics:
+            return 1;
         case SLAppSettingsSectionAbout:
             return 3;
     }
@@ -163,6 +238,29 @@ typedef NS_ENUM(NSInteger, SLAppSettingsAboutRow) {
         return cell;
     }
 
+    if (indexPath.section == SLAppSettingsSectionDiagnostics) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+        cell.imageView.image = [UIImage systemImageNamed:@"square.and.arrow.up"];
+        cell.textLabel.text = ASLocalized(@"app_settings.diagnostics.export_logs");
+        cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+        cell.detailTextLabel.numberOfLines = 0;
+        cell.accessibilityIdentifier = @"app-settings-export-logs";
+
+        if (_isExportingLogs) {
+            cell.detailTextLabel.text = ASLocalized(@"app_settings.diagnostics.export_logs.exporting");
+            UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+            [spinner startAnimating];
+            cell.accessoryView = spinner;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else {
+            cell.detailTextLabel.text = ASLocalized(@"app_settings.diagnostics.export_logs.subtitle");
+            cell.accessoryView = nil;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        }
+        return cell;
+    }
+
     UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
     switch ((SLAppSettingsAboutRow)indexPath.row) {
         case SLAppSettingsAboutRowApp:
@@ -198,6 +296,13 @@ typedef NS_ENUM(NSInteger, SLAppSettingsAboutRow) {
         [SLLanguageManager.sharedManager setSelectedLanguageOption:chosen];
         [self updateLocalizedChrome];
         [self.tableView reloadData];
+        return;
+    }
+
+    if (indexPath.section == SLAppSettingsSectionDiagnostics) {
+        if (indexPath.row == SLAppSettingsDiagnosticsRowExportLogs) {
+            [self exportDiagnosticLogsFromIndexPath:indexPath];
+        }
         return;
     }
 

@@ -140,6 +140,13 @@
 "app_settings.language.zh_hans" = "简体中文";
 "app_settings.language.en" = "English";
 "app_settings.language.footer" = "切换后立即生效，部分系统控件将在下次启动时生效。";
+"app_settings.section.diagnostics" = "诊断";
+"app_settings.diagnostics.export_logs" = "导出日志";
+"app_settings.diagnostics.export_logs.subtitle" = "分享已脱敏的应用与网络诊断日志";
+"app_settings.diagnostics.export_logs.exporting" = "正在生成日志…";
+"app_settings.diagnostics.footer" = "导出前会自动脱敏串流密钥、组网口令、密码与网络密钥等敏感信息。";
+"app_settings.diagnostics.export_failed.title" = "导出日志失败";
+"app_settings.diagnostics.export_failed.message" = "无法生成诊断日志文件，请稍后重试。";
 "app_settings.section.about" = "关于";
 "app_settings.about.app" = "应用";
 "app_settings.about.version" = "版本号";
