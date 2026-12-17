@@ -50,6 +50,7 @@ jobs:
             openssl@4 \
             opus \
             pkgconf \
+            protobuf \
             sdl3
 
       - name: Install Desktop Dependencies and Run Unit Tests
@@ -70,6 +71,19 @@ jobs:
             GOARCH=arm64 \
             MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
             go build -mod=readonly -trimpath -ldflags='-s -w' -o bin/side-lantern-tsnet .
+
+      - name: Test and Build Embedded EasyTier (side-lantern-easytier)
+        working-directory: desktop/native/easytier
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable
+          rustup default stable
+          export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}"
+          cargo test --locked
+          cargo build --locked --release --target aarch64-apple-darwin
+          mkdir -p bin
+          cp target/aarch64-apple-darwin/release/side-lantern-easytier bin/side-lantern-easytier
+          chmod +x bin/side-lantern-easytier
 
       - name: Build Sunshine Engine (arm64, macOS 15.0+)
         run: |
@@ -207,6 +221,7 @@ jobs:
             --electron-app desktop/node_modules/electron/dist/Electron.app
             --engine-app cmake-build-sidelantern/Sunshine.app
             --tsnet-bin desktop/native/tsnet/bin/side-lantern-tsnet
+            --easytier-bin desktop/native/easytier/bin/side-lantern-easytier
             --player-bin cmake-build-player/sidelantern-player
             --output-dir desktop/dist/macos
           )
@@ -229,6 +244,7 @@ jobs:
             "${APP_BUNDLE}/Contents/MacOS/SideLantern"
             "${ENGINE_DIR}/MacOS/Sunshine"
             "${ENGINE_DIR}/MacOS/side-lantern-tsnet"
+            "${ENGINE_DIR}/MacOS/side-lantern-easytier"
             "${PLAYER_DIR}/sidelantern-player"
           )
           for bin in "${required_bins[@]}"; do

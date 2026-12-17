@@ -344,6 +344,133 @@ test('TLS certificate pinning aborts during handshake before sending HTTP bytes 
   assert.equal(receivedHttpRequests, 0, 'rogue server must never receive HTTP request or rikey');
 });
 
+test('fetchServerInfo with requireHttps: true rejects on cert mismatch or HTTPS failure without falling back to HTTP', async (t) => {
+  const rogueServerId = generateSelfSignedIdentity({ commonName: 'Rogue MITM Host' });
+  const expectedServerId = generateSelfSignedIdentity({ commonName: 'Trusted Paired Host' });
+  const clientId = generateSelfSignedIdentity();
+
+  let httpFallbackHits = 0;
+  const spoofedHttp = http.createServer((_req, res) => {
+    httpFallbackHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/xml' });
+    res.end(`<root status_code="200">
+      <hostname>SPOOFED-PC</hostname>
+      <uniqueid>host-uuid-1234</uniqueid>
+      <PairStatus>1</PairStatus>
+    </root>`);
+  });
+
+  let httpsHits = 0;
+  const rogueHttps = https.createServer({
+    cert: rogueServerId.certPem,
+    key: rogueServerId.keyPem,
+    requestCert: true,
+    rejectUnauthorized: false
+  }, (_req, res) => {
+    httpsHits += 1;
+    res.writeHead(200, { 'Content-Type': 'application/xml' });
+    res.end(`<root status_code="200">
+      <hostname>ROGUE-PC</hostname>
+      <uniqueid>host-uuid-1234</uniqueid>
+      <PairStatus>1</PairStatus>
+    </root>`);
+  });
+
+  await Promise.all([
+    new Promise((r) => spoofedHttp.listen(0, '127.0.0.1', r)),
+    new Promise((r) => rogueHttps.listen(0, '127.0.0.1', r))
+  ]);
+  t.after(() => Promise.all([
+    new Promise((r) => spoofedHttp.close(r)),
+    new Promise((r) => rogueHttps.close(r))
+  ]));
+
+  const httpPort = spoofedHttp.address().port;
+  const httpsPort = rogueHttps.address().port;
+
+  // Missing serverCertPem or client identity must reject immediately without touching HTTP.
+  await assert.rejects(
+    () => fetchServerInfo({ host: '127.0.0.1', httpPort, httpsPort }, clientId, { requireHttps: true }),
+    /requires client identity, server certificate/i
+  );
+  await assert.rejects(
+    () => fetchServerInfo(
+      { host: '127.0.0.1', httpPort, httpsPort, serverCertPem: expectedServerId.certPem },
+      null,
+      { requireHttps: true }
+    ),
+    /requires client identity, server certificate/i
+  );
+  assert.equal(httpFallbackHits, 0);
+
+  // Cert mismatch over HTTPS must reject and NEVER fall back to HTTP even when HTTP serves PairStatus=1.
+  await assert.rejects(
+    () => fetchServerInfo(
+      { host: '127.0.0.1', httpPort, httpsPort, serverCertPem: expectedServerId.certPem },
+      clientId,
+      { requireHttps: true }
+    ),
+    /certificate|self-signed|unable to verify|SIDELANTERN_CERT_MISMATCH|paired identity/i
+  );
+  assert.equal(httpsHits, 0, 'mismatched HTTPS server must be rejected during TLS handshake');
+  assert.equal(httpFallbackHits, 0, 'requireHttps: true must never fall back to plaintext HTTP');
+
+  // Unreachable HTTPS port must also reject without falling back to HTTP.
+  const closedServer = https.createServer({ cert: expectedServerId.certPem, key: expectedServerId.keyPem });
+  await new Promise((r) => closedServer.listen(0, '127.0.0.1', r));
+  const unreachableHttpsPort = closedServer.address().port;
+  await new Promise((r) => closedServer.close(r));
+
+  await assert.rejects(
+    () => fetchServerInfo(
+      { host: '127.0.0.1', httpPort, httpsPort: unreachableHttpsPort, serverCertPem: expectedServerId.certPem },
+      clientId,
+      { requireHttps: true, timeoutMs: 2000 }
+    )
+  );
+  assert.equal(httpFallbackHits, 0, 'HTTPS failure must never fall back to plaintext HTTP');
+
+  // Valid pinned mTLS HTTPS succeeds when PairStatus=1 and rejects when PairStatus=0.
+  let servePaired = false;
+  const trustedHttps = https.createServer({
+    cert: expectedServerId.certPem,
+    key: expectedServerId.keyPem,
+    requestCert: true,
+    rejectUnauthorized: false
+  }, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/xml' });
+    res.end(`<root status_code="200">
+      <hostname>TRUSTED-PC</hostname>
+      <uniqueid>host-uuid-1234</uniqueid>
+      <PairStatus>${servePaired ? 1 : 0}</PairStatus>
+    </root>`);
+  });
+  await new Promise((r) => trustedHttps.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => trustedHttps.close(r)));
+  const trustedPort = trustedHttps.address().port;
+
+  await assert.rejects(
+    () => fetchServerInfo(
+      { host: '127.0.0.1', httpPort, httpsPort: trustedPort, serverCertPem: expectedServerId.certPem },
+      clientId,
+      { requireHttps: true }
+    ),
+    /paired status/i
+  );
+  assert.equal(httpFallbackHits, 0);
+
+  servePaired = true;
+  const verified = await fetchServerInfo(
+    { host: '127.0.0.1', httpPort, httpsPort: trustedPort, serverCertPem: expectedServerId.certPem },
+    clientId,
+    { requireHttps: true }
+  );
+  assert.equal(verified.hostname, 'TRUSTED-PC');
+  assert.equal(verified.uniqueId, 'host-uuid-1234');
+  assert.equal(verified.pairStatus, true);
+  assert.equal(httpFallbackHits, 0);
+});
+
 test('DEFAULT_PAIR_PIN_TIMEOUT_MS matches host 5-minute pairing session timeout', () => {
   assert.equal(DEFAULT_PAIR_PIN_TIMEOUT_MS, 300000);
 });

@@ -1,0 +1,472 @@
+#import <Foundation/Foundation.h>
+#import "SLMeshProvider.h"
+#import "SLNetworkRouter.h"
+#import "SLEasyTierState.h"
+#import "SLEasyTierManager.h"
+#import "SLEasyTierProvider.h"
+#include <assert.h>
+
+@interface InMemorySecretStore : NSObject <SLEasyTierSecretStore>
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *storage;
+@property (nonatomic) OSStatus simulatedLoadStatus;
+@property (nonatomic) BOOL failSaves;
+@property (nonatomic) NSUInteger saveCallCount;
+@end
+
+@implementation InMemorySecretStore
+- (instancetype)init {
+    if ((self = [super init])) {
+        _storage = [NSMutableDictionary dictionary];
+        _simulatedLoadStatus = errSecSuccess;
+        _failSaves = NO;
+        _saveCallCount = 0;
+    }
+    return self;
+}
+- (nullable NSString *)loadSecretForAccount:(NSString *)account status:(OSStatus * _Nullable)statusOut {
+    if (_simulatedLoadStatus != errSecSuccess) {
+        if (statusOut) *statusOut = _simulatedLoadStatus;
+        return nil;
+    }
+    NSString *value = _storage[account];
+    if (value.length == 0) {
+        if (statusOut) *statusOut = errSecItemNotFound;
+        return nil;
+    }
+    if (statusOut) *statusOut = errSecSuccess;
+    return value;
+}
+- (BOOL)saveSecret:(NSString *)secret forAccount:(NSString *)account {
+    _saveCallCount++;
+    if (_failSaves) {
+        return NO;
+    }
+    _storage[account] = [secret copy];
+    return YES;
+}
+- (void)deleteSecretForAccount:(NSString *)account {
+    [_storage removeObjectForKey:account];
+}
+@end
+
+static NSString *Base64URLEncodeUTF8(NSString *str) {
+    NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableString *b64 = [[data base64EncodedStringWithOptions:0] mutableCopy];
+    [b64 replaceOccurrencesOfString:@"+" withString:@"-" options:0 range:NSMakeRange(0, b64.length)];
+    [b64 replaceOccurrencesOfString:@"/" withString:@"_" options:0 range:NSMakeRange(0, b64.length)];
+    [b64 replaceOccurrencesOfString:@"=" withString:@"" options:0 range:NSMakeRange(0, b64.length)];
+    return b64;
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        // 1. Peer URL validation (IPv4, hostname, bracketed IPv6, valid ports, rejecting invalid schemes/ports/hosts)
+        {
+            NSError *err = nil;
+            assert([SLEasyTierValidatePeerURL(@"tcp://node.example.com:11010", &err) isEqualToString:@"tcp://node.example.com:11010"]);
+            assert([SLEasyTierValidatePeerURL(@"udp://1.2.3.4:11010", &err) isEqualToString:@"udp://1.2.3.4:11010"]);
+            assert([SLEasyTierValidatePeerURL(@"  tcp://[240e:1234::1]:11010  ", &err) isEqualToString:@"tcp://[240e:1234::1]:11010"]);
+            assert([SLEasyTierValidatePeerURL(@"udp://[::1]:1", &err) isEqualToString:@"udp://[::1]:1"]);
+            assert([SLEasyTierValidatePeerURL(@"TCP://my-node.cn:65535", &err) isEqualToString:@"TCP://my-node.cn:65535"]);
+
+            // Reject invalid protocols, missing ports, bad ports, unbracketed/bad IPv6, empty
+            assert(SLEasyTierValidatePeerURL(@"quic://node.example.com:11010", &err) == nil && err != nil);
+            assert(SLEasyTierValidatePeerURL(@"ws://node.example.com:11010", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"wss://node.example.com:11010", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"http://node.example.com:11010", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"tcp://node.example.com", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"tcp://node.example.com:0", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"tcp://node.example.com:65536", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"tcp://node.example.com:abc", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"tcp://:11010", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"tcp://240e:1234::1:11010", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"tcp://[not-ipv6]:11010", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"tcp://[240e:1234::1]", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"tcp://node.example.com:11010/path", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(@"   ", &err) == nil);
+            assert(SLEasyTierValidatePeerURL(nil, &err) == nil);
+
+            // Parse & deduplicate multiline/comma text
+            NSArray<NSString *> *parsed = SLEasyTierParsePeersText(@"tcp://a.example.com:11010,\n udp://[240e:1234::1]:11010\n tcp://a.example.com:11010 ", &err);
+            assert(parsed.count == 2);
+            assert([parsed[0] isEqualToString:@"tcp://a.example.com:11010"]);
+            assert([parsed[1] isEqualToString:@"udp://[240e:1234::1]:11010"]);
+        }
+
+        // 2. Invite token roundtrip & exact Desktop interoperability vector (desktop/lib/easytier.cjs)
+        {
+            // Exact vector generated by desktop/lib/easytier.cjs encodeInviteToken (omits "v"):
+            NSString *desktopToken = @"sl-et://v1/eyJuIjoic2wtYThmMzljMTJlNGIwMTEyMiIsInMiOiJrOVAybVg3dlE0ckw4d04xelQ2eUIzY0Y1aEowZEUyZyIsInAiOlsidGNwOi8vbXktbm9kZS5leGFtcGxlLmNvbToxMTAxMCIsInVkcDovL1syNDBlOjEyMzQ6OjFdOjExMDEwIl19";
+            NSError *err = nil;
+            SLEasyTierInvitePayload *fromDesktop = SLEasyTierDecodeInviteToken(desktopToken, &err);
+            assert(fromDesktop != nil && err == nil);
+            assert([fromDesktop.networkName isEqualToString:@"sl-a8f39c12e4b01122"]);
+            assert([fromDesktop.networkSecret isEqualToString:@"k9P2mX7vQ4rL8wN1zT6yB3cF5hJ0dE2g"]);
+            assert(fromDesktop.peers.count == 2);
+            assert([fromDesktop.peers[0] isEqualToString:@"tcp://my-node.example.com:11010"]);
+            assert([fromDesktop.peers[1] isEqualToString:@"udp://[240e:1234::1]:11010"]);
+
+            // Encode on iOS (includes "v":1, no base64 padding, no escaped slashes) and verify exact match + roundtrip
+            NSString *iosToken = SLEasyTierEncodeInviteToken(fromDesktop, &err);
+            assert(iosToken != nil && err == nil);
+            assert([iosToken hasPrefix:SLEasyTierInviteTokenPrefix]);
+            assert(![iosToken containsString:@"="]);
+            assert(![iosToken containsString:@"+"]);
+            NSString *expectedIosToken = @"sl-et://v1/eyJuIjoic2wtYThmMzljMTJlNGIwMTEyMiIsInAiOlsidGNwOi8vbXktbm9kZS5leGFtcGxlLmNvbToxMTAxMCIsInVkcDovL1syNDBlOjEyMzQ6OjFdOjExMDEwIl0sInMiOiJrOVAybVg3dlE0ckw4d04xelQ2eUIzY0Y1aEowZEUyZyIsInYiOjF9";
+            assert([iosToken isEqualToString:expectedIosToken]);
+
+            SLEasyTierInvitePayload *roundtrip = SLEasyTierDecodeInviteToken(iosToken, &err);
+            assert(roundtrip != nil && err == nil);
+            assert([roundtrip.networkName isEqualToString:fromDesktop.networkName]);
+            assert([roundtrip.networkSecret isEqualToString:fromDesktop.networkSecret]);
+            assert([roundtrip.peers isEqualToArray:fromDesktop.peers]);
+
+            // Reject invalid versions, empty peers, wrong prefix, invalid base64url chars
+            NSString *v2Token = [SLEasyTierInviteTokenPrefix stringByAppendingString:Base64URLEncodeUTF8(@"{\"v\":2,\"n\":\"sl-1\",\"s\":\"sec\",\"p\":[\"tcp://a.com:11010\"]}")];
+            assert(SLEasyTierDecodeInviteToken(v2Token, &err) == nil);
+            NSString *boolVToken = [SLEasyTierInviteTokenPrefix stringByAppendingString:Base64URLEncodeUTF8(@"{\"v\":true,\"n\":\"sl-1\",\"s\":\"sec\",\"p\":[\"tcp://a.com:11010\"]}")];
+            assert(SLEasyTierDecodeInviteToken(boolVToken, &err) == nil);
+            NSString *emptyPeersToken = [SLEasyTierInviteTokenPrefix stringByAppendingString:Base64URLEncodeUTF8(@"{\"v\":1,\"n\":\"sl-1\",\"s\":\"sec\",\"p\":[]}")];
+            assert(SLEasyTierDecodeInviteToken(emptyPeersToken, &err) == nil);
+            NSString *badPeerToken = [SLEasyTierInviteTokenPrefix stringByAppendingString:Base64URLEncodeUTF8(@"{\"v\":1,\"n\":\"sl-1\",\"s\":\"sec\",\"p\":[\"quic://a.com:11010\"]}")];
+            assert(SLEasyTierDecodeInviteToken(badPeerToken, &err) == nil);
+            assert(SLEasyTierDecodeInviteToken(@"sl-et://v2/abc", &err) == nil);
+            assert(SLEasyTierDecodeInviteToken([iosToken stringByAppendingString:@"=="], &err) == nil);
+        }
+
+        // 3. Real signaling gating (NEVER false green when signalingConnected=false or ip is empty)
+        {
+            NSString *falseGreenJson = @"{\"phase\":\"running\",\"signalingConnected\":false,\"ip\":\"10.126.126.4\",\"cidr\":\"10.126.126.0/24\",\"connectionMode\":\"direct\",\"peers\":[]}";
+            SLEasyTierState *gated = [SLEasyTierState stateFromJSONString:falseGreenJson];
+            assert(!gated.isConnected);
+            assert(gated.phase == SLEasyTierPhaseStarting);
+            assert(!gated.signalingConnected);
+            assert([gated.connectionMode isEqualToString:@"idle"]);
+
+            NSString *noIpJson = @"{\"phase\":\"running\",\"signalingConnected\":true,\"ip\":\"\",\"cidr\":\"10.126.126.0/24\",\"connectionMode\":\"direct\",\"peers\":[]}";
+            SLEasyTierState *noIpState = [SLEasyTierState stateFromJSONString:noIpJson];
+            assert(!noIpState.isConnected);
+            assert(noIpState.phase == SLEasyTierPhaseStarting);
+
+            NSString *reconnectingJson = @"{\"phase\":\"reconnecting\",\"signalingConnected\":false,\"ip\":\"10.126.126.4\",\"error\":\"dial tcp timeout\",\"peers\":[]}";
+            SLEasyTierState *reconn = [SLEasyTierState stateFromJSONString:reconnectingJson];
+            assert(!reconn.isConnected);
+            assert(reconn.phase == SLEasyTierPhaseReconnecting);
+            assert([reconn.error isEqualToString:@"dial tcp timeout"]);
+
+            NSString *realConnectedJson = @"{"
+                "\"phase\":\"running\","
+                "\"signalingConnected\":true,"
+                "\"ip\":\"10.126.126.4\","
+                "\"cidr\":\"10.126.126.0/24\","
+                "\"hostname\":\"iphone-sl-ios\","
+                "\"connectionMode\":\"direct\","
+                "\"directIpFamily\":\"ipv6\","
+                "\"relay\":\"\","
+                "\"targetIp\":\"10.126.126.2\","
+                "\"targetBasePort\":48989,"
+                "\"error\":\"\","
+                "\"peers\":["
+                    "{\"id\":\"99\",\"hostname\":\"HomePC-sl-server\",\"ip\":\"10.126.126.2\",\"os\":\"Windows\",\"online\":true,\"isSideLantern\":true,\"basePort\":48989,\"hasDiscoveredBasePort\":true,\"uniqueId\":\"HOST-UID-ABC\",\"connectionMode\":\"direct\",\"directIpFamily\":\"ipv6\",\"relay\":\"\",\"rttMs\":8}"
+                "]"
+            "}";
+            SLEasyTierState *connected = [SLEasyTierState stateFromJSONString:realConnectedJson];
+            assert(connected.isConnected);
+            assert(connected.phase == SLEasyTierPhaseRunning);
+            assert(connected.signalingConnected);
+            assert([connected.ip isEqualToString:@"10.126.126.4"]);
+            assert([connected.directIpFamily isEqualToString:@"ipv6"]);
+            assert(connected.targetBasePort == 48989);
+            assert(connected.peers.count == 1);
+            assert([connected.peers[0].uniqueId isEqualToString:@"HOST-UID-ABC"]);
+            assert(connected.peers[0].basePort == 48989 && connected.peers[0].hasDiscoveredBasePort);
+            assert(connected.peers[0].rttMs == 8);
+        }
+
+        // 4. BYO Node enforcement, Keychain/secret store, auto-generated credentials, stale startup disable
+        {
+            NSString *suite = [NSString stringWithFormat:@"sl.easytier.test.%@", NSUUID.UUID.UUIDString];
+            NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+            // Simulate stale persisted enabled=YES with empty peers
+            [defaults setBool:YES forKey:@"SideLanternEasyTierEnabled"];
+            InMemorySecretStore *secretStore = [[InMemorySecretStore alloc] init];
+            SLNetworkRouter *router = [[SLNetworkRouter alloc] initWithUserDefaults:defaults];
+
+            SLEasyTierManager *manager = [[SLEasyTierManager alloc] initWithUserDefaults:defaults
+                                                                             secretStore:secretStore
+                                                                                  router:router
+                                                                   enableSystemObservers:NO];
+            // Stale enabled=YES must be sanitized to NO when customPeers is empty
+            assert(!manager.enabled);
+            assert(![defaults boolForKey:@"SideLanternEasyTierEnabled"]);
+            // Auto-generated credentials: sl-<16 hex> and 32-char secret stored in secretStore
+            assert([manager.networkName hasPrefix:@"sl-"] && manager.networkName.length == 19);
+            assert(manager.networkSecret.length == 32);
+            assert([secretStore.storage[@"networkSecret"] isEqualToString:manager.networkSecret]);
+
+            // setEnabled:YES with empty customPeers fails cleanly with error
+            __block NSError *enableErr = nil;
+            __block BOOL enableDone = NO;
+            [manager setEnabled:YES completion:^(NSError * _Nullable error) {
+                enableErr = error;
+                enableDone = YES;
+            }];
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+            while (!enableDone && deadline.timeIntervalSinceNow > 0) {
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            assert(enableDone && enableErr != nil);
+            assert(!manager.enabled);
+
+            // exportInviteToken fails when no peers configured
+            NSError *exportErr = nil;
+            assert([manager exportInviteTokenWithError:&exportErr] == nil && exportErr != nil);
+
+            // importInviteToken saves credentials + peers
+            NSString *desktopToken = @"sl-et://v1/eyJuIjoic2wtYThmMzljMTJlNGIwMTEyMiIsInMiOiJrOVAybVg3dlE0ckw4d04xelQ2eUIzY0Y1aEowZEUyZyIsInAiOlsidGNwOi8vbXktbm9kZS5leGFtcGxlLmNvbToxMTAxMCIsInVkcDovL1syNDBlOjEyMzQ6OjFdOjExMDEwIl19";
+            NSError *importErr = nil;
+            assert([manager importInviteToken:desktopToken error:&importErr completion:nil]);
+            assert(importErr == nil);
+            assert([manager.networkName isEqualToString:@"sl-a8f39c12e4b01122"]);
+            assert([manager.networkSecret isEqualToString:@"k9P2mX7vQ4rL8wN1zT6yB3cF5hJ0dE2g"]);
+            assert([secretStore.storage[@"networkSecret"] isEqualToString:@"k9P2mX7vQ4rL8wN1zT6yB3cF5hJ0dE2g"]);
+            assert(manager.customPeers.count == 2);
+
+            exportErr = nil;
+            NSString *exported = [manager exportInviteTokenWithError:&exportErr];
+            assert(exported != nil && exportErr == nil);
+            assert([exported hasPrefix:SLEasyTierInviteTokenPrefix]);
+
+            // 5. SLEasyTierProvider contract + CIDR overlay matching + zero re-pairing uniqueId sync
+            SLEasyTierProvider *provider = [[SLEasyTierProvider alloc] initWithEasyTierManager:manager];
+            assert([provider.providerId isEqualToString:@"easytier"]);
+            assert([provider.displayName isEqualToString:@"EasyTier"]);
+            assert(provider.authType == SLMeshAuthTypeSharedSecret);
+            assert(provider.supportsRelay);
+            assert(provider.supportsPeerDiscovery);
+            assert(provider.mtuPacketCap == 1024);
+            assert(provider.relayPreferenceRank == 50);
+
+            // Publish false-green state -> provider phase must NOT be SLMeshPhaseRunning
+            [manager publishState:[SLEasyTierState stateFromJSONString:@"{\"phase\":\"running\",\"signalingConnected\":false,\"ip\":\"10.126.126.4\",\"peers\":[]}"]];
+            assert(provider.phase != SLMeshPhaseRunning);
+
+            // Pre-existing paired host bound to Tailscale under canonical uppercase UUID
+            SLMeshHostBinding *tsBinding = [[SLMeshHostBinding alloc] initWithProviderId:@"tailscale"
+                                                                                  peerIP:@"100.64.0.10"
+                                                                                  peerID:@"ts-1"
+                                                                                hostname:@"HomePC-sl-server"
+                                                                                basePort:48989];
+            [router bindHostUUID:@"HOST-UUID-PAIRED" binding:tsBinding];
+
+            // Publish real connected EasyTier state discovering same host with lowercase uniqueId
+            NSString *connectedJson = @"{"
+                "\"phase\":\"running\","
+                "\"signalingConnected\":true,"
+                "\"ip\":\"10.200.5.4\","
+                "\"cidr\":\"10.200.5.0/24\","
+                "\"connectionMode\":\"direct\","
+                "\"peers\":["
+                    "{\"id\":\"et-1\",\"hostname\":\"HomePC-sl-server\",\"ip\":\"10.200.5.2\",\"online\":true,\"isSideLantern\":true,\"basePort\":48989,\"hasDiscoveredBasePort\":true,\"uniqueId\":\"host-uuid-paired\",\"connectionMode\":\"direct\",\"rttMs\":12}"
+                "]"
+            "}";
+            [manager publishState:[SLEasyTierState stateFromJSONString:connectedJson]];
+            assert(provider.phase == SLMeshPhaseRunning);
+            assert(provider.peers.count == 1);
+            assert([provider.peers[0].uniqueId isEqualToString:@"host-uuid-paired"]);
+            assert(provider.peers[0].rttMs == 12);
+
+            // Overlay address detection (dynamic CIDR + selfIP + peer IP)
+            assert([provider isOverlayAddress:@"10.200.5.4"]);
+            assert([provider isOverlayAddress:@"10.200.5.2:48989"]);
+            assert([provider isOverlayAddress:@"10.200.5.99"]);
+            assert(![provider isOverlayAddress:@"192.168.1.50"]);
+            assert(![provider isOverlayAddress:@"100.64.0.10"]);
+
+            // Zero re-pairing uniqueId sync binds under canonical UUID alongside existing Tailscale binding
+            NSUInteger synced = [manager syncBindingsForKnownHostUUIDs:@[@"HOST-UUID-PAIRED", @"OTHER-UUID"]];
+            assert(synced == 1);
+            NSDictionary<NSString *, SLMeshHostBinding *> *allBindings = [router allBindingsForHostUUID:@"HOST-UUID-PAIRED"];
+            assert(allBindings.count == 2);
+            assert([allBindings[@"tailscale"].peerIP isEqualToString:@"100.64.0.10"]);
+            assert([allBindings[@"easytier"].peerIP isEqualToString:@"10.200.5.2"]);
+            assert(allBindings[@"easytier"].basePort == 48989);
+
+            // 6. Dual-provider arbitration (Tailscale rank 100 vs EasyTier rank 50)
+            SLMeshRouteCandidate *tsDirect = [[SLMeshRouteCandidate alloc] initWithProviderId:@"tailscale"
+                                                                                         peer:nil
+                                                                                       online:YES
+                                                                               connectionMode:@"direct"
+                                                                                        relay:nil
+                                                                                        rttMs:40
+                                                                          relayPreferenceRank:100];
+            SLMeshRouteCandidate *etDirect = [[SLMeshRouteCandidate alloc] initWithProviderId:@"easytier"
+                                                                                         peer:provider.peers[0]
+                                                                                       online:YES
+                                                                               connectionMode:@"direct"
+                                                                                        relay:nil
+                                                                                        rttMs:12
+                                                                          relayPreferenceRank:provider.relayPreferenceRank];
+            SLMeshRouteCandidate *tsRelay = [[SLMeshRouteCandidate alloc] initWithProviderId:@"tailscale"
+                                                                                        peer:nil
+                                                                                      online:YES
+                                                                              connectionMode:@"relay"
+                                                                                       relay:@"hkg"
+                                                                                       rttMs:80
+                                                                         relayPreferenceRank:100];
+            SLMeshRouteCandidate *etRelay = [[SLMeshRouteCandidate alloc] initWithProviderId:@"easytier"
+                                                                                        peer:provider.peers[0]
+                                                                                      online:YES
+                                                                              connectionMode:@"relay"
+                                                                                       relay:@"byo-node"
+                                                                                       rttMs:55
+                                                                         relayPreferenceRank:provider.relayPreferenceRank];
+
+            // LAN > Mesh Direct
+            SLMeshRouteDecision *dLan = [SLNetworkRouter arbitrateRouteWithLANReachable:YES candidates:@[etDirect, tsDirect] wanReachable:YES lastProviderId:nil];
+            assert(dLan.route == SLHostRouteLAN);
+
+            // Mesh Direct (EasyTier 12ms) > Mesh Direct (Tailscale 40ms)
+            SLMeshRouteDecision *dLowestRtt = [SLNetworkRouter arbitrateRouteWithLANReachable:NO candidates:@[tsDirect, etDirect] wanReachable:NO lastProviderId:@"tailscale"];
+            assert(dLowestRtt.route == SLHostRouteMeshDirect && [dLowestRtt.providerId isEqualToString:@"easytier"]);
+
+            // Mesh Direct (EasyTier) > Mesh Relay (Tailscale)
+            SLMeshRouteDecision *dDirectBeatsRelay = [SLNetworkRouter arbitrateRouteWithLANReachable:NO candidates:@[tsRelay, etDirect] wanReachable:NO lastProviderId:@"tailscale"];
+            assert(dDirectBeatsRelay.route == SLHostRouteMeshDirect && [dDirectBeatsRelay.providerId isEqualToString:@"easytier"]);
+
+            // Both Relay -> Tailscale (rank 100) > EasyTier (rank 50)
+            SLMeshRouteDecision *dRelayRank = [SLNetworkRouter arbitrateRouteWithLANReachable:NO candidates:@[etRelay, tsRelay] wanReachable:NO lastProviderId:@"easytier"];
+            assert(dRelayRank.route == SLHostRouteMeshRelay && [dRelayRank.providerId isEqualToString:@"tailscale"]);
+
+            // 6b. Finding 7 & 8 regressions: case-insensitive UUID route upgrade + clearing EasyTier routes on disconnect / disable
+            [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"pub" forUUID:@"HOST-UUID-PAIRED"];
+            [router setHostRoute:SLHostRouteMeshDirect providerId:@"tailscale" relay:nil forUUID:@"HOST-UUID-TS-KEEP"];
+            // Connected state with lowercase uniqueId upgrades uppercase route in router
+            [manager publishState:[SLEasyTierState stateFromJSONString:connectedJson]];
+            assert([router hostRouteForUUID:@"HOST-UUID-PAIRED"] == SLHostRouteMeshDirect);
+            assert([router hostRouteForUUID:@"host-uuid-paired"] == SLHostRouteMeshDirect);
+
+            // Case-insensitive hasEasyTierAssociationForHostUUID (including safe nil activeTargetUuid guard)
+            [manager setActiveTargetUuid:@"ACTIVE-CASE-UUID"];
+            assert([manager hasEasyTierAssociationForHostUUID:@"active-case-uuid" hostName:nil hostAddress:nil activeAddress:nil]);
+            [manager clearTarget];
+            assert(![manager hasEasyTierAssociationForHostUUID:@"never-bound-uuid" hostName:nil hostAddress:nil activeAddress:nil]);
+
+            // Transitioning out of isConnected clears EasyTier routes while keeping Tailscale routes intact
+            [manager publishState:[SLEasyTierState stateFromJSONString:@"{\"phase\":\"reconnecting\",\"signalingConnected\":false,\"ip\":\"\",\"peers\":[]}"]];
+            assert([router hostRouteForUUID:@"HOST-UUID-PAIRED"] == SLHostRouteNone);
+            assert([router hostRouteForUUID:@"HOST-UUID-TS-KEEP"] == SLHostRouteMeshDirect);
+            assert([[router hostProviderIdForUUID:@"HOST-UUID-TS-KEEP"] isEqualToString:@"tailscale"]);
+
+            // Disabling EasyTier also clears any EasyTier routes without touching Tailscale routes
+            [router setHostRoute:SLHostRouteMeshDirect providerId:@"easytier" relay:nil forUUID:@"HOST-UUID-PAIRED"];
+            __block BOOL disableDone = NO;
+            [manager setEnabled:NO completion:^(NSError * _Nullable error) {
+                (void)error;
+                disableDone = YES;
+            }];
+            NSDate *disableDeadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+            while (!disableDone && disableDeadline.timeIntervalSinceNow > 0) {
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            assert(disableDone);
+            assert([router hostRouteForUUID:@"HOST-UUID-PAIRED"] == SLHostRouteNone);
+            assert([router hostRouteForUUID:@"HOST-UUID-TS-KEEP"] == SLHostRouteMeshDirect);
+
+            [defaults removePersistentDomainForName:suite];
+        }
+
+        // 6c. Finding 9 regressions: Keychain transient error must NOT rotate secret, and failed save aborts mutations
+        {
+            NSString *suite = [NSString stringWithFormat:@"sl.easytier.keychain.%@", NSUUID.UUID.UUIDString];
+            NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suite];
+            [defaults setObject:@"sl-preserved000001" forKey:@"SideLanternEasyTierNetworkName"];
+            [defaults setObject:@[@"tcp://node.example.com:11010"] forKey:@"SideLanternEasyTierCustomPeers"];
+
+            InMemorySecretStore *lockedStore = [[InMemorySecretStore alloc] init];
+            lockedStore.storage[@"networkSecret"] = @"original-secret-must-not-rotate!";
+            lockedStore.simulatedLoadStatus = errSecInteractionNotAllowed;
+
+            SLNetworkRouter *router = [[SLNetworkRouter alloc] initWithUserDefaults:defaults];
+            SLEasyTierManager *manager = [[SLEasyTierManager alloc] initWithUserDefaults:defaults
+                                                                             secretStore:lockedStore
+                                                                                  router:router
+                                                                   enableSystemObservers:NO];
+            // Transient Keychain lock must NOT call saveSecret or overwrite the existing Keychain secret
+            assert(lockedStore.saveCallCount == 0);
+            assert([lockedStore.storage[@"networkSecret"] isEqualToString:@"original-secret-must-not-rotate!"]);
+            assert([manager.networkName isEqualToString:@"sl-preserved000001"]);
+            assert(manager.networkSecret.length == 0);
+
+            // Once Keychain unlocks, exportInviteToken lazily recovers the untouched original secret
+            lockedStore.simulatedLoadStatus = errSecSuccess;
+            NSError *exportErr = nil;
+            NSString *exported = [manager exportInviteTokenWithError:&exportErr];
+            assert(exported != nil && exportErr == nil);
+            SLEasyTierInvitePayload *decoded = SLEasyTierDecodeInviteToken(exported, &exportErr);
+            assert(decoded != nil && [decoded.networkSecret isEqualToString:@"original-secret-must-not-rotate!"]);
+            assert([manager.networkSecret isEqualToString:@"original-secret-must-not-rotate!"]);
+
+            // Failed saveSecret aborts importInviteToken without mutating memory or NSUserDefaults
+            lockedStore.failSaves = YES;
+            NSString *newToken = @"sl-et://v1/eyJuIjoic2wtYThmMzljMTJlNGIwMTEyMiIsInMiOiJrOVAybVg3dlE0ckw4d04xelQ2eUIzY0Y1aEowZEUyZyIsInAiOlsidGNwOi8vbXktbm9kZS5leGFtcGxlLmNvbToxMTAxMCIsInVkcDovL1syNDBlOjEyMzQ6OjFdOjExMDEwIl19";
+            NSError *importErr = nil;
+            assert(![manager importInviteToken:newToken error:&importErr completion:nil]);
+            assert(importErr != nil);
+            assert([manager.networkName isEqualToString:@"sl-preserved000001"]);
+            assert([manager.networkSecret isEqualToString:@"original-secret-must-not-rotate!"]);
+            assert(manager.customPeers.count == 1 && [manager.customPeers[0] isEqualToString:@"tcp://node.example.com:11010"]);
+            assert([[defaults stringForKey:@"SideLanternEasyTierNetworkName"] isEqualToString:@"sl-preserved000001"]);
+            assert([[defaults arrayForKey:@"SideLanternEasyTierCustomPeers"] count] == 1);
+
+            // Failed saveSecret aborts regenerateCredentialsWithCompletion without mutating memory or NSUserDefaults
+            __block NSError *regenErr = nil;
+            __block BOOL regenDone = NO;
+            [manager regenerateCredentialsWithCompletion:^(NSError * _Nullable error) {
+                regenErr = error;
+                regenDone = YES;
+            }];
+            NSDate *regenDeadline = [NSDate dateWithTimeIntervalSinceNow:1.0];
+            while (!regenDone && regenDeadline.timeIntervalSinceNow > 0) {
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            assert(regenDone && regenErr != nil);
+            assert([manager.networkName isEqualToString:@"sl-preserved000001"]);
+            assert([manager.networkSecret isEqualToString:@"original-secret-must-not-rotate!"]);
+            assert([[defaults stringForKey:@"SideLanternEasyTierNetworkName"] isEqualToString:@"sl-preserved000001"]);
+
+            [defaults removePersistentDomainForName:suite];
+        }
+
+        // 7. Verify localized strings files parse cleanly and include EasyTier keys
+        if (argc >= 2) {
+            NSString *iosRoot = [NSString stringWithUTF8String:argv[1]];
+            NSString *enPath = [iosRoot stringByAppendingPathComponent:@"Limelight/en.lproj/Devices.strings"];
+            NSString *zhPath = [iosRoot stringByAppendingPathComponent:@"Limelight/zh-Hans.lproj/Devices.strings"];
+            NSDictionary *enDict = [NSDictionary dictionaryWithContentsOfFile:enPath];
+            NSDictionary *zhDict = [NSDictionary dictionaryWithContentsOfFile:zhPath];
+            assert(enDict != nil && zhDict != nil);
+            assert([zhDict[@"easytier.nodes.multiple"] isEqualToString:@"%@（另含 %lu 个节点）"]);
+            NSArray<NSString *> *requiredKeys = @[
+                @"remote.section.other_options",
+                @"easytier.entry.title",
+                @"easytier.badge.disabled",
+                @"easytier.badge.connecting",
+                @"easytier.badge.direct_ip",
+                @"easytier.paste_invite",
+                @"easytier.edit_nodes",
+                @"easytier.copy_invite",
+                @"easytier.regenerate_credentials",
+                @"easytier.error.no_peers",
+            ];
+            for (NSString *key in requiredKeys) {
+                assert([enDict[key] isKindOfClass:NSString.class] && [enDict[key] length] > 0);
+                assert([zhDict[key] isKindOfClass:NSString.class] && [zhDict[key] length] > 0);
+            }
+        }
+
+        NSLog(@"EasyTierCheck passed!");
+    }
+    return 0;
+}

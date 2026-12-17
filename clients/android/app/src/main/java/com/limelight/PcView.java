@@ -33,10 +33,15 @@ import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.DeviceBrowserPrefs;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.easytier.EasyTierManager;
+import com.limelight.easytier.EasyTierProvider;
+import com.limelight.easytier.EasyTierState;
+import com.limelight.network.MeshRoute;
+import com.limelight.network.NetworkRouter;
 import com.limelight.tailscale.TailscaleDialog;
 import com.limelight.tailscale.TailscaleFastP2pHelper;
-import com.limelight.network.NetworkRouter;
 import com.limelight.tailscale.TailscaleManager;
+import com.limelight.tailscale.TailscaleProvider;
 import com.limelight.tailscale.TailscaleState;
 import com.limelight.utils.CacheHelper;
 import com.limelight.utils.DeviceNameHelper;
@@ -114,6 +119,7 @@ public class PcView extends Activity {
         renderDeviceList();
     };
     private TailscaleState tailscaleState = TailscaleState.stopped();
+    private EasyTierState easyTierState = EasyTierState.stopped();
     private final TailscaleManager.Listener tailscaleListener = state -> {
         TailscaleState previous = tailscaleState;
         tailscaleState = state != null ? state : TailscaleState.stopped();
@@ -123,6 +129,24 @@ public class PcView extends Activity {
             warmupPairedTailscaleHosts(TailscaleManager.getInstance(PcView.this));
             if (managerBinder != null) {
                 managerBinder.refreshDiscovery();
+            }
+        }
+        lastSignature = null;
+        renderDeviceList();
+    };
+    private final EasyTierManager.Listener easyTierListener = state -> {
+        EasyTierState previous = easyTierState;
+        easyTierState = state != null ? state : EasyTierState.stopped();
+        EasyTierManager et = EasyTierManager.getInstance(PcView.this);
+        if (easyTierState.phase == EasyTierState.Phase.RECONNECTING) {
+            markEasyTierHostsChecking();
+        } else if (easyTierState.isConnected()) {
+            et.syncUniqueIdBindings(computersByUuid.values(), NetworkRouter.getInstance(PcView.this));
+            if (previous == null || !previous.isConnected()) {
+                warmupPairedEasyTierHosts(et);
+                if (managerBinder != null) {
+                    managerBinder.refreshDiscovery();
+                }
             }
         }
         lastSignature = null;
@@ -205,6 +229,7 @@ public class PcView extends Activity {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         inForeground = true;
         TailscaleManager.getInstance(this).registerLifecycleCallbacks(getApplication());
+        EasyTierManager.getInstance(this).registerLifecycleCallbacks(getApplication());
         NetworkRouter.getInstance(this);
 
         final GlPreferences glPrefs = GlPreferences.readPreferences(this);
@@ -307,6 +332,22 @@ public class PcView extends Activity {
                 warmupPairedTailscaleHosts(ts);
             }
         }
+        EasyTierManager et = EasyTierManager.getInstance(this);
+        et.registerLifecycleCallbacks(getApplication());
+        easyTierState = et.getState();
+        et.addListener(easyTierListener);
+        if (et.isEnabled()) {
+            if (et.isNeedsRecovery() || easyTierState.phase == EasyTierState.Phase.RECONNECTING) {
+                markEasyTierHostsChecking();
+                et.recoverIfNeeded();
+            } else if (!easyTierState.isConnected()) {
+                et.startIfEnabled();
+            } else {
+                et.syncUniqueIdBindings(computersByUuid.values(), NetworkRouter.getInstance(this));
+                et.refreshPeers();
+                warmupPairedEasyTierHosts(et);
+            }
+        }
         startComputerUpdates();
         if (managerBinder != null) {
             managerBinder.refreshDiscovery();
@@ -332,6 +373,7 @@ public class PcView extends Activity {
         inForeground = false;
         uiHandler.removeCallbacks(directGraceRefreshRunnable);
         TailscaleManager.getInstance(this).removeListener(tailscaleListener);
+        EasyTierManager.getInstance(this).removeListener(easyTierListener);
         stopComputerUpdates(false);
     }
 
@@ -345,6 +387,16 @@ public class PcView extends Activity {
         }
     }
 
+    private void warmupPairedEasyTierHosts(EasyTierManager et) {
+        if (et == null || !et.isEnabled() || !et.getState().isConnected()) {
+            return;
+        }
+        Set<String> ips = et.collectPairedEasyTierIps(computersByUuid.values());
+        if (!ips.isEmpty()) {
+            et.warmupPeers(ips);
+        }
+    }
+
     @Override
     protected void onStop() {
         super.onStop();
@@ -354,6 +406,10 @@ public class PcView extends Activity {
     private void updateComputer(ComputerDetails details) {
         if (details == null || details.uuid == null) return;
         computersByUuid.put(details.uuid, details);
+        EasyTierManager et = EasyTierManager.getInstance(this);
+        if (et.isEnabled() && et.getState().isConnected()) {
+            et.syncUniqueIdBindings(Collections.singletonList(details), NetworkRouter.getInstance(this));
+        }
         loadCachedCoverAsync(details);
         renderDeviceList();
     }
@@ -399,6 +455,8 @@ public class PcView extends Activity {
     private void renderDeviceList() {
         if (listStack == null) return;
         TailscaleManager ts = TailscaleManager.getInstance(this);
+        EasyTierManager et = EasyTierManager.getInstance(this);
+        NetworkRouter router = NetworkRouter.getInstance(this);
         List<ComputerDetails> sorted = new ArrayList<>(computersByUuid.values());
         Collections.sort(sorted, (a, b) -> {
             String na = a.name != null ? a.name : "";
@@ -411,12 +469,19 @@ public class PcView extends Activity {
         StringBuilder sig = new StringBuilder();
         sig.append(onlineOnly).append('-').append(columns)
                 .append('-').append(tailscaleState.phase)
-                .append('-').append(ts.isNeedsRecovery());
+                .append('-').append(ts.isNeedsRecovery())
+                .append('-').append(easyTierState.phase)
+                .append('-').append(easyTierState.signalingConnected)
+                .append('-').append(et.isNeedsRecovery());
         final long renderNowMs = SystemClock.elapsedRealtime();
         long minGraceRemainingMs = Long.MAX_VALUE;
         for (ComputerDetails c : sorted) {
             TailscaleState.RouteInfo routeInfo = ts.getHostRouteInfo(c.uuid);
-            boolean optimizingDirect = ts.isOptimizingDirect(c, renderNowMs);
+            MeshRoute routerRoute = router.getHostRoute(c.uuid);
+            String routerProvider = router.getHostProviderId(c.uuid);
+            String routerRelay = router.getHostRelay(c.uuid);
+            boolean optimizingDirect = !EasyTierProvider.PROVIDER_ID.equals(routerProvider)
+                    && ts.isOptimizingDirect(c, renderNowMs);
             if (optimizingDirect) {
                 long remaining = ts.getDirectGraceRemainingMs(ts.resolvePeerIpForComputer(c), renderNowMs);
                 if (remaining > 0L && remaining < minGraceRemainingMs) {
@@ -426,6 +491,7 @@ public class PcView extends Activity {
             sig.append('|').append(c.uuid).append(':').append(c.name)
                     .append(':').append(c.state).append(':').append(c.pairState)
                     .append(':').append(routeInfo.route).append(':').append(routeInfo.relay)
+                    .append(':').append(routerRoute).append(':').append(routerProvider).append(':').append(routerRelay)
                     .append(':').append(optimizingDirect)
                     .append(':').append(desktopCoverCache.containsKey(c.uuid));
         }
@@ -467,13 +533,17 @@ public class PcView extends Activity {
         remoteBtn.setGravity(Gravity.CENTER_VERTICAL);
         remoteBtn.setBackground(SideLanternTheme.pillButtonBg(this));
         remoteBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
-        if (tailscaleState.isRunning()) {
+        boolean anyRemoteConnected = tailscaleState.isRunning() || easyTierState.isConnected();
+        boolean anyRemoteConnecting = tailscaleState.isStartingOrRecovering()
+                || (ts.isEnabled() && ts.isNeedsRecovery())
+                || (et.isEnabled() && (easyTierState.isStartingOrReconnecting() || et.isNeedsRecovery()));
+        if (anyRemoteConnected) {
             View tsDot = new View(this);
             tsDot.setBackground(SideLanternTheme.roundedRect(SideLanternTheme.STATUS_GREEN_BRIGHT, dp(4)));
             LinearLayout.LayoutParams tsDotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
             tsDotLp.rightMargin = dp(6);
             remoteBtn.addView(tsDot, tsDotLp);
-        } else if (tailscaleState.isStartingOrRecovering() || (ts.isEnabled() && ts.isNeedsRecovery())) {
+        } else if (anyRemoteConnecting) {
             View tsDot = new View(this);
             tsDot.setBackground(SideLanternTheme.roundedRect(SideLanternTheme.STATUS_ORANGE, dp(4)));
             LinearLayout.LayoutParams tsDotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
@@ -746,12 +816,45 @@ public class PcView extends Activity {
                                      TailscaleState.RouteInfo routeInfo,
                                      TailscaleManager ts,
                                      long renderNowMs) {
+        NetworkRouter router = NetworkRouter.getInstance(this);
+        EasyTierManager et = EasyTierManager.getInstance(this);
+        String routerProvider = router.getHostProviderId(computer.uuid);
+        MeshRoute routerRoute = router.getHostRoute(computer.uuid);
+        boolean ownedByEasyTier = EasyTierProvider.PROVIDER_ID.equals(routerProvider);
+        TailscaleState.HostRoute effectiveRoute;
+        if (ownedByEasyTier) {
+            if (routerRoute == MeshRoute.MESH_DIRECT) {
+                effectiveRoute = TailscaleState.HostRoute.TAILSCALE_DIRECT;
+            } else if (routerRoute == MeshRoute.MESH_RELAY) {
+                effectiveRoute = TailscaleState.HostRoute.TAILSCALE_RELAY;
+            } else {
+                effectiveRoute = TailscaleState.HostRoute.NONE;
+            }
+        } else {
+            effectiveRoute = routeInfo != null ? routeInfo.route : TailscaleState.HostRoute.NONE;
+            if (effectiveRoute == TailscaleState.HostRoute.NONE) {
+                if (routerRoute == MeshRoute.LAN) {
+                    effectiveRoute = TailscaleState.HostRoute.LAN;
+                } else if (routerRoute == MeshRoute.MESH_DIRECT) {
+                    effectiveRoute = TailscaleState.HostRoute.TAILSCALE_DIRECT;
+                } else if (routerRoute == MeshRoute.MESH_RELAY) {
+                    effectiveRoute = TailscaleState.HostRoute.TAILSCALE_RELAY;
+                } else if (routerRoute == MeshRoute.WAN) {
+                    effectiveRoute = TailscaleState.HostRoute.WAN;
+                }
+            }
+        }
+        boolean reconnecting = ownedByEasyTier
+                ? isHostReconnectingViaEasyTier(computer, et)
+                : (isHostReconnectingViaTailscale(computer, ts)
+                    || isHostReconnectingViaEasyTier(computer, et));
+        boolean optimizingDirect = !ownedByEasyTier && ts.isOptimizingDirect(computer, renderNowMs);
         TailscaleFastP2pHelper.CardBadgeKind badge = TailscaleFastP2pHelper.resolveCardBadge(
                 computer.state == ComputerDetails.State.ONLINE,
                 computer.state == ComputerDetails.State.OFFLINE,
-                isHostReconnectingViaTailscale(computer, ts),
-                routeInfo != null ? routeInfo.route : TailscaleState.HostRoute.NONE,
-                ts.isOptimizingDirect(computer, renderNowMs));
+                reconnecting,
+                effectiveRoute,
+                optimizingDirect);
         switch (badge) {
             case ONLINE_LAN:
                 return getString(R.string.sl_status_online_lan);
@@ -783,17 +886,74 @@ public class PcView extends Activity {
                 && ts.hasTailscaleAssociationForHost(computer);
     }
 
+    private boolean isHostReconnectingViaEasyTier(ComputerDetails computer, EasyTierManager et) {
+        if (computer == null || et == null || !et.isEnabled()) {
+            return false;
+        }
+        return (easyTierState.isStartingOrReconnecting() || et.isNeedsRecovery())
+                && et.hasEasyTierAssociationForHost(computer);
+    }
+
+    private boolean needsEasyTierMount(ComputerDetails computer, EasyTierManager et) {
+        if (computer == null || et == null || !et.isEnabled()) {
+            return false;
+        }
+        NetworkRouter router = NetworkRouter.getInstance(this);
+        String providerId = router.getHostProviderId(computer.uuid);
+        MeshRoute route = router.getHostRoute(computer.uuid);
+        boolean easyTierRouted = (EasyTierProvider.PROVIDER_ID.equals(providerId) && route.isMesh())
+                || (computer.activeAddress == null
+                    && !TailscaleProvider.PROVIDER_ID.equals(providerId)
+                    && et.hasEasyTierAssociationForHost(computer));
+        if (!easyTierRouted) {
+            return false;
+        }
+        boolean mountedAndReady = EasyTierManager.isLoopbackTargetForUuid(computer.uuid)
+                && EasyTierProvider.PROVIDER_ID.equals(router.getActiveProviderId())
+                && computer.activeAddress != null
+                && EasyTierState.LOOPBACK_HOST.equals(computer.activeAddress.address)
+                && !et.isNeedsRecovery()
+                && et.getState().isConnected();
+        return !mountedAndReady;
+    }
+
+    private void markEasyTierHostsChecking() {
+        EasyTierManager et = EasyTierManager.getInstance(this);
+        NetworkRouter router = NetworkRouter.getInstance(this);
+        if (managerBinder != null) {
+            managerBinder.invalidateEasyTierHosts();
+        }
+        for (ComputerDetails c : computersByUuid.values()) {
+            boolean etRouted = EasyTierProvider.PROVIDER_ID.equals(router.getHostProviderId(c.uuid));
+            MeshRoute route = router.getHostRoute(c.uuid);
+            if (etRouted || (route != MeshRoute.LAN && et.hasEasyTierAssociationForHost(c))) {
+                c.state = ComputerDetails.State.UNKNOWN;
+                if (etRouted) {
+                    router.clearHostRouteForProvider(c.uuid, EasyTierProvider.PROVIDER_ID);
+                }
+            }
+        }
+    }
+
     private boolean needsTailscaleMount(ComputerDetails computer, TailscaleManager ts) {
         if (computer == null || ts == null || !ts.isEnabled()) {
             return false;
         }
+        NetworkRouter router = NetworkRouter.getInstance(this);
+        String providerId = router.getHostProviderId(computer.uuid);
+        if (EasyTierProvider.PROVIDER_ID.equals(providerId)) {
+            return false;
+        }
         TailscaleState.HostRoute route = ts.getHostRoute(computer.uuid);
-        boolean tailscaleRouted = route.isTailscale()
+        MeshRoute routerRoute = router.getHostRoute(computer.uuid);
+        boolean tailscaleRouted = (TailscaleProvider.PROVIDER_ID.equals(providerId) && routerRoute.isMesh())
+                || route.isTailscale()
                 || (computer.activeAddress == null && ts.hasTailscaleAssociationForHost(computer));
         if (!tailscaleRouted) {
             return false;
         }
         boolean mountedAndReady = TailscaleManager.isLoopbackTargetForUuid(computer.uuid)
+                && TailscaleProvider.PROVIDER_ID.equals(router.getActiveProviderId())
                 && computer.activeAddress != null
                 && TailscaleState.LOOPBACK_HOST.equals(computer.activeAddress.address)
                 && !ts.isNeedsRecovery()
@@ -833,13 +993,28 @@ public class PcView extends Activity {
 
     private void onDeviceCardClicked(ComputerDetails computer) {
         TailscaleManager ts = TailscaleManager.getInstance(this);
+        EasyTierManager et = EasyTierManager.getInstance(this);
         if (computer.state != ComputerDetails.State.ONLINE) {
+            String ownerProvider = NetworkRouter.getInstance(this).getHostProviderId(computer.uuid);
+            if (computer.state == ComputerDetails.State.UNKNOWN
+                    && EasyTierProvider.PROVIDER_ID.equals(ownerProvider)
+                    && isHostReconnectingViaEasyTier(computer, et)) {
+                connectHostViaEasyTier(computer, null);
+                return;
+            }
             if (computer.state == ComputerDetails.State.UNKNOWN
                     && isHostReconnectingViaTailscale(computer, ts)) {
                 connectHostViaTailscale(computer, null);
                 return;
             }
+            if (computer.state == ComputerDetails.State.UNKNOWN
+                    && isHostReconnectingViaEasyTier(computer, et)) {
+                connectHostViaEasyTier(computer, null);
+                return;
+            }
             showOfflineHostDialog(computer);
+        } else if (needsEasyTierMount(computer, et)) {
+            connectHostViaEasyTier(computer, null);
         } else if (needsTailscaleMount(computer, ts)) {
             connectHostViaTailscale(computer, null);
         } else if (computer.pairState == PairState.PAIRED) {
@@ -851,8 +1026,12 @@ public class PcView extends Activity {
 
     private void showOfflineHostDialog(final ComputerDetails computer) {
         final TailscaleManager ts = TailscaleManager.getInstance(this);
+        final EasyTierManager et = EasyTierManager.getInstance(this);
         final TailscaleState.Peer matchingPeer = tailscaleState.isRunning()
                 ? ts.findMatchingOnlinePeerForHost(computer)
+                : null;
+        final EasyTierState.Peer matchingEtPeer = easyTierState.isConnected()
+                ? et.findMatchingOnlinePeerForHost(computer)
                 : null;
 
         List<String> labels = new ArrayList<>();
@@ -861,6 +1040,10 @@ public class PcView extends Activity {
         if (matchingPeer != null) {
             labels.add(getString(R.string.sl_offline_connect_remote));
             actions.add(() -> connectOfflinePeerViaTailscale(matchingPeer));
+        }
+        if (matchingEtPeer != null) {
+            labels.add(getString(R.string.sl_et_connect_via_easytier));
+            actions.add(() -> connectOfflinePeerViaEasyTier(matchingEtPeer));
         }
 
         labels.add(getString(R.string.sl_offline_check_again));
@@ -905,13 +1088,18 @@ public class PcView extends Activity {
                     manager.recoverIfNeededBlocking();
                 }
                 int basePort = peer.basePort > 0 ? peer.basePort : TailscaleState.DEFAULT_BASE_PORT;
-                manager.setTargetBlocking(peer.ip, basePort);
+                NetworkRouter router = NetworkRouter.getInstance(PcView.this);
+                if (!router.selectTarget("", TailscaleProvider.PROVIDER_ID, peer.ip, basePort)) {
+                    manager.setTargetBlocking(peer.ip, basePort);
+                }
                 connected = managerBinder.connectViaLoopbackProxy(basePort);
                 if (connected != null && connected.uuid != null) {
                     manager.bindHostUuid(connected.uuid, peer);
                     manager.setActiveTargetUuid(connected.uuid, peer.ip);
                     TailscaleState.RouteInfo routeInfo = TailscaleState.routeInfoForPeer(peer, manager.getState());
                     manager.setHostRoute(connected.uuid, routeInfo.route, routeInfo.relay);
+                    router.setHostRoute(connected.uuid, TailscaleState.toMeshRoute(routeInfo.route),
+                            TailscaleProvider.PROVIDER_ID, routeInfo.relay);
                 }
             } catch (Exception ignored) {
                 connected = null;
@@ -965,6 +1153,9 @@ public class PcView extends Activity {
                     TailscaleState.RouteInfo routeInfo =
                             TailscaleState.routeInfoForPeer(ensured.peer, manager.getState());
                     manager.setHostRoute(connected.uuid, routeInfo.route, routeInfo.relay);
+                    NetworkRouter.getInstance(PcView.this).setHostRoute(
+                            connected.uuid, TailscaleState.toMeshRoute(routeInfo.route),
+                            TailscaleProvider.PROVIDER_ID, routeInfo.relay);
                 }
             } catch (Exception e) {
                 LimeLog.warning("Tailscale seamless connect failed for " + computer.name + ": " + e.getMessage());
@@ -999,10 +1190,133 @@ public class PcView extends Activity {
         }, "TailscaleSeamlessConnect").start();
     }
 
+    private void connectOfflinePeerViaEasyTier(final EasyTierState.Peer peer) {
+        if (managerBinder == null || peer == null || peer.ip.isEmpty()) {
+            return;
+        }
+        if (!tailscaleConnecting.compareAndSet(false, true)) {
+            return;
+        }
+        Toast.makeText(this, getString(R.string.sl_ts_peer_connecting, peer.displayName()), Toast.LENGTH_SHORT).show();
+        final EasyTierManager manager = EasyTierManager.getInstance(this);
+        new Thread(() -> {
+            ComputerDetails connected = null;
+            try {
+                if (!manager.getState().isConnected()) {
+                    manager.recoverIfNeededBlocking();
+                }
+                int basePort = peer.resolveBasePort(EasyTierState.DEFAULT_BASE_PORT);
+                NetworkRouter router = NetworkRouter.getInstance(PcView.this);
+                if (router.selectTarget(peer.uniqueId, EasyTierProvider.PROVIDER_ID, peer.ip, basePort)) {
+                    connected = managerBinder.connectViaLoopbackProxy(basePort);
+                    if (connected != null && connected.uuid != null) {
+                        manager.bindHostUuid(connected.uuid, peer);
+                        manager.setActiveTargetUuid(connected.uuid, peer.ip);
+                        TailscaleManager.getInstance(PcView.this).clearHostRoute(connected.uuid);
+                        MeshRoute route = peer.isRelay() ? MeshRoute.MESH_RELAY : MeshRoute.MESH_DIRECT;
+                        router.setHostRoute(connected.uuid, route, EasyTierProvider.PROVIDER_ID, peer.relay);
+                    }
+                }
+            } catch (Exception ignored) {
+                connected = null;
+            }
+            final ComputerDetails result = connected;
+            runOnUiThread(() -> {
+                tailscaleConnecting.set(false);
+                if (isFinishing() || isDestroyed()) return;
+                if (result != null) {
+                    updateComputer(result);
+                    if (result.pairState == PairState.PAIRED) {
+                        doAppList(result, false, false);
+                    } else {
+                        doPair(result);
+                    }
+                } else {
+                    Toast.makeText(PcView.this,
+                            getString(R.string.sl_et_peer_connect_failed, peer.displayName()),
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "EasyTierOfflineConnect").start();
+    }
+
+    private void connectHostViaEasyTier(final ComputerDetails computer,
+                                        final OnTailscaleHostReady onReady) {
+        if (managerBinder == null || computer == null) {
+            return;
+        }
+        if (!tailscaleConnecting.compareAndSet(false, true)) {
+            return;
+        }
+        final EasyTierManager manager = EasyTierManager.getInstance(this);
+        int toastRes = (manager.isNeedsRecovery() || easyTierState.isStartingOrReconnecting())
+                ? R.string.sl_ts_reconnecting_host
+                : R.string.sl_ts_peer_connecting;
+        Toast.makeText(this, getString(toastRes, computer.name), Toast.LENGTH_SHORT).show();
+
+        new Thread(() -> {
+            ComputerDetails connected = null;
+            try {
+                EasyTierManager.EnsuredRoute ensured = manager.ensureRouteForHostBlocking(computer);
+                connected = managerBinder.connectViaLoopbackProxy(ensured.basePort);
+                if (connected == null && manager.recoverIfNeededBlocking(true)) {
+                    NetworkRouter router = NetworkRouter.getInstance(PcView.this);
+                    if (router.selectTarget(computer.uuid, EasyTierProvider.PROVIDER_ID,
+                            ensured.peer.ip, ensured.basePort)) {
+                        connected = managerBinder.connectViaLoopbackProxy(ensured.basePort);
+                    }
+                }
+                if (connected != null && connected.uuid != null) {
+                    manager.bindHostUuid(connected.uuid, ensured.peer);
+                    manager.setActiveTargetUuid(connected.uuid, ensured.peer.ip);
+                    TailscaleManager.getInstance(PcView.this).clearHostRoute(connected.uuid);
+                    MeshRoute route = ensured.peer.isRelay() ? MeshRoute.MESH_RELAY : MeshRoute.MESH_DIRECT;
+                    NetworkRouter.getInstance(PcView.this).setHostRoute(
+                            connected.uuid, route, EasyTierProvider.PROVIDER_ID, ensured.peer.relay);
+                }
+            } catch (Exception e) {
+                LimeLog.warning("EasyTier seamless connect failed for " + computer.name + ": " + e.getMessage());
+                connected = null;
+            }
+
+            final ComputerDetails result = connected;
+            runOnUiThread(() -> {
+                tailscaleConnecting.set(false);
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (result != null) {
+                    updateComputer(result);
+                    if (onReady != null) {
+                        onReady.onReady(result);
+                    } else if (result.pairState == PairState.PAIRED) {
+                        doAppList(result, false, false);
+                    } else {
+                        doPair(result);
+                    }
+                } else {
+                    if (computer.uuid != null && managerBinder != null) {
+                        NetworkRouter.getInstance(PcView.this)
+                                .clearHostRouteForProvider(computer.uuid, EasyTierProvider.PROVIDER_ID);
+                        managerBinder.invalidateStateForComputer(computer.uuid);
+                    }
+                    Toast.makeText(PcView.this,
+                            getString(R.string.sl_et_peer_connect_failed, computer.name),
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "EasyTierSeamlessConnect").start();
+    }
+
     private void showHostActions(final ComputerDetails computer) {
         TailscaleManager ts = TailscaleManager.getInstance(this);
+        EasyTierManager et = EasyTierManager.getInstance(this);
         if (computer.state != ComputerDetails.State.ONLINE) {
             showOfflineHostDialog(computer);
+            return;
+        }
+        if (needsEasyTierMount(computer, et)) {
+            connectHostViaEasyTier(computer, this::showHostActions);
             return;
         }
         if (needsTailscaleMount(computer, ts)) {

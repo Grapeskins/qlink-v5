@@ -64,9 +64,9 @@ function mount(initialState, approvePairing, setPreferences, applicationBridge, 
   const hostTabs = ['overview', 'apps', 'display', 'settings'];
   const hostTabButtons = hostTabs.map((hostTab) => ({ ...createElement(), dataset: { hostTab } }));
   const hostSubPanels = hostTabs.map((hostPanel) => ({ ...createElement(), dataset: { hostPanel }, hidden: hostPanel !== 'overview' }));
-  const filterKeys = ['all', 'lan', 'tailscale', 'manual'];
+  const filterKeys = ['all', 'lan', 'easytier', 'tailscale', 'manual'];
   const filters = filterKeys.map((filter) => ({ ...createElement(), dataset: { filter } }));
-  const logSourceKeys = ['all', 'desktop', 'player', 'tsnet', 'sunshine'];
+  const logSourceKeys = ['all', 'desktop', 'player', 'tsnet', 'easytier', 'sunshine'];
   const logSourceButtons = logSourceKeys.map((logSource) => ({ ...createElement(), dataset: { logSource } }));
   const goButtons = ['host', 'devices'].map((go) => ({ ...createElement(), dataset: { go } }));
   const staticLabel = { ...createElement(), dataset: { i18n: 'appSettings' } };
@@ -1587,6 +1587,267 @@ test('main pairing prompt buffers before initial getState, avoids stacking over 
   renderer.element('preferences-dialog').showModal();
   promptListener({ pairingId: p1.id, forceFocus: false });
   assert.equal(Boolean(renderer.element('pair-dialog').open), false);
+});
+
+test('EasyTier panel controls and remote device cards display status, invite workflow, custom peers, and RTT badges', async () => {
+  const calls = [];
+  let copied = '';
+  let current = getState({
+    platform: 'darwin',
+    easytier: {
+      available: true,
+      enabled: true,
+      phase: 'running',
+      ip: '10.126.126.1',
+      displayAddress: '10.126.126.1',
+      cidr: '10.126.126.0/24',
+      connectionMode: 'direct',
+      directIpFamily: 'ipv4',
+      networkName: 'sl-a1b2c3d4e5f60708',
+      hasCredentials: true,
+      customPeers: ['tcp://custom.example:11010'],
+      peers: [
+        { id: '1', hostname: 'HomePC-sl-server', ip: '10.126.126.2', online: true, sideLanternHost: true, connectionMode: 'direct', rttMs: 12 },
+        { id: '2', hostname: 'LabPC-sl-server', ip: '10.126.126.3', online: true, sideLanternHost: true, connectionMode: 'relay', rttMs: 48 }
+      ],
+      error: null
+    },
+    remoteAccess: {
+      available: true,
+      enabled: true,
+      phase: 'running',
+      ip: '100.64.0.10',
+      displayAddress: '100.64.0.10',
+      connectionMode: 'relay',
+      error: null
+    },
+    remoteDevices: [
+      { id: 'mesh:easytier:10.126.126.2:47989', name: 'Home PC', address: '10.126.126.2', port: 47989, route: 'remote', providerId: 'easytier', platform: 'windows', paired: true, online: true, connectionMode: 'direct', rttMs: 12 },
+      { id: 'mesh:easytier:10.126.126.3:47989', name: 'Lab PC', address: '10.126.126.3', port: 47989, route: 'remote', providerId: 'easytier', platform: 'windows', paired: false, online: true, connectionMode: 'relay', rttMs: 48 },
+      { id: 'ts:100.64.0.21:47989', name: 'Office Mac', address: '100.64.0.21', port: 47989, route: 'tailscale', providerId: 'tailscale', platform: 'macos', paired: true, online: true, connectionMode: 'relay' }
+    ]
+  });
+
+  const renderer = mount(current, undefined, undefined, {
+    async setEasyTierEnabled(enabled) {
+      calls.push(['setEasyTierEnabled', enabled]);
+      current = { ...current, easytier: { ...current.easytier, enabled, phase: enabled ? 'running' : 'stopped' } };
+      return current;
+    },
+    async getEasyTierInvite() {
+      calls.push(['getEasyTierInvite']);
+      return 'sl-et://v1/eyJuIjoic2wtMTIzNCIsInMiOiJzZWNyZXQifQ';
+    },
+    async copyText(text) {
+      copied = text;
+      return true;
+    },
+    async importEasyTierInvite(token) {
+      calls.push(['importEasyTierInvite', token]);
+      if (!token.startsWith('sl-et://v1/')) throw new Error('组网口令格式无效：必须以 sl-et://v1/ 开头。');
+      return current;
+    },
+    async regenerateEasyTier() {
+      calls.push(['regenerateEasyTier']);
+      return current;
+    },
+    async setEasyTierPeers(peers) {
+      calls.push(['setEasyTierPeers', peers]);
+      current = { ...current, easytier: { ...current.easytier, customPeers: peers.trim() ? [peers.trim()] : [] } };
+      return current;
+    }
+  });
+  await nextTurn();
+
+  // Status summary & peer count
+  assert.equal(renderer.element('easytier-summary-status').textContent, '已连接');
+  assert.equal(renderer.element('easytier-summary-ip').textContent, '10.126.126.1');
+  assert.equal(renderer.element('easytier-summary-peers').textContent, '2 台在线');
+  assert.equal(renderer.element('easytier-summary-switch').attributes.get('aria-checked'), 'true');
+  assert.equal(renderer.element('easytier-peers-input').value, 'tcp://custom.example:11010');
+
+  // Remote device badges compare EasyTier Direct RTT / Relay vs Tailscale Relay
+  const badges = renderer.element('remote-device-list').children.map((row) => row.children[2].textContent);
+  assert.deepEqual(badges, ['EasyTier 直连 · 12ms', 'EasyTier 中转 · 48ms', 'DERP 中继']);
+
+  // Filtering by EasyTier shows only EasyTier devices
+  renderer.filters.find((b) => b.dataset.filter === 'easytier').handlers.get('click')();
+  assert.equal(renderer.element('remote-device-list').children.length, 2);
+
+  // Copy invite token
+  await renderer.element('easytier-copy-invite').handlers.get('click')();
+  await nextTurn();
+  assert.equal(copied, 'sl-et://v1/eyJuIjoic2wtMTIzNCIsInMiOiJzZWNyZXQifQ');
+  assert.match(renderer.element('easytier-feedback').textContent, /已复制组网口令/);
+
+  // Invalid invite token surfaces error feedback
+  renderer.element('easytier-invite-input').value = 'bad-token';
+  await renderer.element('easytier-import-form').handlers.get('submit')(submit);
+  await nextTurn();
+  assert.match(renderer.element('easytier-feedback').textContent, /sl-et:\/\/v1\//);
+
+  // Valid invite token imports cleanly and clears input
+  renderer.element('easytier-invite-input').value = 'sl-et://v1/eyJuIjoic2wtYWJjZCIsInMiOiIxMjM0In0';
+  await renderer.element('easytier-import-form').handlers.get('submit')(submit);
+  await nextTurn();
+  assert.equal(renderer.element('easytier-invite-input').value, '');
+  assert.match(renderer.element('easytier-feedback').textContent, /已加入该网络/);
+
+  // Save custom peers while enabled
+  renderer.element('easytier-peers-input').value = 'tcp://node2.example:11010';
+  await renderer.element('easytier-peers-form').handlers.get('submit')(submit);
+  await nextTurn();
+  assert.deepEqual(calls.at(-1), ['setEasyTierPeers', 'tcp://node2.example:11010']);
+  assert.match(renderer.element('easytier-feedback').textContent, /节点地址已保存/);
+
+  // Regenerate goes through confirm dialog
+  renderer.element('easytier-regenerate').handlers.get('click')();
+  assert.equal(renderer.element('confirm-dialog').open, true);
+  renderer.element('confirm-action').handlers.get('click')();
+  await nextTurn();
+  assert.deepEqual(calls.at(-1), ['regenerateEasyTier']);
+
+  // Host Settings page EasyTier actions surface visible feedback on the Host page & global notice
+  await renderer.element('easytier-host-copy-invite').handlers.get('click')();
+  await nextTurn();
+  assert.match(renderer.element('easytier-host-feedback').textContent, /已复制组网口令/);
+  assert.equal(renderer.element('easytier-host-feedback').hidden, false);
+  assert.match(renderer.element('action-message').textContent, /已复制组网口令/);
+  assert.equal(renderer.element('action-notice').hidden, false);
+
+  renderer.element('easytier-host-regenerate').handlers.get('click')();
+  assert.equal(renderer.element('confirm-dialog').open, true);
+  renderer.element('confirm-action').handlers.get('click')();
+  await nextTurn();
+  assert.match(renderer.element('easytier-host-feedback').textContent, /已重新生成组网口令/);
+  assert.equal(renderer.element('easytier-host-feedback').hidden, false);
+  assert.match(renderer.element('action-message').textContent, /已重新生成组网口令/);
+  assert.equal(renderer.element('action-notice').hidden, false);
+
+  // Toggle EasyTier off
+  renderer.element('easytier-summary-switch').handlers.get('click')();
+  await nextTurn();
+  assert.deepEqual(calls.at(-1), ['setEasyTierEnabled', false]);
+  assert.equal(renderer.element('easytier-summary-status').textContent, '未开启');
+});
+
+test('EasyTier BYO node UX prompts when enabling without nodes, supports Save & Connect, and never shows false green when unreachable', async () => {
+  const calls = [];
+  let current = getState({
+    platform: 'darwin',
+    easytier: {
+      available: true,
+      enabled: false,
+      phase: 'stopped',
+      signalingConnected: false,
+      ip: '',
+      displayAddress: '',
+      customPeers: [],
+      peers: [],
+      error: null
+    }
+  });
+
+  const renderer = mount(current, undefined, undefined, {
+    async setEasyTierEnabled(enabled) {
+      calls.push(['setEasyTierEnabled', enabled]);
+      current = {
+        ...current,
+        easytier: {
+          ...current.easytier,
+          enabled,
+          phase: enabled ? 'starting' : 'stopped',
+          signalingConnected: false
+        }
+      };
+      return current;
+    },
+    async setEasyTierPeers(peers) {
+      calls.push(['setEasyTierPeers', peers]);
+      const list = peers.trim() ? [peers.trim()] : [];
+      current = { ...current, easytier: { ...current.easytier, customPeers: list } };
+      return current;
+    }
+  });
+  await nextTurn();
+
+  // Initial stopped state: EasyTier details start collapsed below Tailscale to keep Tailscale primary
+  const rawHtml = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  assert.ok(
+    rawHtml.indexOf('data-filter="tailscale"') < rawHtml.indexOf('data-filter="easytier"'),
+    'Tailscale filter tab should appear before EasyTier'
+  );
+  assert.ok(
+    rawHtml.indexOf('id="tailscale-summary-card"') < rawHtml.indexOf('id="easytier-summary-card"'),
+    'Tailscale summary card should appear above EasyTier'
+  );
+  assert.ok(
+    rawHtml.indexOf('id="remote-access-card"') < rawHtml.indexOf('id="easytier-host-card"'),
+    'Host Tailscale card should appear above Host EasyTier card'
+  );
+  assert.equal(Boolean(renderer.element('easytier-details').open), false);
+  assert.equal(renderer.element('easytier-summary-status').textContent, '未开启');
+  assert.equal(renderer.element('easytier-summary-status').className, 'status-pill');
+  assert.equal(renderer.element('easytier-save-peers').textContent, '保存并连接');
+
+  // Toggling switch ON with no node configured opens details, focuses input, and shows clear inline prompt (no API call)
+  let focused = false;
+  renderer.element('easytier-peers-input').focus = () => { focused = true; };
+  renderer.element('easytier-summary-switch').handlers.get('click')();
+  await nextTurn();
+  assert.equal(renderer.element('easytier-details').open, true);
+  assert.equal(focused, true);
+  assert.equal(calls.length, 0);
+  assert.match(renderer.element('easytier-feedback').textContent, /请先在上方填写至少一个节点地址/);
+
+  // Entering an IPv6 node and clicking Save & Connect saves peers then enables EasyTier
+  renderer.element('easytier-peers-input').value = 'tcp://[240e:1234::1]:11010';
+  await renderer.element('easytier-peers-form').handlers.get('submit')(submit);
+  await nextTurn();
+  assert.deepEqual(calls, [
+    ['setEasyTierPeers', 'tcp://[240e:1234::1]:11010'],
+    ['setEasyTierEnabled', true]
+  ]);
+  assert.match(renderer.element('easytier-feedback').textContent, /节点已保存，正在连接/);
+  assert.equal(renderer.element('easytier-summary-status').textContent, '连接节点中…');
+  assert.equal(renderer.element('easytier-summary-status').className, 'status-pill warn');
+
+  // When node is unreachable even after DHCP assigned an IP, NEVER show green Connected!
+  renderer.publish({
+    ...current,
+    easytier: {
+      ...current.easytier,
+      enabled: true,
+      phase: 'starting',
+      signalingConnected: false,
+      ip: '10.126.126.1',
+      displayAddress: '',
+      error: 'Unable to reach configured EasyTier node(s); check node address, port, DNS, or firewall'
+    }
+  });
+  assert.equal(renderer.element('easytier-summary-status').textContent, '未连上节点');
+  assert.equal(renderer.element('easytier-summary-status').className, 'status-pill error');
+  assert.equal(renderer.element('easytier-summary-ip').textContent, '');
+  assert.match(renderer.element('easytier-summary-error').textContent, /Unable to reach configured EasyTier node/);
+
+  // Once real signaling connects (running + signalingConnected: true), show green Connected & detail
+  renderer.publish({
+    ...current,
+    easytier: {
+      ...current.easytier,
+      enabled: true,
+      phase: 'running',
+      signalingConnected: true,
+      ip: '10.126.126.1',
+      displayAddress: '10.126.126.1',
+      connectionMode: 'idle',
+      error: null
+    }
+  });
+  assert.equal(renderer.element('easytier-summary-status').textContent, '已连接');
+  assert.equal(renderer.element('easytier-summary-status').className, 'status-pill on');
+  assert.equal(renderer.element('easytier-summary-detail').textContent, '已连上节点 · 10.126.126.1');
+  assert.equal(renderer.element('easytier-summary-ip').textContent, '10.126.126.1');
 });
 
 test('startClientPairing clears and hides #client-pair-pin when pairRemoteHost fails and restores it on retry', async () => {

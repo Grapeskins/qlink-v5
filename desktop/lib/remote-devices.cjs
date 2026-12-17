@@ -101,6 +101,7 @@ function mergeRemoteDevices({
       entry.providerId = '';
       entry.connectionMode = '';
       entry.directIpFamily = '';
+      entry.rttMs = 0;
       if (entry._lanEndpoint) {
         entry.address = entry._lanEndpoint.address;
         entry.port = entry._lanEndpoint.port;
@@ -125,13 +126,14 @@ function mergeRemoteDevices({
         entry.httpsPort = winner.httpsPort;
         entry.connectionMode = decision.route === ROUTE_MESH_DIRECT ? 'direct' : (winner.connectionMode || '');
         entry.directIpFamily = entry.connectionMode === 'direct' ? normalizeDirectIpFamily(winner.directIpFamily) : '';
+        entry.rttMs = Number.isFinite(winner.rttMs) && winner.rttMs > 0 ? Math.round(winner.rttMs) : 0;
         if (winner.dnsName) entry.dnsName = winner.dnsName;
         entry.online = true;
       }
     }
   };
 
-  const addOrMerge = (addrKey, entry, overlayCandidate = null) => {
+  const addOrMerge = (addrKey, entry, overlayCandidate = null, isSavedHost = false) => {
     const existing = findExisting(addrKey, entry.uniqueId);
     if (!existing) {
       if (entry.route === 'lan' && entry.online) {
@@ -146,6 +148,37 @@ function mergeRemoteDevices({
       return;
     }
 
+    if (isSavedHost) {
+      // When savedHosts contains legacy duplicates sharing the same uniqueId, keep the winning
+      // saved entry's endpoint tuple (id/address/port/httpsPort/route/providerId/online) coherent
+      // instead of producing hybrid mismatched endpoints; live LAN/overlay steps 2 & 3 will set
+      // online: true and the active endpoint when actually reachable.
+      if (!existing.paired && entry.paired) {
+        const existingHadRawIpName = existing.name === existing.address;
+        existing.id = entry.id;
+        existing.address = entry.address;
+        existing.port = entry.port;
+        existing.httpsPort = entry.httpsPort;
+        existing.route = entry.route;
+        existing.providerId = entry.providerId;
+        existing.online = entry.online;
+        if (existingHadRawIpName && entry.name && entry.name !== entry.address) {
+          existing.name = entry.name;
+        }
+      } else if (existing.name === existing.address && entry.name && entry.name !== entry.address) {
+        existing.name = entry.name;
+      }
+      existing.paired = existing.paired || entry.paired;
+      existing.manual = existing.manual || entry.manual;
+      if (!existing.platform && entry.platform) existing.platform = entry.platform;
+      if (!existing.uniqueId && entry.uniqueId) {
+        existing.uniqueId = entry.uniqueId;
+      }
+      if (!existing.dnsName && entry.dnsName) existing.dnsName = entry.dnsName;
+      if (entry.lastConnectedAt > existing.lastConnectedAt) existing.lastConnectedAt = entry.lastConnectedAt;
+      indexEntry(existing, addrKey);
+      return;
+    }
     existing.online = existing.online || entry.online;
     existing.paired = existing.paired || entry.paired;
     existing.manual = existing.manual || entry.manual;
@@ -195,16 +228,17 @@ function mergeRemoteDevices({
       route,
       providerId,
       platform: normalizePlatform(host.platform),
-      uniqueId: host.uniqueId || '',
+      uniqueId: typeof host.uniqueId === 'string' ? host.uniqueId.trim() : '',
       paired: Boolean(host.paired),
       manual: Boolean(host.manual),
       online: route === 'manual' ? true : false,
       sideLanternHost: false,
       connectionMode: '',
       directIpFamily: '',
+      rttMs: 0,
       dnsName: '',
       lastConnectedAt: Number(host.lastConnectedAt || 0)
-    });
+    }, null, true);
   }
 
   // 2. LAN mDNS discovered hosts (skip local machine's own port)
@@ -222,13 +256,14 @@ function mergeRemoteDevices({
       route: 'lan',
       providerId: '',
       platform: normalizePlatform(host.txt?.platform),
-      uniqueId: host.txt?.uniqueid || '',
+      uniqueId: typeof host.txt?.uniqueid === 'string' ? host.txt.uniqueid.trim() : '',
       paired: false,
       manual: false,
       online: true,
       sideLanternHost: true,
       connectionMode: '',
       directIpFamily: '',
+      rttMs: 0,
       dnsName: '',
       lastConnectedAt: 0
     });
@@ -266,6 +301,7 @@ function mergeRemoteDevices({
 
       const connectionMode = typeof peer.connectionMode === 'string' ? peer.connectionMode : '';
       const directIpFamily = connectionMode === 'direct' ? normalizeDirectIpFamily(peer.directIpFamily) : '';
+      const rttMs = Number.isFinite(peer.rttMs) && peer.rttMs > 0 ? Math.round(peer.rttMs) : 0;
       const candidate = {
         providerId,
         address: peer.ip,
@@ -275,7 +311,7 @@ function mergeRemoteDevices({
         connectionMode,
         directIpFamily,
         dnsName: peer.dnsName || '',
-        rttMs: Number.isFinite(peer.rttMs) ? peer.rttMs : 0,
+        rttMs,
         relayPreferenceRank
       };
 
@@ -295,6 +331,7 @@ function mergeRemoteDevices({
         sideLanternHost: Boolean(peer.sideLanternHost),
         connectionMode,
         directIpFamily,
+        rttMs,
         dnsName: peer.dnsName || '',
         lastConnectedAt: 0
       }, candidate);

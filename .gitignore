@@ -66,6 +66,12 @@ venv/
 !/desktop/native/tsnet/go.mod
 !/desktop/native/tsnet-mobile/go.mod
 desktop/native/tsnet/bin/
+desktop/native/easytier/target/
+desktop/native/easytier/bin/
+desktop/native/easytier-mobile/target/
+desktop/native/easytier-mobile/build/
+clients/ios/Frameworks/EasytierMobile.xcframework/
+clients/android/app/src/main/jniLibs/*/libeasytier_mobile.so
 desktop/dist/
 
 # Monorepo prebuilt iOS static libraries

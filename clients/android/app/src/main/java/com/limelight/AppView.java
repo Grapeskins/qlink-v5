@@ -28,6 +28,11 @@ import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.http.StreamModesResponse;
 import com.limelight.nvstream.wol.WakeOnLanSender;
 import com.limelight.preferences.StreamSettings;
+import com.limelight.easytier.EasyTierManager;
+import com.limelight.easytier.EasyTierProvider;
+import com.limelight.easytier.EasyTierState;
+import com.limelight.network.MeshRoute;
+import com.limelight.network.NetworkRouter;
 import com.limelight.tailscale.TailscaleManager;
 import com.limelight.tailscale.TailscaleState;
 import com.limelight.ui.DeviceBrowserPrefs;
@@ -1007,6 +1012,27 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         }
         if (ip != null && !ip.isEmpty()) {
             ts.warmupPeers(Collections.singletonList(ip));
+        }
+
+        EasyTierManager et = EasyTierManager.getInstance(this);
+        if (et.isEnabled() && et.getState().isConnected()) {
+            String etIp = null;
+            if (host != null) {
+                EasyTierState.Peer matched = et.findMatchingOnlinePeerForHost(host);
+                if (matched != null && !matched.ip.isEmpty()) {
+                    etIp = matched.ip;
+                }
+            }
+            if ((etIp == null || etIp.isEmpty()) && uuidString != null && !uuidString.isEmpty()) {
+                NetworkRouter router = NetworkRouter.getInstance(this);
+                MeshRoute.HostBinding binding = router.getBinding(uuidString, EasyTierProvider.PROVIDER_ID);
+                if (binding != null && !binding.peerIp.isEmpty()) {
+                    etIp = binding.peerIp;
+                }
+            }
+            if (etIp != null && !etIp.isEmpty()) {
+                et.warmupPeers(Collections.singletonList(etIp));
+            }
         }
     }
 

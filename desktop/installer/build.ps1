@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][string] $OutputDirectory,
     [string] $ServiceExecutable,
     [string] $TsnetExecutable,
+    [string] $EasytierExecutable,
     [string] $PlayerExecutable,
     [string] $PlayerDllDirectory,
     [string] $ViGEmBusInstaller,
@@ -170,6 +171,11 @@ try {
         $TsnetExecutable = (Resolve-Path -LiteralPath $TsnetExecutable).Path
         Assert-X64Executable $TsnetExecutable
         Copy-Item -LiteralPath $TsnetExecutable -Destination (Join-Path $engineStage 'side-lantern-tsnet.exe')
+    }
+    if ($EasytierExecutable) {
+        $EasytierExecutable = (Resolve-Path -LiteralPath $EasytierExecutable).Path
+        Assert-X64Executable $EasytierExecutable
+        Copy-Item -LiteralPath $EasytierExecutable -Destination (Join-Path $engineStage 'side-lantern-easytier.exe')
     }
     if ($PlayerExecutable) {
         $PlayerExecutable = (Resolve-Path -LiteralPath $PlayerExecutable).Path

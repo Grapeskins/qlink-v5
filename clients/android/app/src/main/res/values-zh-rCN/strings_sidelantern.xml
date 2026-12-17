@@ -234,6 +234,53 @@
     <string name="sl_ts_relay_bitrate_capped">当前网络走中继，已自动降低码率保障流畅</string>
     <string name="sl_ts_direct_quality_restored">已切换为直连，已恢复清晰画质</string>
 
+    <!-- Secondary Remote Access (EasyTier BYO Node) -->
+    <string name="sl_et_entry_title">自带节点直连 (EasyTier)</string>
+    <string name="sl_et_dialog_title">自带节点直连 (EasyTier)</string>
+    <string name="sl_et_enable">启用 EasyTier</string>
+    <string name="sl_et_enable_hint">无需系统 VPN 权限，通过自有 EasyTier 节点直连您的 SideLantern 主机。</string>
+    <string name="sl_et_need_node_first">请先粘贴组网口令，或填写至少一个自有节点地址。</string>
+    <string name="sl_et_status_disabled">未启用</string>
+    <string name="sl_et_status_stopped">已停止</string>
+    <string name="sl_et_status_starting">正在连接节点…</string>
+    <string name="sl_et_status_reconnecting">正在重连节点…</string>
+    <string name="sl_et_status_connected">已连接</string>
+    <string name="sl_et_status_connected_ip">已连接 · %1$s</string>
+    <string name="sl_et_status_direct_ip">直连 · %1$s</string>
+    <string name="sl_et_status_relay_ip">中继 · %1$s</string>
+    <string name="sl_et_status_error">连接异常</string>
+    <string name="sl_et_online_peers_count">在线设备 %1$d 台</string>
+    <string name="sl_et_paste_invite">粘贴组网口令 (sl-et://v1/…)</string>
+    <string name="sl_et_paste_invite_title">导入组网口令</string>
+    <string name="sl_et_paste_invite_hint">请粘贴从 SideLantern 桌面端复制的 sl-et://v1/… 组网口令。</string>
+    <string name="sl_et_import">导入并连接</string>
+    <string name="sl_et_import_success">组网口令已导入，正在连接 EasyTier…</string>
+    <string name="sl_et_import_failed">组网口令无效：%1$s</string>
+    <string name="sl_et_nodes_header">自带节点地址</string>
+    <string name="sl_et_nodes_empty">暂未配置节点地址，请粘贴组网口令或手动添加 tcp:// / udp:// 节点。</string>
+    <string name="sl_et_edit_nodes">编辑节点</string>
+    <string name="sl_et_edit_nodes_title">编辑 EasyTier 节点地址</string>
+    <string name="sl_et_edit_nodes_hint">每行一个节点地址（支持 tcp://host:11010、udp://[240e:...]:11010）</string>
+    <string name="sl_et_nodes_saved">节点地址已保存。</string>
+    <string name="sl_et_nodes_invalid">节点地址无效：%1$s</string>
+    <string name="sl_et_copy_invite">复制组网口令</string>
+    <string name="sl_et_invite_copied">组网口令已复制到剪贴板。</string>
+    <string name="sl_et_regenerate_credentials">重置凭证</string>
+    <string name="sl_et_regenerate_confirm_title">重置 EasyTier 组网凭证？</string>
+    <string name="sl_et_regenerate_confirm_msg">将重新生成网络名称和密钥，其他设备需重新导入最新组网口令才能加入。</string>
+    <string name="sl_et_credentials_regenerated">已重新生成 EasyTier 凭证。</string>
+    <string name="sl_et_peers_header">EasyTier 设备</string>
+    <string name="sl_et_peers_empty">暂未在该 EasyTier 网络中发现 SideLantern 主机。</string>
+    <string name="sl_et_mode_direct">P2P 直连</string>
+    <string name="sl_et_mode_direct_ipv6">IPv6 直连</string>
+    <string name="sl_et_mode_direct_rtt">直连 · %1$d ms</string>
+    <string name="sl_et_mode_direct_ipv6_rtt">IPv6 直连 · %1$d ms</string>
+    <string name="sl_et_mode_relay">节点中继</string>
+    <string name="sl_et_mode_relay_rtt">中继 · %1$d ms</string>
+    <string name="sl_et_peer_connect_failed">无法通过 EasyTier 连接 %1$s，请确认主机上的 SideLantern 正在运行。</string>
+    <string name="sl_et_connect_via_easytier">通过 EasyTier 连接</string>
+    <string name="sl_et_network_info">网络名：%1$s</string>
+
     <!-- UX Redesign: Offline sheet, host management, display modes, 4-section settings -->
     <string name="sl_offline_message">此设备当前处于离线状态，或在局域网内无法连接。</string>
     <string name="sl_offline_connect_remote">通过远程访问连接</string>

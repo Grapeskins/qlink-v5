@@ -30,6 +30,175 @@ function isOverlayRoute(route) {
     normalized.startsWith('mesh:');
 }
 
+function sameUniqueId(a, b) {
+  const left = typeof a === 'string' ? a.trim().toLowerCase() : '';
+  const right = typeof b === 'string' ? b.trim().toLowerCase() : '';
+  return Boolean(left && right && left === right);
+}
+
+function findPrimaryHostIndex(hosts, normalized) {
+  let idx = hosts.findIndex(h => h.id === normalized.id);
+  if (idx >= 0) return idx;
+  if (normalized.uniqueId) {
+    idx = hosts.findIndex(h => h.paired && sameUniqueId(h.uniqueId, normalized.uniqueId));
+    if (idx >= 0) return idx;
+    idx = hosts.findIndex(h => sameUniqueId(h.uniqueId, normalized.uniqueId));
+    if (idx >= 0) return idx;
+  }
+  const addrLower = normalized.address.toLowerCase();
+  return hosts.findIndex(h => h.address.toLowerCase() === addrLower && h.port === normalized.port);
+}
+
+function deduplicateHostsByUniqueId(hosts, recentHostId) {
+  const groups = new Map();
+  for (let i = 0; i < hosts.length; i += 1) {
+    const uid = typeof hosts[i].uniqueId === 'string' ? hosts[i].uniqueId.trim().toLowerCase() : '';
+    if (!uid) continue;
+    if (!groups.has(uid)) groups.set(uid, []);
+    groups.get(uid).push(i);
+  }
+
+  let changed = false;
+  const removedIndices = new Set();
+  const mergedByIndex = new Map();
+  const idRemap = new Map();
+
+  for (const indices of groups.values()) {
+    if (indices.length <= 1) continue;
+    changed = true;
+    // Prefer paired > most recent lastConnectedAt > first occurrence
+    let winnerIdx = indices[0];
+    for (let k = 1; k < indices.length; k += 1) {
+      const candidateIdx = indices[k];
+      const winner = hosts[winnerIdx];
+      const candidate = hosts[candidateIdx];
+      if (candidate.paired !== winner.paired) {
+        if (candidate.paired) winnerIdx = candidateIdx;
+      } else if ((candidate.lastConnectedAt || 0) !== (winner.lastConnectedAt || 0)) {
+        if ((candidate.lastConnectedAt || 0) > (winner.lastConnectedAt || 0)) {
+          winnerIdx = candidateIdx;
+        }
+      }
+    }
+
+    const winner = hosts[winnerIdx];
+    const dups = indices.filter(i => i !== winnerIdx).map(i => hosts[i]);
+    for (const i of indices) {
+      if (i !== winnerIdx) {
+        removedIndices.add(i);
+        idRemap.set(hosts[i].id, winner.id);
+      }
+    }
+
+    const dupCert = dups.find(d => d.serverCertPem)?.serverCertPem || '';
+    const dupPlatform = dups.find(d => d.platform)?.platform || '';
+    const dupName = dups.find(d => d.name && d.name !== d.address)?.name || '';
+    const maxConnectedAt = Math.max(
+      winner.lastConnectedAt || 0,
+      ...dups.map(d => d.lastConnectedAt || 0)
+    );
+    const resolvedName = winner.name === winner.address
+      ? (dupName || winner.name)
+      : winner.name;
+
+    mergedByIndex.set(winnerIdx, {
+      ...winner,
+      name: resolvedName,
+      paired: Boolean(winner.paired || dups.some(d => d.paired)),
+      serverCertPem: winner.serverCertPem || dupCert,
+      platform: winner.platform || dupPlatform,
+      manual: Boolean(winner.manual || dups.some(d => d.manual)),
+      lastConnectedAt: maxConnectedAt
+    });
+  }
+
+  if (!changed) {
+    return { hosts, recentHostId, changed: false };
+  }
+
+  const nextHosts = [];
+  for (let i = 0; i < hosts.length; i += 1) {
+    if (removedIndices.has(i)) continue;
+    nextHosts.push(mergedByIndex.get(i) || hosts[i]);
+  }
+  const nextRecentHostId = recentHostId && idRemap.has(recentHostId)
+    ? idRemap.get(recentHostId)
+    : recentHostId;
+  return { hosts: nextHosts, recentHostId: nextRecentHostId, changed: true };
+}
+
+function applyUpsertHost(state, rawHost) {
+  const normalized = normalizeHostEntry(rawHost);
+  const existingIndex = findPrimaryHostIndex(state.hosts, normalized);
+  let saved;
+  let nextHosts;
+  let recentHostId = state.recentHostId;
+  if (existingIndex >= 0) {
+    const prev = state.hosts[existingIndex];
+    const effectiveUniqueId = normalized.uniqueId || prev.uniqueId;
+    const removedDupIds = new Set();
+    const dups = effectiveUniqueId
+      ? state.hosts.filter((h, i) => i !== existingIndex && sameUniqueId(h.uniqueId, effectiveUniqueId))
+      : [];
+    for (const dup of dups) removedDupIds.add(dup.id);
+    const dupCert = dups.find(d => d.serverCertPem)?.serverCertPem || '';
+    const dupPlatform = dups.find(d => d.platform)?.platform || '';
+    const maxConnectedAt = Math.max(
+      normalized.lastConnectedAt || 0,
+      prev.lastConnectedAt || 0,
+      ...dups.map(d => d.lastConnectedAt || 0)
+    );
+    saved = {
+      ...prev,
+      ...normalized,
+      id: prev.id,
+      providerId: normalized.providerId || (isOverlayRoute(normalized.route) ? prev.providerId : ''),
+      paired: Boolean(normalized.paired || prev.paired || dups.some(d => d.paired)),
+      serverCertPem: normalized.serverCertPem || prev.serverCertPem || dupCert,
+      uniqueId: effectiveUniqueId,
+      platform: normalized.platform || prev.platform || dupPlatform,
+      manual: Boolean(normalized.manual || prev.manual || dups.some(d => d.manual)),
+      lastConnectedAt: maxConnectedAt
+    };
+    nextHosts = [];
+    for (let i = 0; i < state.hosts.length; i += 1) {
+      if (i === existingIndex) {
+        nextHosts.push(saved);
+      } else if (!removedDupIds.has(state.hosts[i].id)) {
+        nextHosts.push(state.hosts[i]);
+      }
+    }
+    if (recentHostId && removedDupIds.has(recentHostId)) {
+      recentHostId = saved.id;
+    }
+  } else {
+    saved = normalized;
+    nextHosts = [saved, ...state.hosts];
+  }
+  return {
+    nextState: { ...state, hosts: nextHosts, recentHostId },
+    saved
+  };
+}
+
+function applyRemoveHost(state, id) {
+  const target = state.hosts.find(h => h.id === id);
+  const removedIds = new Set();
+  for (const h of state.hosts) {
+    if (h.id === id || (target?.uniqueId && sameUniqueId(h.uniqueId, target.uniqueId))) {
+      removedIds.add(h.id);
+    }
+  }
+  if (removedIds.size === 0) {
+    removedIds.add(id);
+  }
+  const nextHosts = state.hosts.filter(h => !removedIds.has(h.id));
+  const recentHostId = state.recentHostId && removedIds.has(state.recentHostId)
+    ? null
+    : state.recentHostId;
+  return { ...state, hosts: nextHosts, recentHostId };
+}
+
 const DEFAULT_STREAM_SETTINGS = Object.freeze({
   resolution: '2560x1440',
   fps: 60,
@@ -262,13 +431,20 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
         } catch {
           // Keep safe defaults if persisted streamSettings has an invalid field.
         }
+        const deduped = deduplicateHostsByUniqueId(
+          hosts,
+          typeof raw.recentHostId === 'string' ? raw.recentHostId : null
+        );
         state = {
           allowRemoteControl: raw.allowRemoteControl === true,
           migratedFromLegacyHost: raw.migratedFromLegacyHost === true,
-          recentHostId: typeof raw.recentHostId === 'string' ? raw.recentHostId : null,
-          hosts,
+          recentHostId: deduped.recentHostId,
+          hosts: deduped.hosts,
           streamSettings
         };
+        if (deduped.changed) {
+          await persist().catch(() => {});
+        }
       } catch (error) {
         if (error.code !== 'ENOENT') {
           console.error('Could not read client store, using defaults:', error.message);
@@ -308,34 +484,8 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
 
     upsertHost(rawHost) {
       return enqueue(async () => {
-        const normalized = normalizeHostEntry(rawHost);
-        const existingIndex = state.hosts.findIndex(h =>
-          h.id === normalized.id ||
-          (normalized.uniqueId && h.uniqueId && h.uniqueId === normalized.uniqueId) ||
-          (h.address.toLowerCase() === normalized.address.toLowerCase() && h.port === normalized.port)
-        );
-        let saved;
-        if (existingIndex >= 0) {
-          const prev = state.hosts[existingIndex];
-          saved = {
-            ...prev,
-            ...normalized,
-            id: prev.id,
-            providerId: normalized.providerId || (isOverlayRoute(normalized.route) ? prev.providerId : ''),
-            paired: normalized.paired || prev.paired,
-            serverCertPem: normalized.serverCertPem || prev.serverCertPem,
-            uniqueId: normalized.uniqueId || prev.uniqueId,
-            platform: normalized.platform || prev.platform,
-            manual: normalized.manual || prev.manual,
-            lastConnectedAt: normalized.lastConnectedAt || prev.lastConnectedAt
-          };
-          const nextHosts = state.hosts.slice();
-          nextHosts[existingIndex] = saved;
-          state = { ...state, hosts: nextHosts };
-        } else {
-          saved = normalized;
-          state = { ...state, hosts: [saved, ...state.hosts] };
-        }
+        const { nextState, saved } = applyUpsertHost(state, rawHost);
+        state = nextState;
         await persist();
         return { ...saved };
       });
@@ -343,9 +493,7 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
 
     removeHost(id) {
       return enqueue(async () => {
-        const nextHosts = state.hosts.filter(h => h.id !== id);
-        const recentHostId = state.recentHostId === id ? null : state.recentHostId;
-        state = { ...state, hosts: nextHosts, recentHostId };
+        state = applyRemoveHost(state, id);
         await persist();
         return cloneState();
       });
@@ -355,19 +503,48 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
       return enqueue(async () => {
         const idx = state.hosts.findIndex(h => h.id === id);
         if (idx < 0) throw new Error('找不到需要配对的远程设备。');
-        const nextHosts = state.hosts.slice();
-        nextHosts[idx] = {
-          ...nextHosts[idx],
+        const target = state.hosts[idx];
+        const detailUniqueId = typeof details?.uniqueId === 'string' ? details.uniqueId.trim() : '';
+        const effectiveUniqueId = detailUniqueId || target.uniqueId;
+        const dups = effectiveUniqueId
+          ? state.hosts.filter((h, i) => i !== idx && sameUniqueId(h.uniqueId, effectiveUniqueId))
+          : [];
+        const removedDupIds = new Set(dups.map(d => d.id));
+        const dupCert = dups.find(d => d.serverCertPem)?.serverCertPem || '';
+        const dupPlatform = dups.find(d => d.platform)?.platform || '';
+        const dupName = dups.find(d => d.name && d.name !== d.address)?.name || '';
+        const maxConnectedAt = Math.max(
+          target.lastConnectedAt || 0,
+          ...dups.map(d => d.lastConnectedAt || 0)
+        );
+        const resolvedName = target.name === target.address
+          ? (details.hostname || dupName || target.name)
+          : target.name;
+        const updated = {
+          ...target,
           paired: true,
-          serverCertPem: details.serverCertPem || nextHosts[idx].serverCertPem,
-          uniqueId: details.uniqueId || nextHosts[idx].uniqueId,
-          name: details.hostname && nextHosts[idx].name === nextHosts[idx].address ? details.hostname : nextHosts[idx].name,
-          platform: details.platform || nextHosts[idx].platform,
-          httpsPort: details.httpsPort || nextHosts[idx].httpsPort
+          serverCertPem: details.serverCertPem || target.serverCertPem || dupCert,
+          uniqueId: effectiveUniqueId,
+          name: resolvedName,
+          platform: details.platform || target.platform || dupPlatform,
+          httpsPort: details.httpsPort || target.httpsPort,
+          manual: Boolean(target.manual || dups.some(d => d.manual)),
+          lastConnectedAt: maxConnectedAt
         };
-        state = { ...state, hosts: nextHosts };
+        const nextHosts = [];
+        for (let i = 0; i < state.hosts.length; i += 1) {
+          if (i === idx) {
+            nextHosts.push(updated);
+          } else if (!removedDupIds.has(state.hosts[i].id)) {
+            nextHosts.push(state.hosts[i]);
+          }
+        }
+        const recentHostId = state.recentHostId && removedDupIds.has(state.recentHostId)
+          ? updated.id
+          : state.recentHostId;
+        state = { ...state, hosts: nextHosts, recentHostId };
         await persist();
-        return { ...nextHosts[idx] };
+        return { ...updated };
       });
     },
 
@@ -375,12 +552,12 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
       return enqueue(async () => {
         const idx = state.hosts.findIndex(h => h.id === id);
         if (idx < 0) return cloneState();
-        const nextHosts = state.hosts.slice();
-        nextHosts[idx] = {
-          ...nextHosts[idx],
-          paired: false,
-          serverCertPem: ''
-        };
+        const targetUid = state.hosts[idx].uniqueId;
+        const nextHosts = state.hosts.map((h, i) => (
+          i === idx || sameUniqueId(h.uniqueId, targetUid)
+            ? { ...h, paired: false, serverCertPem: '' }
+            : h
+        ));
         state = { ...state, hosts: nextHosts };
         await persist();
         return cloneState();
@@ -403,7 +580,10 @@ module.exports = {
   DEFAULT_HOST_PORT,
   DEFAULT_STREAM_SETTINGS,
   PRESET_RESOLUTIONS,
+  applyRemoveHost,
+  applyUpsertHost,
   createClientStore,
+  deduplicateHostsByUniqueId,
   isOverlayRoute,
   normalizeHostEntry,
   parseAndValidateResolution,

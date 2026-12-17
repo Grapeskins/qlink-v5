@@ -58,6 +58,7 @@ type PeerInfo struct {
 	Online          bool   `json:"online"`
 	SideLanternHost bool   `json:"sideLanternHost"`
 	BasePort        int    `json:"basePort,omitempty"`
+	UniqueID        string `json:"uniqueId,omitempty"`
 	ConnectionMode  string `json:"connectionMode,omitempty"`
 	DirectIPFamily  string `json:"directIpFamily,omitempty"`
 	Relay           string `json:"relay,omitempty"`

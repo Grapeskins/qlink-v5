@@ -31,6 +31,38 @@ test('redactLogLine scrubs rikey, riKeyHex, password, pin, and PEM private keys'
     redactLogLine('{"pin":"9876"}'),
     '{"pin":"[REDACTED]"}'
   );
+  assert.equal(
+    redactLogLine('invite token sl-et://v1/eyJuIjoic2wtYWJjZCIsInMiOiJzZWNyZXQifQ copied'),
+    'invite token sl-et://v1/[REDACTED] copied'
+  );
+  assert.equal(
+    redactLogLine('{"networkName":"sl-1","networkSecret":"deadbeef01234567"}'),
+    '{"networkName":"sl-1","networkSecret":"[REDACTED]"}'
+  );
+  assert.equal(
+    redactLogLine('{"network_name":"sl-1","network_secret":"snake-secret-999"}'),
+    '{"network_name":"sl-1","network_secret":"[REDACTED]"}'
+  );
+  assert.equal(
+    redactLogLine('network_secret = "toml-quoted-secret"'),
+    'network_secret = "[REDACTED]"'
+  );
+  assert.equal(
+    redactLogLine("network_secret = 'toml-single-secret'"),
+    "network_secret = '[REDACTED]'"
+  );
+  assert.equal(
+    redactLogLine('NetworkIdentity { network_name: "sl-1", network_secret: "rust-debug-secret" }'),
+    'NetworkIdentity { network_name: "sl-1", network_secret: "[REDACTED]" }'
+  );
+  assert.equal(
+    redactLogLine('NETWORK_SECRET=raw-upper-secret next=ok'),
+    'NETWORK_SECRET=[REDACTED] next=ok'
+  );
+  assert.equal(
+    redactLogLine('networkSecret=raw-camel-secret next=ok'),
+    'networkSecret=[REDACTED] next=ok'
+  );
 
   const pem = [
     'key dump:',

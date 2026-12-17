@@ -32,4 +32,12 @@ public interface MeshProvider {
     boolean selectTarget(String targetIp, int basePort);
     void clearTarget();
     boolean isProxyingLoopback();
+
+    /**
+     * Returns true when this provider may currently hold or be restoring the shared 127.0.0.1
+     * GameStream loopback ports (even during recovery or before NetworkRouter.activeProviderId updates).
+     */
+    default boolean mayHoldLoopbackPorts() {
+        return isProxyingLoopback();
+    }
 }

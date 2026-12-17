@@ -613,16 +613,18 @@ test('createTailscaleController persists updated host basePort across restarts a
   assert.equal(hostCmd.type, 'set_hosting');
   assert.equal(hostCmd.basePort, 48989);
 
-  // Peer event carries custom basePort and clamps invalid values to 0
+  // Peer event carries custom basePort + uniqueId and clamps invalid values
   spawned[0].emitEvent({
     type: 'peers',
     peers: [
-      { id: 'p1', hostname: 'studio-sl-server', ip: '100.64.0.21', os: 'windows', online: true, sideLanternHost: true, basePort: 48989 },
+      { id: 'p1', hostname: 'studio-sl-server', ip: '100.64.0.21', os: 'windows', online: true, sideLanternHost: true, basePort: 48989, uniqueId: '  TS-HOST-UID-1  ' },
       { id: 'p2', hostname: 'legacy-sl-server', ip: '100.64.0.22', os: 'macos', online: true, sideLanternHost: true, basePort: 80 }
     ]
   });
   assert.equal(controller.getState().peers[0].basePort, 48989);
+  assert.equal(controller.getState().peers[0].uniqueId, 'TS-HOST-UID-1');
   assert.equal(controller.getState().peers[1].basePort, 0);
+  assert.equal(controller.getState().peers[1].uniqueId, '');
 
   // Disabling and re-enabling Tailscale starts the new helper with the updated port 48989
   const stopPromise = controller.setEnabled(false);

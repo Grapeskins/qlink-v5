@@ -8,6 +8,7 @@ REPO_DIR="$(cd "$DESKTOP_DIR/.." && pwd)"
 ELECTRON_APP="$DESKTOP_DIR/node_modules/electron/dist/Electron.app"
 ENGINE_APP="$REPO_DIR/cmake-build-sidelantern/Sunshine.app"
 TSNET_BIN="$DESKTOP_DIR/native/tsnet/bin/side-lantern-tsnet"
+EASYTIER_BIN="$DESKTOP_DIR/native/easytier/bin/side-lantern-easytier"
 PLAYER_BIN="$REPO_DIR/cmake-build-player/sidelantern-player"
 PLAYER_BIN_EXPLICIT=0
 OUTPUT_DIR="$DESKTOP_DIR/dist/macos"
@@ -24,6 +25,7 @@ Usage: build.sh [options]
   --electron-app <path>     Path to Electron.app (default: desktop/node_modules/electron/dist/Electron.app)
   --engine-app <path>       Path to built Sunshine.app (default: cmake-build-sidelantern/Sunshine.app)
   --tsnet-bin <path>        Path to side-lantern-tsnet (default: desktop/native/tsnet/bin/side-lantern-tsnet)
+  --easytier-bin <path>     Path to side-lantern-easytier (default: desktop/native/easytier/bin/side-lantern-easytier)
   --player-bin <path>       Path to sidelantern-player (default: cmake-build-player/sidelantern-player, optional)
   --output-dir <path>       Output directory (default: desktop/dist/macos)
   --sign-identity <id>      Signing identity (or set SIGN_IDENTITY env; auto-detects Developer ID / Apple Development by default)
@@ -38,6 +40,7 @@ while [[ $# -gt 0 ]]; do
     --electron-app) ELECTRON_APP="$2"; shift 2 ;;
     --engine-app) ENGINE_APP="$2"; shift 2 ;;
     --tsnet-bin) TSNET_BIN="$2"; shift 2 ;;
+    --easytier-bin) EASYTIER_BIN="$2"; shift 2 ;;
     --player-bin) PLAYER_BIN="$2"; PLAYER_BIN_EXPLICIT=1; shift 2 ;;
     --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
     --sign-identity) SIGN_IDENTITY="$2"; shift 2 ;;
@@ -63,10 +66,12 @@ require_arm64() {
 [[ -x "$ENGINE_APP/Contents/MacOS/Sunshine" ]] || { echo "Missing Sunshine binary: $ENGINE_APP/Contents/MacOS/Sunshine" >&2; exit 1; }
 [[ -f "$ENGINE_APP/Contents/Resources/assets/apps.json" ]] || { echo "Missing Sunshine assets/apps.json in $ENGINE_APP" >&2; exit 1; }
 [[ -x "$TSNET_BIN" ]] || { echo "Missing side-lantern-tsnet binary: $TSNET_BIN" >&2; exit 1; }
+[[ -x "$EASYTIER_BIN" ]] || { echo "Missing side-lantern-easytier binary: $EASYTIER_BIN" >&2; exit 1; }
 
 require_arm64 "$ELECTRON_APP/Contents/MacOS/Electron"
 require_arm64 "$ENGINE_APP/Contents/MacOS/Sunshine"
 require_arm64 "$TSNET_BIN"
+require_arm64 "$EASYTIER_BIN"
 
 INCLUDE_PLAYER=0
 if [[ -x "$PLAYER_BIN" ]]; then
@@ -204,6 +209,8 @@ chmod +x "$ENGINE_DEST/MacOS/Sunshine"
 ditto "$ENGINE_APP/Contents/Resources/assets" "$ENGINE_DEST/Resources/assets"
 cp "$TSNET_BIN" "$ENGINE_DEST/MacOS/side-lantern-tsnet"
 chmod +x "$ENGINE_DEST/MacOS/side-lantern-tsnet"
+cp "$EASYTIER_BIN" "$ENGINE_DEST/MacOS/side-lantern-easytier"
+chmod +x "$ENGINE_DEST/MacOS/side-lantern-easytier"
 
 echo "Relocating non-system dylibs for self-contained distribution..."
 FRAMEWORKS_DIR="$ENGINE_DEST/Frameworks"
@@ -263,6 +270,7 @@ relocate_target() {
 
 relocate_target "$SUNSHINE_BIN" "@loader_path/../Frameworks" "$FRAMEWORKS_DIR"
 relocate_target "$ENGINE_DEST/MacOS/side-lantern-tsnet" "@loader_path/../Frameworks" "$FRAMEWORKS_DIR"
+relocate_target "$ENGINE_DEST/MacOS/side-lantern-easytier" "@loader_path/../Frameworks" "$FRAMEWORKS_DIR"
 
 PLAYER_DEST="$APP_BUNDLE/Contents/Resources/player"
 PLAYER_FRAMEWORKS_DIR="$PLAYER_DEST/Frameworks"
@@ -302,7 +310,7 @@ strip_homebrew_rpaths() {
   done
 }
 
-verify_relocated_list=("$SUNSHINE_BIN" "$ENGINE_DEST/MacOS/side-lantern-tsnet" "$FRAMEWORKS_DIR"/*.dylib)
+verify_relocated_list=("$SUNSHINE_BIN" "$ENGINE_DEST/MacOS/side-lantern-tsnet" "$ENGINE_DEST/MacOS/side-lantern-easytier" "$FRAMEWORKS_DIR"/*.dylib)
 if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then
   verify_relocated_list+=("$PLAYER_BIN_DEST" "$PLAYER_FRAMEWORKS_DIR"/*.dylib)
 fi
@@ -529,6 +537,7 @@ for dylib in "$FRAMEWORKS_DIR"/*.dylib; do
   codesign_item "$dylib"
 done
 codesign_item "$ENGINE_DEST/MacOS/side-lantern-tsnet" "$SCRIPT_DIR/entitlements-engine.plist"
+codesign_item "$ENGINE_DEST/MacOS/side-lantern-easytier" "$SCRIPT_DIR/entitlements-engine.plist"
 codesign_item "$SUNSHINE_BIN" "$SCRIPT_DIR/entitlements-engine.plist"
 
 if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then

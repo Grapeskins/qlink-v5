@@ -64,6 +64,87 @@ jobs:
         working-directory: desktop/native/tsnet-mobile
         run: go test -mod=readonly -race ./...
 
+  easytier-tests:
+    name: Rust (side-lantern-easytier) Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Install protobuf-compiler (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
+
+      - name: Setup Rust (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --component clippy
+          rustup default stable
+          protoc --version
+          rustc --version
+          cargo --version
+
+      - name: Clippy and Test side-lantern-easytier (Linux)
+        if: runner.os == 'Linux'
+        working-directory: desktop/native/easytier
+        run: |
+          set -euo pipefail
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Clippy and Test easytier-mobile (Linux)
+        if: runner.os == 'Linux'
+        working-directory: desktop/native/easytier-mobile
+        run: |
+          set -euo pipefail
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Install protoc and Setup Rust (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          choco install -y protoc --no-progress
+          "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+          protoc --version
+          rustup toolchain install stable-x86_64-pc-windows-msvc --component clippy
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Clippy and Test side-lantern-easytier (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: desktop/native/easytier
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Clippy and Test easytier-mobile (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: desktop/native/easytier-mobile
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
   android-unit-tests:
     name: Android Unit Tests
     runs-on: ubuntu-latest

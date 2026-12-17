@@ -1,0 +1,75 @@
+[package]
+name = "side-lantern-easytier"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Pure-userspace EasyTier helper for SideLantern Desktop (zero TUN, zero VPN privileges)"
+publish = false
+
+[[bin]]
+name = "side-lantern-easytier"
+path = "src/main.rs"
+
+[lib]
+name = "side_lantern_easytier"
+path = "src/lib.rs"
+
+[dependencies]
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", rev = "f7d6fc8787a89407ea69a82c8570928bce96fc5f", default-features = false, features = [
+    "smoltcp",
+    "aes-gcm",
+    "dhcp-ipv4",
+    "tcp-hole-punch",
+    "upnp",
+    "endpoint-discovery",
+] }
+easytier-core = { git = "https://github.com/EasyTier/EasyTier.git", rev = "f7d6fc8787a89407ea69a82c8570928bce96fc5f", default-features = false, features = [
+    "aes-gcm",
+    "dhcp-ipv4",
+    "tcp-hole-punch",
+    "endpoint-discovery",
+    "proxy-smoltcp-stack",
+] }
+easytier-proto = { git = "https://github.com/EasyTier/EasyTier.git", rev = "f7d6fc8787a89407ea69a82c8570928bce96fc5f", default-features = false, features = [
+    "core",
+] }
+
+aes-gcm = "0.10.3"
+anyhow = "1.0"
+cidr = "0.3.2"
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_System_IO",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true

@@ -111,7 +111,8 @@ static BOOL SLMeshIsValidBasePort(NSInteger port) {
              hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort
                     connectionMode:(NSString *)connectionMode
                              relay:(NSString *)relay
-                             rttMs:(NSInteger)rttMs {
+                             rttMs:(NSInteger)rttMs
+                          uniqueId:(nullable NSString *)uniqueId {
     if ((self = [super init])) {
         _providerId = [providerId copy] ?: @"";
         _peerID = [peerID copy] ?: @"";
@@ -126,8 +127,38 @@ static BOOL SLMeshIsValidBasePort(NSInteger port) {
         _connectionMode = [connectionMode copy] ?: @"";
         _relay = [relay copy] ?: @"";
         _rttMs = rttMs;
+        _uniqueId = [uniqueId copy] ?: @"";
     }
     return self;
+}
+
+- (instancetype)initWithProviderId:(NSString *)providerId
+                            peerID:(NSString *)peerID
+                          hostname:(NSString *)hostname
+                           dnsName:(NSString *)dnsName
+                                ip:(NSString *)ip
+                                os:(NSString *)os
+                            online:(BOOL)online
+                     isSideLantern:(BOOL)isSideLantern
+                          basePort:(NSInteger)basePort
+             hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort
+                    connectionMode:(NSString *)connectionMode
+                             relay:(NSString *)relay
+                             rttMs:(NSInteger)rttMs {
+    return [self initWithProviderId:providerId
+                             peerID:peerID
+                           hostname:hostname
+                            dnsName:dnsName
+                                 ip:ip
+                                 os:os
+                             online:online
+                      isSideLantern:isSideLantern
+                           basePort:basePort
+              hasDiscoveredBasePort:hasDiscoveredBasePort
+                     connectionMode:connectionMode
+                              relay:relay
+                              rttMs:rttMs
+                           uniqueId:nil];
 }
 
 - (NSInteger)resolvedBasePortWithFallback:(NSInteger)fallbackPort {

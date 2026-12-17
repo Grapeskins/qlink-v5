@@ -33,7 +33,8 @@ NSString *const SLTailscaleProviderId = @"tailscale";
                             hasDiscoveredBasePort:peer.hasDiscoveredBasePort
                                    connectionMode:peer.connectionMode
                                             relay:peer.relay
-                                            rttMs:0];
+                                            rttMs:0
+                                         uniqueId:peer.uniqueId];
 }
 
 + (SLMeshPhase)meshPhaseFromTailscalePhase:(TailscalePhase)phase {
@@ -169,8 +170,18 @@ NSString *const SLTailscaleProviderId = @"tailscale";
     [_manager clearTarget];
 }
 
+- (void)clearTargetWithCompletion:(nullable dispatch_block_t)completion {
+    [_manager clearTargetWithCompletion:completion];
+}
+
 - (BOOL)isProxiedLoopbackAddress:(nullable NSString *)addressPortString {
     return [_manager isProxiedLoopbackAddress:addressPortString];
+}
+
+- (BOOL)mayHoldLoopbackPorts {
+    return _manager.activeTargetIP.length > 0 ||
+           _manager.state.targetIp.length > 0 ||
+           _manager.isRecovering;
 }
 
 @end

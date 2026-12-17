@@ -350,6 +350,32 @@ SLHostRoute SLHostRouteFromTailscaleHostRoute(TailscaleHostRoute route) {
                          relay:(NSString *)relay
                       basePort:(NSInteger)basePort
          hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort {
+    return [self initWithPeerID:peerID
+                       hostname:hostname
+                        dnsName:dnsName
+                             ip:ip
+                             os:os
+                         online:online
+                  isSideLantern:isSideLantern
+                 connectionMode:connectionMode
+                          relay:relay
+                       basePort:basePort
+          hasDiscoveredBasePort:hasDiscoveredBasePort
+                       uniqueId:nil];
+}
+
+- (instancetype)initWithPeerID:(NSString *)peerID
+                      hostname:(NSString *)hostname
+                       dnsName:(NSString *)dnsName
+                            ip:(NSString *)ip
+                            os:(NSString *)os
+                        online:(BOOL)online
+                 isSideLantern:(BOOL)isSideLantern
+                connectionMode:(NSString *)connectionMode
+                         relay:(NSString *)relay
+                      basePort:(NSInteger)basePort
+         hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort
+                      uniqueId:(nullable NSString *)uniqueId {
     if ((self = [super init])) {
         _peerID = [peerID copy];
         _hostname = [hostname copy];
@@ -363,6 +389,7 @@ SLHostRoute SLHostRouteFromTailscaleHostRoute(TailscaleHostRoute route) {
         _hasDiscoveredBasePort = hasDiscoveredBasePort && validPort;
         _connectionMode = connectionMode.length > 0 ? [connectionMode copy] : @"idle";
         _relay = [relay copy] ?: @"";
+        _uniqueId = [uniqueId copy] ?: @"";
     }
     return self;
 }
@@ -503,7 +530,8 @@ SLHostRoute SLHostRouteFromTailscaleHostRoute(TailscaleHostRoute route) {
                                                          connectionMode:peerConnectionMode
                                                                   relay:peerRelay
                                                                basePort:peerBasePort
-                                                  hasDiscoveredBasePort:hasDiscoveredBasePort];
+                                                  hasDiscoveredBasePort:hasDiscoveredBasePort
+                                                               uniqueId:TailscaleStringField(peerDict, @"uniqueId")];
             [peers addObject:peer];
         }
     }

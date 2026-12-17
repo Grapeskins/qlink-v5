@@ -187,6 +187,13 @@ test('SetupSupport provisions narrow desktop LAN discovery firewall rules and re
 
   // Existing streaming and tsnet rules keep their all-profile allow behavior.
   assert.match(setupSupport, /AddScopedAppRule\(rules, name, appPath, protocol, ports, AllNetworkProfiles, ActionAllow, "\*",/);
+
+  // EasyTier process stop & firewall allow rules parallel tsnet.
+  assert.match(setupSupport, /private const string EasytierUdpRule = "SideLantern-EasyTier-In-UDP";/);
+  assert.match(setupSupport, /private const string EasytierTcpRule = "SideLantern-EasyTier-In-TCP";/);
+  assert.match(setupSupport, /StopProcessesUnder\(full, "side-lantern-easytier"\);/);
+  assert.match(buildScript, /\[string\] \$EasytierExecutable,/);
+  assert.match(buildScript, /side-lantern-easytier\.exe/);
 });
 
 test('Windows desktop executable branding replaces Electron version metadata before packaging', () => {

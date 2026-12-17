@@ -657,8 +657,196 @@ type PortProxy struct {
 }
 
 type hostDiscoveryInfo struct {
-	BasePort int `json:"basePort"`
-	Version  int `json:"version"`
+	BasePort int    `json:"basePort"`
+	Version  int    `json:"version"`
+	UniqueID string `json:"uniqueId,omitempty"`
+}
+
+// PeerDiscoveryInfo holds the metadata advertised by a SideLantern host on DiscoveryPort (47980).
+type PeerDiscoveryInfo struct {
+	BasePort int
+	UniqueID string
+}
+
+const (
+	serverInfoFetchTimeout = 500 * time.Millisecond
+	maxServerInfoBodyBytes = 64 * 1024
+	uniqueIDCacheTTL       = 30 * time.Second
+	maxUniqueIDLength      = 128
+)
+
+var localServerInfoHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: (&net.Dialer{
+			Timeout: serverInfoFetchTimeout,
+		}).DialContext,
+	},
+}
+
+func sanitizeUniqueID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxUniqueIDLength {
+		return ""
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b < 0x20 || b == 0x7f {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+// asciiToLower converts ASCII uppercase bytes to lowercase while keeping all other
+// bytes untouched so byte offsets remain 1:1 with the input string.
+func asciiToLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b)
+}
+
+func extractUniqueIDFromServerInfo(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	text := string(body)
+	lower := asciiToLower(text)
+	const openTag = "<uniqueid"
+	const closeTag = "</uniqueid>"
+
+	searchFrom := 0
+	for {
+		rel := strings.Index(lower[searchFrom:], openTag)
+		if rel < 0 {
+			return ""
+		}
+		start := searchFrom + rel
+		afterTag := start + len(openTag)
+		if afterTag >= len(lower) {
+			return ""
+		}
+		nextCh := lower[afterTag]
+		if nextCh != '>' && nextCh != ' ' && nextCh != '\t' && nextCh != '\r' && nextCh != '\n' {
+			searchFrom = afterTag
+			continue
+		}
+		openEndRel := strings.IndexByte(lower[afterTag:], '>')
+		if openEndRel < 0 {
+			return ""
+		}
+		valStart := afterTag + openEndRel + 1
+		closeRel := strings.Index(lower[valStart:], closeTag)
+		if closeRel < 0 {
+			return ""
+		}
+		return sanitizeUniqueID(text[valStart : valStart+closeRel])
+	}
+}
+
+func fetchLocalServerUniqueID(parent context.Context, basePort int) (string, error) {
+	reqCtx, cancel := context.WithTimeout(parent, serverInfoFetchTimeout)
+	defer cancel()
+	url := fmt.Sprintf("http://127.0.0.1:%d/serverinfo", basePort)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := localServerInfoHTTPClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("serverinfo status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxServerInfoBodyBytes))
+	if err != nil {
+		return "", err
+	}
+	return extractUniqueIDFromServerInfo(body), nil
+}
+
+type uniqueIDCall struct {
+	done chan struct{}
+	id   string
+}
+
+type localUniqueIDCache struct {
+	mu        sync.Mutex
+	basePort  int
+	ttl       time.Duration
+	now       func() time.Time
+	fetch     func(ctx context.Context, basePort int) (string, error)
+	cachedID  string
+	fetchedAt time.Time
+	inFlight  *uniqueIDCall
+}
+
+func newLocalUniqueIDCache(
+	basePort int,
+	ttl time.Duration,
+	fetch func(ctx context.Context, basePort int) (string, error),
+) *localUniqueIDCache {
+	if ttl <= 0 {
+		ttl = uniqueIDCacheTTL
+	}
+	if fetch == nil {
+		fetch = fetchLocalServerUniqueID
+	}
+	return &localUniqueIDCache{
+		basePort: basePort,
+		ttl:      ttl,
+		now:      time.Now,
+		fetch:    fetch,
+	}
+}
+
+func (c *localUniqueIDCache) Get(ctx context.Context) string {
+	now := c.now()
+	c.mu.Lock()
+	if c.cachedID != "" && now.Sub(c.fetchedAt) < c.ttl {
+		id := c.cachedID
+		c.mu.Unlock()
+		return id
+	}
+	if call := c.inFlight; call != nil {
+		c.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.id
+		case <-ctx.Done():
+			return ""
+		}
+	}
+	call := &uniqueIDCall{done: make(chan struct{})}
+	c.inFlight = call
+	c.mu.Unlock()
+
+	var id string
+	defer func() {
+		c.mu.Lock()
+		if id != "" {
+			c.cachedID = id
+			c.fetchedAt = c.now()
+		}
+		call.id = id
+		if c.inFlight == call {
+			c.inFlight = nil
+		}
+		c.mu.Unlock()
+		close(call.done)
+	}()
+
+	raw, err := c.fetch(ctx, c.basePort)
+	if err == nil {
+		id = sanitizeUniqueID(raw)
+	}
+	return id
 }
 
 func containsPort(ports []int, target int) bool {
@@ -775,14 +963,19 @@ func (p *PortProxy) Start(ctx context.Context, srv PacketListener, basePort int,
 
 	if !containsPort(spec.TCP, DiscoveryPort) {
 		if discLn, err := srv.Listen("tcp", fmt.Sprintf(":%d", DiscoveryPort)); err == nil {
-			payload, _ := json.Marshal(hostDiscoveryInfo{BasePort: basePort, Version: 1})
-			payload = append(payload, '\n')
+			uidCache := newLocalUniqueIDCache(basePort, uniqueIDCacheTTL, nil)
 			mux := http.NewServeMux()
 			mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet && r.Method != http.MethodHead {
 					w.WriteHeader(http.StatusMethodNotAllowed)
 					return
 				}
+				payload, _ := json.Marshal(hostDiscoveryInfo{
+					BasePort: basePort,
+					Version:  1,
+					UniqueID: uidCache.Get(r.Context()),
+				})
+				payload = append(payload, '\n')
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Cache-Control", "no-store")
 				w.WriteHeader(http.StatusOK)
@@ -1505,15 +1698,16 @@ func isActiveDiscoveryRefusal(err error) bool {
 	return strings.Contains(lower, "connection refused")
 }
 
-// QueryPeerBasePort queries a SideLantern Tailscale peer's discovery endpoint (DiscoveryPort)
-// to learn its configured GameStream basePort. Returns an error on older hosts or unreachable peers.
-func QueryPeerBasePort(parent context.Context, dialer Dialer, targetIP string, timeout time.Duration) (int, error) {
+// QueryPeerDiscovery queries a SideLantern Tailscale peer's discovery endpoint (DiscoveryPort)
+// to learn its configured GameStream basePort and optional Sunshine uniqueId.
+// Backward-compatible with older hosts that omit uniqueId.
+func QueryPeerDiscovery(parent context.Context, dialer Dialer, targetIP string, timeout time.Duration) (PeerDiscoveryInfo, error) {
 	addr, err := validateTargetIP(targetIP)
 	if err != nil {
-		return 0, err
+		return PeerDiscoveryInfo{}, err
 	}
 	if dialer == nil {
-		return 0, errors.New("tailscale dialer is not ready")
+		return PeerDiscoveryInfo{}, errors.New("tailscale dialer is not ready")
 	}
 	if timeout <= 0 {
 		timeout = 1500 * time.Millisecond
@@ -1526,18 +1720,18 @@ func QueryPeerBasePort(parent context.Context, dialer Dialer, targetIP string, t
 	defer cancel()
 	conn, err := dialer.Dial(queryCtx, network, net.JoinHostPort(addr.String(), strconv.Itoa(DiscoveryPort)))
 	if err != nil {
-		return 0, err
+		return PeerDiscoveryInfo{}, err
 	}
 	defer conn.Close()
 	if deadline, ok := queryCtx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
 	if _, err := io.WriteString(conn, "GET /info HTTP/1.0\r\nHost: sidelantern\r\nConnection: close\r\n\r\n"); err != nil {
-		return 0, err
+		return PeerDiscoveryInfo{}, err
 	}
 	raw, err := io.ReadAll(io.LimitReader(conn, 4096))
 	if err != nil {
-		return 0, err
+		return PeerDiscoveryInfo{}, err
 	}
 	idx := bytes.Index(raw, []byte("\r\n\r\n"))
 	body := raw
@@ -1548,10 +1742,23 @@ func QueryPeerBasePort(parent context.Context, dialer Dialer, targetIP string, t
 	}
 	var info hostDiscoveryInfo
 	if err := json.Unmarshal(bytes.TrimSpace(body), &info); err != nil {
-		return 0, fmt.Errorf("%w: %v", errDiscoveryInvalidResponse, err)
+		return PeerDiscoveryInfo{}, fmt.Errorf("%w: %v", errDiscoveryInvalidResponse, err)
 	}
 	if _, err := AllowedPorts(info.BasePort); err != nil {
-		return 0, fmt.Errorf("%w: %v", errDiscoveryInvalidResponse, err)
+		return PeerDiscoveryInfo{}, fmt.Errorf("%w: %v", errDiscoveryInvalidResponse, err)
+	}
+	return PeerDiscoveryInfo{
+		BasePort: info.BasePort,
+		UniqueID: sanitizeUniqueID(info.UniqueID),
+	}, nil
+}
+
+// QueryPeerBasePort queries a SideLantern Tailscale peer's discovery endpoint (DiscoveryPort)
+// to learn its configured GameStream basePort. Returns an error on older hosts or unreachable peers.
+func QueryPeerBasePort(parent context.Context, dialer Dialer, targetIP string, timeout time.Duration) (int, error) {
+	info, err := QueryPeerDiscovery(parent, dialer, targetIP, timeout)
+	if err != nil {
+		return 0, err
 	}
 	return info.BasePort, nil
 }

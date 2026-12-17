@@ -242,6 +242,7 @@ function parseServerInfoXml(xml) {
 
 /**
  * Fetches GameStream /serverinfo, using mTLS HTTPS when identity is provided and falling back to HTTP.
+ * When `options.requireHttps` is true, requires pinned mTLS HTTPS and never falls back to HTTP.
  */
 async function fetchServerInfo(endpoint, identity = null, options = {}) {
   const ep = normalizeEndpoint(endpoint);
@@ -251,6 +252,32 @@ async function fetchServerInfo(endpoint, identity = null, options = {}) {
   });
   const reqPath = `/serverinfo?${query}`;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const requireHttps = options.requireHttps === true;
+
+  if (requireHttps) {
+    if (!identity?.certPem || !identity?.keyPem || !ep.serverCertPem || !(ep.httpsPort > 0)) {
+      throw new Error('Pinned mTLS HTTPS serverinfo requires client identity, server certificate, and valid HTTPS port.');
+    }
+    const httpsRes = await requestGameStream({
+      protocol: 'https',
+      host: ep.host,
+      port: ep.httpsPort,
+      path: reqPath,
+      identity,
+      serverCertPem: ep.serverCertPem,
+      hostHeader: ep.hostHeader,
+      timeoutMs,
+      signal: options.signal
+    });
+    if (httpsRes.httpStatus !== 200) {
+      throw new Error(`HTTPS serverinfo failed with status ${httpsRes.httpStatus}.`);
+    }
+    const parsed = parseServerInfoXml(httpsRes.body);
+    if (!parsed.pairStatus) {
+      throw new Error('Remote host did not confirm paired status over pinned mTLS HTTPS.');
+    }
+    return parsed;
+  }
 
   if (identity?.certPem && identity?.keyPem && ep.httpsPort > 0) {
     try {

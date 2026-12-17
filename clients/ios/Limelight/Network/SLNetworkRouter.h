@@ -45,6 +45,7 @@ FOUNDATION_EXPORT NSNotificationName const SLNetworkRouterDidUpdateStateNotifica
 preservingProviderId:(nullable NSString *)providerIdToPreserve;
 - (void)clearHostRouteForUUID:(nullable NSString *)uuid;
 - (void)clearHostRouteForUUID:(nullable NSString *)uuid providerId:(nullable NSString *)providerId;
+- (void)clearHostRoutesForProviderId:(NSString *)providerId;
 - (void)notifyProviderStateChangedForProviderId:(nullable NSString *)providerId;
 
 - (BOOL)isOverlayRouteForUUID:(nullable NSString *)uuid;

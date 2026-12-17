@@ -97,7 +97,8 @@ public final class TailscaleProvider implements MeshProvider {
                     p.hasDiscoveredBasePort,
                     p.connectionMode,
                     p.relay,
-                    0));
+                    0,
+                    p.uniqueId));
         }
         return Collections.unmodifiableList(result);
     }
@@ -169,6 +170,15 @@ public final class TailscaleProvider implements MeshProvider {
         return TailscaleState.PHASE_RUNNING.equals(st.phase)
                 && manager.getActiveTargetIp() != null
                 && !manager.getActiveTargetIp().isEmpty();
+    }
+
+    @Override
+    public boolean mayHoldLoopbackPorts() {
+        TailscaleState st = manager.getState();
+        String activeIp = manager.getActiveTargetIp();
+        return (activeIp != null && !activeIp.isEmpty())
+                || (st.targetIp != null && !st.targetIp.isEmpty())
+                || TailscaleState.PHASE_RECOVERING.equals(st.phase);
     }
 
     public static MeshRoute.Phase mapPhase(String phase) {

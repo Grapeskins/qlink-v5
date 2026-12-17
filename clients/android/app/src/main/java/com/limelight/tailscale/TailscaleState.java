@@ -265,6 +265,7 @@ public final class TailscaleState {
         public final boolean hasDiscoveredBasePort;
         public final String connectionMode;
         public final String relay;
+        public final String uniqueId;
 
         public Peer(String id,
                     String hostname,
@@ -273,7 +274,7 @@ public final class TailscaleState {
                     String os,
                     boolean online,
                     boolean isSideLantern) {
-            this(id, hostname, dnsName, ip, os, online, isSideLantern, MODE_IDLE, "", DEFAULT_BASE_PORT, false);
+            this(id, hostname, dnsName, ip, os, online, isSideLantern, MODE_IDLE, "", DEFAULT_BASE_PORT, false, "");
         }
 
         public Peer(String id,
@@ -285,7 +286,7 @@ public final class TailscaleState {
                     boolean isSideLantern,
                     String connectionMode,
                     String relay) {
-            this(id, hostname, dnsName, ip, os, online, isSideLantern, connectionMode, relay, DEFAULT_BASE_PORT, false);
+            this(id, hostname, dnsName, ip, os, online, isSideLantern, connectionMode, relay, DEFAULT_BASE_PORT, false, "");
         }
 
         public Peer(String id,
@@ -299,7 +300,7 @@ public final class TailscaleState {
                     String relay,
                     int basePort) {
             this(id, hostname, dnsName, ip, os, online, isSideLantern, connectionMode, relay, basePort,
-                    basePort >= 1029 && basePort <= 65514);
+                    basePort >= 1029 && basePort <= 65514, "");
         }
 
         public Peer(String id,
@@ -313,6 +314,22 @@ public final class TailscaleState {
                     String relay,
                     int basePort,
                     boolean hasDiscoveredBasePort) {
+            this(id, hostname, dnsName, ip, os, online, isSideLantern, connectionMode, relay, basePort,
+                    hasDiscoveredBasePort, "");
+        }
+
+        public Peer(String id,
+                    String hostname,
+                    String dnsName,
+                    String ip,
+                    String os,
+                    boolean online,
+                    boolean isSideLantern,
+                    String connectionMode,
+                    String relay,
+                    int basePort,
+                    boolean hasDiscoveredBasePort,
+                    String uniqueId) {
             this.id = id != null ? id : "";
             this.hostname = hostname != null ? hostname : "";
             this.dnsName = dnsName != null ? dnsName : "";
@@ -326,6 +343,7 @@ public final class TailscaleState {
             this.connectionMode = (connectionMode != null && !connectionMode.isEmpty())
                     ? connectionMode : MODE_IDLE;
             this.relay = relay != null ? relay : "";
+            this.uniqueId = uniqueId != null ? uniqueId.trim() : "";
         }
 
         public int resolveBasePort(int fallbackBasePort) {
@@ -500,7 +518,8 @@ public final class TailscaleState {
                             p.optString("connectionMode", MODE_IDLE),
                             p.optString("relay", ""),
                             pBasePort,
-                            hasDiscoveredBasePort
+                            hasDiscoveredBasePort,
+                            p.optString("uniqueId", "")
                     ));
                 }
             }

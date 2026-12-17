@@ -979,7 +979,14 @@ public final class TailscaleManager {
         TailscaleState.PeerBinding existingBinding = getPeerBinding(computer.uuid);
         int basePort = TailscaleState.resolvePeerBasePort(peer, existingBinding);
 
-        setTargetBlocking(peer.ip, basePort);
+        NetworkRouter router = getRouter();
+        if (router != null) {
+            if (!router.selectTarget(computer.uuid, TailscaleProvider.PROVIDER_ID, peer.ip, basePort)) {
+                setTargetBlocking(peer.ip, basePort);
+            }
+        } else {
+            setTargetBlocking(peer.ip, basePort);
+        }
         if (computer.uuid != null && !computer.uuid.isEmpty()) {
             bindHostUuid(computer.uuid, peer.ip, peer.id, peer.hostname, basePort);
             setActiveTargetUuid(computer.uuid, peer.ip);
@@ -1036,7 +1043,10 @@ public final class TailscaleManager {
         return TailscaleState.toMeshRoute(route);
     }
 
-    private void syncHostRouteToRouter(String uuid, TailscaleState.HostRoute route, String relay) {
+    private void syncHostRouteToRouter(String uuid,
+                                       TailscaleState.HostRoute route,
+                                       String relay,
+                                       boolean forceOwnership) {
         if (uuid == null || uuid.isEmpty()) {
             return;
         }
@@ -1048,8 +1058,15 @@ public final class TailscaleManager {
             router.clearHostRouteForProvider(uuid, TailscaleProvider.PROVIDER_ID);
             return;
         }
-        router.setHostRouteForProvider(uuid, mapHostRouteToMeshRoute(route),
-                TailscaleProvider.PROVIDER_ID, relay, TailscaleProvider.PROVIDER_ID);
+        MeshRoute meshRoute = mapHostRouteToMeshRoute(route);
+        if (forceOwnership) {
+            String providerId = route.isTailscale() ? TailscaleProvider.PROVIDER_ID : "";
+            String effectiveRelay = route.isTailscale() ? relay : "";
+            router.setHostRoute(uuid, meshRoute, providerId, effectiveRelay);
+        } else {
+            router.setHostRouteForProvider(uuid, meshRoute,
+                    TailscaleProvider.PROVIDER_ID, relay, TailscaleProvider.PROVIDER_ID);
+        }
     }
 
     public void bindHostUuidFromActiveTarget(String uuid, String fallbackHostname, int basePort) {
@@ -1169,7 +1186,7 @@ public final class TailscaleManager {
         } else {
             hostRoutes.put(uuid, new TailscaleState.RouteInfo(route, relay));
         }
-        syncHostRouteToRouter(uuid, route, relay);
+        syncHostRouteToRouter(uuid, route, relay, true);
     }
 
     public void clearHostRoute(String uuid) {
@@ -1534,7 +1551,7 @@ public final class TailscaleManager {
                 if (!updated.equals(existing)) {
                     hostRoutes.put(uuid, updated);
                 }
-                syncHostRouteToRouter(uuid, updated.route, updated.relay);
+                syncHostRouteToRouter(uuid, updated.route, updated.relay, false);
             }
         }
     }

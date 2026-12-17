@@ -16,12 +16,19 @@ import java.util.concurrent.locks.ReentrantLock;
 import com.limelight.LimeLog;
 import com.limelight.binding.PlatformBinding;
 import com.limelight.discovery.DiscoveryService;
+import com.limelight.easytier.EasyTierManager;
+import com.limelight.easytier.EasyTierProvider;
+import com.limelight.easytier.EasyTierState;
+import com.limelight.network.MeshRoute;
+import com.limelight.network.NetworkRouter;
+import com.limelight.network.RouteArbitrator;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.tailscale.TailscaleManager;
+import com.limelight.tailscale.TailscaleProvider;
 import com.limelight.tailscale.TailscaleState;
 import com.limelight.nvstream.mdns.MdnsComputer;
 import com.limelight.nvstream.mdns.MdnsDiscoveryListener;
@@ -129,6 +136,7 @@ public class ComputerManagerService extends Service {
 
                 details.state = ComputerDetails.State.OFFLINE;
                 TailscaleManager.getInstance(this).clearHostRoute(details.uuid);
+                NetworkRouter.getInstance(this).clearHostRoute(details.uuid);
             }
         } catch (InterruptedException e) {
             releaseLocalDatabaseReference();
@@ -353,6 +361,34 @@ public class ComputerManagerService extends Service {
                         tuple.computer.state = ComputerDetails.State.UNKNOWN;
                         if (route.isTailscale()) {
                             ts.clearHostRoute(uuid);
+                        }
+                        toNotify.add(tuple.computer);
+                    }
+                }
+            }
+            ComputerManagerListener currentListener = listener;
+            if (currentListener != null) {
+                for (ComputerDetails computer : toNotify) {
+                    currentListener.notifyComputerUpdated(computer);
+                }
+            }
+        }
+
+        public void invalidateEasyTierHosts() {
+            EasyTierManager et = EasyTierManager.getInstance(ComputerManagerService.this);
+            NetworkRouter router = NetworkRouter.getInstance(ComputerManagerService.this);
+            java.util.List<ComputerDetails> toNotify = new java.util.ArrayList<>();
+            synchronized (pollingTuples) {
+                for (PollingTuple tuple : pollingTuples) {
+                    String uuid = tuple.computer.uuid;
+                    boolean etRouted = EasyTierProvider.PROVIDER_ID.equals(router.getHostProviderId(uuid));
+                    MeshRoute route = router.getHostRoute(uuid);
+                    boolean shouldCheck = etRouted
+                            || (route != MeshRoute.LAN && et.hasEasyTierAssociationForHost(tuple.computer));
+                    if (shouldCheck) {
+                        tuple.computer.state = ComputerDetails.State.UNKNOWN;
+                        if (etRouted) {
+                            router.clearHostRouteForProvider(uuid, EasyTierProvider.PROVIDER_ID);
                         }
                         toNotify.add(tuple.computer);
                     }
@@ -603,12 +639,23 @@ public class ComputerManagerService extends Service {
         verified.manualAddress = null;
         target.update(verified);
 
-        TailscaleManager ts = TailscaleManager.getInstance(this);
+        NetworkRouter router = NetworkRouter.getInstance(this);
+        String activeProviderId = router.getActiveProviderId();
         if (target.uuid != null && !target.uuid.isEmpty()) {
-            String targetIp = ts.getActiveTargetIp();
-            if (targetIp != null && !targetIp.isEmpty()) {
-                ts.setActiveTargetUuid(target.uuid, targetIp);
-                ts.bindHostUuidFromActiveTarget(target.uuid, target.name, safePort);
+            if (EasyTierProvider.PROVIDER_ID.equals(activeProviderId)) {
+                EasyTierManager et = EasyTierManager.getInstance(this);
+                String targetIp = et.getActiveTargetIp();
+                if (targetIp != null && !targetIp.isEmpty()) {
+                    et.setActiveTargetUuid(target.uuid, targetIp);
+                    et.bindHostUuidFromActiveTarget(target.uuid, target.name, safePort);
+                }
+            } else {
+                TailscaleManager ts = TailscaleManager.getInstance(this);
+                String targetIp = ts.getActiveTargetIp();
+                if (targetIp != null && !targetIp.isEmpty()) {
+                    ts.setActiveTargetUuid(target.uuid, targetIp);
+                    ts.bindHostUuidFromActiveTarget(target.uuid, target.name, safePort);
+                }
             }
         }
 
@@ -633,6 +680,8 @@ public class ComputerManagerService extends Service {
         // Remove it from the database
         dbManager.deleteComputer(computer);
         TailscaleManager.getInstance(this).removeHostBinding(computer.uuid);
+        EasyTierManager.getInstance(this).removeHostBinding(computer.uuid);
+        NetworkRouter.getInstance(this).removeBindings(computer.uuid);
 
         synchronized (pollingTuples) {
             // Remove the computer from the computer list
@@ -787,147 +836,286 @@ public class ComputerManagerService extends Service {
     private PollOutcome pollComputerWithStatus(ComputerDetails details) throws InterruptedException {
         LimeLog.info("Starting parallel poll for "+details.name+" ("+details.localAddress +", "+details.remoteAddress +", "+details.manualAddress+", "+details.ipv6Address+")");
 
+        final NetworkRouter router = NetworkRouter.getInstance(this);
         final TailscaleManager ts = TailscaleManager.getInstance(this);
+        final EasyTierManager et = EasyTierManager.getInstance(this);
         final TailscaleState.PeerBinding binding = ts.getPeerBinding(details.uuid);
-        final HashSet<String> knownTailscaleIps = new HashSet<>();
+        final MeshRoute.HostBinding etBinding = details.uuid != null
+                ? router.getBinding(details.uuid, EasyTierProvider.PROVIDER_ID)
+                : null;
+        final HashSet<String> knownOverlayIps = new HashSet<>();
         if (binding != null && binding.ip != null && !binding.ip.isEmpty()) {
-            knownTailscaleIps.add(binding.ip);
+            knownOverlayIps.add(binding.ip);
+        }
+        if (etBinding != null && !etBinding.peerIp.isEmpty()) {
+            knownOverlayIps.add(etBinding.peerIp);
         }
         TailscaleState tsSnapshot = ts.getState();
         if (tsSnapshot != null && tsSnapshot.peers != null) {
             for (TailscaleState.Peer peer : tsSnapshot.peers) {
                 if (peer != null && peer.ip != null && !peer.ip.isEmpty()) {
-                    knownTailscaleIps.add(peer.ip);
+                    knownOverlayIps.add(peer.ip);
                 }
             }
         }
+        EasyTierState etSnapshot = et.getState();
+        if (etSnapshot != null && etSnapshot.peers != null) {
+            for (EasyTierState.Peer peer : etSnapshot.peers) {
+                if (peer != null && !peer.ip.isEmpty()) {
+                    knownOverlayIps.add(peer.ip);
+                }
+            }
+            if (details.uuid != null && !details.uuid.isEmpty() && etSnapshot.isConnected()) {
+                EasyTierManager.bindDiscoveredPeersByUniqueId(
+                        java.util.Collections.singletonList(details.uuid), etSnapshot.peers, router);
+            }
+        }
         final boolean vpnActive = NetHelper.isActiveNetworkVpn(this);
-        final boolean localIsKnownTailscale = details.localAddress != null
-                && knownTailscaleIps.contains(details.localAddress.address);
+        final boolean localIsKnownOverlay = details.localAddress != null
+                && (knownOverlayIps.contains(details.localAddress.address)
+                    || (etSnapshot != null && etSnapshot.isConnected()
+                        && etSnapshot.isOverlayAddress(details.localAddress.address)));
         final boolean localOnLink = details.localAddress != null
                 && (!vpnActive || NetHelper.isOnLinkLocalAddress(this, details.localAddress.address));
         final boolean localIsLan = isLanLocalProbeCandidate(
                 details.localAddress != null ? details.localAddress.address : null,
-                localIsKnownTailscale,
+                localIsKnownOverlay,
                 vpnActive,
                 localOnLink);
         final ComputerDetails.AddressTuple lanLocal = localIsLan ? details.localAddress : null;
         final ComputerDetails.AddressTuple wanLocal = (!localIsLan && isOffLinkVpnFallbackCandidate(
                 details.localAddress != null ? details.localAddress.address : null,
-                localIsKnownTailscale))
+                localIsKnownOverlay))
                 ? details.localAddress : null;
 
-        final boolean manualIsKnownTailscale = details.manualAddress != null
-                && knownTailscaleIps.contains(details.manualAddress.address);
+        final boolean manualIsKnownOverlay = details.manualAddress != null
+                && (knownOverlayIps.contains(details.manualAddress.address)
+                    || (etSnapshot != null && etSnapshot.isConnected()
+                        && etSnapshot.isOverlayAddress(details.manualAddress.address)));
         final boolean manualOnLink = details.manualAddress != null
                 && (!vpnActive || NetHelper.isOnLinkLocalAddress(this, details.manualAddress.address));
         final boolean manualIsLan = isLanManualProbeCandidate(
                 details.manualAddress != null ? details.manualAddress.address : null,
-                manualIsKnownTailscale,
+                manualIsKnownOverlay,
                 vpnActive,
                 manualOnLink);
         final ComputerDetails.AddressTuple lanManual = manualIsLan ? details.manualAddress : null;
         final ComputerDetails.AddressTuple wanManual = (!manualIsLan && isOffLinkVpnFallbackCandidate(
                 details.manualAddress != null ? details.manualAddress.address : null,
-                manualIsKnownTailscale))
+                manualIsKnownOverlay))
                 ? details.manualAddress : null;
 
-        final ComputerDetails[] polledHolder = new ComputerDetails[1];
-        TailscaleState.RouteArbitrationInput input = new TailscaleState.RouteArbitrationInput(
-                ts.isEnabled(),
-                ts.getState(),
-                ts.isNeedsRecovery(),
-                details.uuid,
-                details.name,
-                binding,
-                TailscaleManager.isLoopbackTargetForUuid(details.uuid));
+        // 1. LAN always has highest priority.
+        ComputerDetails lanPolled = pollAddressesInOrder(details, lanLocal, lanManual);
+        if (lanPolled != null) {
+            ts.setHostRoute(details.uuid, TailscaleState.HostRoute.LAN, "");
+            ts.clearActiveTargetUuidIfMatches(details.uuid);
+            et.clearActiveTargetUuidIfMatches(details.uuid);
+            router.setHostRoute(details.uuid, MeshRoute.LAN, "", "");
+            details.update(lanPolled);
+            details.state = ComputerDetails.State.ONLINE;
+            LimeLog.info("Parallel poll for "+details.name+" returned route=LAN address="+details.activeAddress);
+            return PollOutcome.ONLINE;
+        }
 
-        TailscaleState.RouteDecision decision = TailscaleState.arbitrateRoute(input, new TailscaleState.RouteProber() {
-            @Override
-            public boolean probeLan() throws InterruptedException {
-                ComputerDetails polled = pollAddressesInOrder(details, lanLocal, lanManual);
-                if (polled != null) {
-                    polledHolder[0] = polled;
-                    return true;
-                }
-                return false;
-            }
+        // 2. Mesh providers (Tailscale + EasyTier): gather reachable candidates and arbitrate.
+        java.util.List<MeshRoute.Candidate> meshCandidates = new java.util.ArrayList<>();
+        boolean meshChecking = false;
 
-            @Override
-            public boolean probeLoopback() {
-                ComputerDetails.AddressTuple loopbackAddr = new ComputerDetails.AddressTuple(
-                        TailscaleState.LOOPBACK_HOST, TailscaleManager.getActiveTargetBasePort());
-                ComputerDetails polled = tryPollIp(details, loopbackAddr);
-                if (polled == null && details.state == ComputerDetails.State.ONLINE
-                        && ts.trySelfHealActiveTargetBlocking()) {
-                    polled = tryPollIp(details, loopbackAddr);
+        TailscaleState.Peer matchedTsPeer = null;
+        ComputerDetails tsLoopbackPolled = null;
+        if (ts.isEnabled()) {
+            boolean isTsLoopback = TailscaleManager.isLoopbackTargetForUuid(details.uuid);
+            boolean tsAssociated = isTsLoopback || ts.hasTailscaleAssociationForHost(details);
+            if ((ts.isNeedsRecovery() || (tsSnapshot != null && tsSnapshot.isStartingOrRecovering())) && tsAssociated) {
+                meshChecking = true;
+            } else if (tsSnapshot != null && tsSnapshot.isRunning()) {
+                TailscaleState.Peer tsPeer = TailscaleState.findMatchingOnlinePeer(details.name, binding, tsSnapshot.peers);
+                if (tsPeer != null) {
+                    boolean reachable;
+                    if (isTsLoopback) {
+                        ComputerDetails.AddressTuple loopbackAddr = new ComputerDetails.AddressTuple(
+                                TailscaleState.LOOPBACK_HOST, TailscaleManager.getActiveTargetBasePort());
+                        ComputerDetails polled = tryPollIp(details, loopbackAddr);
+                        if (polled == null && details.state == ComputerDetails.State.ONLINE
+                                && ts.trySelfHealActiveTargetBlocking()) {
+                            polled = tryPollIp(details, loopbackAddr);
+                        }
+                        if (polled != null) {
+                            polled.activeAddress = loopbackAddr;
+                            polled.manualAddress = null;
+                            tsLoopbackPolled = polled;
+                            reachable = true;
+                        } else {
+                            reachable = false;
+                        }
+                    } else {
+                        int basePort = TailscaleState.resolvePeerBasePort(tsPeer, binding);
+                        reachable = ts.probeHostBlocking(tsPeer.ip, basePort, TAILSCALE_PROBE_TIMEOUT_MS);
+                    }
+                    if (reachable) {
+                        matchedTsPeer = tsPeer;
+                        TailscaleState.RouteInfo routeInfo = TailscaleState.routeInfoForPeer(tsPeer, tsSnapshot);
+                        String mode = routeInfo.route == TailscaleState.HostRoute.TAILSCALE_RELAY
+                                ? MeshRoute.MODE_RELAY : MeshRoute.MODE_DIRECT;
+                        MeshRoute.Peer meshPeer = new MeshRoute.Peer(
+                                TailscaleProvider.PROVIDER_ID,
+                                tsPeer.id,
+                                tsPeer.hostname,
+                                tsPeer.dnsName,
+                                tsPeer.ip,
+                                tsPeer.os,
+                                tsPeer.online,
+                                tsPeer.isSideLantern,
+                                tsPeer.basePort,
+                                tsPeer.hasDiscoveredBasePort,
+                                mode,
+                                routeInfo.relay,
+                                0,
+                                tsPeer.uniqueId);
+                        meshCandidates.add(new MeshRoute.Candidate(
+                                TailscaleProvider.PROVIDER_ID,
+                                meshPeer,
+                                true,
+                                mode,
+                                routeInfo.relay,
+                                0,
+                                100));
+                    }
                 }
-                if (polled != null) {
-                    polled.activeAddress = loopbackAddr;
-                    polled.manualAddress = null;
-                    polledHolder[0] = polled;
-                    return true;
-                }
-                return false;
             }
+        }
 
-            @Override
-            public boolean probeTailscalePeer(TailscaleState.Peer peer) {
-                int basePort = TailscaleState.resolvePeerBasePort(peer, binding);
-                return ts.probeHostBlocking(peer.ip, basePort, TAILSCALE_PROBE_TIMEOUT_MS);
+        EasyTierState.Peer matchedEtPeer = null;
+        ComputerDetails etLoopbackPolled = null;
+        if (et.isEnabled()) {
+            boolean isEtLoopback = EasyTierManager.isLoopbackTargetForUuid(details.uuid);
+            boolean etAssociated = isEtLoopback || et.hasEasyTierAssociationForHost(details);
+            if ((et.isNeedsRecovery() || (etSnapshot != null && etSnapshot.isStartingOrReconnecting())) && etAssociated) {
+                meshChecking = true;
+            } else if (etSnapshot != null && etSnapshot.isConnected()) {
+                MeshRoute.HostBinding refreshedEtBinding = details.uuid != null
+                        ? router.getBinding(details.uuid, EasyTierProvider.PROVIDER_ID)
+                        : null;
+                EasyTierState.Peer etPeer = EasyTierState.findMatchingOnlinePeer(
+                        details.uuid, details.name, refreshedEtBinding, etSnapshot.peers);
+                if (etPeer != null) {
+                    boolean reachable;
+                    if (isEtLoopback) {
+                        ComputerDetails.AddressTuple loopbackAddr = new ComputerDetails.AddressTuple(
+                                EasyTierState.LOOPBACK_HOST, EasyTierManager.getActiveTargetBasePort());
+                        ComputerDetails polled = tryPollIp(details, loopbackAddr);
+                        if (polled != null) {
+                            polled.activeAddress = loopbackAddr;
+                            polled.manualAddress = null;
+                            etLoopbackPolled = polled;
+                            reachable = true;
+                        } else {
+                            reachable = false;
+                        }
+                    } else {
+                        int fallbackPort = refreshedEtBinding != null
+                                ? refreshedEtBinding.basePort : EasyTierState.DEFAULT_BASE_PORT;
+                        int basePort = etPeer.resolveBasePort(fallbackPort);
+                        reachable = et.probeHost(etPeer.ip, basePort, TAILSCALE_PROBE_TIMEOUT_MS);
+                    }
+                    if (reachable) {
+                        matchedEtPeer = etPeer;
+                        String mode = etPeer.isRelay() ? MeshRoute.MODE_RELAY : MeshRoute.MODE_DIRECT;
+                        MeshRoute.Peer meshPeer = new MeshRoute.Peer(
+                                EasyTierProvider.PROVIDER_ID,
+                                etPeer.id,
+                                etPeer.hostname,
+                                "",
+                                etPeer.ip,
+                                etPeer.os,
+                                etPeer.online,
+                                etPeer.isSideLantern,
+                                etPeer.basePort,
+                                etPeer.hasDiscoveredBasePort,
+                                mode,
+                                etPeer.relay,
+                                etPeer.rttMs,
+                                etPeer.uniqueId);
+                        meshCandidates.add(new MeshRoute.Candidate(
+                                EasyTierProvider.PROVIDER_ID,
+                                meshPeer,
+                                true,
+                                mode,
+                                etPeer.relay,
+                                etPeer.rttMs,
+                                EasyTierProvider.RELAY_PREFERENCE_RANK));
+                    }
+                }
             }
+        }
 
-            @Override
-            public boolean probeWan() throws InterruptedException {
-                ComputerDetails polled = pollAddressesInOrder(
-                        details, wanLocal, wanManual, details.remoteAddress, details.ipv6Address);
-                if (polled != null) {
-                    polledHolder[0] = polled;
-                    return true;
+        if (!meshCandidates.isEmpty()) {
+            String stickyProvider = router.getHostProviderId(details.uuid);
+            MeshRoute.Decision decision = RouteArbitrator.arbitrate(false, meshCandidates, false, stickyProvider);
+            if (decision.route.isMesh()) {
+                if (EasyTierProvider.PROVIDER_ID.equals(decision.providerId) && matchedEtPeer != null) {
+                    ts.clearHostRoute(details.uuid);
+                    router.setHostRoute(details.uuid, decision.route, EasyTierProvider.PROVIDER_ID, decision.relay);
+                    if (details.uuid != null && !details.uuid.isEmpty()) {
+                        et.bindHostUuid(details.uuid, matchedEtPeer);
+                    }
+                    if (etLoopbackPolled != null) {
+                        details.update(etLoopbackPolled);
+                    } else if (!EasyTierManager.isLoopbackTargetForUuid(details.uuid)
+                            && details.activeAddress != null
+                            && EasyTierState.LOOPBACK_HOST.equals(details.activeAddress.address)) {
+                        details.activeAddress = null;
+                    }
+                    details.state = ComputerDetails.State.ONLINE;
+                    LimeLog.info("Parallel poll for "+details.name+" returned route=EASYTIER("+decision.route+") address="+details.activeAddress);
+                    return PollOutcome.ONLINE;
+                } else if (TailscaleProvider.PROVIDER_ID.equals(decision.providerId) && matchedTsPeer != null) {
+                    TailscaleState.HostRoute tsRoute = decision.route == MeshRoute.MESH_RELAY
+                            ? TailscaleState.HostRoute.TAILSCALE_RELAY
+                            : TailscaleState.HostRoute.TAILSCALE_DIRECT;
+                    ts.setHostRoute(details.uuid, tsRoute, decision.relay);
+                    router.setHostRoute(details.uuid, decision.route, TailscaleProvider.PROVIDER_ID, decision.relay);
+                    if (details.uuid != null && !details.uuid.isEmpty()) {
+                        ts.bindHostUuid(details.uuid, matchedTsPeer);
+                    }
+                    if (tsLoopbackPolled != null) {
+                        details.update(tsLoopbackPolled);
+                    } else if (!TailscaleManager.isLoopbackTargetForUuid(details.uuid)
+                            && details.activeAddress != null
+                            && TailscaleState.LOOPBACK_HOST.equals(details.activeAddress.address)) {
+                        details.activeAddress = null;
+                    }
+                    details.state = ComputerDetails.State.ONLINE;
+                    LimeLog.info("Parallel poll for "+details.name+" returned route=TAILSCALE("+decision.route+") address="+details.activeAddress);
+                    return PollOutcome.ONLINE;
                 }
-                return false;
             }
-        });
+        }
 
-        if (decision.status == TailscaleState.PollStatus.ONLINE) {
-            if (decision.route == TailscaleState.HostRoute.LAN) {
-                ts.setHostRoute(details.uuid, TailscaleState.HostRoute.LAN, "");
-                ts.clearActiveTargetUuidIfMatches(details.uuid);
-                if (polledHolder[0] != null) {
-                    details.update(polledHolder[0]);
-                }
-                details.state = ComputerDetails.State.ONLINE;
-            } else if (decision.route.isTailscale()) {
-                ts.setHostRoute(details.uuid, decision.route, decision.relay);
-                if (decision.matchedPeer != null && details.uuid != null && !details.uuid.isEmpty()) {
-                    ts.bindHostUuid(details.uuid, decision.matchedPeer);
-                }
-                if (decision.usedLoopback && polledHolder[0] != null) {
-                    details.update(polledHolder[0]);
-                } else if (!TailscaleManager.isLoopbackTargetForUuid(details.uuid)
-                        && details.activeAddress != null
-                        && TailscaleState.LOOPBACK_HOST.equals(details.activeAddress.address)) {
-                    details.activeAddress = null;
-                }
-                details.state = ComputerDetails.State.ONLINE;
-            } else {
-                ts.setHostRoute(details.uuid, TailscaleState.HostRoute.WAN, "");
-                ts.clearActiveTargetUuidIfMatches(details.uuid);
-                if (polledHolder[0] != null) {
-                    details.update(polledHolder[0]);
-                }
-                details.state = ComputerDetails.State.ONLINE;
-            }
-            LimeLog.info("Parallel poll for "+details.name+" returned route="+decision.route+" address="+details.activeAddress);
+        if (meshChecking) {
+            ts.clearHostRoute(details.uuid);
+            router.clearHostRoute(details.uuid);
+            LimeLog.info("Parallel poll for "+details.name+" waiting for mesh recovery");
+            return PollOutcome.CHECKING;
+        }
+
+        // 3. WAN fallback
+        ComputerDetails wanPolled = pollAddressesInOrder(
+                details, wanLocal, wanManual, details.remoteAddress, details.ipv6Address);
+        if (wanPolled != null) {
+            ts.setHostRoute(details.uuid, TailscaleState.HostRoute.WAN, "");
+            ts.clearActiveTargetUuidIfMatches(details.uuid);
+            et.clearActiveTargetUuidIfMatches(details.uuid);
+            router.setHostRoute(details.uuid, MeshRoute.WAN, "", "");
+            details.update(wanPolled);
+            details.state = ComputerDetails.State.ONLINE;
+            LimeLog.info("Parallel poll for "+details.name+" returned route=WAN address="+details.activeAddress);
             return PollOutcome.ONLINE;
         }
 
         ts.clearHostRoute(details.uuid);
-        if (decision.status == TailscaleState.PollStatus.CHECKING) {
-            LimeLog.info("Parallel poll for "+details.name+" waiting for Tailscale recovery");
-            return PollOutcome.CHECKING;
-        }
-
+        router.clearHostRoute(details.uuid);
         LimeLog.info("Parallel poll for "+details.name+" returned OFFLINE");
         return PollOutcome.OFFLINE;
     }
@@ -1017,10 +1205,12 @@ public class ComputerManagerService extends Service {
                 public void onAvailable(Network network) {
                     LimeLog.info("Resetting PC state for new available network");
                     TailscaleManager ts = TailscaleManager.getInstance(ComputerManagerService.this);
+                    NetworkRouter router = NetworkRouter.getInstance(ComputerManagerService.this);
                     synchronized (pollingTuples) {
                         for (PollingTuple tuple : pollingTuples) {
                             tuple.computer.state = ComputerDetails.State.UNKNOWN;
                             ts.clearHostRoute(tuple.computer.uuid);
+                            router.clearHostRoute(tuple.computer.uuid);
                             if (listener != null) {
                                 listener.notifyComputerUpdated(tuple.computer);
                             }
@@ -1032,10 +1222,12 @@ public class ComputerManagerService extends Service {
                 public void onLost(Network network) {
                     LimeLog.info("Offlining PCs due to network loss");
                     TailscaleManager ts = TailscaleManager.getInstance(ComputerManagerService.this);
+                    NetworkRouter router = NetworkRouter.getInstance(ComputerManagerService.this);
                     synchronized (pollingTuples) {
                         for (PollingTuple tuple : pollingTuples) {
                             tuple.computer.state = ComputerDetails.State.OFFLINE;
                             ts.clearHostRoute(tuple.computer.uuid);
+                            router.clearHostRoute(tuple.computer.uuid);
                             if (listener != null) {
                                 listener.notifyComputerUpdated(tuple.computer);
                             }

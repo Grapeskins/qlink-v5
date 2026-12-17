@@ -20,6 +20,10 @@ import android.widget.Toast;
 
 import com.limelight.R;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.easytier.EasyTierDialog;
+import com.limelight.easytier.EasyTierManager;
+import com.limelight.easytier.EasyTierState;
+import com.limelight.network.NetworkRouter;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.ui.SideLanternTheme;
 
@@ -169,11 +173,74 @@ public final class TailscaleDialog {
         root.addView(peersContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // Secondary quiet entry: BYO Node Direct (EasyTier)
+        View divider = new View(activity);
+        divider.setBackgroundColor(Color.argb(36, 128, 128, 128));
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 1));
+        divLp.topMargin = dp(activity, 14);
+        divLp.bottomMargin = dp(activity, 10);
+        root.addView(divider, divLp);
+
+        final EasyTierManager etManager = EasyTierManager.getInstance(activity);
+        LinearLayout etRow = new LinearLayout(activity);
+        etRow.setOrientation(LinearLayout.HORIZONTAL);
+        etRow.setGravity(Gravity.CENTER_VERTICAL);
+        etRow.setBackground(SideLanternTheme.roundedRect(surface, dp(activity, 10)));
+        etRow.setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+
+        final View etDot = new View(activity);
+        LinearLayout.LayoutParams etDotLp = new LinearLayout.LayoutParams(dp(activity, 8), dp(activity, 8));
+        etDotLp.rightMargin = dp(activity, 10);
+        etRow.addView(etDot, etDotLp);
+
+        LinearLayout etTextCol = new LinearLayout(activity);
+        etTextCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextView etTitle = new TextView(activity);
+        etTitle.setText(R.string.sl_et_entry_title);
+        etTitle.setTextColor(primary);
+        etTitle.setTextSize(14);
+        etTitle.setTypeface(null, Typeface.BOLD);
+        etTextCol.addView(etTitle);
+
+        final TextView etStatus = new TextView(activity);
+        etStatus.setTextColor(secondary);
+        etStatus.setTextSize(12);
+        etTextCol.addView(etStatus);
+        etRow.addView(etTextCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView etArrow = new TextView(activity);
+        etArrow.setText("›");
+        etArrow.setTextColor(secondary);
+        etArrow.setTextSize(20);
+        etRow.addView(etArrow);
+        root.addView(etRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         final AlertDialog dialog = new AlertDialog.Builder(activity)
                 .setTitle(R.string.sl_ts_dialog_title)
                 .setView(scroll)
                 .setNegativeButton(R.string.sl_ft_close, null)
                 .create();
+
+        etRow.setOnClickListener(v -> EasyTierDialog.show(activity, managerBinder, computer -> {
+            if (dialog.isShowing()) {
+                dialog.dismiss();
+            }
+            if (onPeerConnected != null) {
+                onPeerConnected.onPeerConnected(computer);
+            }
+        }));
+
+        final EasyTierManager.Listener etListener = etState -> {
+            if (activity.isFinishing() || activity.isDestroyed() || !dialog.isShowing()) {
+                return;
+            }
+            int color = EasyTierDialog.resolveStatusDotColor(etManager, etState);
+            etDot.setBackground(SideLanternTheme.roundedRect(color, dp(activity, 4)));
+            etStatus.setText(EasyTierDialog.formatCompactStatus(activity, etManager, etState));
+        };
 
         final AtomicBoolean connecting = new AtomicBoolean(false);
 
@@ -291,7 +358,9 @@ public final class TailscaleDialog {
 
         dialog.setOnShowListener(d -> {
             manager.addListener(stateListener);
+            etManager.addListener(etListener);
             stateListener.onTailscaleStateChanged(manager.getState());
+            etListener.onEasyTierStateChanged(etManager.getState());
             if (manager.isEnabled() && manager.getState().isRunning()) {
                 manager.refreshPeers();
             }
@@ -300,6 +369,7 @@ public final class TailscaleDialog {
         dialog.setOnDismissListener(d -> {
             refreshHandler.removeCallbacks(refreshRunnable);
             manager.removeListener(stateListener);
+            etManager.removeListener(etListener);
         });
         dialog.show();
     }
@@ -428,13 +498,18 @@ public final class TailscaleDialog {
                     manager.recoverIfNeededBlocking();
                 }
                 int basePort = peer.basePort > 0 ? peer.basePort : TailscaleState.DEFAULT_BASE_PORT;
-                manager.setTargetBlocking(peer.ip, basePort);
+                NetworkRouter router = NetworkRouter.getInstance(activity);
+                if (!router.selectTarget("", TailscaleProvider.PROVIDER_ID, peer.ip, basePort)) {
+                    manager.setTargetBlocking(peer.ip, basePort);
+                }
                 connected = managerBinder.connectViaLoopbackProxy(basePort);
                 if (connected != null && connected.uuid != null) {
                     manager.bindHostUuid(connected.uuid, peer);
                     manager.setActiveTargetUuid(connected.uuid, peer.ip);
                     TailscaleState.RouteInfo routeInfo = TailscaleState.routeInfoForPeer(peer, manager.getState());
                     manager.setHostRoute(connected.uuid, routeInfo.route, routeInfo.relay);
+                    router.setHostRoute(connected.uuid, TailscaleState.toMeshRoute(routeInfo.route),
+                            TailscaleProvider.PROVIDER_ID, routeInfo.relay);
                 }
             } catch (Exception ignored) {
                 connected = null;
