@@ -12,6 +12,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <optional>
+#include <utility>
 
 namespace sidelantern::player {
 
@@ -108,6 +109,19 @@ namespace sidelantern::player {
     }
     SDL_Event ev {};
     ev.type = shared->sdl_wake_event;
+    SDL_PushEvent(&ev);
+  }
+
+  void PlayerApp::push_sdl_captured_key_event(
+    const std::shared_ptr<SharedIpcState> &shared,
+    const CapturedKeyEvent &key_event
+  ) {
+    std::lock_guard<std::mutex> lock(shared->sdl_mutex);
+    if (!shared->sdl_alive || shared->sdl_captured_key_event == 0) {
+      return;
+    }
+    SDL_Event ev {};
+    pack_captured_key_user_event(ev, shared->sdl_captured_key_event, key_event);
     SDL_PushEvent(&ev);
   }
 
@@ -305,10 +319,18 @@ namespace sidelantern::player {
     }
     sdl_initialized_ = true;
 
-    sdl_wake_event_ = SDL_RegisterEvents(1);
+    const uint32_t registered_base = SDL_RegisterEvents(2);
+    if (registered_base != 0 && registered_base != static_cast<uint32_t>(-1)) {
+      sdl_wake_event_ = registered_base;
+      sdl_captured_key_event_ = registered_base + 1;
+    } else {
+      sdl_wake_event_ = 0;
+      sdl_captured_key_event_ = 0;
+    }
     {
       std::lock_guard<std::mutex> lock(shared_->sdl_mutex);
       shared_->sdl_wake_event = sdl_wake_event_;
+      shared_->sdl_captured_key_event = sdl_captured_key_event_;
       shared_->sdl_alive = true;
     }
 
@@ -416,6 +438,11 @@ namespace sidelantern::player {
     absolute_mouse_mode_ = (cmd.mouse_mode == "absolute");
     fullscreen_ = cmd.fullscreen;
     mouse_captured_ = false;
+    window_focused_ = (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;
+#if defined(__APPLE__)
+    macos_key_capture_.reset();
+    macos_key_capture_attempted_ = false;
+#endif
     rel_mouse_x_acc_ = 0.0f;
     rel_mouse_y_acc_ = 0.0f;
     initial_grab_applied_ = false;
@@ -453,12 +480,22 @@ namespace sidelantern::player {
   }
 
   void PlayerApp::shutdown_sdl_session() {
+#if defined(__APPLE__)
+    if (macos_key_capture_) {
+      macos_key_capture_->stop();
+      macos_key_capture_.reset();
+    }
+    macos_key_capture_attempted_ = false;
+#endif
     {
       std::lock_guard<std::mutex> lock(shared_->sdl_mutex);
       shared_->sdl_alive = false;
       shared_->sdl_wake_event = 0;
+      shared_->sdl_captured_key_event = 0;
     }
     sdl_wake_event_ = 0;
+    sdl_captured_key_event_ = 0;
+    window_focused_ = false;
     video_decoder_.set_frame_ready_callback(nullptr);
 
     {
@@ -639,6 +676,32 @@ namespace sidelantern::player {
       rel_mouse_x_acc_ = 0.0f;
       rel_mouse_y_acc_ = 0.0f;
     }
+#if defined(__APPLE__)
+    const bool should_capture = macos_should_capture_system_keys(
+      streaming_.load(std::memory_order_acquire),
+      capture_system_keys_,
+      window_focused_,
+      absolute_mouse_mode_,
+      mouse_captured_
+    );
+    if (should_capture) {
+      if (!macos_key_capture_attempted_) {
+        macos_key_capture_attempted_ = true;
+        macos_key_capture_ = std::make_unique<MacosKeyCapture>();
+        auto shared_copy = shared_;
+        if (!macos_key_capture_->start([shared_copy](const CapturedKeyEvent &key_ev) {
+              push_sdl_captured_key_event(shared_copy, key_ev);
+            })) {
+          macos_key_capture_.reset();
+        }
+      }
+      if (macos_key_capture_) {
+        macos_key_capture_->set_active(true);
+      }
+    } else if (macos_key_capture_) {
+      macos_key_capture_->set_active(false);
+    }
+#endif
   }
 
   void PlayerApp::toggle_fullscreen() {
@@ -650,6 +713,11 @@ namespace sidelantern::player {
   }
 
   void PlayerApp::release_pressed_keys() {
+#if defined(__APPLE__)
+    if (macos_key_capture_) {
+      macos_key_capture_->clear_intercepted_keys();
+    }
+#endif
     if (pressed_keys_.empty()) {
       return;
     }
@@ -662,6 +730,89 @@ namespace sidelantern::player {
       }
     }
     pressed_keys_.clear();
+  }
+
+  bool PlayerApp::handle_local_hotkey(SDL_Scancode scancode, uint16_t effective_mod) {
+    const LocalHotkey hotkey = detect_local_hotkey(scancode, effective_mod);
+    if (hotkey == LocalHotkey::Quit) {
+      release_pressed_keys();
+      running_ = false;
+      return true;
+    }
+    if (hotkey == LocalHotkey::ToggleGrab) {
+      release_pressed_keys();
+      mouse_captured_ = !mouse_captured_;
+      apply_input_grab();
+      return true;
+    }
+    if (hotkey == LocalHotkey::ToggleFullscreen) {
+      release_pressed_keys();
+      toggle_fullscreen();
+      return true;
+    }
+    if (hotkey == LocalHotkey::ToggleStatsOverlay) {
+      release_pressed_keys();
+      show_stats_overlay_ = !show_stats_overlay_;
+      render_if_needed(true);
+      return true;
+    }
+    return false;
+  }
+
+  void PlayerApp::send_key_event(SDL_Scancode scancode, bool is_down, uint16_t sdl_mod) {
+    if (!streaming_.load(std::memory_order_acquire)) {
+      if (!is_down) {
+        pressed_keys_.erase(static_cast<int>(scancode));
+      }
+      return;
+    }
+
+    const KeyMapping mapping = sdl_scancode_to_vk(scancode);
+    if (mapping.vk == 0) {
+      return;
+    }
+    const int scancode_key = static_cast<int>(scancode);
+    if (is_down) {
+      if (pressed_keys_.find(scancode_key) != pressed_keys_.end()) {
+        return;
+      }
+      pressed_keys_[scancode_key] = mapping;
+    } else if (pressed_keys_.erase(scancode_key) == 0) {
+      return;
+    }
+    const char modifiers = sdl_keymod_to_li_modifiers(sdl_mod, mapping.extended);
+    const char action = is_down ? KEY_ACTION_DOWN : KEY_ACTION_UP;
+    LiSendKeyboardEvent2(static_cast<short>(0x8000 | mapping.vk), action, modifiers, 0);
+  }
+
+  void PlayerApp::sync_missing_modifiers_down(uint16_t sdl_mod) {
+    if (!streaming_.load(std::memory_order_acquire)) {
+      return;
+    }
+    static constexpr std::array<std::pair<uint16_t, SDL_Scancode>, 8> kModifierScancodes {{
+      {SDL_KMOD_LCTRL, SDL_SCANCODE_LCTRL},
+      {SDL_KMOD_RCTRL, SDL_SCANCODE_RCTRL},
+      {SDL_KMOD_LSHIFT, SDL_SCANCODE_LSHIFT},
+      {SDL_KMOD_RSHIFT, SDL_SCANCODE_RSHIFT},
+      {SDL_KMOD_LALT, SDL_SCANCODE_LALT},
+      {SDL_KMOD_RALT, SDL_SCANCODE_RALT},
+      {SDL_KMOD_LGUI, SDL_SCANCODE_LGUI},
+      {SDL_KMOD_RGUI, SDL_SCANCODE_RGUI},
+    }};
+    for (const auto &[mod_bit, mod_scancode] : kModifierScancodes) {
+      if ((sdl_mod & mod_bit) != 0 && pressed_keys_.find(static_cast<int>(mod_scancode)) == pressed_keys_.end()) {
+        send_key_event(mod_scancode, true, sdl_mod);
+      }
+    }
+  }
+
+  void PlayerApp::send_capslock_tap_pulse() {
+    if (!streaming_.load(std::memory_order_acquire)) {
+      return;
+    }
+    emit_capslock_tap_pulse([](short key_code, char action, char modifiers, char flags) {
+      LiSendKeyboardEvent2(key_code, action, modifiers, flags);
+    });
   }
 
   void PlayerApp::announce_connected_gamepads() {
@@ -699,12 +850,34 @@ namespace sidelantern::player {
           initial_gamepads_announced_ = true;
           announce_connected_gamepads();
         }
-        if (!absolute_mouse_mode_ && !initial_grab_applied_ && window_ != nullptr && (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0) {
-          initial_grab_applied_ = true;
-          mouse_captured_ = true;
-          apply_input_grab();
+        if (!initial_grab_applied_ && window_ != nullptr) {
+          window_focused_ = (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;
+          if (window_focused_) {
+            initial_grab_applied_ = true;
+            if (!absolute_mouse_mode_) {
+              mouse_captured_ = true;
+            }
+            apply_input_grab();
+          }
         }
       }
+      return;
+    }
+
+    if (sdl_captured_key_event_ != 0 && ev.type == sdl_captured_key_event_) {
+      const CapturedKeyEvent key_ev = unpack_captured_key_user_event(ev);
+      if (key_ev.action == CapturedKeyAction::CapsLockTap) {
+        send_capslock_tap_pulse();
+        return;
+      }
+      const bool is_down = (key_ev.action == CapturedKeyAction::Down);
+      if (is_down) {
+        if (handle_local_hotkey(key_ev.scancode, key_ev.sdl_mod)) {
+          return;
+        }
+        sync_missing_modifiers_down(key_ev.sdl_mod);
+      }
+      send_key_event(key_ev.scancode, is_down, key_ev.sdl_mod);
       return;
     }
 
@@ -714,12 +887,23 @@ namespace sidelantern::player {
         running_ = false;
         return;
 
+      case SDL_EVENT_WINDOW_FOCUS_GAINED:
+        window_focused_ = true;
+        apply_input_grab();
+        return;
+
       case SDL_EVENT_WINDOW_FOCUS_LOST:
+        window_focused_ = false;
+#if defined(__APPLE__)
+        if (macos_key_capture_) {
+          macos_key_capture_->set_active(false);
+        }
+#endif
         release_pressed_keys();
         if (mouse_captured_) {
           mouse_captured_ = false;
-          apply_input_grab();
         }
+        apply_input_grab();
         return;
 
       case SDL_EVENT_KEY_DOWN:
@@ -742,51 +926,22 @@ namespace sidelantern::player {
               scancode_down(SDL_SCANCODE_LALT) || scancode_down(SDL_SCANCODE_RALT),
               scancode_down(SDL_SCANCODE_LSHIFT) || scancode_down(SDL_SCANCODE_RSHIFT)
             );
-            const LocalHotkey hotkey = detect_local_hotkey(ev.key.scancode, effective_mod);
-            if (hotkey == LocalHotkey::Quit) {
-              release_pressed_keys();
-              running_ = false;
-              return;
-            }
-            if (hotkey == LocalHotkey::ToggleGrab) {
-              release_pressed_keys();
-              mouse_captured_ = !mouse_captured_;
-              apply_input_grab();
-              return;
-            }
-            if (hotkey == LocalHotkey::ToggleFullscreen) {
-              release_pressed_keys();
-              toggle_fullscreen();
-              return;
-            }
-            if (hotkey == LocalHotkey::ToggleStatsOverlay) {
-              release_pressed_keys();
-              show_stats_overlay_ = !show_stats_overlay_;
-              render_if_needed(true);
+            if (handle_local_hotkey(ev.key.scancode, effective_mod)) {
               return;
             }
           }
 
-          if (!streaming_.load(std::memory_order_acquire)) {
-            if (!is_down) {
-              pressed_keys_.erase(static_cast<int>(ev.key.scancode));
-            }
+#if defined(__APPLE__)
+          // On macOS, SDL3 emits only KEY_DOWN when CapsLock toggles ON and only KEY_UP
+          // when CapsLock toggles OFF. Emit a complete paired VK_CAPITAL DOWN+UP tap on
+          // every CapsLock event when CGEventTap is inactive so remote hosts toggle reliably.
+          if (ev.key.scancode == SDL_SCANCODE_CAPSLOCK) {
+            send_capslock_tap_pulse();
             return;
           }
+#endif
 
-          const KeyMapping mapping = sdl_scancode_to_vk(ev.key.scancode);
-          if (mapping.vk == 0) {
-            return;
-          }
-          const int scancode_key = static_cast<int>(ev.key.scancode);
-          if (is_down) {
-            pressed_keys_[scancode_key] = mapping;
-          } else if (pressed_keys_.erase(scancode_key) == 0) {
-            return;
-          }
-          const char modifiers = sdl_keymod_to_li_modifiers(static_cast<uint16_t>(ev.key.mod), mapping.extended);
-          const char action = is_down ? KEY_ACTION_DOWN : KEY_ACTION_UP;
-          LiSendKeyboardEvent2(static_cast<short>(0x8000 | mapping.vk), action, modifiers, 0);
+          send_key_event(ev.key.scancode, is_down, static_cast<uint16_t>(ev.key.mod));
           return;
         }
 

@@ -11,6 +11,10 @@ set(SUNSHINE_FFMPEG_DIR "" CACHE PATH "Path to Sunshine prebuilt FFmpeg director
 set(NLOHMANN_JSON_INCLUDE_DIR "" CACHE PATH "Optional path to directory containing nlohmann/json.hpp")
 
 if(APPLE)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 17)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    set(CMAKE_OBJCXX_EXTENSIONS OFF)
     foreach(_brew_prefix /opt/homebrew /usr/local)
         if(EXISTS "${_brew_prefix}")
             list(APPEND CMAKE_PREFIX_PATH
@@ -173,11 +177,16 @@ add_library(sidelantern_player_core STATIC
     src/ipc.cpp
     src/stream_config.cpp
     src/input_map.cpp
+    src/macos_key_capture_logic.cpp
     src/stats_overlay.cpp
     src/video_decoder.cpp
     src/audio_player.cpp
     src/player_app.cpp
 )
+
+if(APPLE)
+    target_sources(sidelantern_player_core PRIVATE src/macos_key_capture.mm)
+endif()
 
 target_include_directories(sidelantern_player_core
     PUBLIC
@@ -204,6 +213,7 @@ if(APPLE)
         "-framework CoreMedia"
         "-framework CoreVideo"
         "-framework CoreFoundation"
+        "-framework CoreGraphics"
         "-framework CoreServices"
     )
 elseif(WIN32)
