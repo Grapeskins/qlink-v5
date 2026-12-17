@@ -95,6 +95,11 @@
             android:entryValues="@array/touch_mode_values"
             android:defaultValue="trackpad" />
         <CheckBoxPreference
+            android:key="checkbox_clipboard_sync"
+            android:title="@string/sl_settings_clipboard_sync_title"
+            android:summary="@string/sl_settings_clipboard_sync_summary"
+            android:defaultValue="true" />
+        <CheckBoxPreference
             android:key="checkbox_mouse_nav_buttons"
             android:title="@string/title_checkbox_mouse_nav_buttons"
             android:summary="@string/summary_checkbox_mouse_nav_buttons"

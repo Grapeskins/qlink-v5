@@ -33,6 +33,8 @@ public class StreamModesResponse {
     private boolean versionSupported;
     private boolean successStatus;
     private boolean manualVideoSupported;
+    private boolean clipboardSupported;
+    private boolean clipboardEnabled;
     private final Map<String, ModeInfo> modes = new HashMap<>();
 
     private static final class ModeInfo {
@@ -56,6 +58,8 @@ public class StreamModesResponse {
         versionSupported = false;
         successStatus = false;
         manualVideoSupported = false;
+        clipboardSupported = false;
+        clipboardEnabled = false;
         statusCode = 0;
         statusMessage = null;
 
@@ -94,6 +98,8 @@ public class StreamModesResponse {
                         successStatus = "200".equals(codeAttr);
                         versionSupported = "1".equals(xpp.getAttributeValue(null, "version"));
                         manualVideoSupported = "1".equals(xpp.getAttributeValue(null, "manual_video_version"));
+                        clipboardSupported = "1".equals(xpp.getAttributeValue(null, "clipboard_version"));
+                        clipboardEnabled = "1".equals(xpp.getAttributeValue(null, "clipboard_enabled"));
                         String msg = xpp.getAttributeValue(null, "status_message");
                         if (msg != null && !msg.isEmpty()) {
                             statusMessage = msg;
@@ -147,6 +153,14 @@ public class StreamModesResponse {
 
     public boolean supportsManualVideo() {
         return supportsDisplayModes() && manualVideoSupported;
+    }
+
+    public boolean supportsClipboardSync() {
+        return supportsDisplayModes() && clipboardSupported;
+    }
+
+    public boolean isClipboardSyncEnabled() {
+        return supportsClipboardSync() && clipboardEnabled;
     }
 
     public boolean isModeAvailable(String mode) {

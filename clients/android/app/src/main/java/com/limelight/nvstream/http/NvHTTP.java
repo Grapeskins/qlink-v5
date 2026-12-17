@@ -23,10 +23,13 @@ import java.security.SecureRandom;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.Collections;
 import java.util.LinkedList;
 import java.util.ListIterator;
+import java.util.Set;
 import java.util.Stack;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import javax.net.ssl.HostnameVerifier;
@@ -56,6 +59,7 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.tailscale.TailscaleState;
 import com.limelight.utils.DeviceNameHelper;
 
+import okhttp3.Call;
 import okhttp3.ConnectionPool;
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
@@ -88,6 +92,8 @@ public class NvHTTP {
     private OkHttpClient httpClientLongConnectTimeout;
     private OkHttpClient httpClientLongConnectNoReadTimeout;
     private OkHttpClient httpClientShortConnectTimeout;
+    private volatile OkHttpClient clipboardHttpClient;
+    private final Set<Call> activeClipboardCalls = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     private X509TrustManager defaultTrustManager;
     private X509TrustManager trustManager;
@@ -516,6 +522,7 @@ public class NvHTTP {
             return;
         }
         this.useRemoteTimeouts = useRemoteTimeouts;
+        this.clipboardHttpClient = null;
         if (cryptoProvider != null) {
             initializeHttpState(cryptoProvider, useRemoteTimeouts);
         }
@@ -571,6 +578,75 @@ public class NvHTTP {
             LimeLog.warning("Manual video request failed: " + e.getMessage());
             return new ManualVideoSettings.Response(0, null);
         }
+    }
+
+    private synchronized OkHttpClient getOrCreateClipboardHttpClient() {
+        if (clipboardHttpClient == null) {
+            int timeoutSeconds = getSideLanternTimeoutSeconds(useRemoteTimeouts);
+            clipboardHttpClient = createPairedHttpsClient(timeoutSeconds, false);
+        }
+        return clipboardHttpClient;
+    }
+
+    private ClipboardProtocol.ClipboardResponse executeClipboardRequest(Request request, String verb) {
+        if (request == null) {
+            return ClipboardProtocol.ClipboardResponse.networkError();
+        }
+        Call call = getOrCreateClipboardHttpClient().newCall(request);
+        activeClipboardCalls.add(call);
+        try (Response response = call.execute()) {
+            ResponseBody body = response.body();
+            String bodyText = (body != null && response.code() != 304) ? body.string() : null;
+            return ClipboardProtocol.ClipboardResponse.parse(
+                    response.code(),
+                    bodyText,
+                    response.header(ClipboardProtocol.HEADER_REVISION));
+        } catch (IOException e) {
+            if (!call.isCanceled()) {
+                LimeLog.warning("Clipboard " + verb + " failed: " + e.getClass().getSimpleName());
+            }
+            return ClipboardProtocol.ClipboardResponse.networkError();
+        } finally {
+            activeClipboardCalls.remove(call);
+        }
+    }
+
+    public ClipboardProtocol.ClipboardResponse getClipboard(long sinceRevision, boolean metaOnly) {
+        if (serverCert == null) {
+            return ClipboardProtocol.ClipboardResponse.networkError();
+        }
+        try {
+            HttpUrl httpsBase = getHttpsUrl(true);
+            Request request = ClipboardProtocol.buildGetRequest(httpsBase, sinceRevision, metaOnly);
+            return executeClipboardRequest(request, "GET");
+        } catch (IOException e) {
+            LimeLog.warning("Clipboard GET failed: " + e.getClass().getSimpleName());
+            return ClipboardProtocol.ClipboardResponse.networkError();
+        }
+    }
+
+    public ClipboardProtocol.ClipboardResponse putClipboard(String text) {
+        if (serverCert == null) {
+            return ClipboardProtocol.ClipboardResponse.networkError();
+        }
+        try {
+            HttpUrl httpsBase = getHttpsUrl(true);
+            Request request = ClipboardProtocol.buildPutRequest(httpsBase, text);
+            if (request == null) {
+                return new ClipboardProtocol.ClipboardResponse(400, 0L, false, "", null, "invalid_payload", false, true);
+            }
+            return executeClipboardRequest(request, "PUT");
+        } catch (IOException e) {
+            LimeLog.warning("Clipboard PUT failed: " + e.getClass().getSimpleName());
+            return ClipboardProtocol.ClipboardResponse.networkError();
+        }
+    }
+
+    public void cancelClipboardRequests() {
+        for (Call call : activeClipboardCalls) {
+            call.cancel();
+        }
+        activeClipboardCalls.clear();
     }
 
     private HttpUrl getCompleteUrl(HttpUrl baseUrl, String path, String query) {
