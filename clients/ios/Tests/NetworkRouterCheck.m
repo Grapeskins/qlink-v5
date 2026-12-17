@@ -19,6 +19,8 @@
 @property (nonatomic, strong) NSMutableArray<NSString *> *events;
 @property (nonatomic) BOOL deferSelectCompletion;
 @property (nonatomic, copy, nullable) void (^pendingSelectCompletion)(NSString * _Nullable, NSError * _Nullable);
+@property (nonatomic) BOOL deferClearCompletion;
+@property (nonatomic, copy, nullable) dispatch_block_t pendingClearCompletion;
 @property (nonatomic, copy) NSString *connectionMode;
 @property (nonatomic) BOOL overlayAddress;
 @property (nonatomic, copy) NSString *waitForDirectMode;
@@ -72,6 +74,16 @@
 }
 - (void)clearTarget {
     [_events addObject:[NSString stringWithFormat:@"%@:clear", _providerId]];
+}
+- (void)clearTargetWithCompletion:(nullable dispatch_block_t)completion {
+    [_events addObject:[NSString stringWithFormat:@"%@:clear", _providerId]];
+    if (_deferClearCompletion) {
+        _pendingClearCompletion = [completion copy];
+        return;
+    }
+    if (completion) {
+        completion();
+    }
 }
 - (BOOL)isProxiedLoopbackAddress:(NSString *)addressPortString { return _proxiedLoopbackAddress; }
 @end
@@ -742,6 +754,153 @@ int main(int argc, const char *argv[]) {
                                           hostUUID:@"LINKLOCAL-UUID"
                                          vpnActive:NO
                                          onLinkLAN:NO]);
+        }
+
+        // 18. Regression (Finding 8): case-insensitive UUID canonicalization across bindings, routes, and loopback matching
+        {
+            SLMeshHostBinding *caseBinding = [[SLMeshHostBinding alloc] initWithProviderId:@"easytier"
+                                                                                    peerIP:@"10.126.126.88"
+                                                                                    peerID:@"et-case"
+                                                                                  hostname:@"CaseHost"
+                                                                                  basePort:47989];
+            [router bindHostUUID:@"a1b2c3d4-e5f6-7890-abcd-ef1234567890" binding:caseBinding];
+            assert([[router bindingForHostUUID:@"A1B2C3D4-E5F6-7890-ABCD-EF1234567890" providerId:@"easytier"].peerIP isEqualToString:@"10.126.126.88"]);
+            assert([[router bindingForHostUUID:@"  a1B2c3D4-e5F6-7890-aBcD-ef1234567890  " providerId:@"easytier"].peerIP isEqualToString:@"10.126.126.88"]);
+
+            // Route set under uppercase CoreData UUID can be queried and upgraded under lowercase EasyTier uniqueId
+            [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"node-a" forUUID:@"A1B2C3D4-E5F6-7890-ABCD-EF1234567890"];
+            assert([router hostRouteForUUID:@"a1b2c3d4-e5f6-7890-abcd-ef1234567890"] == SLHostRouteMeshRelay);
+            assert([[router hostProviderIdForUUID:@"a1b2c3d4-e5f6-7890-abcd-ef1234567890"] isEqualToString:@"easytier"]);
+            assert([router setHostRoute:SLHostRouteMeshDirect
+                             providerId:@"easytier"
+                                  relay:nil
+                                forUUID:@"a1b2c3d4-e5f6-7890-abcd-ef1234567890"
+                   preservingProviderId:@"easytier"]);
+            assert([router hostRouteForUUID:@"A1B2C3D4-E5F6-7890-ABCD-EF1234567890"] == SLHostRouteMeshDirect);
+
+            // Active target UUID canonicalization for loopback matching
+            p2.enabled = YES;
+            p2.phase = SLMeshPhaseRunning;
+            [router clearActiveTarget];
+            [router noteActiveTargetForHostUUID:@"a1b2c3d4-e5f6-7890-abcd-ef1234567890" providerId:@"easytier" targetIP:@"10.126.126.88"];
+            assert([router isLoopbackTargetForUUID:@"A1B2C3D4-E5F6-7890-ABCD-EF1234567890"]);
+            assert([[router targetIPForStreamAddress:@"127.0.0.1" hostUUID:@"A1B2C3D4-E5F6-7890-ABCD-EF1234567890"] isEqualToString:@"10.126.126.88"]);
+            [router clearActiveTargetForProviderId:@"easytier"];
+
+            // Migrating persisted lowercase V2 keys on init
+            NSString *migSuite = [NSString stringWithFormat:@"sl.netrouter.case.%@", NSUUID.UUID.UUIDString];
+            NSUserDefaults *migDefaults = [[NSUserDefaults alloc] initWithSuiteName:migSuite];
+            [migDefaults setObject:@{
+                @"deadbeef-0000-1111-2222-333344445555": @{
+                    @"easytier": @{
+                        @"ip": @"10.126.126.9",
+                        @"peerId": @"et-9",
+                        @"hostname": @"LowerHost",
+                        @"basePort": @(47989),
+                    }
+                }
+            } forKey:SLNetworkHostBindingsV2DefaultsKey];
+            SLNetworkRouter *migRouter = [[SLNetworkRouter alloc] initWithUserDefaults:migDefaults];
+            assert([[migRouter bindingForHostUUID:@"DEADBEEF-0000-1111-2222-333344445555" providerId:@"easytier"].peerIP isEqualToString:@"10.126.126.9"]);
+            NSDictionary *persisted = [migDefaults dictionaryForKey:SLNetworkHostBindingsV2DefaultsKey];
+            assert(persisted[@"DEADBEEF-0000-1111-2222-333344445555"] != nil);
+            assert(persisted[@"deadbeef-0000-1111-2222-333344445555"] == nil);
+            [migDefaults removePersistentDomainForName:migSuite];
+        }
+
+        // 19. Regression (Finding 7): clearHostRoutesForProviderId: clears only target provider routes
+        {
+            [router setHostRoute:SLHostRouteMeshDirect providerId:@"easytier" relay:nil forUUID:@"CLEAR-ET-1"];
+            [router setHostRoute:SLHostRouteMeshRelay providerId:@"easytier" relay:@"node-1" forUUID:@"CLEAR-ET-2"];
+            [router setHostRoute:SLHostRouteMeshRelay providerId:@"tailscale" relay:@"hkg" forUUID:@"KEEP-TS-1"];
+            __block BOOL clearNotified = NO;
+            id clearToken = [NSNotificationCenter.defaultCenter addObserverForName:SLNetworkRouterDidUpdateStateNotification
+                                                                            object:router
+                                                                             queue:nil
+                                                                        usingBlock:^(NSNotification *note) {
+                (void)note;
+                clearNotified = YES;
+            }];
+            [router clearHostRoutesForProviderId:@"easytier"];
+            assert([router hostRouteForUUID:@"CLEAR-ET-1"] == SLHostRouteNone);
+            assert([router hostProviderIdForUUID:@"CLEAR-ET-1"] == nil);
+            assert([router hostRouteForUUID:@"CLEAR-ET-2"] == SLHostRouteNone);
+            assert([router hostRelayForUUID:@"CLEAR-ET-2"] == nil);
+            assert([router hostRouteForUUID:@"KEEP-TS-1"] == SLHostRouteMeshRelay);
+            assert([[router hostProviderIdForUUID:@"KEEP-TS-1"] isEqualToString:@"tailscale"]);
+            assert([[router hostRelayForUUID:@"KEEP-TS-1"] isEqualToString:@"hkg"]);
+            NSDate *clearDeadline = [NSDate dateWithTimeIntervalSinceNow:0.5];
+            while (!clearNotified && clearDeadline.timeIntervalSinceNow > 0) {
+                [[NSRunLoop mainRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+            }
+            assert(clearNotified);
+            [NSNotificationCenter.defaultCenter removeObserver:clearToken];
+            [router clearHostRouteForUUID:@"KEEP-TS-1"];
+        }
+
+        // 20. Regression (Finding 4): SLNetworkRouter chains prevProvider.clearTargetWithCompletion: BEFORE nextProvider.selectTargetIP:
+        {
+            [router clearActiveTarget];
+            [events removeAllObjects];
+            p1.deferSelectCompletion = NO;
+            p1.deferClearCompletion = NO;
+            p2.deferSelectCompletion = NO;
+            p2.deferClearCompletion = NO;
+
+            [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"tailscale" targetIP:@"100.64.0.10" basePort:48989 completion:^(NSString *addr, NSError *err) {
+                assert(err == nil && [addr isEqualToString:@"127.0.0.1"]);
+            }];
+            assert([router.activeProviderId isEqualToString:@"tailscale"]);
+            [events removeAllObjects];
+
+            // Defer tailscale clearTargetWithCompletion: to simulate async socket teardown on provider serial queue
+            p1.deferClearCompletion = YES;
+            __block BOOL etSelectFinished = NO;
+            __block NSString *etLoopback = nil;
+            [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"easytier" targetIP:@"10.126.126.1" basePort:47989 completion:^(NSString *addr, NSError *err) {
+                assert(err == nil);
+                etLoopback = addr;
+                etSelectFinished = YES;
+            }];
+
+            // EasyTier MUST NOT bind loopback while Tailscale teardown is still in flight
+            assert(p1.pendingClearCompletion != nil);
+            assert(events.count == 1 && [events[0] isEqualToString:@"tailscale:clear"]);
+            assert(!etSelectFinished);
+
+            // Real providers (TailscaleManager / SLEasyTierManager) call clearActiveTargetForProviderId:
+            // during teardown and idle publishState:; neither may bump _targetGeneration and abort the switch!
+            [router clearActiveTargetForProviderId:@"tailscale"];
+            [router clearActiveTargetForProviderId:@"easytier"];
+
+            // Once Tailscale finishes closing all 6 loopback sockets, EasyTier binds cleanly
+            dispatch_block_t finishClear = p1.pendingClearCompletion;
+            p1.pendingClearCompletion = nil;
+            finishClear();
+            assert(etSelectFinished && [etLoopback isEqualToString:@"127.0.0.1"]);
+            assert([router.activeProviderId isEqualToString:@"easytier"]);
+            assert(events.count == 2);
+            assert([events[0] isEqualToString:@"tailscale:clear"]);
+            assert([events[1] isEqualToString:@"easytier:select:10.126.126.1:47989"]);
+
+            // Superseding a selection while prevProvider is still clearing must abort the superseded selection
+            p2.deferClearCompletion = YES;
+            [events removeAllObjects];
+            __block NSError *supersededErr = nil;
+            [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"tailscale" targetIP:@"100.64.0.10" basePort:48989 completion:^(NSString *addr, NSError *err) {
+                assert(addr == nil);
+                supersededErr = err;
+            }];
+            assert(p2.pendingClearCompletion != nil);
+            dispatch_block_t staleClearDone = p2.pendingClearCompletion;
+            p2.pendingClearCompletion = nil;
+            p2.deferClearCompletion = NO;
+            // Clear active target supersedes the pending selection
+            [router clearActiveTarget];
+            staleClearDone();
+            assert(supersededErr != nil && supersededErr.code == 499);
+            assert(events.count == 1 && [events[0] isEqualToString:@"easytier:clear"]);
+            p1.deferClearCompletion = NO;
         }
 
         [defaults removePersistentDomainForName:suite];

@@ -22,6 +22,21 @@
                </EnvironmentBuildable>
             </ActionContent>
          </ExecutionAction>
+         <ExecutionAction
+            ActionType = "Xcode.IDEStandardExecutionActionsCore.ExecutionActionType.ShellScriptAction">
+            <ActionContent
+               title = "Fetch EasytierMobile.xcframework"
+               scriptText = "&quot;${PROJECT_DIR}/scripts/fetch-easytier-mobile.sh&quot;&#10;">
+               <EnvironmentBuildable>
+                  <BuildableReference
+                     BuildableIdentifier = "primary"
+                     BlueprintIdentifier = "FB290CED19B2C406004C83CF"
+                     BuildableName = "SideLantern.app"
+                     ReferencedContainer = "container:Moonlight.xcodeproj">
+                  </BuildableReference>
+               </EnvironmentBuildable>
+            </ActionContent>
+         </ExecutionAction>
       </PreActions>
       <BuildActionEntries>
          <BuildActionEntry

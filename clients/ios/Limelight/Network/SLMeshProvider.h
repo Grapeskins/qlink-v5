@@ -61,6 +61,22 @@ BOOL SLIsTailscaleULAAddressString(NSString * _Nullable address);
 @property (nonatomic, copy, readonly) NSString *connectionMode;
 @property (nonatomic, copy, readonly) NSString *relay;
 @property (nonatomic, readonly) NSInteger rttMs;
+@property (nonatomic, copy, readonly) NSString *uniqueId;
+
+- (instancetype)initWithProviderId:(NSString *)providerId
+                            peerID:(NSString *)peerID
+                          hostname:(NSString *)hostname
+                           dnsName:(NSString *)dnsName
+                                ip:(NSString *)ip
+                                os:(NSString *)os
+                            online:(BOOL)online
+                     isSideLantern:(BOOL)isSideLantern
+                          basePort:(NSInteger)basePort
+             hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort
+                    connectionMode:(NSString *)connectionMode
+                             relay:(NSString *)relay
+                             rttMs:(NSInteger)rttMs
+                          uniqueId:(nullable NSString *)uniqueId NS_DESIGNATED_INITIALIZER;
 
 - (instancetype)initWithProviderId:(NSString *)providerId
                             peerID:(NSString *)peerID
@@ -75,6 +91,8 @@ BOOL SLIsTailscaleULAAddressString(NSString * _Nullable address);
                     connectionMode:(NSString *)connectionMode
                              relay:(NSString *)relay
                              rttMs:(NSInteger)rttMs;
+
+- (instancetype)init NS_UNAVAILABLE;
 
 - (NSInteger)resolvedBasePortWithFallback:(NSInteger)fallbackPort;
 
@@ -164,6 +182,7 @@ BOOL SLIsTailscaleULAAddressString(NSString * _Nullable address);
               basePort:(NSInteger)basePort
             completion:(void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion;
 - (void)clearTarget;
+- (void)clearTargetWithCompletion:(nullable dispatch_block_t)completion;
 - (BOOL)isProxiedLoopbackAddress:(nullable NSString *)addressPortString;
 
 @end

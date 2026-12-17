@@ -1,5 +1,8 @@
 #import "TailscaleViewController.h"
 #import "TailscaleManager.h"
+#import "SLEasyTierManager.h"
+#import "SLEasyTierViewController.h"
+#import "SLNetworkRouter.h"
 
 static NSString *TSLocalized(NSString *key) {
     return NSLocalizedStringFromTable(key, @"Devices", nil);
@@ -31,6 +34,7 @@ static UIColor *TailscaleConnectionModeColor(NSString *mode) {
 typedef NS_ENUM(NSInteger, TailscaleSection) {
     TailscaleSectionStatus = 0,
     TailscaleSectionPeers = 1,
+    TailscaleSectionOtherRemote = 2,
 };
 
 @implementation TailscaleViewController {
@@ -53,6 +57,10 @@ typedef NS_ENUM(NSInteger, TailscaleSection) {
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(handleStateUpdate)
                                                name:TailscaleManagerDidUpdateStateNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(handleEasyTierUpdate)
+                                               name:SLEasyTierManagerDidUpdateStateNotification
                                              object:nil];
     if (TailscaleManager.sharedManager.enabled && TailscaleManager.sharedManager.state.phase == TailscalePhaseRunning) {
         [TailscaleManager.sharedManager refreshPeersWithCompletion:nil];
@@ -107,6 +115,57 @@ typedef NS_ENUM(NSInteger, TailscaleSection) {
     [self.tableView reloadData];
 }
 
+- (void)handleEasyTierUpdate {
+    [self.tableView reloadData];
+}
+
+- (BOOL)showsPeersSection {
+    return TailscaleManager.sharedManager.state.phase == TailscalePhaseRunning;
+}
+
+- (TailscaleSection)sectionKindForIndex:(NSInteger)section {
+    if (section == 0) {
+        return TailscaleSectionStatus;
+    }
+    if ([self showsPeersSection] && section == 1) {
+        return TailscaleSectionPeers;
+    }
+    return TailscaleSectionOtherRemote;
+}
+
+- (NSString *)easyTierSummaryBadgeText {
+    SLEasyTierManager *et = SLEasyTierManager.sharedManager;
+    SLEasyTierState *state = et.state;
+    if (!et.enabled && state.phase == SLEasyTierPhaseStopped) {
+        return TSLocalized(@"easytier.badge.disabled");
+    }
+    if (state.isConnected) {
+        if ([state.connectionMode isEqualToString:@"direct"]) {
+            return [NSString stringWithFormat:TSLocalized(@"easytier.badge.direct_ip"), state.ip];
+        }
+        return [NSString stringWithFormat:TSLocalized(@"easytier.badge.connected_ip"), state.ip];
+    }
+    if (state.phase == SLEasyTierPhaseError) {
+        return TSLocalized(@"easytier.badge.error");
+    }
+    return TSLocalized(@"easytier.badge.connecting");
+}
+
+- (UIColor *)easyTierSummaryBadgeColor {
+    SLEasyTierManager *et = SLEasyTierManager.sharedManager;
+    SLEasyTierState *state = et.state;
+    if (!et.enabled && state.phase == SLEasyTierPhaseStopped) {
+        return UIColor.secondaryLabelColor;
+    }
+    if (state.isConnected) {
+        return UIColor.systemGreenColor;
+    }
+    if (state.phase == SLEasyTierPhaseError) {
+        return UIColor.systemRedColor;
+    }
+    return UIColor.systemOrangeColor;
+}
+
 - (void)toggleEnabled:(UISwitch *)sender {
     BOOL enable = sender.isOn;
     __weak typeof(self) weakSelf = self;
@@ -158,51 +217,76 @@ typedef NS_ENUM(NSInteger, TailscaleSection) {
 #pragma mark - UITableViewDataSource
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    TailscaleState *state = TailscaleManager.sharedManager.state;
-    return state.phase == TailscalePhaseRunning ? 2 : 1;
+    return [self showsPeersSection] ? 3 : 2;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == TailscaleSectionStatus) {
-        return TSLocalized(@"tailscale.section.connection");
+    switch ([self sectionKindForIndex:section]) {
+        case TailscaleSectionStatus:
+            return TSLocalized(@"tailscale.section.connection");
+        case TailscaleSectionPeers:
+            return TSLocalized(@"tailscale.section.peers");
+        case TailscaleSectionOtherRemote:
+            return TSLocalized(@"remote.section.other_options");
     }
-    return TSLocalized(@"tailscale.section.peers");
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == TailscaleSectionStatus) {
-        return TSLocalized(@"tailscale.footer.description");
+    switch ([self sectionKindForIndex:section]) {
+        case TailscaleSectionStatus:
+            return TSLocalized(@"tailscale.footer.description");
+        case TailscaleSectionPeers: {
+            TailscaleState *state = TailscaleManager.sharedManager.state;
+            if (state.peers.count == 0) {
+                return TSLocalized(@"tailscale.peers.empty");
+            }
+            return TSLocalized(@"tailscale.footer.peers");
+        }
+        case TailscaleSectionOtherRemote:
+            return TSLocalized(@"easytier.entry.footer");
     }
-    TailscaleState *state = TailscaleManager.sharedManager.state;
-    if (state.peers.count == 0) {
-        return TSLocalized(@"tailscale.peers.empty");
-    }
-    return TSLocalized(@"tailscale.footer.peers");
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     TailscaleManager *manager = TailscaleManager.sharedManager;
     TailscaleState *state = manager.state;
-    if (section == TailscaleSectionStatus) {
-        if (!manager.isAvailable) {
+    switch ([self sectionKindForIndex:section]) {
+        case TailscaleSectionStatus:
+            if (!manager.isAvailable) {
+                return 1;
+            }
+            if (state.phase == TailscalePhaseNeedsLogin || state.authUrl.length > 0) {
+                return 3; // Toggle, Status, Sign In
+            }
+            if (state.phase == TailscalePhaseRunning) {
+                return [self showsConnectionModeRowForState:state] ? 5 : 4; // Toggle, Status, [Path], Refresh, Sign Out
+            }
+            return 2; // Toggle, Status
+        case TailscaleSectionPeers:
+            return (NSInteger)state.peers.count;
+        case TailscaleSectionOtherRemote:
             return 1;
-        }
-        if (state.phase == TailscalePhaseNeedsLogin || state.authUrl.length > 0) {
-            return 3; // Toggle, Status, Sign In
-        }
-        if (state.phase == TailscalePhaseRunning) {
-            return [self showsConnectionModeRowForState:state] ? 5 : 4; // Toggle, Status, [Path], Refresh, Sign Out
-        }
-        return 2; // Toggle, Status
     }
-    return (NSInteger)state.peers.count;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     TailscaleManager *manager = TailscaleManager.sharedManager;
     TailscaleState *state = manager.state;
+    TailscaleSection sectionKind = [self sectionKindForIndex:indexPath.section];
 
-    if (indexPath.section == TailscaleSectionStatus) {
+    if (sectionKind == TailscaleSectionOtherRemote) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:nil];
+        cell.textLabel.text = TSLocalized(@"easytier.entry.title");
+        cell.detailTextLabel.text = [self easyTierSummaryBadgeText];
+        cell.detailTextLabel.textColor = [self easyTierSummaryBadgeColor];
+        cell.imageView.image = [UIImage systemImageNamed:@"point.3.connected.trianglepath.dotted"];
+        cell.imageView.tintColor = UIColor.secondaryLabelColor;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.accessibilityIdentifier = @"easytier-entry-row";
+        return cell;
+    }
+
+    if (sectionKind == TailscaleSectionStatus) {
         if (!manager.isAvailable) {
             UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
             cell.textLabel.text = TSLocalized(@"tailscale.unavailable");
@@ -319,8 +403,16 @@ typedef NS_ENUM(NSInteger, TailscaleSection) {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     TailscaleManager *manager = TailscaleManager.sharedManager;
     TailscaleState *state = manager.state;
+    TailscaleSection sectionKind = [self sectionKindForIndex:indexPath.section];
 
-    if (indexPath.section == TailscaleSectionStatus) {
+    if (sectionKind == TailscaleSectionOtherRemote) {
+        SLEasyTierViewController *easyTierVC = [[SLEasyTierViewController alloc] init];
+        easyTierVC.onSelectPeer = self.onSelectEasyTierPeer;
+        [self.navigationController pushViewController:easyTierVC animated:YES];
+        return;
+    }
+
+    if (sectionKind == TailscaleSectionStatus) {
         if (!manager.isAvailable) return;
         if ((state.phase == TailscalePhaseNeedsLogin || state.authUrl.length > 0) && indexPath.row == 2) {
             if (![manager openAuthURLIfAvailable]) {
@@ -362,7 +454,12 @@ typedef NS_ENUM(NSInteger, TailscaleSection) {
     }
     _selectingPeer = YES;
     __weak typeof(self) weakSelf = self;
-    [manager selectPeer:peer completion:^(NSString * _Nullable loopbackAddress, NSError * _Nullable error) {
+    NSInteger basePort = [peer resolvedBasePortWithFallback:TailscaleDefaultBasePort];
+    [SLNetworkRouter.sharedRouter selectTargetForHostUUID:peer.uniqueId.length > 0 ? peer.uniqueId : nil
+                                               providerId:@"tailscale"
+                                                 targetIP:peer.ip
+                                                 basePort:basePort
+                                               completion:^(NSString * _Nullable loopbackAddress, NSError * _Nullable error) {
         TailscaleViewController *strongSelf = weakSelf;
         if (strongSelf == nil) return;
         strongSelf->_selectingPeer = NO;

@@ -1,5 +1,7 @@
 #import "DeviceBrowserViewController.h"
 #import "TailscaleManager.h"
+#import "SLEasyTierManager.h"
+#import "SLNetworkRouter.h"
 #import "FileTransferManager.h"
 #import <QuartzCore/QuartzCore.h>
 
@@ -58,15 +60,41 @@ static UIButtonConfiguration *DBActionConfiguration(void) {
     return configuration;
 }
 
+static TailscaleHostRoute DBResolvedRouteForHost(TemporaryHost *host) {
+    SLHostRoute routerRoute = [SLNetworkRouter.sharedRouter hostRouteForUUID:host.uuid];
+    switch (routerRoute) {
+        case SLHostRouteLAN:
+            return TailscaleHostRouteLAN;
+        case SLHostRouteMeshDirect:
+            return TailscaleHostRouteTailscaleDirect;
+        case SLHostRouteMeshRelay:
+            return TailscaleHostRouteTailscaleRelay;
+        case SLHostRouteWAN:
+            return TailscaleHostRouteWAN;
+        case SLHostRouteNone:
+            return [TailscaleManager.sharedManager hostRouteForUUID:host.uuid];
+    }
+}
+
 static TailscaleStatusBadgeKind DBStatusBadgeKindForHost(TemporaryHost *host, BOOL detailed) {
     TailscaleManager *tsManager = TailscaleManager.sharedManager;
-    TailscaleHostRoute route = [tsManager hostRouteForUUID:host.uuid];
-    BOOL inGrace = [tsManager isInDirectGraceWindow];
-    BOOL reconnecting = tsManager.enabled &&
-                        (tsManager.isRecovering ||
-                         tsManager.needsRecovery ||
-                         tsManager.state.phase == TailscalePhaseRecovering ||
-                         tsManager.state.phase == TailscalePhaseStarting);
+    SLEasyTierManager *etManager = SLEasyTierManager.sharedManager;
+    TailscaleHostRoute route = DBResolvedRouteForHost(host);
+    NSString *providerId = [SLNetworkRouter.sharedRouter hostProviderIdForUUID:host.uuid];
+    BOOL inGrace = [providerId isEqualToString:SLEasyTierProviderId] ? NO : [tsManager isInDirectGraceWindow];
+    BOOL tsReconnecting = tsManager.enabled &&
+                          (tsManager.isRecovering ||
+                           tsManager.needsRecovery ||
+                           tsManager.state.phase == TailscalePhaseRecovering ||
+                           tsManager.state.phase == TailscalePhaseStarting);
+    SLEasyTierState *etState = etManager.state;
+    BOOL etReconnecting = etManager.enabled &&
+                          (etManager.isRecovering ||
+                           etManager.needsRecovery ||
+                           (!etState.isConnected &&
+                            (etState.phase == SLEasyTierPhaseReconnecting ||
+                             etState.phase == SLEasyTierPhaseStarting)));
+    BOOL reconnecting = tsReconnecting || etReconnecting;
     return TailscaleResolveStatusBadgeKind(host.state == StateOnline,
                                            host.state == StateOffline,
                                            route,
@@ -76,6 +104,7 @@ static TailscaleStatusBadgeKind DBStatusBadgeKindForHost(TemporaryHost *host, BO
 }
 
 static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
+    SLNetworkRouter *router = SLNetworkRouter.sharedRouter;
     TailscaleManager *tsManager = TailscaleManager.sharedManager;
     TailscaleStatusBadgeKind kind = DBStatusBadgeKindForHost(host, detailed);
     switch (kind) {
@@ -88,7 +117,14 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
         case TailscaleStatusBadgeOnlineRelayLimited:
             return DBText(@"status.online_relay_limited");
         case TailscaleStatusBadgeOnlineRelayDetailed: {
-            NSString *relay = [tsManager hostRelayForUUID:host.uuid];
+            NSString *providerId = [router hostProviderIdForUUID:host.uuid];
+            NSString *relay = [router hostRelayForUUID:host.uuid] ?: [tsManager hostRelayForUUID:host.uuid];
+            if ([providerId isEqualToString:SLEasyTierProviderId]) {
+                if (relay.length > 0) {
+                    return [NSString stringWithFormat:DBText(@"status.online_easytier_relay_node"), relay];
+                }
+                return DBText(@"status.online_easytier_relay");
+            }
             if (relay.length > 0) {
                 return [NSString stringWithFormat:DBText(@"status.online_derp_region"), relay];
             }
@@ -217,6 +253,8 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 - (void)viewDidLoad {
     [super viewDidLoad]; self.view.backgroundColor = DBBackground(); self.view.accessibilityIdentifier = @"device-management-list";
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:TailscaleManagerDidUpdateStateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:SLEasyTierManagerDidUpdateStateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:SLNetworkRouterDidUpdateStateNotification object:nil];
     _scroll = [[UIScrollView alloc] init]; _scroll.translatesAutoresizingMaskIntoConstraints = NO; _scroll.alwaysBounceVertical = YES; _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     _stack = [[UIStackView alloc] init]; _stack.axis = UILayoutConstraintAxisVertical; _stack.spacing = 16; _stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_scroll]; [_scroll addSubview:_stack];
@@ -243,10 +281,22 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 - (void)refresh {
     if (!self.isViewLoaded) return;
     TailscaleManager *tsManager = TailscaleManager.sharedManager;
+    SLEasyTierManager *etManager = SLEasyTierManager.sharedManager;
     TailscalePhase tsPhase = tsManager.state.phase;
+    SLEasyTierState *etState = etManager.state;
     BOOL tsRecovering = tsManager.isRecovering || tsManager.needsRecovery;
-    BOOL tailscaleRunning = tsPhase == TailscalePhaseRunning;
-    BOOL tailscalePending = tsPhase == TailscalePhaseRecovering || tsPhase == TailscalePhaseStarting || (tsManager.enabled && tsRecovering);
+    BOOL etPending = etManager.enabled &&
+                     (etManager.isRecovering ||
+                      etManager.needsRecovery ||
+                      (!etState.isConnected &&
+                       (etState.phase == SLEasyTierPhaseStarting ||
+                        etState.phase == SLEasyTierPhaseReconnecting)));
+    BOOL tailscaleRunning = (tsPhase == TailscalePhaseRunning && !tsRecovering) ||
+                            (etState.isConnected && !etPending);
+    BOOL tailscalePending = tsPhase == TailscalePhaseRecovering ||
+                            tsPhase == TailscalePhaseStarting ||
+                            (tsManager.enabled && tsRecovering) ||
+                            etPending;
     NSMutableString *signature = [NSMutableString stringWithFormat:@"%d-%d-%d-%g", _onlineOnly, tailscaleRunning, tailscalePending, _width];
     for (TemporaryHost *host in self.hosts) {
         TailscaleStatusBadgeKind badgeKind = DBStatusBadgeKindForHost(host, NO);
@@ -569,6 +619,8 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     ]];
     [self updateSafeAreaInsetsIfNeeded];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:TailscaleManagerDidUpdateStateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:SLEasyTierManagerDidUpdateStateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:SLNetworkRouterDidUpdateStateNotification object:nil];
     [self refresh];
 }
 - (void)dealloc {
@@ -592,12 +644,14 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 - (void)refresh {
     if (!self.isViewLoaded) return;
     NSArray *selected = DBSelectedApps(self.host); NSMutableArray *apps = [NSMutableArray array];
+    SLNetworkRouter *router = SLNetworkRouter.sharedRouter;
     TailscaleManager *tsManager = TailscaleManager.sharedManager;
     TailscaleStatusBadgeKind badgeKind = DBStatusBadgeKindForHost(self.host, YES);
-    NSString *relay = (badgeKind == TailscaleStatusBadgeOnlineRelayDetailed) ? ([tsManager hostRelayForUUID:self.host.uuid] ?: @"") : @"";
-    NSMutableString *signature = [NSMutableString stringWithFormat:@"%d:%d:%d:%ld:%@",
+    NSString *providerId = [router hostProviderIdForUUID:self.host.uuid] ?: @"";
+    NSString *relay = (badgeKind == TailscaleStatusBadgeOnlineRelayDetailed) ? ([router hostRelayForUUID:self.host.uuid] ?: [tsManager hostRelayForUUID:self.host.uuid] ?: @"") : @"";
+    NSMutableString *signature = [NSMutableString stringWithFormat:@"%d:%d:%d:%ld:%@:%@",
                                   self.allApps, self.host.state, self.host.pairState,
-                                  (long)badgeKind, relay];
+                                  (long)badgeKind, providerId, relay];
     for (TemporaryApp *app in DBApps(self.host)) if (self.allApps || (!app.hidden && [selected containsObject:app.id])) {
         [apps addObject:app]; [signature appendFormat:@"|%@:%@:%d:%p:%@", app.id, app.name, app.hidden, [self.cache objectForKey:app], self.host.currentGame];
     }

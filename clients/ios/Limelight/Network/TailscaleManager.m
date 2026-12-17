@@ -874,10 +874,12 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
 
 - (void)publishState:(TailscaleState *)newState {
     BOOL enteredRunning = NO;
+    BOOL recovering = NO;
     NSArray<NSString *> *boundIPsToWarm = nil;
     NSString *routerTargetIP = nil;
     NSString *routerTargetUUID = nil;
     @synchronized(self) {
+        recovering = _isRecovering;
         TailscalePhase previousPhase = _state.phase;
         if (_isRecovering && (newState.phase == TailscalePhaseStopped || newState.phase == TailscalePhaseStarting)) {
             // Keep UI showing recovering and preserve target intent during stop->start fallback.
@@ -910,7 +912,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         [[SLNetworkRouter sharedRouter] noteActiveTargetForHostUUID:routerTargetUUID
                                                          providerId:@"tailscale"
                                                             targetIP:routerTargetIP];
-    } else {
+    } else if (!recovering) {
         [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
     }
     [[SLNetworkRouter sharedRouter] notifyProviderStateChangedForProviderId:@"tailscale"];
@@ -1345,9 +1347,13 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                     [client stop:nil];
                     [client start:&error];
                     if (error == nil && savedTargetIP.length > 0) {
+                        NSString *activeOwner = [SLNetworkRouter sharedRouter].activeProviderId;
+                        BOOL anotherProviderOwnsLoopback = (activeOwner.length > 0 && ![activeOwner isEqualToString:@"tailscale"]);
                         BOOL shouldRestoreTarget = NO;
                         @synchronized(self) {
-                            shouldRestoreTarget = (self->_targetGeneration == recoveryTargetGeneration && !self->_targetCleared);
+                            shouldRestoreTarget = (self->_targetGeneration == recoveryTargetGeneration &&
+                                                   !self->_targetCleared &&
+                                                   !anotherProviderOwnsLoopback);
                         }
                         if (shouldRestoreTarget) {
                             [client setTarget:savedTargetIP basePort:(long)savedBasePort error:&error];
@@ -1359,9 +1365,13 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                 [client stop:nil];
                 [client start:&error];
                 if (error == nil && savedTargetIP.length > 0) {
+                    NSString *activeOwner = [SLNetworkRouter sharedRouter].activeProviderId;
+                    BOOL anotherProviderOwnsLoopback = (activeOwner.length > 0 && ![activeOwner isEqualToString:@"tailscale"]);
                     BOOL shouldRestoreTarget = NO;
                     @synchronized(self) {
-                        shouldRestoreTarget = (self->_targetGeneration == recoveryTargetGeneration && !self->_targetCleared);
+                        shouldRestoreTarget = (self->_targetGeneration == recoveryTargetGeneration &&
+                                               !self->_targetCleared &&
+                                               !anotherProviderOwnsLoopback);
                     }
                     if (shouldRestoreTarget) {
                         [client setTarget:savedTargetIP basePort:(long)savedBasePort error:&error];
@@ -1380,9 +1390,13 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
             }
             if (error == nil && freshState.phase == TailscalePhaseRunning &&
                 savedTargetIP.length > 0 && freshState.targetIp.length == 0) {
+                NSString *activeOwner = [SLNetworkRouter sharedRouter].activeProviderId;
+                BOOL anotherProviderOwnsLoopback = (activeOwner.length > 0 && ![activeOwner isEqualToString:@"tailscale"]);
                 BOOL shouldRestoreTarget = NO;
                 @synchronized(self) {
-                    shouldRestoreTarget = (self->_targetGeneration == recoveryTargetGeneration && !self->_targetCleared);
+                    shouldRestoreTarget = (self->_targetGeneration == recoveryTargetGeneration &&
+                                           !self->_targetCleared &&
+                                           !anotherProviderOwnsLoopback);
                 }
                 NSError *targetError = nil;
                 if (shouldRestoreTarget && [client setTarget:savedTargetIP basePort:(long)savedBasePort error:&targetError]) {
@@ -1567,6 +1581,10 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
 }
 
 - (void)clearTarget {
+    [self clearTargetWithCompletion:nil];
+}
+
+- (void)clearTargetWithCompletion:(nullable dispatch_block_t)completion {
     uint64_t generation = 0;
     @synchronized(self) {
         generation = ++_targetGeneration;
@@ -1585,37 +1603,39 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         @synchronized(self) {
             stillCurrent = (self->_targetGeneration == generation);
         }
-        if (!stillCurrent) {
-            return;
-        }
+        if (stillCurrent) {
 #if SIDELANTERN_HAS_TSNET
-        TailscaleState *updatedState = nil;
-        if (self->_client != nil) {
-            [self->_client setTarget:@"" basePort:(long)TailscaleDefaultBasePort error:nil];
-            updatedState = [TailscaleState stateFromJSONString:[self->_client getStateJSON]];
-        }
-#endif
-        BOOL shouldClearRouter = NO;
-        @synchronized(self) {
-            if (self->_targetGeneration == generation) {
-                self->_activeTargetIP = nil;
-                self->_activeTargetName = nil;
-                self->_activeTargetUuid = nil;
-                self->_lastActiveTargetIP = nil;
-                self->_lastActiveTargetUuid = nil;
-                [self->_defaults removeObjectForKey:kTailscaleLastTargetIPDefaultsKey];
-                [self->_defaults removeObjectForKey:kTailscaleLastTargetUuidDefaultsKey];
-                shouldClearRouter = YES;
+            TailscaleState *updatedState = nil;
+            if (self->_client != nil) {
+                [self->_client setTarget:@"" basePort:(long)TailscaleDefaultBasePort error:nil];
+                updatedState = [TailscaleState stateFromJSONString:[self->_client getStateJSON]];
             }
-        }
-        if (shouldClearRouter) {
-            [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
-        }
-#if SIDELANTERN_HAS_TSNET
-        if (updatedState != nil && shouldClearRouter) {
-            [self publishState:updatedState];
-        }
 #endif
+            BOOL shouldClearRouter = NO;
+            @synchronized(self) {
+                if (self->_targetGeneration == generation) {
+                    self->_activeTargetIP = nil;
+                    self->_activeTargetName = nil;
+                    self->_activeTargetUuid = nil;
+                    self->_lastActiveTargetIP = nil;
+                    self->_lastActiveTargetUuid = nil;
+                    [self->_defaults removeObjectForKey:kTailscaleLastTargetIPDefaultsKey];
+                    [self->_defaults removeObjectForKey:kTailscaleLastTargetUuidDefaultsKey];
+                    shouldClearRouter = YES;
+                }
+            }
+            if (shouldClearRouter) {
+                [[SLNetworkRouter sharedRouter] clearActiveTargetForProviderId:@"tailscale"];
+            }
+#if SIDELANTERN_HAS_TSNET
+            if (updatedState != nil && shouldClearRouter) {
+                [self publishState:updatedState];
+            }
+#endif
+        }
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
     });
 }
 

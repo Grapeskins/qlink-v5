@@ -81,6 +81,7 @@ typedef void (^TailscaleRelayUpgradeRestoreHandler)(NSInteger targetBitrateKbps)
 @property (nonatomic, readonly) BOOL hasDiscoveredBasePort;
 @property (nonatomic, copy, readonly) NSString *connectionMode;
 @property (nonatomic, copy, readonly) NSString *relay;
+@property (nonatomic, copy, readonly) NSString *uniqueId;
 
 - (NSInteger)resolvedBasePortWithFallback:(NSInteger)fallbackPort;
 
@@ -116,6 +117,19 @@ typedef void (^TailscaleRelayUpgradeRestoreHandler)(NSInteger targetBitrateKbps)
                          relay:(NSString *)relay
                       basePort:(NSInteger)basePort
          hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort;
+
+- (instancetype)initWithPeerID:(NSString *)peerID
+                      hostname:(NSString *)hostname
+                       dnsName:(NSString *)dnsName
+                            ip:(NSString *)ip
+                            os:(NSString *)os
+                        online:(BOOL)online
+                 isSideLantern:(BOOL)isSideLantern
+                connectionMode:(NSString *)connectionMode
+                         relay:(NSString *)relay
+                      basePort:(NSInteger)basePort
+         hasDiscoveredBasePort:(BOOL)hasDiscoveredBasePort
+                      uniqueId:(nullable NSString *)uniqueId;
 
 - (NSString *)displayName;
 

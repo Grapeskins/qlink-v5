@@ -64,6 +64,7 @@ FOUNDATION_EXPORT NSInteger const TailscaleDefaultBasePort;
 - (BOOL)isProxyingHostUUID:(nullable NSString *)uuid;
 - (BOOL)isLoopbackTargetForUUID:(nullable NSString *)uuid;
 - (void)clearTarget;
+- (void)clearTargetWithCompletion:(nullable dispatch_block_t)completion;
 - (BOOL)openAuthURLIfAvailable;
 - (BOOL)isProxiedLoopbackAddress:(nullable NSString *)addressPortString;
 // Phase 1.5 legacy compatibility surface: production classification uses

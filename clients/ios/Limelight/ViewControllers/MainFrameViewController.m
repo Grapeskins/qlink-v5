@@ -30,6 +30,9 @@
 #if !TARGET_OS_TV
 #import "SLNetworkRouter.h"
 #import "SLTailscaleProvider.h"
+#import "SLEasyTierManager.h"
+#import "SLEasyTierProvider.h"
+#import "SLEasyTierViewController.h"
 #import "StreamModesResponse.h"
 #import "SideLanternNavigationController.h"
 #import "SettingsViewController.h"
@@ -70,6 +73,8 @@
     DeviceBrowserViewController *_deviceBrowser;
     NSUInteger _foregroundRecoveryGeneration;
     TailscalePhase _lastTailscalePhase;
+    SLEasyTierPhase _lastEasyTierPhase;
+    BOOL _lastEasyTierConnected;
 #endif
 #if TARGET_OS_TV
     UITapGestureRecognizer* _menuRecognizer;
@@ -194,8 +199,109 @@ static NSMutableSet* hostList;
     controller.onSelectPeer = ^(TailscalePeer *peer, NSString *loopbackAddress) {
         [weakSelf connectToTailscalePeer:peer loopbackAddress:loopbackAddress];
     };
+    controller.onSelectEasyTierPeer = ^(SLEasyTierPeer *peer, NSString *loopbackAddress) {
+        [weakSelf connectToEasyTierPeer:peer loopbackAddress:loopbackAddress];
+    };
     UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:controller];
     [[self activeViewController] presentViewController:navigation animated:YES completion:nil];
+}
+
+- (void)connectToEasyTierPeer:(SLEasyTierPeer *)peer loopbackAddress:(NSString *)loopbackAddress {
+    [self showLoadingFrame:^{
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+            HttpManager *http = [[HttpManager alloc] initWithAddress:loopbackAddress httpsPort:0 serverCert:nil];
+            ServerInfoResponse *serverInfo = [[ServerInfoResponse alloc] init];
+            [http executeRequestSynchronously:[HttpRequest requestForResponse:serverInfo
+                                                               withUrlRequest:[http newHttpServerInfoRequest:false]]];
+            if (![serverInfo isStatusOk]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self hideLoadingFrame:^{
+                        UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedStringFromTable(@"easytier.title", @"Devices", nil)
+                                                                                       message:NSLocalizedStringFromTable(@"easytier.connect_failed", @"Devices", nil)
+                                                                                preferredStyle:UIAlertControllerStyleAlert];
+                        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedStringFromTable(@"done", @"Devices", nil) style:UIAlertActionStyleDefault handler:nil]];
+                        [[self activeViewController] presentViewController:alert animated:YES completion:nil];
+                    }];
+                });
+                return;
+            }
+
+            NSString *uuid = [[serverInfo getStringTag:TAG_UNIQUE_ID] trim];
+            if (uuid.length == 0 && peer.uniqueId.length > 0) {
+                uuid = peer.uniqueId;
+            }
+            TemporaryHost *targetHost = nil;
+            @synchronized(hostList) {
+                for (TemporaryHost *candidate in hostList) {
+                    if (uuid.length > 0 && candidate.uuid.length > 0 &&
+                        [candidate.uuid caseInsensitiveCompare:uuid] == NSOrderedSame) {
+                        targetHost = candidate;
+                        break;
+                    }
+                }
+            }
+
+            if (targetHost != nil) {
+                // Keep persisted LAN/WAN addresses & pairing cert intact (zero re-pairing across transports).
+                NSString *savedAddress = targetHost.address;
+                NSString *savedLocal = targetHost.localAddress;
+                NSString *savedExternal = targetHost.externalAddress;
+                NSString *savedIPv6 = targetHost.ipv6Address;
+                targetHost.activeAddress = loopbackAddress;
+                [serverInfo populateHost:targetHost];
+                if (savedAddress.length > 0) targetHost.address = savedAddress;
+                if (savedLocal.length > 0) targetHost.localAddress = savedLocal;
+                if (savedExternal.length > 0) targetHost.externalAddress = savedExternal;
+                if (savedIPv6.length > 0) targetHost.ipv6Address = savedIPv6;
+                if (targetHost.serverCert != nil) {
+                    HttpManager *httpsMan = [[HttpManager alloc] initWithAddress:loopbackAddress httpsPort:targetHost.httpsPort serverCert:targetHost.serverCert];
+                    ServerInfoResponse *httpsInfo = [[ServerInfoResponse alloc] init];
+                    [httpsMan executeRequestSynchronously:[HttpRequest requestForResponse:httpsInfo
+                                                                           withUrlRequest:[httpsMan newServerInfoRequest:false]]];
+                    if ([httpsInfo isStatusOk]) {
+                        [httpsInfo populateHost:targetHost];
+                        if (savedAddress.length > 0) targetHost.address = savedAddress;
+                        if (savedLocal.length > 0) targetHost.localAddress = savedLocal;
+                        if (savedExternal.length > 0) targetHost.externalAddress = savedExternal;
+                        if (savedIPv6.length > 0) targetHost.ipv6Address = savedIPv6;
+                    }
+                }
+                targetHost.activeAddress = loopbackAddress;
+                targetHost.state = StateOnline;
+            } else {
+                targetHost = [[TemporaryHost alloc] init];
+                targetHost.activeAddress = loopbackAddress;
+                targetHost.state = StateOnline;
+                [serverInfo populateHost:targetHost];
+                targetHost.address = peer.ip;
+                targetHost.activeAddress = loopbackAddress;
+                @synchronized(hostList) {
+                    [hostList addObject:targetHost];
+                }
+                DataManager *dataMan = [[DataManager alloc] init];
+                [dataMan updateHost:targetHost];
+            }
+
+            if (targetHost.uuid.length > 0) {
+                [SLEasyTierManager.sharedManager bindHostUUID:targetHost.uuid toPeer:peer];
+                [SLEasyTierManager.sharedManager setActiveTargetUuid:targetHost.uuid];
+                SLHostRoute route = [peer.connectionMode isEqualToString:@"direct"]
+                    ? SLHostRouteMeshDirect
+                    : SLHostRouteMeshRelay;
+                [SLNetworkRouter.sharedRouter setHostRoute:route
+                                                providerId:SLEasyTierProviderId
+                                                     relay:peer.relay
+                                                   forUUID:targetHost.uuid];
+            }
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self updateHosts];
+                [self hideLoadingFrame:^{
+                    [self hostClicked:targetHost view:self.view];
+                }];
+            });
+        });
+    }];
 }
 
 - (void)connectToTailscalePeer:(TailscalePeer *)peer loopbackAddress:(NSString *)loopbackAddress {
@@ -278,6 +384,13 @@ static NSMutableSet* hostList;
                     ? TailscaleHostRouteTailscaleDirect
                     : TailscaleHostRouteTailscaleRelay;
                 [TailscaleManager.sharedManager setHostRoute:route relay:peer.relay forUUID:targetHost.uuid];
+                SLHostRoute routerRoute = [peer.connectionMode isEqualToString:@"direct"]
+                    ? SLHostRouteMeshDirect
+                    : SLHostRouteMeshRelay;
+                [SLNetworkRouter.sharedRouter setHostRoute:routerRoute
+                                                providerId:SLTailscaleProviderId
+                                                     relay:peer.relay
+                                                   forUUID:targetHost.uuid];
             }
 
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -340,7 +453,9 @@ static NSMutableSet* hostList;
     _deviceBrowser.openRemoteAccess = ^{ [weakSelf openRemoteAccess]; };
     _deviceBrowser.backToHosts = ^{ [weakSelf showHostSelectionView]; };
     [SLNetworkRouter.sharedRouter registerProvider:SLTailscaleProvider.sharedProvider];
+    [SLNetworkRouter.sharedRouter registerProvider:SLEasyTierProvider.sharedProvider];
     [SLTailscaleProvider.sharedProvider startIfEnabled];
+    [SLEasyTierProvider.sharedProvider startIfEnabled];
     _deviceBrowser.didManageApps = ^{ MainFrameViewController *controller = weakSelf; if (controller) controller->_showHiddenApps = NO; };
     _deviceBrowser.supportsFiles = ^BOOL(TemporaryHost *host) {
         if (host.state != StateOnline || host.pairState != PairStatePaired || !host.serverCert || !host.activeAddress) return NO;
@@ -576,9 +691,16 @@ static NSMutableSet* hostList;
 
 - (void) hostClicked:(TemporaryHost *)host view:(UIView *)view {
 #if !TARGET_OS_TV
+    SLNetworkRouter *router = SLNetworkRouter.sharedRouter;
     TailscaleManager *tsManager = [TailscaleManager sharedManager];
+    SLEasyTierManager *etManager = [SLEasyTierManager sharedManager];
+    SLHostRoute routerRoute = [router hostRouteForUUID:host.uuid];
+    NSString *routerProviderId = [router hostProviderIdForUUID:host.uuid];
+    BOOL isEasyTierRoute = ((routerRoute == SLHostRouteMeshDirect || routerRoute == SLHostRouteMeshRelay) &&
+                            [routerProviderId isEqualToString:SLEasyTierProviderId]);
     TailscaleHostRoute currentRoute = [tsManager hostRouteForUUID:host.uuid];
-    BOOL isTailscaleRoute = (currentRoute == TailscaleHostRouteTailscaleDirect ||
+    BOOL isTailscaleRoute = !isEasyTierRoute &&
+                            (currentRoute == TailscaleHostRouteTailscaleDirect ||
                              currentRoute == TailscaleHostRouteTailscaleRelay);
     BOOL isLoopbackActive = TailscaleIsLoopbackAddress(host.activeAddress);
     BOOL hasTailscaleCandidate = tsManager.enabled && (isTailscaleRoute || [tsManager hasTailscaleAssociationForHost:host]);
@@ -592,13 +714,38 @@ static NSMutableSet* hostList;
                                      hasTailscaleCandidate &&
                                      (tailscaleRecovering || hasOnlineTailscalePeer));
     BOOL needsTailscaleMount = tsManager.enabled &&
+                               !isEasyTierRoute &&
                                ((isTailscaleRoute && (![tsManager isProxyingHostUUID:host.uuid] || !isLoopbackActive || tsManager.needsRecovery || tsManager.isRecovering)) ||
-                                (isLoopbackActive && (![tsManager isProxyingHostUUID:host.uuid] || tsManager.needsRecovery || tsManager.isRecovering)));
-    BOOL shouldEnsureTailscale = allowUnknownViaTailscale || needsTailscaleMount;
+                                (isLoopbackActive && ![etManager isProxyingHostUUID:host.uuid] && (![tsManager isProxyingHostUUID:host.uuid] || tsManager.needsRecovery || tsManager.isRecovering)));
+
+    BOOL hasEasyTierCandidate = etManager.enabled &&
+                                (isEasyTierRoute ||
+                                 [etManager hasEasyTierAssociationForHostUUID:host.uuid
+                                                                     hostName:host.name
+                                                                  hostAddress:host.address
+                                                                activeAddress:host.activeAddress]);
+    BOOL easyTierRecovering = etManager.enabled &&
+                              (etManager.isRecovering ||
+                               etManager.needsRecovery ||
+                               etManager.state.phase == SLEasyTierPhaseStarting ||
+                               etManager.state.phase == SLEasyTierPhaseReconnecting);
+    BOOL hasOnlineEasyTierPeer = etManager.enabled &&
+                                 ([etManager matchingOnlinePeerForHostUUID:host.uuid
+                                                                 hostName:host.name
+                                                              hostAddress:host.address] != nil);
+    BOOL allowUnknownViaEasyTier = (host.state == StateUnknown &&
+                                    hasEasyTierCandidate &&
+                                    (easyTierRecovering || hasOnlineEasyTierPeer));
+    BOOL needsEasyTierMount = etManager.enabled &&
+                              ((isEasyTierRoute && (![etManager isProxyingHostUUID:host.uuid] || !isLoopbackActive || etManager.needsRecovery || etManager.isRecovering)) ||
+                               (isLoopbackActive && [etManager isProxyingHostUUID:host.uuid] && (etManager.needsRecovery || etManager.isRecovering)));
+
+    BOOL shouldEnsureEasyTier = !isTailscaleRoute && (needsEasyTierMount || (allowUnknownViaEasyTier && !allowUnknownViaTailscale));
+    BOOL shouldEnsureTailscale = !shouldEnsureEasyTier && (allowUnknownViaTailscale || needsTailscaleMount);
 
     // Treat clicks on offline hosts to be long clicks, but do NOT treat
-    // StateUnknown hosts with active Tailscale recovery or online peer as offline.
-    if (host.state != StateOnline && view != nil && !allowUnknownViaTailscale) {
+    // StateUnknown hosts with active mesh recovery or online peer as offline.
+    if (host.state != StateOnline && view != nil && !allowUnknownViaTailscale && !allowUnknownViaEasyTier) {
         [self hostLongClicked:host view:view];
         return;
     }
@@ -608,11 +755,12 @@ static NSMutableSet* hostList;
         return;
     }
 #endif
-    
+
     Log(LOG_D, @"Clicked host: %@", host.name);
 #if !TARGET_OS_TV
     if (tsManager.enabled &&
         tsManager.state.phase == TailscalePhaseRunning &&
+        routerRoute != SLHostRouteLAN &&
         currentRoute != TailscaleHostRouteLAN &&
         currentRoute != TailscaleHostRouteTailscaleDirect) {
         NSArray<NSString *> *hostTSIPs = [tsManager tailscaleIPsForHosts:@[host]];
@@ -624,6 +772,17 @@ static NSMutableSet* hostList;
         }
         if (nonDirectIPs.count > 0) {
             [tsManager warmupPeers:nonDirectIPs];
+        }
+    }
+    if (etManager.enabled &&
+        etManager.state.isConnected &&
+        routerRoute != SLHostRouteLAN &&
+        !(isEasyTierRoute && routerRoute == SLHostRouteMeshDirect)) {
+        NSArray<NSString *> *hostETIPs = [etManager knownEasyTierIPsForHostUUID:host.uuid
+                                                                       hostName:host.name
+                                                                    hostAddress:host.address];
+        if (hostETIPs.count > 0) {
+            [etManager warmupPeers:hostETIPs];
         }
     }
 #endif
@@ -647,7 +806,7 @@ static NSMutableSet* hostList;
     // so that our active game data is correct.
     BOOL canUseCachedAppList = (host.state == StateOnline && host.pairState == PairStatePaired && host.appList.count > 0 && view != nil);
 #if !TARGET_OS_TV
-    if (shouldEnsureTailscale) {
+    if (shouldEnsureTailscale || shouldEnsureEasyTier) {
         canUseCachedAppList = NO;
     }
 #endif
@@ -683,6 +842,7 @@ static NSMutableSet* hostList;
 #if !TARGET_OS_TV
                     if (TailscaleIsLoopbackAddress(host.activeAddress)) {
                         [TailscaleManager.sharedManager clearHostRouteForUUID:host.uuid];
+                        [SLNetworkRouter.sharedRouter clearHostRouteForUUID:host.uuid];
                     }
 #endif
                     if (host != self->_selectedHost) {
@@ -744,18 +904,21 @@ static NSMutableSet* hostList;
         };
 
 #if !TARGET_OS_TV
-        if (shouldEnsureTailscale) {
-            [tsManager ensureRouteForHost:host completion:^(NSString * _Nullable loopbackAddress, TailscalePeer * _Nullable peer, NSError * _Nullable error) {
+        if (shouldEnsureEasyTier) {
+            [etManager recoverIfNeededWithCompletion:^(NSError * _Nullable recoverError) {
                 if (host != self->_selectedHost) {
                     [self hideLoadingFrame:nil];
                     return;
                 }
-                if (error != nil || loopbackAddress.length == 0) {
+                SLEasyTierPeer *peer = [etManager matchingOnlinePeerForHostUUID:host.uuid
+                                                                       hostName:host.name
+                                                                    hostAddress:host.address];
+                if (!etManager.state.isConnected || peer == nil || peer.ip.length == 0) {
                     host.state = StateOffline;
-                    [tsManager clearHostRouteForUUID:host.uuid];
+                    [router clearHostRouteForUUID:host.uuid providerId:SLEasyTierProviderId];
                     [self updateHosts];
-                    UIAlertController *failedAlert = [UIAlertController alertControllerWithTitle:NSLocalizedStringFromTable(@"tailscale.title", @"Devices", nil)
-                                                                                         message:error.localizedDescription ?: NSLocalizedStringFromTable(@"tailscale.connect_failed", @"Devices", nil)
+                    UIAlertController *failedAlert = [UIAlertController alertControllerWithTitle:NSLocalizedStringFromTable(@"easytier.title", @"Devices", nil)
+                                                                                         message:recoverError.localizedDescription ?: NSLocalizedStringFromTable(@"easytier.connect_failed", @"Devices", nil)
                                                                                   preferredStyle:UIAlertControllerStyleAlert];
                     [failedAlert addAction:[UIAlertAction actionWithTitle:NSLocalizedStringFromTable(@"done", @"Devices", nil) style:UIAlertActionStyleDefault handler:nil]];
                     [self hideLoadingFrame:^{
@@ -766,12 +929,139 @@ static NSMutableSet* hostList;
                     }];
                     return;
                 }
-                host.activeAddress = loopbackAddress;
-                host.state = StateOnline;
-                if (peer.ip.length > 0 && ![peer.connectionMode isEqualToString:@"direct"]) {
-                    [tsManager warmupPeers:@[peer.ip]];
+                SLMeshHostBinding *existing = [router bindingForHostUUID:host.uuid providerId:SLEasyTierProviderId];
+                NSInteger basePort = [peer resolvedBasePortWithFallback:existing != nil ? existing.basePort : 0];
+                [router selectTargetForHostUUID:host.uuid
+                                     providerId:SLEasyTierProviderId
+                                       targetIP:peer.ip
+                                       basePort:basePort
+                                     completion:^(NSString * _Nullable loopbackAddress, NSError * _Nullable selectError) {
+                    if (host != self->_selectedHost) {
+                        [self hideLoadingFrame:nil];
+                        return;
+                    }
+                    if (selectError != nil || loopbackAddress.length == 0) {
+                        host.state = StateOffline;
+                        [router clearHostRouteForUUID:host.uuid providerId:SLEasyTierProviderId];
+                        [self updateHosts];
+                        UIAlertController *failedAlert = [UIAlertController alertControllerWithTitle:NSLocalizedStringFromTable(@"easytier.title", @"Devices", nil)
+                                                                                             message:selectError.localizedDescription ?: NSLocalizedStringFromTable(@"easytier.connect_failed", @"Devices", nil)
+                                                                                      preferredStyle:UIAlertControllerStyleAlert];
+                        [failedAlert addAction:[UIAlertAction actionWithTitle:NSLocalizedStringFromTable(@"done", @"Devices", nil) style:UIAlertActionStyleDefault handler:nil]];
+                        [self hideLoadingFrame:^{
+                            [self showHostSelectionView];
+                            if (view != nil) {
+                                [[self activeViewController] presentViewController:failedAlert animated:YES completion:nil];
+                            }
+                        }];
+                        return;
+                    }
+                    if (host.uuid.length > 0) {
+                        [etManager bindHostUUID:host.uuid toPeer:peer];
+                        [etManager setActiveTargetUuid:host.uuid];
+                        SLHostRoute etRoute = [peer.connectionMode isEqualToString:@"direct"]
+                            ? SLHostRouteMeshDirect
+                            : SLHostRouteMeshRelay;
+                        [router setHostRoute:etRoute providerId:SLEasyTierProviderId relay:peer.relay forUUID:host.uuid];
+                    }
+                    host.activeAddress = loopbackAddress;
+                    host.state = StateOnline;
+                    if (![peer.connectionMode isEqualToString:@"direct"]) {
+                        [etManager warmupPeers:@[peer.ip]];
+                    }
+                    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), fetchServerInfoAndEnter);
+                }];
+            }];
+            return;
+        }
+        if (shouldEnsureTailscale) {
+            void (^handleTailscaleFailure)(NSError * _Nullable) = ^(NSError * _Nullable err) {
+                host.state = StateOffline;
+                [tsManager clearHostRouteForUUID:host.uuid];
+                [router clearHostRouteForUUID:host.uuid providerId:SLTailscaleProviderId];
+                [self updateHosts];
+                UIAlertController *failedAlert = [UIAlertController alertControllerWithTitle:NSLocalizedStringFromTable(@"tailscale.title", @"Devices", nil)
+                                                                                     message:err.localizedDescription ?: NSLocalizedStringFromTable(@"tailscale.connect_failed", @"Devices", nil)
+                                                                              preferredStyle:UIAlertControllerStyleAlert];
+                [failedAlert addAction:[UIAlertAction actionWithTitle:NSLocalizedStringFromTable(@"done", @"Devices", nil) style:UIAlertActionStyleDefault handler:nil]];
+                [self hideLoadingFrame:^{
+                    [self showHostSelectionView];
+                    if (view != nil) {
+                        [[self activeViewController] presentViewController:failedAlert animated:YES completion:nil];
+                    }
+                }];
+            };
+            void (^mountTailscalePeer)(TailscalePeer * _Nullable, NSError * _Nullable) = ^(TailscalePeer * _Nullable peer, NSError * _Nullable resolveErr) {
+                if (host != self->_selectedHost) {
+                    [self hideLoadingFrame:nil];
+                    return;
                 }
-                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), fetchServerInfoAndEnter);
+                if (tsManager.state.phase != TailscalePhaseRunning || peer == nil || peer.ip.length == 0) {
+                    handleTailscaleFailure(resolveErr);
+                    return;
+                }
+                NSDictionary<NSString *, id> *binding = [tsManager persistedBindingForHostUUID:host.uuid];
+                id portVal = binding[@"basePort"];
+                NSInteger persistedPort = [portVal isKindOfClass:NSNumber.class] ? [(NSNumber *)portVal integerValue] : 0;
+                NSInteger basePort = [peer resolvedBasePortWithFallback:persistedPort];
+                [router selectTargetForHostUUID:host.uuid
+                                     providerId:SLTailscaleProviderId
+                                       targetIP:peer.ip
+                                       basePort:basePort
+                                     completion:^(NSString * _Nullable loopbackAddress, NSError * _Nullable selectError) {
+                    if (host != self->_selectedHost) {
+                        [self hideLoadingFrame:nil];
+                        return;
+                    }
+                    if (selectError != nil || loopbackAddress.length == 0) {
+                        handleTailscaleFailure(selectError);
+                        return;
+                    }
+                    if (host.uuid.length > 0) {
+                        [tsManager bindHostUUID:host.uuid toPeer:peer];
+                        [tsManager setActiveTargetUuid:host.uuid];
+                        NSString *mode = peer.connectionMode;
+                        NSString *relay = peer.relay;
+                        if (mode.length == 0 || [mode isEqualToString:@"idle"]) {
+                            mode = tsManager.state.connectionMode;
+                            if (relay.length == 0) {
+                                relay = tsManager.state.relay;
+                            }
+                        }
+                        TailscaleHostRoute tsRoute = [mode isEqualToString:@"direct"]
+                            ? TailscaleHostRouteTailscaleDirect
+                            : TailscaleHostRouteTailscaleRelay;
+                        [tsManager setHostRoute:tsRoute relay:relay forUUID:host.uuid];
+                        SLHostRoute routerRoute = [mode isEqualToString:@"direct"]
+                            ? SLHostRouteMeshDirect
+                            : SLHostRouteMeshRelay;
+                        [router setHostRoute:routerRoute providerId:SLTailscaleProviderId relay:relay forUUID:host.uuid];
+                    }
+                    host.activeAddress = loopbackAddress;
+                    host.state = StateOnline;
+                    if (peer.ip.length > 0 && ![peer.connectionMode isEqualToString:@"direct"]) {
+                        [tsManager warmupPeers:@[peer.ip]];
+                    }
+                    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), fetchServerInfoAndEnter);
+                }];
+            };
+            [tsManager recoverIfNeededWithCompletion:^(NSError * _Nullable recoverError) {
+                if (host != self->_selectedHost) {
+                    [self hideLoadingFrame:nil];
+                    return;
+                }
+                if (tsManager.state.phase != TailscalePhaseRunning) {
+                    handleTailscaleFailure(recoverError);
+                    return;
+                }
+                TailscalePeer *peer = [tsManager matchingOnlinePeerForHost:host];
+                if (peer != nil) {
+                    mountTailscalePeer(peer, recoverError);
+                    return;
+                }
+                [tsManager refreshPeersWithCompletion:^(NSError * _Nullable refreshError) {
+                    mountTailscalePeer([tsManager matchingOnlinePeerForHost:host], refreshError ?: recoverError);
+                }];
             }];
             return;
         }
@@ -900,9 +1190,25 @@ static NSMutableSet* hostList;
                 [longClickAlert addAction:[UIAlertAction actionWithTitle:NSLocalizedStringFromTable(@"tailscale.connect_remote", @"Devices", nil)
                                                                    style:UIAlertActionStyleDefault
                                                                  handler:^(UIAlertAction *action) {
-                    [[TailscaleManager sharedManager] selectPeer:matchedPeer completion:^(NSString * _Nullable loopbackAddress, NSError * _Nullable error) {
-                        if (loopbackAddress.length > 0) {
+                    NSDictionary<NSString *, id> *binding = [TailscaleManager.sharedManager persistedBindingForHostUUID:host.uuid];
+                    id portVal = binding[@"basePort"];
+                    NSInteger persistedPort = [portVal isKindOfClass:NSNumber.class] ? [(NSNumber *)portVal integerValue] : 0;
+                    NSInteger basePort = [matchedPeer resolvedBasePortWithFallback:persistedPort];
+                    [SLNetworkRouter.sharedRouter selectTargetForHostUUID:host.uuid
+                                                               providerId:SLTailscaleProviderId
+                                                                 targetIP:matchedPeer.ip
+                                                                 basePort:basePort
+                                                               completion:^(NSString * _Nullable loopbackAddress, NSError * _Nullable error) {
+                        if (loopbackAddress.length > 0 && error == nil) {
                             [self connectToTailscalePeer:matchedPeer loopbackAddress:loopbackAddress];
+                        } else {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                UIAlertController *failedAlert = [UIAlertController alertControllerWithTitle:NSLocalizedStringFromTable(@"tailscale.title", @"Devices", nil)
+                                                                                                     message:error.localizedDescription ?: NSLocalizedStringFromTable(@"tailscale.connect_failed", @"Devices", nil)
+                                                                                              preferredStyle:UIAlertControllerStyleAlert];
+                                [failedAlert addAction:[UIAlertAction actionWithTitle:NSLocalizedStringFromTable(@"done", @"Devices", nil) style:UIAlertActionStyleDefault handler:nil]];
+                                [[self activeViewController] presentViewController:failedAlert animated:YES completion:nil];
+                            });
                         }
                     }];
                 }]];
@@ -920,6 +1226,37 @@ static NSMutableSet* hostList;
                 }
             }
         }
+        SLEasyTierManager *etManager = SLEasyTierManager.sharedManager;
+        if (etManager.state.isConnected) {
+            SLEasyTierPeer *matchedETPeer = [etManager matchingOnlinePeerForHostUUID:host.uuid
+                                                                          hostName:host.name
+                                                                       hostAddress:host.address];
+            if (matchedETPeer != nil) {
+                [longClickAlert addAction:[UIAlertAction actionWithTitle:NSLocalizedStringFromTable(@"easytier.connect_remote", @"Devices", nil)
+                                                                   style:UIAlertActionStyleDefault
+                                                                 handler:^(UIAlertAction *action) {
+                    SLMeshHostBinding *existing = [SLNetworkRouter.sharedRouter bindingForHostUUID:host.uuid providerId:SLEasyTierProviderId];
+                    NSInteger basePort = [matchedETPeer resolvedBasePortWithFallback:existing != nil ? existing.basePort : 0];
+                    [SLNetworkRouter.sharedRouter selectTargetForHostUUID:host.uuid
+                                                               providerId:SLEasyTierProviderId
+                                                                 targetIP:matchedETPeer.ip
+                                                                 basePort:basePort
+                                                               completion:^(NSString * _Nullable loopbackAddress, NSError * _Nullable error) {
+                        if (loopbackAddress.length > 0 && error == nil) {
+                            [self connectToEasyTierPeer:matchedETPeer loopbackAddress:loopbackAddress];
+                        } else {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                UIAlertController *failedAlert = [UIAlertController alertControllerWithTitle:NSLocalizedStringFromTable(@"easytier.title", @"Devices", nil)
+                                                                                                     message:error.localizedDescription ?: NSLocalizedStringFromTable(@"easytier.connect_failed", @"Devices", nil)
+                                                                                              preferredStyle:UIAlertControllerStyleAlert];
+                                [failedAlert addAction:[UIAlertAction actionWithTitle:NSLocalizedStringFromTable(@"done", @"Devices", nil) style:UIAlertActionStyleDefault handler:nil]];
+                                [[self activeViewController] presentViewController:failedAlert animated:YES completion:nil];
+                            });
+                        }
+                    }];
+                }]];
+            }
+        }
 #endif
         [longClickAlert addAction:[UIAlertAction actionWithTitle:NSLocalizedStringFromTable(@"devices.check_again", @"Devices", nil)
                                                            style:UIAlertActionStyleDefault
@@ -932,6 +1269,7 @@ static NSMutableSet* hostList;
         [self->_discMan removeHostFromDiscovery:host];
 #if !TARGET_OS_TV
         [TailscaleManager.sharedManager removeBindingForHostUUID:host.uuid];
+        [SLNetworkRouter.sharedRouter removeBindingsForHostUUID:host.uuid];
 #endif
         DataManager* dataMan = [[DataManager alloc] init];
         [dataMan removeHost:host];
@@ -1529,18 +1867,30 @@ static NSMutableSet* hostList;
     if (!_background) {
 #if !TARGET_OS_TV
         TailscaleManager *tsManager = [TailscaleManager sharedManager];
-        if (tsManager.enabled &&
-            (tsManager.needsRecovery || tsManager.isRecovering || tsManager.state.phase == TailscalePhaseRecovering)) {
+        SLEasyTierManager *etManager = [SLEasyTierManager sharedManager];
+        BOOL tsNeedsRecover = tsManager.enabled &&
+                              (tsManager.needsRecovery || tsManager.isRecovering || tsManager.state.phase == TailscalePhaseRecovering);
+        BOOL etNeedsRecover = etManager.enabled &&
+                              (etManager.needsRecovery || etManager.isRecovering || etManager.state.phase == SLEasyTierPhaseReconnecting);
+        if (tsNeedsRecover || etNeedsRecover) {
             @synchronized(hostList) {
                 for (TemporaryHost *host in hostList) {
                     TailscaleHostRoute route = [tsManager hostRouteForUUID:host.uuid];
-                    BOOL isTailscaleRouted = (route != TailscaleHostRouteLAN) &&
+                    SLHostRoute routerRoute = [SLNetworkRouter.sharedRouter hostRouteForUUID:host.uuid];
+                    BOOL isTailscaleRouted = tsNeedsRecover &&
+                                             (route != TailscaleHostRouteLAN) &&
                                              (route == TailscaleHostRouteTailscaleDirect ||
                                               route == TailscaleHostRouteTailscaleRelay ||
                                               [tsManager isProxyingHostUUID:host.uuid] ||
                                               [tsManager isProxiedLoopbackAddress:host.activeAddress] ||
                                               [tsManager hasTailscaleAssociationForHost:host]);
-                    if (isTailscaleRouted) {
+                    BOOL isEasyTierRouted = etNeedsRecover &&
+                                            (routerRoute != SLHostRouteLAN) &&
+                                            [etManager hasEasyTierAssociationForHostUUID:host.uuid
+                                                                                hostName:host.name
+                                                                             hostAddress:host.address
+                                                                           activeAddress:host.activeAddress];
+                    if (isTailscaleRouted || isEasyTierRouted) {
                         host.state = StateUnknown;
                     }
                 }
@@ -1549,20 +1899,58 @@ static NSMutableSet* hostList;
             [_discMan stopDiscovery];
             NSUInteger generation = ++_foregroundRecoveryGeneration;
             __weak typeof(self) weakSelf = self;
-            [tsManager recoverIfNeededWithCompletion:^(NSError * _Nullable error) {
+            dispatch_group_t recoveryGroup = dispatch_group_create();
+            NSString *activeOwner = SLNetworkRouter.sharedRouter.activeProviderId;
+            if (tsNeedsRecover && etNeedsRecover) {
+                dispatch_group_enter(recoveryGroup);
+                if ([activeOwner isEqualToString:SLEasyTierProviderId]) {
+                    [etManager recoverIfNeededWithCompletion:^(NSError * _Nullable etError) {
+                        (void)etError;
+                        [tsManager recoverIfNeededWithCompletion:^(NSError * _Nullable tsError) {
+                            (void)tsError;
+                            dispatch_group_leave(recoveryGroup);
+                        }];
+                    }];
+                } else {
+                    [tsManager recoverIfNeededWithCompletion:^(NSError * _Nullable tsError) {
+                        (void)tsError;
+                        [etManager recoverIfNeededWithCompletion:^(NSError * _Nullable etError) {
+                            (void)etError;
+                            dispatch_group_leave(recoveryGroup);
+                        }];
+                    }];
+                }
+            } else if (tsNeedsRecover) {
+                dispatch_group_enter(recoveryGroup);
+                [tsManager recoverIfNeededWithCompletion:^(NSError * _Nullable error) {
+                    (void)error;
+                    dispatch_group_leave(recoveryGroup);
+                }];
+            } else if (etNeedsRecover) {
+                dispatch_group_enter(recoveryGroup);
+                [etManager recoverIfNeededWithCompletion:^(NSError * _Nullable error) {
+                    (void)error;
+                    dispatch_group_leave(recoveryGroup);
+                }];
+            }
+            dispatch_group_notify(recoveryGroup, dispatch_get_main_queue(), ^{
                 MainFrameViewController *strongSelf = weakSelf;
                 if (strongSelf == nil || strongSelf->_background || strongSelf->_foregroundRecoveryGeneration != generation) {
                     return;
                 }
+                [strongSelf syncEasyTierBindingsForKnownHosts];
                 [strongSelf warmupPairedTailscaleHosts];
+                [strongSelf warmupPairedEasyTierHosts];
                 [strongSelf updateHosts];
                 [strongSelf->_discMan resetDiscoveryState];
                 [strongSelf->_discMan startDiscovery];
                 [strongSelf refreshSelectedHostIfNeeded];
-            }];
+            });
             return;
         }
+        [self syncEasyTierBindingsForKnownHosts];
         [self warmupPairedTailscaleHosts];
+        [self warmupPairedEasyTierHosts];
 #endif
         // This will kick off box art caching
         [self updateHosts];
@@ -1577,6 +1965,48 @@ static NSMutableSet* hostList;
 }
 
 #if !TARGET_OS_TV
+- (void)syncEasyTierBindingsForKnownHosts {
+    SLEasyTierManager *etManager = SLEasyTierManager.sharedManager;
+    if (!etManager.enabled || !etManager.state.isConnected) {
+        return;
+    }
+    NSMutableArray<NSString *> *knownUUIDs = [NSMutableArray array];
+    @synchronized(hostList) {
+        for (TemporaryHost *host in hostList) {
+            if (host.uuid.length > 0) {
+                [knownUUIDs addObject:host.uuid];
+            }
+        }
+    }
+    [etManager syncBindingsForKnownHostUUIDs:knownUUIDs];
+}
+
+- (void)warmupPairedEasyTierHosts {
+    SLEasyTierManager *etManager = SLEasyTierManager.sharedManager;
+    if (!etManager.enabled || !etManager.state.isConnected) {
+        return;
+    }
+    NSMutableOrderedSet<NSString *> *ips = [NSMutableOrderedSet orderedSet];
+    @synchronized(hostList) {
+        for (TemporaryHost *host in hostList) {
+            if (host.pairState == PairStatePaired ||
+                [SLNetworkRouter.sharedRouter bindingForHostUUID:host.uuid providerId:SLEasyTierProviderId] != nil) {
+                NSArray<NSString *> *hostIPs = [etManager knownEasyTierIPsForHostUUID:host.uuid
+                                                                             hostName:host.name
+                                                                          hostAddress:host.address];
+                for (NSString *ip in hostIPs) {
+                    if (![[etManager connectionModeForIP:ip] isEqualToString:@"direct"]) {
+                        [ips addObject:ip];
+                    }
+                }
+            }
+        }
+    }
+    if (ips.count > 0) {
+        [etManager warmupPeers:ips.array];
+    }
+}
+
 - (void)warmupPairedTailscaleHosts {
     TailscaleManager *tsManager = TailscaleManager.sharedManager;
     if (!tsManager.enabled || tsManager.state.phase != TailscalePhaseRunning) {
@@ -1609,6 +2039,27 @@ static NSMutableSet* hostList;
     if (phase != previous) {
         if (!_background && phase == TailscalePhaseRunning) {
             [self warmupPairedTailscaleHosts];
+            [_discMan refreshDiscovery];
+        }
+        [self updateHosts];
+    }
+}
+
+- (void)handleEasyTierStateChanged {
+    SLEasyTierState *state = SLEasyTierManager.sharedManager.state;
+    SLEasyTierPhase phase = state.phase;
+    BOOL connected = state.isConnected;
+    SLEasyTierPhase previousPhase = _lastEasyTierPhase;
+    BOOL previousConnected = _lastEasyTierConnected;
+    _lastEasyTierPhase = phase;
+    _lastEasyTierConnected = connected;
+
+    if (connected) {
+        [self syncEasyTierBindingsForKnownHosts];
+    }
+    if (phase != previousPhase || connected != previousConnected) {
+        if (!_background && connected) {
+            [self warmupPairedEasyTierHosts];
             [_discMan refreshDiscovery];
         }
         [self updateHosts];
@@ -1704,9 +2155,15 @@ static NSMutableSet* hostList;
                                                object: nil];
 #if !TARGET_OS_TV
     _lastTailscalePhase = TailscaleManager.sharedManager.state.phase;
+    _lastEasyTierPhase = SLEasyTierManager.sharedManager.state.phase;
+    _lastEasyTierConnected = SLEasyTierManager.sharedManager.state.isConnected;
     [[NSNotificationCenter defaultCenter] addObserver: self
                                              selector: @selector(handleTailscaleStateChanged)
                                                  name: TailscaleManagerDidUpdateStateNotification
+                                               object: nil];
+    [[NSNotificationCenter defaultCenter] addObserver: self
+                                             selector: @selector(handleEasyTierStateChanged)
+                                                 name: SLEasyTierManagerDidUpdateStateNotification
                                                object: nil];
 #endif
 }

@@ -14,6 +14,10 @@
 #import "DataManager.h"
 #if !TARGET_OS_TV
 #import "TailscaleManager.h"
+#import "SLEasyTierManager.h"
+#import "SLEasyTierProvider.h"
+#import "SLTailscaleProvider.h"
+#import "SLNetworkRouter.h"
 #endif
 
 @implementation DiscoveryWorker {
@@ -90,32 +94,49 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     BOOL receivedResponse = NO;
 #if !TARGET_OS_TV
     TailscaleManager *tsManager = [self tailscaleManager];
+    SLEasyTierManager *etManager = [SLEasyTierManager sharedManager];
+    SLNetworkRouter *router = [SLNetworkRouter sharedRouter];
     NSArray *allAddresses = [self getHostAddressList];
     NSMutableArray<NSString *> *lanAddresses = [NSMutableArray array];
     NSMutableArray<NSString *> *wanAddresses = [NSMutableArray array];
 
-    NSMutableSet<NSString *> *knownTailscaleIPs = [NSMutableSet set];
+    NSMutableSet<NSString *> *knownOverlayIPs = [NSMutableSet set];
     NSString *persistedTSIP = [tsManager persistedTailscaleIPForHostUUID:_host.uuid];
     if (persistedTSIP.length > 0) {
-        [knownTailscaleIPs addObject:persistedTSIP];
+        [knownOverlayIPs addObject:persistedTSIP];
     }
     for (TailscalePeer *peer in tsManager.state.peers) {
         if (peer.ip.length > 0) {
-            [knownTailscaleIPs addObject:peer.ip];
+            [knownOverlayIPs addObject:peer.ip];
         }
     }
-    BOOL hasActiveProxy = tsManager.enabled && tsManager.activeTargetIP.length > 0;
+    SLMeshHostBinding *persistedETBinding = [router bindingForHostUUID:_host.uuid providerId:SLEasyTierProviderId];
+    if (persistedETBinding.peerIP.length > 0) {
+        [knownOverlayIPs addObject:persistedETBinding.peerIP];
+    }
+    for (SLEasyTierPeer *peer in etManager.state.peers) {
+        if (peer.ip.length > 0) {
+            [knownOverlayIPs addObject:peer.ip];
+        }
+    }
+    BOOL hasActiveProxy = (tsManager.enabled && tsManager.activeTargetIP.length > 0) ||
+                          (etManager.enabled && etManager.activeTargetIP.length > 0);
     BOOL vpnActive = [self isActiveNetworkVPN];
 
     for (NSString *address in allAddresses) {
         NSString *hostOnly = TailscaleStripPortFromAddress(address);
-        if (hostOnly.length > 0 && [knownTailscaleIPs containsObject:hostOnly]) {
-            // Skip direct probes to embedded Tailscale peer IPs; they are reached via tsnet.
+        if (hostOnly.length > 0 && [knownOverlayIPs containsObject:hostOnly]) {
+            // Skip direct probes to embedded overlay peer IPs; they are reached via userspace mesh.
+            continue;
+        }
+        if (etManager.enabled && etManager.state.isConnected && [etManager isOverlayAddress:address]) {
             continue;
         }
         BOOL isLoopback = TailscaleIsLoopbackAddress(address);
         if (isLoopback) {
-            if (hasActiveProxy || [tsManager isProxiedLoopbackAddress:address]) {
+            if (hasActiveProxy ||
+                [tsManager isProxiedLoopbackAddress:address] ||
+                [etManager isProxiedLoopbackAddress:address]) {
                 continue;
             }
             [lanAddresses addObject:address];
@@ -130,7 +151,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
         if (isLocalCandidate) {
             if (vpnActive && ![self isAddressOnLocalEnInterface:address]) {
                 // On 5G+VPN (or off-link VPN), private/local addresses are not on-link LAN;
-                // route via Tailscale / WAN instead of classifying them as LAN.
+                // route via mesh / WAN instead of classifying them as LAN.
                 if (!(TailscaleIsCGNATAddress(address) && tsManager.enabled)) {
                     [wanAddresses addObject:address];
                 }
@@ -147,9 +168,14 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
 
     Log(LOG_D, @"%@ has %lu LAN and %lu WAN candidate addresses", _host.name, (unsigned long)lanAddresses.count, (unsigned long)wanAddresses.count);
 
-    // 1. Probe LAN addresses first (highest priority, never route LAN traffic over Tailscale).
+    // 1. Probe LAN addresses first (highest priority, never route LAN traffic over mesh).
     BOOL hasTailscale = tsManager.enabled && [tsManager hasTailscaleAssociationForHost:_host];
-    int lanAttempts = (_host.state == StateUnknown || hasTailscale) ? 1 : 2;
+    BOOL hasEasyTier = etManager.enabled && [etManager hasEasyTierAssociationForHostUUID:_host.uuid
+                                                                                hostName:_host.name
+                                                                             hostAddress:_host.address
+                                                                           activeAddress:_host.activeAddress];
+    BOOL hasAnyMesh = hasTailscale || hasEasyTier;
+    int lanAttempts = (_host.state == StateUnknown || hasAnyMesh) ? 1 : 2;
     for (int i = 0; i < lanAttempts && lanAddresses.count > 0; i++) {
         for (NSString *address in lanAddresses) {
             if (self.cancelled) {
@@ -166,7 +192,13 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
                      [tsManager.activeTargetIP isEqualToString:persistedTSIP])) {
                     [tsManager clearTarget];
                 }
+                if ([etManager isProxyingHostUUID:_host.uuid] ||
+                    (persistedETBinding.peerIP.length > 0 && etManager.activeTargetIP.length > 0 &&
+                     [etManager.activeTargetIP isEqualToString:persistedETBinding.peerIP])) {
+                    [etManager clearTarget];
+                }
                 [tsManager setHostRoute:TailscaleHostRouteLAN relay:nil forUUID:_host.uuid];
+                [router setHostRoute:SLHostRouteLAN providerId:nil relay:nil forUUID:_host.uuid];
                 [self persistHostUpdate];
                 Log(LOG_D, @"Received LAN response from %@ via %@", _host.name, address);
                 return;
@@ -174,7 +206,14 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
         }
     }
 
-    // 2. If LAN fails and Tailscale is enabled, check Tailscale channel state and peer reachability.
+    // 2. If LAN fails, probe enabled mesh providers (Tailscale + EasyTier) and arbitrate via SLNetworkRouter.
+    NSMutableArray<SLMeshRouteCandidate *> *meshCandidates = [NSMutableArray array];
+    TailscalePeer *reachableTSPeer = nil;
+    NSString *reachableTSLoopback = nil;
+    SLEasyTierPeer *reachableETPeer = nil;
+    NSString *reachableETLoopback = nil;
+    BOOL anyMeshPending = NO;
+
     if (tsManager.enabled) {
         TailscalePhase phase = tsManager.state.phase;
         if (hasTailscale &&
@@ -182,11 +221,8 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
              phase == TailscalePhaseRecovering ||
              tsManager.isRecovering ||
              tsManager.needsRecovery)) {
-            _host.state = StateUnknown;
-            return;
-        }
-
-        if (phase == TailscalePhaseRunning) {
+            anyMeshPending = YES;
+        } else if (phase == TailscalePhaseRunning) {
             TailscalePeer *peer = [tsManager matchingOnlinePeerForHost:_host];
             if (peer != nil && peer.ip.length > 0) {
                 BOOL isCurrentTarget = ([tsManager isProxyingHostUUID:_host.uuid] ||
@@ -201,10 +237,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
                         relay = tsManager.state.relay;
                     }
                 }
-                TailscaleHostRoute tsRoute = [mode isEqualToString:@"direct"]
-                    ? TailscaleHostRouteTailscaleDirect
-                    : TailscaleHostRouteTailscaleRelay;
-
+                BOOL reachable = NO;
                 if (isCurrentTarget) {
                     NSString *savedAddress = _host.address;
                     NSString *savedLocal = _host.localAddress;
@@ -217,9 +250,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
                         ? [NSString stringWithFormat:@"127.0.0.1:%ld", (long)targetBasePort]
                         : @"127.0.0.1";
                     ServerInfoResponse *serverInfoResp = [self requestInfoAtAddress:loopbackAddr cert:_host.serverCert];
-                    if (self.cancelled) {
-                        return;
-                    }
+                    if (self.cancelled) return;
                     if ([self checkResponse:serverInfoResp]) {
                         _host.activeAddress = loopbackAddr;
                         [serverInfoResp populateHost:_host];
@@ -228,39 +259,154 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
                         if (savedExternal.length > 0) _host.externalAddress = savedExternal;
                         if (savedIPv6.length > 0) _host.ipv6Address = savedIPv6;
                         _host.activeAddress = loopbackAddr;
-                        _host.state = StateOnline;
-                        [tsManager bindHostUUID:_host.uuid toPeer:peer];
-                        [tsManager setActiveTargetUuid:_host.uuid];
-                        [tsManager setHostRoute:tsRoute relay:relay forUUID:_host.uuid];
-                        [self persistHostUpdate];
-                        return;
+                        reachable = YES;
+                        reachableTSLoopback = loopbackAddr;
                     }
-                    // Real 127.0.0.1 probe failed: never fake StateOnline; fall through to WAN/Offline.
                 } else {
                     NSDictionary<NSString *, id> *binding = [tsManager persistedBindingForHostUUID:_host.uuid];
                     id portVal = binding[@"basePort"];
                     NSInteger persistedPort = [portVal isKindOfClass:NSNumber.class] ? [(NSNumber *)portVal integerValue] : 0;
                     NSInteger basePort = [peer resolvedBasePortWithFallback:persistedPort];
-                    BOOL reachable = [tsManager probeHostIP:peer.ip basePort:basePort timeoutMs:2500 error:nil];
-                    if (self.cancelled) {
-                        return;
-                    }
-                    if (reachable) {
-                        _host.state = StateOnline;
-                        if (_host.activeAddress.length == 0 || TailscaleIsLoopbackAddress(_host.activeAddress)) {
-                            _host.activeAddress = peer.ip;
-                        }
-                        [tsManager bindHostUUID:_host.uuid toPeer:peer];
-                        [tsManager setHostRoute:tsRoute relay:relay forUUID:_host.uuid];
-                        return;
-                    }
+                    reachable = [tsManager probeHostIP:peer.ip basePort:basePort timeoutMs:2500 error:nil];
+                    if (self.cancelled) return;
+                }
+                if (reachable) {
+                    reachableTSPeer = peer;
+                    [tsManager bindHostUUID:_host.uuid toPeer:peer];
+                    SLMeshPeer *meshPeer = [SLTailscaleProvider meshPeerFromTailscalePeer:peer];
+                    [meshCandidates addObject:[[SLMeshRouteCandidate alloc] initWithProviderId:SLTailscaleProviderId
+                                                                                          peer:meshPeer
+                                                                                        online:YES
+                                                                                connectionMode:mode
+                                                                                         relay:relay
+                                                                                         rttMs:0
+                                                                           relayPreferenceRank:100]];
                 }
             }
         }
     }
 
+    if (etManager.enabled) {
+        SLEasyTierState *etState = etManager.state;
+        BOOL etPending = etManager.isRecovering ||
+                         etManager.needsRecovery ||
+                         (!etState.isConnected &&
+                          (etState.phase == SLEasyTierPhaseStarting ||
+                           etState.phase == SLEasyTierPhaseReconnecting));
+        if (hasEasyTier && etPending) {
+            anyMeshPending = YES;
+        } else if (!etPending && etState.isConnected) {
+            SLEasyTierPeer *peer = [etManager matchingOnlinePeerForHostUUID:_host.uuid
+                                                                   hostName:_host.name
+                                                                hostAddress:_host.address];
+            if (peer != nil && peer.ip.length > 0) {
+                BOOL isCurrentTarget = ([etManager isProxyingHostUUID:_host.uuid] ||
+                                        (etManager.activeTargetIP.length > 0 && [etManager.activeTargetIP isEqualToString:peer.ip]));
+                NSString *mode = peer.connectionMode;
+                NSString *relay = peer.relay;
+                if (isCurrentTarget &&
+                    etState.connectionMode.length > 0 &&
+                    ![etState.connectionMode isEqualToString:@"idle"]) {
+                    mode = etState.connectionMode;
+                    if (etState.relay.length > 0) {
+                        relay = etState.relay;
+                    }
+                }
+                BOOL reachable = NO;
+                if (isCurrentTarget) {
+                    NSString *savedAddress = _host.address;
+                    NSString *savedLocal = _host.localAddress;
+                    NSString *savedExternal = _host.externalAddress;
+                    NSString *savedIPv6 = _host.ipv6Address;
+                    NSInteger targetBasePort = etState.targetBasePort > 0
+                        ? etState.targetBasePort
+                        : [peer resolvedBasePortWithFallback:persistedETBinding != nil ? persistedETBinding.basePort : 0];
+                    NSString *loopbackAddr = targetBasePort != SLEasyTierDefaultBasePort
+                        ? [NSString stringWithFormat:@"127.0.0.1:%ld", (long)targetBasePort]
+                        : @"127.0.0.1";
+                    ServerInfoResponse *serverInfoResp = [self requestInfoAtAddress:loopbackAddr cert:_host.serverCert];
+                    if (self.cancelled) return;
+                    if ([self checkResponse:serverInfoResp]) {
+                        _host.activeAddress = loopbackAddr;
+                        [serverInfoResp populateHost:_host];
+                        if (savedAddress.length > 0) _host.address = savedAddress;
+                        if (savedLocal.length > 0) _host.localAddress = savedLocal;
+                        if (savedExternal.length > 0) _host.externalAddress = savedExternal;
+                        if (savedIPv6.length > 0) _host.ipv6Address = savedIPv6;
+                        _host.activeAddress = loopbackAddr;
+                        reachable = YES;
+                        reachableETLoopback = loopbackAddr;
+                    }
+                } else {
+                    NSInteger persistedPort = persistedETBinding != nil ? persistedETBinding.basePort : 0;
+                    NSInteger basePort = [peer resolvedBasePortWithFallback:persistedPort];
+                    reachable = [etManager probeHostIP:peer.ip basePort:basePort timeoutMs:2500 error:nil];
+                    if (self.cancelled) return;
+                }
+                if (reachable) {
+                    reachableETPeer = peer;
+                    if (_host.uuid.length > 0) {
+                        [etManager bindHostUUID:_host.uuid toPeer:peer];
+                    }
+                    SLMeshPeer *meshPeer = [SLEasyTierProvider meshPeerFromEasyTierPeer:peer];
+                    [meshCandidates addObject:[[SLMeshRouteCandidate alloc] initWithProviderId:SLEasyTierProviderId
+                                                                                          peer:meshPeer
+                                                                                        online:YES
+                                                                                connectionMode:mode
+                                                                                         relay:relay
+                                                                                         rttMs:peer.rttMs
+                                                                           relayPreferenceRank:50]];
+                }
+            }
+        }
+    }
+
+    if (meshCandidates.count > 0) {
+        NSString *lastProviderId = [router hostProviderIdForUUID:_host.uuid];
+        SLMeshRouteDecision *decision = [SLNetworkRouter arbitrateRouteWithLANReachable:NO
+                                                                             candidates:meshCandidates
+                                                                           wanReachable:NO
+                                                                         lastProviderId:lastProviderId];
+        _host.state = StateOnline;
+        if ([decision.providerId isEqualToString:SLEasyTierProviderId] && reachableETPeer != nil) {
+            if (reachableETLoopback.length > 0) {
+                _host.activeAddress = reachableETLoopback;
+                [etManager setActiveTargetUuid:_host.uuid];
+                [self persistHostUpdate];
+            } else if (_host.activeAddress.length == 0 || TailscaleIsLoopbackAddress(_host.activeAddress)) {
+                _host.activeAddress = reachableETPeer.ip;
+            }
+            [router setHostRoute:decision.route
+                      providerId:SLEasyTierProviderId
+                           relay:decision.relay
+                         forUUID:_host.uuid];
+            return;
+        }
+        if ([decision.providerId isEqualToString:SLTailscaleProviderId] && reachableTSPeer != nil) {
+            TailscaleHostRoute tsRoute = (decision.route == SLHostRouteMeshDirect)
+                ? TailscaleHostRouteTailscaleDirect
+                : TailscaleHostRouteTailscaleRelay;
+            if (reachableTSLoopback.length > 0) {
+                _host.activeAddress = reachableTSLoopback;
+                [tsManager setActiveTargetUuid:_host.uuid];
+                [self persistHostUpdate];
+            } else if (_host.activeAddress.length == 0 || TailscaleIsLoopbackAddress(_host.activeAddress)) {
+                _host.activeAddress = reachableTSPeer.ip;
+            }
+            [tsManager setHostRoute:tsRoute relay:decision.relay forUUID:_host.uuid];
+            [router setHostRoute:decision.route
+                      providerId:SLTailscaleProviderId
+                           relay:decision.relay
+                         forUUID:_host.uuid];
+            return;
+        }
+    } else if (anyMeshPending) {
+        _host.state = StateUnknown;
+        return;
+    }
+
     // 3. Try remaining WAN / IPv6 addresses.
-    int wanAttempts = (_host.state == StateUnknown || hasTailscale) ? 1 : 2;
+    int wanAttempts = (_host.state == StateUnknown || hasAnyMesh) ? 1 : 2;
     for (int i = 0; i < wanAttempts && wanAddresses.count > 0; i++) {
         for (NSString *address in wanAddresses) {
             if (self.cancelled) {
@@ -273,6 +419,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
                 [serverInfoResp populateHost:_host];
                 _host.state = StateOnline;
                 [tsManager setHostRoute:TailscaleHostRouteWAN relay:nil forUUID:_host.uuid];
+                [router setHostRoute:SLHostRouteWAN providerId:nil relay:nil forUUID:_host.uuid];
                 [self persistHostUpdate];
                 Log(LOG_D, @"Received WAN response from %@ via %@", _host.name, address);
                 return;
@@ -283,6 +430,7 @@ static const float POLL_RATE = 2.0f; // Poll every 2 seconds
     // 4. All paths failed.
     _host.state = StateOffline;
     [tsManager clearHostRouteForUUID:_host.uuid];
+    [router clearHostRouteForUUID:_host.uuid];
 #else
     NSArray *addresses = [self getHostAddressList];
 
