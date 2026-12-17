@@ -7,6 +7,10 @@
 # Moonlight common
 -keep class com.limelight.nvstream.jni.* {*;}
 
+# EasyTier native JNI bridge
+-keep class com.limelight.easytier.EasyTierNative {*;}
+-keep interface com.limelight.easytier.EasyTierNative$StateListener {*;}
+
 # Okio
 -keep class sun.misc.Unsafe {*;}
 -dontwarn java.nio.file.*

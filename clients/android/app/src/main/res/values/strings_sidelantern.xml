@@ -234,6 +234,53 @@
     <string name="sl_ts_relay_bitrate_capped">Using relay — bitrate reduced for smoothness</string>
     <string name="sl_ts_direct_quality_restored">Direct P2P active — full quality restored</string>
 
+    <!-- Secondary Remote Access (EasyTier BYO Node) -->
+    <string name="sl_et_entry_title">BYO Node Direct (EasyTier)</string>
+    <string name="sl_et_dialog_title">BYO Node Direct (EasyTier)</string>
+    <string name="sl_et_enable">Enable EasyTier</string>
+    <string name="sl_et_enable_hint">Connect via your own EasyTier node without system VPN permissions.</string>
+    <string name="sl_et_need_node_first">Paste an invite token or add at least one node address first.</string>
+    <string name="sl_et_status_disabled">Disabled</string>
+    <string name="sl_et_status_stopped">Stopped</string>
+    <string name="sl_et_status_starting">Connecting to node…</string>
+    <string name="sl_et_status_reconnecting">Reconnecting to node…</string>
+    <string name="sl_et_status_connected">Connected</string>
+    <string name="sl_et_status_connected_ip">Connected · %1$s</string>
+    <string name="sl_et_status_direct_ip">Direct · %1$s</string>
+    <string name="sl_et_status_relay_ip">Relay · %1$s</string>
+    <string name="sl_et_status_error">Error</string>
+    <string name="sl_et_online_peers_count">%1$d online peer(s)</string>
+    <string name="sl_et_paste_invite">Paste Invite Token (sl-et://v1/…)</string>
+    <string name="sl_et_paste_invite_title">Import Invite Token</string>
+    <string name="sl_et_paste_invite_hint">Paste the sl-et://v1/… invite token copied from SideLantern Desktop.</string>
+    <string name="sl_et_import">Import &amp; Connect</string>
+    <string name="sl_et_import_success">Invite token imported. Connecting to EasyTier…</string>
+    <string name="sl_et_import_failed">Invalid invite token: %1$s</string>
+    <string name="sl_et_nodes_header">Signaling Nodes (BYO)</string>
+    <string name="sl_et_nodes_empty">No node configured yet. Paste an invite token or add a tcp:// / udp:// node.</string>
+    <string name="sl_et_edit_nodes">Edit Nodes</string>
+    <string name="sl_et_edit_nodes_title">Edit EasyTier Nodes</string>
+    <string name="sl_et_edit_nodes_hint">One node URL per line (tcp://host:11010, udp://[240e:...]:11010)</string>
+    <string name="sl_et_nodes_saved">Node addresses saved.</string>
+    <string name="sl_et_nodes_invalid">Invalid node URL: %1$s</string>
+    <string name="sl_et_copy_invite">Copy Invite Token</string>
+    <string name="sl_et_invite_copied">Invite token copied to clipboard.</string>
+    <string name="sl_et_regenerate_credentials">Regenerate Credentials</string>
+    <string name="sl_et_regenerate_confirm_title">Regenerate EasyTier Credentials?</string>
+    <string name="sl_et_regenerate_confirm_msg">A new network name and secret will be created. Other devices will need the updated invite token to reconnect.</string>
+    <string name="sl_et_credentials_regenerated">EasyTier credentials regenerated.</string>
+    <string name="sl_et_peers_header">EasyTier Devices</string>
+    <string name="sl_et_peers_empty">No SideLantern devices discovered on this EasyTier network yet.</string>
+    <string name="sl_et_mode_direct">P2P Direct</string>
+    <string name="sl_et_mode_direct_ipv6">Direct (IPv6)</string>
+    <string name="sl_et_mode_direct_rtt">Direct · %1$d ms</string>
+    <string name="sl_et_mode_direct_ipv6_rtt">Direct IPv6 · %1$d ms</string>
+    <string name="sl_et_mode_relay">Node Relay</string>
+    <string name="sl_et_mode_relay_rtt">Relay · %1$d ms</string>
+    <string name="sl_et_peer_connect_failed">Could not reach %1$s over EasyTier. Make sure SideLantern is running on the host.</string>
+    <string name="sl_et_connect_via_easytier">Connect via EasyTier</string>
+    <string name="sl_et_network_info">Network: %1$s</string>
+
     <!-- UX Redesign: Offline sheet, host management, display modes, 4-section settings -->
     <string name="sl_offline_message">This device is currently offline or unreachable on the local network.</string>
     <string name="sl_offline_connect_remote">Connect via Remote Access</string>

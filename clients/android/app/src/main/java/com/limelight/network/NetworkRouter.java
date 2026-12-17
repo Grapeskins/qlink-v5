@@ -3,6 +3,8 @@ package com.limelight.network;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import com.limelight.easytier.EasyTierManager;
+import com.limelight.easytier.EasyTierProvider;
 import com.limelight.tailscale.TailscaleManager;
 import com.limelight.tailscale.TailscaleProvider;
 
@@ -82,6 +84,7 @@ public final class NetworkRouter {
                     };
                     NetworkRouter router = new NetworkRouter(androidStorage);
                     router.registerProvider(new TailscaleProvider(TailscaleManager.getInstance(appCtx)));
+                    router.registerProvider(new EasyTierProvider(EasyTierManager.getInstance(appCtx)));
                     instance = router;
                 }
             }
@@ -731,11 +734,20 @@ public final class NetworkRouter {
                     && !activeProviderId.equals(resolvedProviderId)) {
                 return;
             }
+            String nextIp = targetIp != null ? targetIp : "";
+            boolean sameTarget = !resolvedProviderId.isEmpty()
+                    && resolvedProviderId.equals(activeProviderId)
+                    && !nextIp.isEmpty()
+                    && nextIp.equals(activeTargetIp);
             if (!resolvedProviderId.isEmpty()) {
                 activeProviderId = resolvedProviderId;
             }
-            activeTargetUuid = hostUuid != null ? hostUuid : "";
-            activeTargetIp = targetIp != null ? targetIp : "";
+            if (hostUuid != null && !hostUuid.isEmpty()) {
+                activeTargetUuid = hostUuid;
+            } else if (!sameTarget) {
+                activeTargetUuid = "";
+            }
+            activeTargetIp = nextIp;
         }
     }
 

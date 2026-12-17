@@ -56,6 +56,7 @@ public enum MeshRoute {
         public final String connectionMode;
         public final String relay;
         public final int rttMs;
+        public final String uniqueId;
 
         public Peer(String providerId,
                     String peerId,
@@ -70,6 +71,24 @@ public enum MeshRoute {
                     String connectionMode,
                     String relay,
                     int rttMs) {
+            this(providerId, peerId, hostname, dnsName, ip, os, online, isSideLantern,
+                    basePort, hasDiscoveredBasePort, connectionMode, relay, rttMs, "");
+        }
+
+        public Peer(String providerId,
+                    String peerId,
+                    String hostname,
+                    String dnsName,
+                    String ip,
+                    String os,
+                    boolean online,
+                    boolean isSideLantern,
+                    int basePort,
+                    boolean hasDiscoveredBasePort,
+                    String connectionMode,
+                    String relay,
+                    int rttMs,
+                    String uniqueId) {
             this.providerId = providerId != null ? providerId : "";
             this.peerId = peerId != null ? peerId : "";
             this.hostname = hostname != null ? hostname : "";
@@ -84,6 +103,7 @@ public enum MeshRoute {
             this.connectionMode = connectionMode != null ? connectionMode : "";
             this.relay = relay != null ? relay : "";
             this.rttMs = rttMs;
+            this.uniqueId = uniqueId != null ? uniqueId.trim() : "";
         }
     }
 

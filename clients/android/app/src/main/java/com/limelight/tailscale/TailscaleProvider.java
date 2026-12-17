@@ -97,7 +97,8 @@ public final class TailscaleProvider implements MeshProvider {
                     p.hasDiscoveredBasePort,
                     p.connectionMode,
                     p.relay,
-                    0));
+                    0,
+                    p.uniqueId));
         }
         return Collections.unmodifiableList(result);
     }
