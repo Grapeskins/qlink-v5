@@ -4,12 +4,15 @@
  */
 
 // standard includes
+#include <algorithm>
 #include <chrono>
-#include <cwchar>
 #include <limits>
 #include <thread>
 
 // platform includes
+#ifndef NOMINMAX
+  #define NOMINMAX
+#endif
 #include <windows.h>
 
 // local includes
@@ -39,10 +42,13 @@ namespace platf::windows::clipboard {
     }
 
     /**
-     * @brief Check whether a DWORD-flag clipboard format is present and explicitly set to 0.
+     * @brief Check whether a DWORD-flag clipboard format is present and set to 0 or unreadable.
+     *
+     * Fails closed (returns true) whenever the format is present on the clipboard but its DWORD
+     * payload cannot be retrieved, is smaller than `sizeof(DWORD)`, or cannot be locked.
      *
      * @param format_name Registered Win32 clipboard format name.
-     * @return True when the format is available with at least 4 bytes and a leading DWORD value of 0.
+     * @return True when the format is available with a leading DWORD of 0 or cannot be read safely.
      */
     bool has_zero_dword_format(const wchar_t *format_name) {
       const UINT format = RegisterClipboardFormatW(format_name);
@@ -51,14 +57,14 @@ namespace platf::windows::clipboard {
       }
       HANDLE handle = GetClipboardData(format);
       if (!handle) {
-        return false;
+        return true;
       }
       if (GlobalSize(handle) < sizeof(DWORD)) {
-        return false;
+        return true;
       }
       const auto *value = static_cast<const DWORD *>(GlobalLock(handle));
       if (!value) {
-        return false;
+        return true;
       }
       const DWORD flag = *value;
       GlobalUnlock(handle);
@@ -130,12 +136,13 @@ namespace platf::windows::clipboard {
         });
 
         const std::size_t max_wchars = byte_size / sizeof(wchar_t);
-        const std::size_t wide_len = wcsnlen(wide, max_wchars);
+        const auto *wide_end = std::find(wide, wide + max_wchars, L'\0');
+        const std::size_t wide_len = static_cast<std::size_t>(wide_end - wide);
         if (wide_len == 0) {
           return {clipboard_sync::read_result_t::status_e::empty, {}};
         }
         // Every UTF-16 code unit maps to at least one UTF-8 byte (surrogate pairs map 2 units -> 4 bytes).
-        if (wide_len > max_bytes || wide_len > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        if (wide_len > max_bytes || wide_len > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
           return {clipboard_sync::read_result_t::status_e::too_large, {}};
         }
 
@@ -174,7 +181,7 @@ namespace platf::windows::clipboard {
       }
 
       clipboard_sync::write_result_t write_text(std::string_view text) override {
-        if (text.empty() || text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        if (text.empty() || text.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
           return {false, 0};
         }
 

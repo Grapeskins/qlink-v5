@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -115,6 +116,13 @@ namespace clipboard_sync {
   [[nodiscard]] std::shared_ptr<os_backend> make_platform_backend();
 
   /**
+   * @brief Build a standard `403 Forbidden` reply indicating host clipboard sync is disabled.
+   *
+   * @return Transport-independent HTTP 403 reply with `Cache-Control: no-store`.
+   */
+  [[nodiscard]] reply_t disabled_reply();
+
+  /**
    * @brief Serialized clipboard synchronization service shared by paired HTTPS routes.
    */
   class service {
@@ -123,46 +131,77 @@ namespace clipboard_sync {
      * @brief Construct a clipboard synchronization service backed by the given OS adapter.
      *
      * @param backend OS clipboard adapter; uses a safe unavailable stub if null.
+     * @param initial_enabled Initial host clipboard synchronization toggle state.
      */
-    explicit service(std::shared_ptr<os_backend> backend);
+    explicit service(std::shared_ptr<os_backend> backend, bool initial_enabled = true);
+
+    /**
+     * @brief Atomically update whether host clipboard synchronization is enabled.
+     *
+     * Acquires the service mutex before updating the toggle so no concurrent `handle_get()`
+     * or `handle_put()` can touch the OS clipboard or re-populate the cache after disabling.
+     * When disabling, cached text and hashes are scrubbed via `OPENSSL_cleanse()`.
+     *
+     * @param enabled True to enable host clipboard sync; false to disable and scrub cache.
+     */
+    void set_enabled(bool enabled);
+
+    /**
+     * @brief Read the current host clipboard synchronization toggle state atomically.
+     *
+     * @return True when host clipboard synchronization is currently enabled.
+     */
+    [[nodiscard]] bool is_enabled() const;
 
     /**
      * @brief Handle `GET /sidelantern/v1/clipboard` for an authenticated paired client.
      *
+     * Re-checks the live enabled flag while holding the service mutex before refreshing from
+     * the OS clipboard backend, returning `403 clipboard_disabled` without touching the OS
+     * clipboard when disabled.
+     *
      * @param query Decoded URL query parameters (`since`, `meta_only`).
-     * @param enabled Current value of `config::stream.clipboard_sync`.
      * @param has_active_stream Whether the authenticated client currently owns an active stream.
      * @return HTTP reply with exact status code, headers, and JSON body (or empty body on 304).
      */
-    [[nodiscard]] reply_t handle_get(const query_t &query, bool enabled, bool has_active_stream);
+    [[nodiscard]] reply_t handle_get(const query_t &query, bool has_active_stream);
 
     /**
      * @brief Handle `PUT /sidelantern/v1/clipboard` for an authenticated paired client.
      *
+     * Re-checks the live enabled flag while holding the service mutex before refreshing or
+     * writing to the OS clipboard backend, returning `403 clipboard_disabled` without touching
+     * the OS clipboard when disabled.
+     *
      * @param content_type Value of the request `Content-Type` header, if present.
      * @param body Raw HTTP request body.
-     * @param enabled Current value of `config::stream.clipboard_sync`.
      * @param has_active_stream Whether the authenticated client currently owns an active stream.
      * @return HTTP reply with exact status code, headers, and JSON body.
      */
-    [[nodiscard]] reply_t handle_put(std::string_view content_type, std::string_view body, bool enabled, bool has_active_stream);
+    [[nodiscard]] reply_t handle_put(std::string_view content_type, std::string_view body, bool has_active_stream);
 
     /**
      * @brief Clear the in-memory clipboard text and hash cache without touching the OS clipboard.
      *
-     * Invoked immediately when host clipboard synchronization is disabled so previously cached
-     * clipboard text is scrubbed from memory. Keeps the revision counter strictly monotonic.
+     * Scrubs cached clipboard text via `OPENSSL_cleanse()` while keeping the revision counter
+     * strictly monotonic.
      */
     void clear_cache();
 
   private:
+    /**
+     * @brief Scrub and reset cached clipboard state while `mutex_` is held.
+     */
+    void clear_cache_locked();
+
     /**
      * @brief Refresh cached clipboard state from the OS backend while `mutex_` is held.
      */
     void refresh_locked();
 
     std::shared_ptr<os_backend> backend_;  ///< Injected or native OS clipboard backend.
-    std::mutex mutex_;  ///< Serializes OS clipboard access and cache updates.
+    std::mutex mutex_;  ///< Serializes OS clipboard access, live toggle updates, and cache updates.
+    std::atomic<bool> enabled_ {true};  ///< Live host clipboard sync toggle synchronized under `mutex_`.
     bool initialized_ {false};  ///< Whether `last_os_change_count_` has been initialized from the backend.
     uint64_t last_os_change_count_ {0};  ///< Last observed OS clipboard change counter.
     uint64_t revision_ {0};  ///< Monotonic host clipboard revision counter.

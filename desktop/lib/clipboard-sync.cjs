@@ -100,11 +100,19 @@ function createClipboardSyncController({
   let lastLocalHash = '';
   let lastAppliedFromHostHash = '';
   let lastSentToHostHash = '';
+  let localChangeSeq = 0;
   let hostPollTimer = null;
   let localPollTimer = null;
   let hostInFlight = false;
   let pushInFlight = false;
   let abortController = null;
+
+  function advanceHostRevision(rawRev) {
+    const rev = Number(rawRev);
+    if (Number.isFinite(rev) && rev > lastHostRevision) {
+      lastHostRevision = rev;
+    }
+  }
 
   function clearTimers() {
     if (hostPollTimer) {
@@ -128,6 +136,7 @@ function createClipboardSyncController({
     lastLocalHash = '';
     lastAppliedFromHostHash = '';
     lastSentToHostHash = '';
+    localChangeSeq = 0;
     hostInFlight = false;
     pushInFlight = false;
     clearTimers();
@@ -168,8 +177,7 @@ function createClipboardSyncController({
       if (res.httpStatus === 200) {
         primed = true;
         hostDisabled = false;
-        const rev = Number(res.data?.revision || 0);
-        if (Number.isFinite(rev) && rev >= 0) lastHostRevision = rev;
+        advanceHostRevision(res.data?.revision);
         onLog(`clipboard baseline primed (rev=${lastHostRevision})`);
       } else if (res.httpStatus === 403) {
         hostDisabled = true;
@@ -201,6 +209,10 @@ function createClipboardSyncController({
 
     hostInFlight = true;
     let nextDelay = hostIntervalMs;
+    const preFetchLocalSeq = localChangeSeq;
+    const preFetchSnap = readLocalTextSnapshot(clipboard);
+    const preFetchStatus = preFetchSnap.status;
+    const preFetchHash = preFetchStatus === 'ok' ? preFetchSnap.hash : '';
     try {
       const res = await fetchClipboard(session.endpoint, session.identity, {
         since: lastHostRevision,
@@ -213,24 +225,40 @@ function createClipboardSyncController({
       } else if (res.httpStatus === 200) {
         hostDisabled = false;
         const data = res.data || {};
-        const rev = Number(data.revision);
-        if (Number.isFinite(rev) && rev >= 0) lastHostRevision = rev;
+        const rawRev = Number(data.revision);
+        const hasValidRev = Number.isFinite(rawRev) && rawRev >= 0;
+        if (hasValidRev && rawRev < lastHostRevision) {
+          return;
+        }
 
         if (data.has_text && typeof data.text === 'string' && data.text.length > 0 && !data.text.includes('\0')) {
           const bytes = Buffer.byteLength(data.text, 'utf8');
           if (bytes <= MAX_TEXT_BYTES) {
-            const hash = typeof data.hash === 'string' && data.hash.length === 64
-              ? data.hash
-              : sha256Hex(data.text);
+            const hash = sha256Hex(data.text);
             if (hash !== lastSentToHostHash && hash !== lastLocalHash) {
-              clipboard.writeText(data.text);
-              lastAppliedFromHostHash = hash;
-              lastLocalHash = hash;
-              lastSentToHostHash = '';
-              onLog(`clipboard host->local applied (rev=${lastHostRevision}, bytes=${bytes})`);
+              const freshSnap = readLocalTextSnapshot(clipboard);
+              const freshHash = freshSnap.status === 'ok' ? freshSnap.hash : '';
+              const localChangedDuringFetch =
+                pushInFlight ||
+                localChangeSeq !== preFetchLocalSeq ||
+                freshSnap.status !== preFetchStatus ||
+                freshHash !== preFetchHash;
+              if (!localChangedDuringFetch) {
+                clipboard.writeText(data.text);
+                lastAppliedFromHostHash = hash;
+                lastLocalHash = hash;
+                lastSentToHostHash = '';
+                if (hasValidRev) advanceHostRevision(rawRev);
+                onLog(`clipboard host->local applied (rev=${lastHostRevision}, bytes=${bytes})`);
+                return;
+              }
             }
           }
+        } else if (!data.has_text) {
+          lastSentToHostHash = '';
         }
+
+        if (hasValidRev) advanceHostRevision(rawRev);
       } else if (res.httpStatus === 403) {
         hostDisabled = true;
         nextDelay = disabledBackoffMs;
@@ -242,7 +270,7 @@ function createClipboardSyncController({
         nextDelay = hostIntervalMs;
       }
     } catch {
-      // Transient transport failure; retry on next tick.
+      // Transient transport or clipboard write failure; retry on next tick without advancing revision.
     } finally {
       if (runGen === generation) {
         hostInFlight = false;
@@ -252,14 +280,19 @@ function createClipboardSyncController({
   }
 
   async function pollLocal(runGen) {
-    if (!active || runGen !== generation || pushInFlight || !session) return;
+    if (!active || runGen !== generation || pushInFlight || hostDisabled || !session) return;
     const snap = readLocalTextSnapshot(clipboard);
     if (snap.status === 'concealed') {
-      // Never read or push concealed items; clear lastLocalHash only if needed.
+      // Never read or push concealed items.
       return;
     }
     if (snap.status === 'empty') {
+      if (lastLocalHash !== '') {
+        localChangeSeq += 1;
+      }
       lastLocalHash = '';
+      lastSentToHostHash = '';
+      lastAppliedFromHostHash = '';
       return;
     }
     if (snap.status !== 'ok') {
@@ -270,6 +303,8 @@ function createClipboardSyncController({
     }
 
     const previousLocalHash = lastLocalHash;
+    const previousAppliedHash = lastAppliedFromHostHash;
+    localChangeSeq += 1;
     lastLocalHash = snap.hash;
     lastAppliedFromHostHash = '';
     pushInFlight = true;
@@ -282,19 +317,20 @@ function createClipboardSyncController({
       if (res.httpStatus === 200) {
         hostDisabled = false;
         lastSentToHostHash = snap.hash;
-        const rev = Number(res.data?.revision);
-        if (Number.isFinite(rev) && rev > lastHostRevision) {
-          lastHostRevision = rev;
-        }
+        advanceHostRevision(res.data?.revision);
         onLog(`clipboard local->host pushed (rev=${lastHostRevision}, bytes=${snap.bytes}, applied=${Boolean(res.data?.applied)})`);
       } else if (res.httpStatus === 403) {
+        const wasDisabled = hostDisabled;
         hostDisabled = true;
-        scheduleHostPoll(runGen, disabledBackoffMs);
+        if (!wasDisabled && !hostInFlight) {
+          scheduleHostPoll(runGen, disabledBackoffMs);
+        }
       } else if (res.httpStatus === 404) {
         stop('host_unsupported_404');
       } else if (res.httpStatus === 409) {
-        // Stream not ready yet; restore hash so next tick retries once stream is active.
+        // Stream not ready yet; restore hashes so next tick retries once stream is active.
         lastLocalHash = previousLocalHash;
+        lastAppliedFromHostHash = previousAppliedHash;
       }
     } catch {
       // Transient transport error; keep lastLocalHash so we don't spin aggressively.
@@ -350,6 +386,72 @@ function createClipboardSyncController({
   };
 }
 
+function buildClipboardSessionKey(session) {
+  const endpoint = session?.endpoint;
+  if (!endpoint) return '';
+  return `${session.hostId || ''}|${endpoint.host}|${endpoint.httpsPort}|${endpoint.hostHeader || ''}`;
+}
+
+function createClipboardSyncLifecycle({
+  controller,
+  getPhase,
+  isEnabled,
+  getActiveSession,
+  ensureIdentity,
+  onLog = () => {}
+}) {
+  let sessionKey = '';
+  let transitionId = 0;
+
+  function stop(reason = '') {
+    transitionId += 1;
+    sessionKey = '';
+    controller.stop(reason);
+  }
+
+  function sync(reason = '') {
+    const phase = getPhase();
+    const enabled = isEnabled();
+    const activeSession = getActiveSession();
+    const endpoint = activeSession?.endpoint || null;
+
+    if (phase === 'streaming' && enabled && endpoint) {
+      const key = buildClipboardSessionKey(activeSession);
+      if (sessionKey === key) return;
+      transitionId += 1;
+      const token = transitionId;
+      sessionKey = key;
+      void Promise.resolve().then(() => ensureIdentity()).then(identity => {
+        if (token !== transitionId) return;
+        if (getPhase() !== 'streaming') return;
+        if (!isEnabled()) return;
+        const currentSession = getActiveSession();
+        if (!currentSession?.endpoint) return;
+        if (buildClipboardSessionKey(currentSession) !== key) return;
+        controller.start({ endpoint: currentSession.endpoint, identity });
+      }).catch(error => {
+        if (token === transitionId) {
+          sessionKey = '';
+          onLog(`clipboard sync failed to start: ${error?.message || error}`);
+        }
+      });
+      return;
+    }
+
+    stop(reason);
+  }
+
+  function getSessionKey() {
+    return sessionKey;
+  }
+
+  return {
+    sync,
+    stop,
+    getSessionKey
+  };
+}
+
 module.exports = {
   CONCEALED_FORMATS,
   DEFAULT_DISABLED_BACKOFF_MS,
@@ -357,6 +459,7 @@ module.exports = {
   DEFAULT_LOCAL_INTERVAL_MS,
   MAX_TEXT_BYTES,
   createClipboardSyncController,
+  createClipboardSyncLifecycle,
   hasConcealedClipboardFormat,
   sha256Hex
 };

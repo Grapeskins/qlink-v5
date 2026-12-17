@@ -8,6 +8,7 @@ const DEFAULT_HTTP_PORT = 47989;
 const DEFAULT_TIMEOUT_MS = 10000;
 const DEFAULT_PAIR_PIN_TIMEOUT_MS = 300000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+const MAX_CLIPBOARD_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 function decodeXmlEntities(text) {
   return String(text ?? '')
@@ -103,6 +104,7 @@ function requestGameStream({
   serverCertPem = '',
   hostHeader = '',
   timeoutMs = DEFAULT_TIMEOUT_MS,
+  maxResponseBytes = MAX_RESPONSE_BYTES,
   signal
 }) {
   return new Promise((resolve, reject) => {
@@ -162,7 +164,7 @@ function requestGameStream({
       let total = 0;
       res.on('data', (chunk) => {
         total += chunk.length;
-        if (total > MAX_RESPONSE_BYTES) {
+        if (total > maxResponseBytes) {
           req.destroy(new Error('GameStream response exceeded size limit.'));
           return;
         }
@@ -660,6 +662,7 @@ async function fetchClipboard(endpoint, identity, options = {}) {
     serverCertPem: ep.serverCertPem,
     hostHeader: ep.hostHeader,
     timeoutMs: options.timeoutMs ?? 5000,
+    maxResponseBytes: MAX_CLIPBOARD_RESPONSE_BYTES,
     signal: options.signal
   });
   return {

@@ -27,6 +27,7 @@
 #include <Simple-Web-Server/server_https.hpp>
 
 // local includes
+#include <src/clipboard_sync.h>
 #include <src/config.h>
 #include <src/confighttp.h>
 #include <src/crypto.h>
@@ -2549,15 +2550,16 @@ TEST_F(ConfigHttpTest, ConfigEndpointRoundTripsEncodingQualityPresetAndAdaptiveS
 }
 
 /**
- * @brief Verify `/api/config` persists `clipboard_sync` and updates `config::stream.clipboard_sync` immediately.
+ * @brief Verify `/api/config` persists `clipboard_sync` and updates `config::stream.clipboard_sync` and the global clipboard service immediately.
  */
 TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesClipboardSyncToggle) {
   const auto original_config_file = config::sunshine.config_file;
-  const bool original_clipboard_sync = config::stream.clipboard_sync;
+  const bool original_clipboard_sync = config::stream.clipboard_sync.load();
   const auto temp_config_file = std::filesystem::temp_directory_path() / "sunshine_test_clipboard_config.conf";
   auto cleanup = util::fail_guard([&] {
     config::sunshine.config_file = original_config_file;
-    config::stream.clipboard_sync = original_clipboard_sync;
+    config::stream.clipboard_sync.store(original_clipboard_sync);
+    clipboard_sync::global_service()->set_enabled(original_clipboard_sync);
     std::error_code ec;
     std::filesystem::remove(temp_config_file, ec);
   });
@@ -2567,7 +2569,8 @@ TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesClipboardSyncToggle) {
     ASSERT_TRUE(out.good());
   }
   config::sunshine.config_file = temp_config_file.string();
-  config::stream.clipboard_sync = true;
+  config::stream.clipboard_sync.store(true);
+  clipboard_sync::global_service()->set_enabled(true);
 
   const auto headers = authenticated_json_headers();
   const auto disable_resp = client->request(
@@ -2577,7 +2580,8 @@ TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesClipboardSyncToggle) {
     headers
   );
   ASSERT_EQ(disable_resp->status_code, "200 OK");
-  EXPECT_FALSE(config::stream.clipboard_sync);
+  EXPECT_FALSE(config::stream.clipboard_sync.load());
+  EXPECT_FALSE(clipboard_sync::global_service()->is_enabled());
 
   const auto get_disabled = client->request("GET", "/api/config", "", headers);
   ASSERT_EQ(get_disabled->status_code, "200 OK");
@@ -2590,5 +2594,6 @@ TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesClipboardSyncToggle) {
     headers
   );
   ASSERT_EQ(enable_resp->status_code, "200 OK");
-  EXPECT_TRUE(config::stream.clipboard_sync);
+  EXPECT_TRUE(config::stream.clipboard_sync.load());
+  EXPECT_TRUE(clipboard_sync::global_service()->is_enabled());
 }

@@ -2107,10 +2107,8 @@ namespace confighttp {
           next_clipboard_sync = raw == "true" || raw.find('1') != std::string::npos;
         }
       }
-      config::stream.clipboard_sync = next_clipboard_sync;
-      if (!next_clipboard_sync) {
-        clipboard_sync::global_service()->clear_cache();
-      }
+      config::stream.clipboard_sync.store(next_clipboard_sync, std::memory_order_release);
+      clipboard_sync::global_service()->set_enabled(next_clipboard_sync);
 
       output_tree["status"] = true;
       send_response(response, output_tree);

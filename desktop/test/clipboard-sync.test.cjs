@@ -1,10 +1,13 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 const https = require('node:https');
+const path = require('node:path');
 const { once } = require('node:events');
 const { test } = require('node:test');
 
 const {
   createClipboardSyncController,
+  createClipboardSyncLifecycle,
   hasConcealedClipboardFormat,
   sha256Hex
 } = require('../lib/clipboard-sync.cjs');
@@ -320,4 +323,356 @@ test('bidirectional clipboard sync over pinned mTLS HTTPS prevents connect clobb
   ]) {
     assert.equal(joinedLogs.includes(secret), false, `log leaked clipboard text: ${secret}`);
   }
+});
+
+test('pollHost retries after transient clipboard.writeText throw and computes sha256 locally ignoring server hash', async (t) => {
+  const localCb = createFakeClipboard('initial-local');
+  let failNextWrite = true;
+  const origWriteText = localCb.writeText.bind(localCb);
+  localCb.writeText = (next) => {
+    if (failNextWrite) {
+      failNextWrite = false;
+      throw new Error('transient clipboard lock');
+    }
+    origWriteText(next);
+  };
+
+  const fetchSinceHistory = [];
+  let pushCount = 0;
+  const sync = createClipboardSyncController({
+    clipboard: localCb,
+    fetchClipboard: async (_ep, _id, opts = {}) => {
+      if (opts.metaOnly) {
+        return { httpStatus: 200, headers: {}, data: { revision: 1, has_text: false, hash: '' } };
+      }
+      fetchSinceHistory.push(opts.since);
+      if (opts.since === 2) {
+        return { httpStatus: 304, headers: {}, data: null };
+      }
+      // Deliberately return a spoofed hash matching nothing / wrong digest.
+      return {
+        httpStatus: 200,
+        headers: {},
+        data: {
+          revision: 2,
+          has_text: true,
+          text: 'host-text-retry',
+          hash: '0'.repeat(64)
+        }
+      };
+    },
+    pushClipboard: async () => {
+      pushCount += 1;
+      return { httpStatus: 200, headers: {}, data: { revision: 3, applied: true } };
+    },
+    localIntervalMs: 25,
+    hostIntervalMs: 30
+  });
+  t.after(() => sync.stop());
+
+  sync.start({ endpoint: { host: '127.0.0.1', httpsPort: 47984 }, identity: { uniqueId: 'u' } });
+  await sleep(160);
+
+  // First GET?since=1 threw in writeText -> revision stayed 1 -> second GET?since=1 succeeded -> third GET?since=2 got 304.
+  assert.ok(fetchSinceHistory.filter(s => s === 1).length >= 2, `expected retry at since=1, got ${JSON.stringify(fetchSinceHistory)}`);
+  assert.ok(fetchSinceHistory.includes(2), `expected advancement to since=2 after write succeeded, got ${JSON.stringify(fetchSinceHistory)}`);
+  assert.equal(localCb.getText(), 'host-text-retry');
+  assert.equal(sync.getState().lastHostRevision, 2);
+  // Local sha256 matched applied text, so pollLocal must NOT echo it back to host despite spoofed server hash!
+  assert.equal(pushCount, 0);
+});
+
+test('pollHost vs pollLocal race preserves fresh local copy and never regresses lastHostRevision', async (t) => {
+  const localCb = createFakeClipboard('baseline-local');
+  let releaseDelayedGet = null;
+  let getCount = 0;
+  let pushedTexts = [];
+
+  const sync = createClipboardSyncController({
+    clipboard: localCb,
+    fetchClipboard: async (_ep, _id, opts = {}) => {
+      if (opts.metaOnly) {
+        return { httpStatus: 200, headers: {}, data: { revision: 5, has_text: false, hash: '' } };
+      }
+      getCount += 1;
+      if (getCount === 1) {
+        await new Promise(resolve => { releaseDelayedGet = resolve; });
+        // Returns revision 6 with stale host text while user copied locally during the GET.
+        return {
+          httpStatus: 200,
+          headers: {},
+          data: {
+            revision: 6,
+            has_text: true,
+            text: 'stale-host-text',
+            hash: sha256Hex('stale-host-text')
+          }
+        };
+      }
+      return { httpStatus: 304, headers: {}, data: null };
+    },
+    pushClipboard: async (_ep, _id, text) => {
+      pushedTexts.push(text);
+      return { httpStatus: 200, headers: {}, data: { revision: 7, applied: true } };
+    },
+    localIntervalMs: 20,
+    hostIntervalMs: 25
+  });
+  t.after(() => sync.stop());
+
+  sync.start({ endpoint: { host: '127.0.0.1', httpsPort: 47984 }, identity: { uniqueId: 'u' } });
+  // Wait until delayed GET #1 is in flight.
+  for (let i = 0; i < 40 && !releaseDelayedGet; i += 1) {
+    await sleep(10);
+  }
+  assert.ok(releaseDelayedGet, 'expected first pollHost GET to be in flight');
+
+  // User copies fresh local text while GET #1 is still in flight; pollLocal pushes rev 7!
+  localCb.setText('fresh-local-copy');
+  await sleep(60);
+  assert.deepEqual(pushedTexts, ['fresh-local-copy']);
+  assert.equal(sync.getState().lastHostRevision, 7);
+
+  // Now release stale GET #1 (rev 6 < rev 7): must NOT clobber local clipboard or regress lastHostRevision!
+  releaseDelayedGet();
+  await sleep(60);
+  assert.equal(localCb.getText(), 'fresh-local-copy');
+  assert.equal(localCb.getWriteCount(), 0);
+  assert.equal(sync.getState().lastHostRevision, 7);
+});
+
+test('pollHost skips clobbering local clipboard when local text changes mid-GET before pollLocal ticks', async (t) => {
+  const localCb = createFakeClipboard('before-get');
+  let releaseGet = null;
+  let getCount = 0;
+
+  const sync = createClipboardSyncController({
+    clipboard: localCb,
+    fetchClipboard: async (_ep, _id, opts = {}) => {
+      if (opts.metaOnly) {
+        return { httpStatus: 200, headers: {}, data: { revision: 1, has_text: false, hash: '' } };
+      }
+      getCount += 1;
+      if (getCount === 1) {
+        await new Promise(resolve => { releaseGet = resolve; });
+        return {
+          httpStatus: 200,
+          headers: {},
+          data: { revision: 2, has_text: true, text: 'from-host', hash: sha256Hex('from-host') }
+        };
+      }
+      return { httpStatus: 304, headers: {}, data: null };
+    },
+    pushClipboard: async () => ({ httpStatus: 200, headers: {}, data: { revision: 3, applied: true } }),
+    localIntervalMs: 5000, // Deliberately long so pollLocal does NOT tick before GET finishes.
+    hostIntervalMs: 25
+  });
+  t.after(() => sync.stop());
+
+  sync.start({ endpoint: { host: '127.0.0.1', httpsPort: 47984 }, identity: { uniqueId: 'u' } });
+  for (let i = 0; i < 40 && !releaseGet; i += 1) {
+    await sleep(10);
+  }
+  assert.ok(releaseGet);
+
+  // Local clipboard changes during GET before pollLocal ever runs.
+  localCb.setText('copied-during-get');
+  releaseGet();
+  await sleep(60);
+
+  assert.equal(localCb.getText(), 'copied-during-get');
+  assert.equal(localCb.getWriteCount(), 0);
+});
+
+test('local clipboard clear resets lastSentToHostHash and hostDisabled suppresses redundant PUTs without resetting backoff', async (t) => {
+  const localCb = createFakeClipboard('start');
+  let hostRevision = 1;
+  let hostText = '';
+  let hostDisabled = false;
+  let putCalls = 0;
+  let getCallsWhileDisabled = 0;
+
+  const sync = createClipboardSyncController({
+    clipboard: localCb,
+    fetchClipboard: async (_ep, _id, opts = {}) => {
+      if (hostDisabled) {
+        getCallsWhileDisabled += 1;
+        return { httpStatus: 403, headers: {}, data: { error: 'clipboard_disabled', enabled: false } };
+      }
+      if (opts.metaOnly) {
+        return { httpStatus: 200, headers: {}, data: { revision: hostRevision, has_text: false, hash: '' } };
+      }
+      if (opts.since === hostRevision) {
+        return { httpStatus: 304, headers: {}, data: null };
+      }
+      return {
+        httpStatus: 200,
+        headers: {},
+        data: { revision: hostRevision, has_text: Boolean(hostText), text: hostText, hash: hostText ? sha256Hex(hostText) : '' }
+      };
+    },
+    pushClipboard: async (_ep, _id, text) => {
+      putCalls += 1;
+      if (hostDisabled) {
+        return { httpStatus: 403, headers: {}, data: { error: 'clipboard_disabled', enabled: false } };
+      }
+      hostText = text;
+      hostRevision += 1;
+      return { httpStatus: 200, headers: {}, data: { revision: hostRevision, applied: true } };
+    },
+    localIntervalMs: 20,
+    hostIntervalMs: 25,
+    disabledBackoffMs: 180
+  });
+  t.after(() => sync.stop());
+
+  sync.start({ endpoint: { host: '127.0.0.1', httpsPort: 47984 }, identity: { uniqueId: 'u' } });
+  await sleep(60);
+
+  // Push 'alpha' from client to host.
+  localCb.setText('alpha');
+  await sleep(60);
+  assert.equal(putCalls, 1);
+
+  // Clear local clipboard (clears lastSentToHostHash), then host bumps rev with 'alpha'.
+  localCb.setText('');
+  await sleep(40);
+  hostText = 'alpha';
+  hostRevision += 1;
+  await sleep(60);
+  assert.equal(localCb.getText(), 'alpha', 'clearing local clipboard must allow receiving previously sent text from host');
+
+  // Now disable host and verify pollLocal fires ZERO PUTs and does NOT reset the 180ms backoff timer.
+  hostDisabled = true;
+  await sleep(50);
+  assert.equal(sync.getState().hostDisabled, true);
+  const putsBefore = putCalls;
+  const getsBefore = getCallsWhileDisabled;
+
+  localCb.setText('copy-1-while-disabled');
+  await sleep(40);
+  localCb.setText('copy-2-while-disabled');
+  await sleep(40);
+  assert.equal(putCalls, putsBefore, 'pollLocal must not send PUTs while hostDisabled is true');
+  assert.equal(getCallsWhileDisabled, getsBefore, 'local copies must not reset or accelerate 403 backoff timer');
+});
+
+test('fetchClipboard supports JSON-escaped 1 MiB UTF-8 payloads larger than 2 MiB up to 8 MiB', async (t) => {
+  // 500 KiB of ASCII 0x01 control chars -> JSON-escapes to ~3 MiB (> old 2 MiB limit, < 8 MiB limit).
+  const escapedSource = '\x01'.repeat(500 * 1024);
+  const payload = JSON.stringify({
+    version: 1,
+    enabled: true,
+    revision: 42,
+    has_text: true,
+    mime: 'text/plain; charset=utf-8',
+    hash: sha256Hex(escapedSource),
+    text: escapedSource
+  });
+  assert.ok(Buffer.byteLength(payload, 'utf8') > 2 * 1024 * 1024);
+  assert.ok(Buffer.byteLength(payload, 'utf8') < 8 * 1024 * 1024);
+
+  const server = https.createServer({
+    cert: issued.cert,
+    key: issued.key,
+    requestCert: true,
+    rejectUnauthorized: false
+  }, (_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(payload);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+
+  const { port } = server.address();
+  const res = await fetchClipboard(
+    { host: '127.0.0.1', httpPort: port + 5, httpsPort: port, serverCertPem: issued.cert },
+    { uniqueId: '0123456789abcdef', certPem: other.cert, keyPem: other.key }
+  );
+  assert.equal(res.httpStatus, 200);
+  assert.equal(res.data?.revision, 42);
+  assert.equal(res.data?.text, escapedSource);
+});
+
+test('createClipboardSyncLifecycle does not restart after 404 on stats updates and stops immediately on app_quit mid-stream', async () => {
+  let phase = 'streaming';
+  let enabled = true;
+  let activeSession = {
+    hostId: 'host-1',
+    endpoint: { host: '127.0.0.1', httpsPort: 47984, hostHeader: '' }
+  };
+  let controllerActive = false;
+  let startCount = 0;
+  const stopReasons = [];
+
+  const fakeController = {
+    start() {
+      startCount += 1;
+      controllerActive = true;
+    },
+    stop(reason = '') {
+      controllerActive = false;
+      stopReasons.push(reason);
+    },
+    isActive() {
+      return controllerActive;
+    }
+  };
+
+  const lifecycle = createClipboardSyncLifecycle({
+    controller: fakeController,
+    getPhase: () => phase,
+    isEnabled: () => enabled,
+    getActiveSession: () => activeSession,
+    ensureIdentity: async () => ({ uniqueId: 'id-1', certPem: 'c', keyPem: 'k' })
+  });
+
+  // Initial stream start triggers controller.start once.
+  lifecycle.sync('stream_phase_changed');
+  await sleep(10);
+  assert.equal(startCount, 1);
+  assert.equal(controllerActive, true);
+
+  // Legacy host returns 404 -> controller stops itself, but sessionKey remains pinned.
+  fakeController.stop('host_unsupported_404');
+  assert.equal(controllerActive, false);
+
+  // Repeated 1 Hz player.onChange stats updates must NOT restart clipboard sync!
+  for (let i = 0; i < 5; i += 1) {
+    lifecycle.sync('stream_phase_changed');
+  }
+  await sleep(10);
+  assert.equal(startCount, 1);
+
+  // Client toggles clipboardSync OFF -> ON: resets sessionKey and allows restart.
+  enabled = false;
+  lifecycle.sync('client_toggle_off');
+  assert.equal(lifecycle.getSessionKey(), '');
+  enabled = true;
+  lifecycle.sync('');
+  await sleep(10);
+  assert.equal(startCount, 2);
+  assert.equal(controllerActive, true);
+
+  // Quitting mid-stream while phase is STILL 'streaming' and activeSession is STILL set must stop immediately!
+  lifecycle.stop('app_quit');
+  assert.equal(controllerActive, false);
+  assert.equal(lifecycle.getSessionKey(), '');
+  assert.equal(stopReasons.at(-1), 'app_quit');
+
+  // Reconnecting after stream stop starts fresh again.
+  phase = 'idle';
+  activeSession = null;
+  lifecycle.sync('stream_phase_changed');
+  phase = 'streaming';
+  activeSession = { hostId: 'host-1', endpoint: { host: '127.0.0.1', httpsPort: 47984, hostHeader: '' } };
+  lifecycle.sync('stream_phase_changed');
+  await sleep(10);
+  assert.equal(startCount, 3);
+
+  // Verify main.cjs wires quitGuard to stopClipboardSync('app_quit') directly (not syncClipboardLifecycle).
+  const mainSource = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+  assert.ok(mainSource.includes("run: () => stopClipboardSync('app_quit')"));
+  assert.equal(mainSource.includes("syncClipboardLifecycle('app_quit')"), false);
 });

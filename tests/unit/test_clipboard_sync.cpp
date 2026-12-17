@@ -9,12 +9,15 @@
 
 // standard includes
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 // lib includes
 #include <boost/asio/io_context.hpp>
@@ -141,26 +144,30 @@ TEST(ClipboardSyncUnitTest, Sha256AndUtf8Validation) {
 TEST(ClipboardSyncUnitTest, DisabledToggleAndInactiveStreamNeverTouchBackend) {
   auto backend = std::make_shared<fake_clipboard_backend>();
   backend->set_host_text("secret-before-disable");
-  clipboard_sync::service svc {backend};
+  clipboard_sync::service svc {backend, false};
+  EXPECT_FALSE(svc.is_enabled());
 
-  const auto get_disabled = svc.handle_get({}, false, true);
+  const auto get_disabled = svc.handle_get({}, true);
   EXPECT_EQ(get_disabled.status, 403);
   EXPECT_EQ(get_disabled.headers.at("Cache-Control"), "no-store");
   const auto get_disabled_json = parse_json_body(get_disabled.body);
   EXPECT_EQ(get_disabled_json.at("error"), "clipboard_disabled");
   EXPECT_EQ(get_disabled_json.at("enabled"), false);
 
-  const auto put_disabled = svc.handle_put("application/json", R"({"text":"hi"})", false, true);
+  const auto put_disabled = svc.handle_put("application/json", R"({"text":"hi"})", true);
   EXPECT_EQ(put_disabled.status, 403);
   const auto put_disabled_json = parse_json_body(put_disabled.body);
   EXPECT_EQ(put_disabled_json.at("error"), "clipboard_disabled");
   EXPECT_EQ(put_disabled_json.at("enabled"), false);
 
-  const auto get_inactive = svc.handle_get({}, true, false);
+  svc.set_enabled(true);
+  EXPECT_TRUE(svc.is_enabled());
+
+  const auto get_inactive = svc.handle_get({}, false);
   EXPECT_EQ(get_inactive.status, 409);
   EXPECT_EQ(parse_json_body(get_inactive.body).at("error"), "no_active_stream");
 
-  const auto put_inactive = svc.handle_put("application/json", R"({"text":"hi"})", true, false);
+  const auto put_inactive = svc.handle_put("application/json", R"({"text":"hi"})", false);
   EXPECT_EQ(put_inactive.status, 409);
   EXPECT_EQ(parse_json_body(put_inactive.body).at("error"), "no_active_stream");
 
@@ -174,7 +181,7 @@ TEST(ClipboardSyncUnitTest, GetMetaOnlySince304AndChangeCountFastPath) {
   backend->set_host_text("hello");
   clipboard_sync::service svc {backend};
 
-  const auto meta = svc.handle_get({{"meta_only", "1"}}, true, true);
+  const auto meta = svc.handle_get({{"meta_only", "1"}}, true);
   ASSERT_EQ(meta.status, 200);
   EXPECT_EQ(meta.headers.at("Cache-Control"), "no-store");
   EXPECT_EQ(meta.headers.at("Content-Type"), "application/json; charset=utf-8");
@@ -188,21 +195,21 @@ TEST(ClipboardSyncUnitTest, GetMetaOnlySince304AndChangeCountFastPath) {
   EXPECT_FALSE(meta_json.contains("text"));
   EXPECT_EQ(backend->read_calls.load(), 1);
 
-  const auto not_modified = svc.handle_get({{"since", "1"}}, true, true);
+  const auto not_modified = svc.handle_get({{"since", "1"}}, true);
   EXPECT_EQ(not_modified.status, 304);
   EXPECT_TRUE(not_modified.body.empty());
   EXPECT_EQ(not_modified.headers.at("Cache-Control"), "no-store");
   EXPECT_EQ(not_modified.headers.at("X-Clipboard-Revision"), "1");
   EXPECT_EQ(backend->read_calls.load(), 1);
 
-  const auto full_invalid_since = svc.handle_get({{"since", "not-a-number"}}, true, true);
+  const auto full_invalid_since = svc.handle_get({{"since", "not-a-number"}}, true);
   ASSERT_EQ(full_invalid_since.status, 200);
   const auto full_json = parse_json_body(full_invalid_since.body);
   EXPECT_EQ(full_json.at("text"), "hello");
   EXPECT_EQ(backend->read_calls.load(), 1);
 
   backend->set_host_text("updated text");
-  const auto updated = svc.handle_get({{"since", "1"}}, true, true);
+  const auto updated = svc.handle_get({{"since", "1"}}, true);
   ASSERT_EQ(updated.status, 200);
   const auto updated_json = parse_json_body(updated.body);
   EXPECT_EQ(updated_json.at("revision"), 2);
@@ -216,7 +223,7 @@ TEST(ClipboardSyncUnitTest, PutAppliesDeduplicatesAndPreventsEchoLoop) {
   backend->set_host_text("initial");
   clipboard_sync::service svc {backend};
 
-  const auto put_applied = svc.handle_put("application/json; charset=utf-8", R"({"text":"from client"})", true, true);
+  const auto put_applied = svc.handle_put("application/json; charset=utf-8", R"({"text":"from client"})", true);
   ASSERT_EQ(put_applied.status, 200);
   const auto put_json = parse_json_body(put_applied.body);
   EXPECT_EQ(put_json.at("version"), 1);
@@ -229,11 +236,11 @@ TEST(ClipboardSyncUnitTest, PutAppliesDeduplicatesAndPreventsEchoLoop) {
   EXPECT_EQ(backend->write_calls.load(), 1);
 
   const int reads_before_poll = backend->read_calls.load();
-  const auto poll_after_put = svc.handle_get({{"since", std::to_string(rev)}}, true, true);
+  const auto poll_after_put = svc.handle_get({{"since", std::to_string(rev)}}, true);
   EXPECT_EQ(poll_after_put.status, 304);
   EXPECT_EQ(backend->read_calls.load(), reads_before_poll);
 
-  const auto put_dup = svc.handle_put("APPLICATION/JSON", R"({"text":"from client"})", true, true);
+  const auto put_dup = svc.handle_put("APPLICATION/JSON", R"({"text":"from client"})", true);
   ASSERT_EQ(put_dup.status, 200);
   const auto dup_json = parse_json_body(put_dup.body);
   EXPECT_EQ(dup_json.at("applied"), false);
@@ -246,12 +253,12 @@ TEST(ClipboardSyncUnitTest, ConcealedSuppressionAndCacheClear) {
   backend->set_host_text("normal text");
   clipboard_sync::service svc {backend};
 
-  const auto initial = svc.handle_get({}, true, true);
+  const auto initial = svc.handle_get({}, true);
   ASSERT_EQ(initial.status, 200);
   const uint64_t rev1 = parse_json_body(initial.body).at("revision").get<uint64_t>();
 
   backend->set_host_concealed("super-secret-password");
-  const auto concealed = svc.handle_get({{"since", std::to_string(rev1)}}, true, true);
+  const auto concealed = svc.handle_get({{"since", std::to_string(rev1)}}, true);
   ASSERT_EQ(concealed.status, 200);
   const auto concealed_json = parse_json_body(concealed.body);
   EXPECT_EQ(concealed_json.at("has_text"), false);
@@ -262,14 +269,14 @@ TEST(ClipboardSyncUnitTest, ConcealedSuppressionAndCacheClear) {
   EXPECT_EQ(concealed.body.find("super-secret-password"), std::string::npos);
 
   backend->set_host_text("after secret");
-  const auto after = svc.handle_get({{"since", std::to_string(rev2)}}, true, true);
+  const auto after = svc.handle_get({{"since", std::to_string(rev2)}}, true);
   ASSERT_EQ(after.status, 200);
   const uint64_t rev3 = parse_json_body(after.body).at("revision").get<uint64_t>();
   EXPECT_GT(rev3, rev2);
 
   svc.clear_cache();
   backend->set_host_text("");
-  const auto after_clear = svc.handle_get({{"since", std::to_string(rev3)}}, true, true);
+  const auto after_clear = svc.handle_get({{"since", std::to_string(rev3)}}, true);
   ASSERT_EQ(after_clear.status, 200);
   const auto clear_json = parse_json_body(after_clear.body);
   EXPECT_EQ(clear_json.at("has_text"), false);
@@ -280,51 +287,177 @@ TEST(ClipboardSyncUnitTest, PutValidationAndUnavailableErrors) {
   auto backend = std::make_shared<fake_clipboard_backend>();
   clipboard_sync::service svc {backend};
 
-  EXPECT_EQ(svc.handle_put("text/plain", R"({"text":"hi"})", true, true).status, 415);
-  EXPECT_EQ(svc.handle_put("", R"({"text":"hi"})", true, true).status, 415);
-  EXPECT_EQ(svc.handle_put("application/jsonl", R"({"text":"hi"})", true, true).status, 415);
+  EXPECT_EQ(svc.handle_put("text/plain", R"({"text":"hi"})", true).status, 415);
+  EXPECT_EQ(svc.handle_put("", R"({"text":"hi"})", true).status, 415);
+  EXPECT_EQ(svc.handle_put("application/jsonl", R"({"text":"hi"})", true).status, 415);
 
   const std::string huge_body(clipboard_sync::MAX_REQUEST_BODY_BYTES + 1, 'a');
-  const auto body_too_large = svc.handle_put("application/json", huge_body, true, true);
+  const auto body_too_large = svc.handle_put("application/json", huge_body, true);
   EXPECT_EQ(body_too_large.status, 413);
   EXPECT_EQ(parse_json_body(body_too_large.body).at("error"), "payload_too_large");
   EXPECT_EQ(parse_json_body(body_too_large.body).at("max_bytes"), clipboard_sync::MAX_TEXT_BYTES);
 
-  EXPECT_EQ(svc.handle_put("application/json", "{not json", true, true).status, 400);
-  EXPECT_EQ(svc.handle_put("application/json", R"(["array"])", true, true).status, 400);
-  EXPECT_EQ(svc.handle_put("application/json", R"({"other":"x"})", true, true).status, 400);
-  EXPECT_EQ(svc.handle_put("application/json", R"({"text":123})", true, true).status, 400);
+  EXPECT_EQ(svc.handle_put("application/json", "{not json", true).status, 400);
+  EXPECT_EQ(svc.handle_put("application/json", R"(["array"])", true).status, 400);
+  EXPECT_EQ(svc.handle_put("application/json", R"({"other":"x"})", true).status, 400);
+  EXPECT_EQ(svc.handle_put("application/json", R"({"text":123})", true).status, 400);
 
-  const auto nul_payload = svc.handle_put("application/json", R"({"text":"abc\u0000def"})", true, true);
+  const auto nul_payload = svc.handle_put("application/json", R"({"text":"abc\u0000def"})", true);
   EXPECT_EQ(nul_payload.status, 400);
   EXPECT_EQ(parse_json_body(nul_payload.body).at("error"), "invalid_payload");
 
   const std::string invalid_utf8_json = std::string {"{\"text\":\""} + std::string {"\xFF\xFE", 2} + "\"}";
-  const auto invalid_utf8 = svc.handle_put("application/json", invalid_utf8_json, true, true);
+  const auto invalid_utf8 = svc.handle_put("application/json", invalid_utf8_json, true);
   EXPECT_EQ(invalid_utf8.status, 400);
   EXPECT_EQ(parse_json_body(invalid_utf8.body).at("error"), "invalid_payload");
 
-  const auto empty_text = svc.handle_put("application/json", R"({"text":""})", true, true);
+  const auto empty_text = svc.handle_put("application/json", R"({"text":""})", true);
   EXPECT_EQ(empty_text.status, 400);
   EXPECT_EQ(parse_json_body(empty_text.body).at("error"), "empty_text");
 
   const std::string oversized_text = nlohmann::json {{"text", std::string(clipboard_sync::MAX_TEXT_BYTES + 1, 'x')}}.dump();
   ASSERT_LE(oversized_text.size(), clipboard_sync::MAX_REQUEST_BODY_BYTES);
-  const auto text_too_large = svc.handle_put("application/json", oversized_text, true, true);
+  const auto text_too_large = svc.handle_put("application/json", oversized_text, true);
   EXPECT_EQ(text_too_large.status, 413);
   EXPECT_EQ(parse_json_body(text_too_large.body).at("error"), "payload_too_large");
 
   backend->write_should_fail = true;
-  const auto write_failed = svc.handle_put("application/json", R"({"text":"ok"})", true, true);
+  const auto write_failed = svc.handle_put("application/json", R"({"text":"ok"})", true);
   EXPECT_EQ(write_failed.status, 503);
   EXPECT_EQ(parse_json_body(write_failed.body).at("error"), "clipboard_unavailable");
 }
 
+TEST(ClipboardSyncUnitTest, SetEnabledFalseDuringBlockedReadScrubsCacheAndBlocksSubsequentAccess) {
+  /**
+   * @brief Backend that blocks on the first read so another thread can call `set_enabled(false)` mid-flight.
+   */
+  class blocking_read_backend final: public clipboard_sync::os_backend {
+  public:
+    uint64_t change_count() override {
+      ++change_count_calls;
+      return current_change_count.load();
+    }
+
+    clipboard_sync::read_result_t read_text(std::size_t) override {
+      const int call = ++read_calls;
+      if (call == 1) {
+        read_entered.set_value();
+        release_read.get_future().wait();
+        return {clipboard_sync::read_result_t::status_e::ok, "in-flight-secret"};
+      }
+      return {clipboard_sync::read_result_t::status_e::empty, {}};
+    }
+
+    clipboard_sync::write_result_t write_text(std::string_view) override {
+      ++write_calls;
+      return {true, ++current_change_count};
+    }
+
+    std::atomic<uint64_t> current_change_count {1};  ///< Simulated OS change count.
+    std::atomic<int> change_count_calls {0};  ///< Count of `change_count()` calls.
+    std::atomic<int> read_calls {0};  ///< Count of `read_text()` calls.
+    std::atomic<int> write_calls {0};  ///< Count of `write_text()` calls.
+    std::promise<void> read_entered;  ///< Signaled once the first `read_text()` is inside `mutex_`.
+    std::promise<void> release_read;  ///< Released by the test thread to let `read_text()` return.
+  };
+
+  auto backend = std::make_shared<blocking_read_backend>();
+  clipboard_sync::service svc {backend, true};
+
+  auto in_flight_get = std::async(std::launch::async, [&] {
+    return svc.handle_get({}, true);
+  });
+  backend->read_entered.get_future().wait();
+
+  // Disable while the first GET holds mutex_; set_enabled(false) must wait for GET to finish and scrub cache.
+  std::atomic<bool> disable_done {false};
+  auto disable_future = std::async(std::launch::async, [&] {
+    svc.set_enabled(false);
+    disable_done.store(true);
+  });
+
+  // Give disable_future a brief moment to block on mutex_, then release the blocked read.
+  std::this_thread::sleep_for(std::chrono::milliseconds {20});
+  EXPECT_FALSE(disable_done.load());
+  backend->release_read.set_value();
+
+  const auto first_reply = in_flight_get.get();
+  EXPECT_EQ(first_reply.status, 200);
+  const uint64_t rev1 = parse_json_body(first_reply.body).at("revision").get<uint64_t>();
+  disable_future.get();
+  EXPECT_FALSE(svc.is_enabled());
+
+  // While disabled, neither GET nor PUT may touch the backend.
+  const int reads_after_disable = backend->read_calls.load();
+  const int writes_after_disable = backend->write_calls.load();
+  EXPECT_EQ(svc.handle_get({}, true).status, 403);
+  EXPECT_EQ(svc.handle_put("application/json", R"({"text":"blocked"})", true).status, 403);
+  EXPECT_EQ(backend->read_calls.load(), reads_after_disable);
+  EXPECT_EQ(backend->write_calls.load(), writes_after_disable);
+
+  // Re-enable: cache was scrubbed when disabled, so revision advanced and old text is gone.
+  svc.set_enabled(true);
+  const auto after_reenable = svc.handle_get({}, true);
+  ASSERT_EQ(after_reenable.status, 200);
+  const auto json = parse_json_body(after_reenable.body);
+  EXPECT_EQ(json.at("has_text"), false);
+  EXPECT_EQ(json.at("text"), "");
+  EXPECT_GT(json.at("revision").get<uint64_t>(), rev1);
+}
+
+TEST(ClipboardSyncUnitTest, ConcurrentDisablePreventsToctouBackendAccessAndCacheRepopulation) {
+  auto backend = std::make_shared<fake_clipboard_backend>();
+  backend->set_host_text("initial");
+  clipboard_sync::service svc {backend, true};
+
+  const std::string large_put_body = nlohmann::json {{"text", std::string(16384, 'Z')}}.dump();
+
+  for (int round = 0; round < 5; ++round) {
+    svc.set_enabled(true);
+    std::atomic<bool> stop_workers {false};
+    std::atomic<bool> disabled_phase {false};
+    std::atomic<int> unexpected_200_after_disable {0};
+
+    std::vector<std::jthread> workers;
+    workers.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+      workers.emplace_back([&, i] {
+        while (!stop_workers.load(std::memory_order_relaxed)) {
+          const bool was_disabled_before_call = disabled_phase.load(std::memory_order_acquire);
+          const auto reply = (i % 2 == 0) ? svc.handle_get({}, true) : svc.handle_put("application/json", large_put_body, true);
+          if (was_disabled_before_call && reply.status != 403) {
+            ++unexpected_200_after_disable;
+          }
+        }
+      });
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds {10});
+    svc.set_enabled(false);
+    const int change_counts_after_disable = backend->change_count_calls.load();
+    const int reads_after_disable = backend->read_calls.load();
+    const int writes_after_disable = backend->write_calls.load();
+    disabled_phase.store(true, std::memory_order_release);
+
+    // Keep workers hammering GET/PUT while disabled; zero backend calls may happen after set_enabled(false) returns.
+    std::this_thread::sleep_for(std::chrono::milliseconds {15});
+    stop_workers.store(true, std::memory_order_relaxed);
+    workers.clear();
+
+    EXPECT_EQ(unexpected_200_after_disable.load(), 0);
+    EXPECT_EQ(backend->change_count_calls.load(), change_counts_after_disable);
+    EXPECT_EQ(backend->read_calls.load(), reads_after_disable);
+    EXPECT_EQ(backend->write_calls.load(), writes_after_disable);
+  }
+}
+
 TEST(ClipboardSyncUnitTest, ConfigParsingAndDefault) {
   const auto original_stream = config::stream;
+  const bool original_service_enabled = clipboard_sync::global_service()->is_enabled();
   const auto temp_apps = fs::path {SUNSHINE_TEST_BIN_DIR} / "clipboard_sync_test_apps.json";
   auto restore = util::fail_guard([&] {
     config::stream = original_stream;
+    clipboard_sync::global_service()->set_enabled(original_service_enabled);
     std::error_code ec;
     fs::remove(temp_apps, ec);
   });
@@ -335,18 +468,22 @@ TEST(ClipboardSyncUnitTest, ConfigParsingAndDefault) {
   }
   config::stream.file_apps = temp_apps.string();
 
-  config::stream.clipboard_sync = true;
+  config::stream.clipboard_sync.store(true);
   config::apply_config_for_test("clipboard_sync = disabled\n");
-  EXPECT_FALSE(config::stream.clipboard_sync);
+  EXPECT_FALSE(config::stream.clipboard_sync.load());
+  EXPECT_FALSE(clipboard_sync::global_service()->is_enabled());
 
   config::apply_config_for_test("clipboard_sync = enabled\n");
-  EXPECT_TRUE(config::stream.clipboard_sync);
+  EXPECT_TRUE(config::stream.clipboard_sync.load());
+  EXPECT_TRUE(clipboard_sync::global_service()->is_enabled());
 
   config::apply_config_for_test("clipboard_sync = false\n");
-  EXPECT_FALSE(config::stream.clipboard_sync);
+  EXPECT_FALSE(config::stream.clipboard_sync.load());
+  EXPECT_FALSE(clipboard_sync::global_service()->is_enabled());
 
   config::apply_config_for_test("clipboard_sync = 1\n");
-  EXPECT_TRUE(config::stream.clipboard_sync);
+  EXPECT_TRUE(config::stream.clipboard_sync.load());
+  EXPECT_TRUE(clipboard_sync::global_service()->is_enabled());
 }
 
 /**
@@ -553,8 +690,8 @@ TEST_F(ClipboardSyncHttpsTest, EnforcesAuthToggleActiveStreamAndProtocolOverHttp
     EXPECT_EQ(parse_json_body(oversized_body).at("error"), "payload_too_large");
   }
 
-  // 6. Host toggle OFF returns 403 and stream-modes reflects clipboard_enabled="0" without touching backend.
-  config::stream.clipboard_sync = false;
+  // 6. Host toggle OFF atomically disables the service, scrubs cache, returns 403, and updates stream-modes without touching backend.
+  clipboard_svc->set_enabled(false);
   const int reads_before_disable = backend->read_calls.load();
   const int writes_before_disable = backend->write_calls.load();
   {

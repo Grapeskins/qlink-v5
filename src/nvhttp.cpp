@@ -2372,7 +2372,13 @@ namespace nvhttp {
     /** @brief Return the three display choices and their current availability to a paired client.
      * @param response HTTPS response.
      */
-    void stream_mode_list(const resp_https_t &response) {
+    /**
+     * @brief Build and send the SideLantern stream-modes XML capability response.
+     *
+     * @param response HTTPS response object to write.
+     * @param clipboard_enabled Live host clipboard synchronization toggle state.
+     */
+    void stream_mode_list(const resp_https_t &response, bool clipboard_enabled) {
       const auto joining = rtsp_stream::current_capture_display().has_value();
       const auto virtual_targets = joining ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
       auto devices = joining ? display_device::EnumeratedDeviceList {} : display_device::enumerate_stream_devices();
@@ -2395,7 +2401,7 @@ namespace nvhttp {
       root.put("<xmlattr>.manual_video_version", 1);
 #endif
       root.put("<xmlattr>.clipboard_version", clipboard_sync::PROTOCOL_VERSION);
-      root.put("<xmlattr>.clipboard_enabled", config::stream.clipboard_sync ? 1 : 0);
+      root.put("<xmlattr>.clipboard_enabled", clipboard_enabled ? 1 : 0);
       for (const auto &[id, mode] : stream_modes) {
         const auto reason = joining ? std::string_view {} : mode_display(mode, devices, virtual_targets).reason;
         auto &item = root.add_child("mode", pt::ptree {});
@@ -2755,8 +2761,9 @@ namespace nvhttp {
   namespace {
     /** @brief Register the shared authenticated routes for production and HTTPS tests.
      * @param server GameStream HTTPS listener.
+     * @param clipboard Clipboard service whose atomic enabled state is advertised in stream-modes.
      */
-    void register_stream_routes(https_server_t &server) {
+    void register_stream_routes(https_server_t &server, const std::shared_ptr<clipboard_sync::service> &clipboard) {
       auto host_audio = std::make_shared<bool>(false);
       const auto authenticated_stream_handler = [&server, &host_audio](auto handler) {
         return [&server, host_audio, handler](resp_https_t resp, req_https_t req) {
@@ -2770,8 +2777,8 @@ namespace nvhttp {
       server.resource["^/launch$"]["GET"] = authenticated_stream_handler(launch);
       server.resource["^/resume$"]["GET"] = authenticated_stream_handler(resume);
       server.resource["^/sidelantern/v1/stream-modes$"]["GET"] = authenticated_stream_handler(
-        [](bool &, const resp_https_t &response, const req_https_t &, const named_cert_t &) {
-          stream_mode_list(response);
+        [clipboard](bool &, const resp_https_t &response, const req_https_t &, const named_cert_t &) {
+          stream_mode_list(response, clipboard ? clipboard->is_enabled() : config::stream.clipboard_sync.load());
         }
       );
       server.resource["^/sidelantern/v1/manual-video$"]["GET"] = authenticated_stream_handler(
@@ -2825,12 +2832,14 @@ namespace nvhttp {
           deny_clipboard(resp);
           return;
         }
+        if (!clipboard->is_enabled()) {
+          write_clipboard_reply(resp, clipboard_sync::disabled_reply());
+          return;
+        }
         const auto args = req->parse_query_string();
-        const bool enabled = config::stream.clipboard_sync;
-        const bool active = enabled && rtsp_stream::has_active_session(client->uuid);
+        const bool active = rtsp_stream::has_active_session(client->uuid);
         const auto reply = clipboard->handle_get(
           clipboard_sync::query_t {args.begin(), args.end()},
-          enabled,
           active
         );
         write_clipboard_reply(resp, reply);
@@ -2842,14 +2851,16 @@ namespace nvhttp {
           deny_clipboard(resp);
           return;
         }
-        const bool enabled = config::stream.clipboard_sync;
-        const bool active = enabled && rtsp_stream::has_active_session(client->uuid);
+        if (!clipboard->is_enabled()) {
+          write_clipboard_reply(resp, clipboard_sync::disabled_reply());
+          return;
+        }
+        const bool active = rtsp_stream::has_active_session(client->uuid);
         const auto type = req->header.find("Content-Type");
         const std::string body = active ? req->content.string() : std::string {};
         const auto reply = clipboard->handle_put(
           type != req->header.end() ? std::string_view {type->second} : std::string_view {},
           body,
-          enabled,
           active
         );
         write_clipboard_reply(resp, reply);
@@ -3020,7 +3031,7 @@ namespace nvhttp {
     };
     https_server.resource["^/applist$"]["GET"] = applist;
     https_server.resource["^/appasset$"]["GET"] = appasset;
-    register_stream_routes(https_server);
+    register_stream_routes(https_server, clipboard_sync::global_service());
     register_clipboard_routes(https_server, clipboard_sync::global_service());
 #ifdef _WIN32
     register_file_routes(https_server, local_file_transfers());
@@ -3168,8 +3179,9 @@ namespace nvhttp {
           }
           response->write(SimpleWeb::StatusCode::client_error_unauthorized);
         };
-        register_stream_routes(*server);
-        register_clipboard_routes(*server, clipboard_service ? std::move(clipboard_service) : clipboard_sync::global_service());
+        auto active_clipboard = clipboard_service ? std::move(clipboard_service) : clipboard_sync::global_service();
+        register_stream_routes(*server, active_clipboard);
+        register_clipboard_routes(*server, active_clipboard);
         server->resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
   #ifdef _WIN32
         if (!file_transfer_settings.empty()) {

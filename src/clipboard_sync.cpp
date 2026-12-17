@@ -12,12 +12,15 @@
 
 // lib includes
 #include <nlohmann/json.hpp>
+#include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/sha.h>
 
 // local includes
 #include "clipboard_sync.h"
+#include "config.h"
 #include "logging.h"
+#include "utility.h"
 
 #ifdef __APPLE__
   #include "platform/macos/clipboard.h"
@@ -140,6 +143,18 @@ namespace clipboard_sync {
      */
     bool parse_meta_only(std::string_view raw) {
       return raw == "1" || ascii_iequals(raw, "true");
+    }
+
+    /**
+     * @brief Overwrite a string's buffer with `OPENSSL_cleanse()` before clearing it.
+     *
+     * @param value Sensitive string to scrub in place.
+     */
+    void scrub_string(std::string &value) {
+      if (!value.empty()) {
+        OPENSSL_cleanse(value.data(), value.size());
+        value.clear();
+      }
     }
 
     /**
@@ -295,8 +310,38 @@ namespace clipboard_sync {
 #endif
   }
 
-  service::service(std::shared_ptr<os_backend> backend):
-      backend_(backend ? std::move(backend) : std::make_shared<unavailable_backend>()) {
+  reply_t disabled_reply() {
+    return json_reply(403, {{"error", "clipboard_disabled"}, {"enabled", false}});
+  }
+
+  service::service(std::shared_ptr<os_backend> backend, bool initial_enabled):
+      backend_(backend ? std::move(backend) : std::make_shared<unavailable_backend>()),
+      enabled_(initial_enabled) {
+  }
+
+  void service::set_enabled(bool enabled) {
+    std::lock_guard lock {mutex_};
+    enabled_.store(enabled, std::memory_order_release);
+    if (!enabled) {
+      clear_cache_locked();
+    }
+  }
+
+  bool service::is_enabled() const {
+    return enabled_.load(std::memory_order_acquire);
+  }
+
+  void service::clear_cache_locked() {
+    if (has_text_) {
+      ++revision_;
+    }
+    initialized_ = false;
+    last_os_change_count_ = 0;
+    has_text_ = false;
+    scrub_string(current_text_);
+    current_text_.shrink_to_fit();
+    scrub_string(current_hash_);
+    current_hash_.shrink_to_fit();
   }
 
   void service::refresh_locked() {
@@ -306,6 +351,9 @@ namespace clipboard_sync {
     }
 
     auto read = backend_->read_text(MAX_TEXT_BYTES);
+    auto scrub_read = util::fail_guard([&read] {
+      scrub_string(read.text);
+    });
     if (read.status == read_result_t::status_e::unavailable) {
       initialized_ = false;
       BOOST_LOG(debug) << "Clipboard sync read temporarily unavailable";
@@ -320,9 +368,8 @@ namespace clipboard_sync {
         ++revision_;
       }
       has_text_ = false;
-      std::fill(current_text_.begin(), current_text_.end(), '\0');
-      current_text_.clear();
-      current_hash_.clear();
+      scrub_string(current_text_);
+      scrub_string(current_hash_);
       BOOST_LOG(debug) << "Clipboard sync suppressed concealed item [rev=" << revision_ << ']';
       return;
     }
@@ -332,16 +379,17 @@ namespace clipboard_sync {
         ++revision_;
       }
       has_text_ = false;
-      std::fill(current_text_.begin(), current_text_.end(), '\0');
-      current_text_.clear();
-      current_hash_.clear();
+      scrub_string(current_text_);
+      scrub_string(current_hash_);
       return;
     }
 
     auto new_hash = sha256_hex(read.text);
     if (!has_text_ || new_hash != current_hash_) {
       const auto bytes = read.text.size();
+      scrub_string(current_text_);
       current_text_ = std::move(read.text);
+      scrub_string(current_hash_);
       current_hash_ = std::move(new_hash);
       has_text_ = true;
       ++revision_;
@@ -349,9 +397,9 @@ namespace clipboard_sync {
     }
   }
 
-  reply_t service::handle_get(const query_t &query, bool enabled, bool has_active_stream) {
-    if (!enabled) {
-      return json_reply(403, {{"error", "clipboard_disabled"}, {"enabled", false}});
+  reply_t service::handle_get(const query_t &query, bool has_active_stream) {
+    if (!is_enabled()) {
+      return disabled_reply();
     }
     if (!has_active_stream) {
       return json_reply(409, {{"error", "no_active_stream"}});
@@ -361,6 +409,9 @@ namespace clipboard_sync {
     const bool meta_only = parse_meta_only(query_value(query, "meta_only"));
 
     std::lock_guard lock {mutex_};
+    if (!enabled_.load(std::memory_order_acquire)) {
+      return disabled_reply();
+    }
     refresh_locked();
 
     if (since > 0 && since == revision_) {
@@ -381,9 +432,9 @@ namespace clipboard_sync {
     return json_reply(200, payload);
   }
 
-  reply_t service::handle_put(std::string_view content_type, std::string_view body, bool enabled, bool has_active_stream) {
-    if (!enabled) {
-      return json_reply(403, {{"error", "clipboard_disabled"}, {"enabled", false}});
+  reply_t service::handle_put(std::string_view content_type, std::string_view body, bool has_active_stream) {
+    if (!is_enabled()) {
+      return disabled_reply();
     }
     if (!has_active_stream) {
       return json_reply(409, {{"error", "no_active_stream"}});
@@ -401,6 +452,9 @@ namespace clipboard_sync {
     }
 
     std::string text = parsed.at("text").get<std::string>();
+    auto scrub_text = util::fail_guard([&text] {
+      scrub_string(text);
+    });
     if (!is_valid_utf8_without_nul(text)) {
       return json_reply(400, {{"error", "invalid_payload"}});
     }
@@ -414,6 +468,9 @@ namespace clipboard_sync {
     const auto new_hash = sha256_hex(text);
 
     std::lock_guard lock {mutex_};
+    if (!enabled_.load(std::memory_order_acquire)) {
+      return disabled_reply();
+    }
     refresh_locked();
 
     if (has_text_ && current_hash_ == new_hash) {
@@ -435,7 +492,9 @@ namespace clipboard_sync {
     const auto bytes = text.size();
     initialized_ = true;
     last_os_change_count_ = write.change_count;
+    scrub_string(current_text_);
     current_text_ = std::move(text);
+    scrub_string(current_hash_);
     current_hash_ = new_hash;
     has_text_ = true;
     ++revision_;
@@ -452,20 +511,14 @@ namespace clipboard_sync {
 
   void service::clear_cache() {
     std::lock_guard lock {mutex_};
-    if (has_text_) {
-      ++revision_;
-    }
-    initialized_ = false;
-    last_os_change_count_ = 0;
-    has_text_ = false;
-    std::fill(current_text_.begin(), current_text_.end(), '\0');
-    current_text_.clear();
-    current_text_.shrink_to_fit();
-    current_hash_.clear();
+    clear_cache_locked();
   }
 
   const std::shared_ptr<service> &global_service() {
-    static const auto instance = std::make_shared<service>(make_platform_backend());
+    static const auto instance = std::make_shared<service>(
+      make_platform_backend(),
+      config::stream.clipboard_sync.load()
+    );
     return instance;
   }
 }  // namespace clipboard_sync

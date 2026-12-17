@@ -35,7 +35,7 @@ const { loadOrCreateClientIdentity } = require('./lib/client-identity.cjs');
 const { createClientStore, parseResolution, resolveStreamBitrateKbps } = require('./lib/client-store.cjs');
 const { createLanDiscovery } = require('./lib/lan-discovery.cjs');
 const { createPlayerController, resolveLaunchNetworkPlan } = require('./lib/player-controller.cjs');
-const { createClipboardSyncController } = require('./lib/clipboard-sync.cjs');
+const { createClipboardSyncController, createClipboardSyncLifecycle } = require('./lib/clipboard-sync.cjs');
 const { createDiagnosticsLog } = require('./lib/diagnostics-log.cjs');
 const { mergeRemoteDevices } = require('./lib/remote-devices.cjs');
 const { createQuitGuard, executeQuitTeardown } = require('./lib/quit-guard.cjs');
@@ -140,38 +140,21 @@ const clipboardSync = createClipboardSyncController({
   pushClipboard: gamestream.pushClipboard,
   onLog: message => logDesktop(message)
 });
-let clipboardSyncSessionKey = '';
-let clipboardSyncTransitionId = 0;
+const clipboardSyncLifecycle = createClipboardSyncLifecycle({
+  controller: clipboardSync,
+  getPhase: () => player.getState().phase,
+  isEnabled: () => clientStore.getState().streamSettings.clipboardSync !== false,
+  getActiveSession: () => activeRemoteSession,
+  ensureIdentity: () => ensureClientIdentity(),
+  onLog: message => logDesktop(message)
+});
+
+function stopClipboardSync(reason = '') {
+  clipboardSyncLifecycle.stop(reason);
+}
 
 function syncClipboardLifecycle(reason = '') {
-  const phase = player.getState().phase;
-  const enabled = clientStore.getState().streamSettings.clipboardSync !== false;
-  const endpoint = activeRemoteSession?.endpoint || null;
-
-  if (phase === 'streaming' && enabled && endpoint) {
-    const key = `${activeRemoteSession.hostId || ''}|${endpoint.host}|${endpoint.httpsPort}|${endpoint.hostHeader || ''}`;
-    if (clipboardSync.isActive() && clipboardSyncSessionKey === key) return;
-    clipboardSyncTransitionId += 1;
-    const token = clipboardSyncTransitionId;
-    clipboardSyncSessionKey = key;
-    void ensureClientIdentity().then(identity => {
-      if (token !== clipboardSyncTransitionId) return;
-      if (player.getState().phase !== 'streaming') return;
-      if (clientStore.getState().streamSettings.clipboardSync === false) return;
-      if (!activeRemoteSession?.endpoint) return;
-      clipboardSync.start({ endpoint: activeRemoteSession.endpoint, identity });
-    }).catch(error => {
-      if (token === clipboardSyncTransitionId) {
-        clipboardSyncSessionKey = '';
-        logDesktop(`clipboard sync failed to start: ${error?.message || error}`);
-      }
-    });
-    return;
-  }
-
-  clipboardSyncTransitionId += 1;
-  clipboardSyncSessionKey = '';
-  clipboardSync.stop(reason);
+  clipboardSyncLifecycle.sync(reason);
 }
 
 const player = createPlayerController({
@@ -848,7 +831,7 @@ const quitGuard = createQuitGuard({
       {name: 'powerMonitor', run: () => unregisterPowerMonitor()},
       {name: 'activePairAbort', run: () => activePairAbort?.abort()},
       {name: 'lanDiscovery', run: () => lanDiscovery.stop()},
-      {name: 'clipboardSync', run: () => syncClipboardLifecycle('app_quit')},
+      {name: 'clipboardSync', run: () => stopClipboardSync('app_quit')},
       {name: 'player', run: () => player.teardown()},
       {name: 'host', run: () => host.stop()},
       {name: 'networkRouter', run: () => networkRouter.teardown()},
