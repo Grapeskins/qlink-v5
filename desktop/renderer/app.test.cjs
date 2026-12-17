@@ -31,7 +31,7 @@ function mount(initialState, approvePairing, setPreferences, applicationBridge, 
     return elements.get(id);
   };
   element('stream-form').elements = Object.fromEntries(
-    ['encoder', 'encodingQualityPreset', 'maxBitrateMbps', 'hevc', 'av1', 'audio', 'adaptiveStreaming']
+    ['encoder', 'encodingQualityPreset', 'maxBitrateMbps', 'hevc', 'av1', 'audio', 'adaptiveStreaming', 'clipboardSync']
       .map((name) => [name, createElement()])
   );
   element('client-settings-form').elements = {
@@ -45,6 +45,7 @@ function mount(initialState, approvePairing, setPreferences, applicationBridge, 
     hdr: element('client-hdr'),
     displayMode: element('client-display-mode'),
     captureSystemKeys: element('client-capture-keys'),
+    clipboardSync: element('client-clipboard-sync'),
     showStatsOverlay: element('client-stats-overlay'),
     mouseMode: element('client-mouse-mode'),
     windowMode: element('client-window-mode'),
@@ -138,6 +139,7 @@ const getState = (overrides = {}) => ({
     hdr: false,
     displayMode: 'primary',
     captureSystemKeys: false,
+    clipboardSync: true,
     mouseMode: 'relative',
     windowMode: 'windowed',
     hostAudio: false
@@ -149,7 +151,8 @@ const getState = (overrides = {}) => ({
     hevc: 'auto',
     av1: 'auto',
     audio: true,
-    adaptiveStreaming: true
+    adaptiveStreaming: true,
+    clipboardSync: true
   },
   preferences: { theme: 'system', launchAtLogin: false, language: 'zh-CN' },
   display: { available: false },
@@ -751,6 +754,7 @@ test('dual-role remote devices dashboard supports filtering, adding custom-port 
   cf.hdr.checked = true;
   cf.displayMode.value = 'extend';
   cf.captureSystemKeys.checked = true;
+  cf.clipboardSync.checked = false;
   cf.showStatsOverlay.checked = true;
   cf.mouseMode.value = 'absolute';
   cf.windowMode.value = 'fullscreen';
@@ -762,6 +766,7 @@ test('dual-role remote devices dashboard supports filtering, adding custom-port 
   assert.equal(lastCall[1].bitrateKbps, 40000);
   assert.equal(lastCall[1].hdr, true);
   assert.equal(lastCall[1].captureSystemKeys, true);
+  assert.equal(lastCall[1].clipboardSync, false);
   assert.equal(lastCall[1].showStatsOverlay, true);
 });
 
@@ -1085,7 +1090,8 @@ test('host settings renders and saves encodingQualityPreset and adaptiveStreamin
       hevc: 'auto',
       av1: 'auto',
       audio: true,
-      adaptiveStreaming: false
+      adaptiveStreaming: false,
+      clipboardSync: false
     }
   });
   const renderer = mount(base, undefined, undefined, {
@@ -1099,12 +1105,14 @@ test('host settings renders and saves encodingQualityPreset and adaptiveStreamin
   const fields = renderer.element('stream-form').elements;
   assert.equal(fields.encodingQualityPreset.value, 'balanced');
   assert.equal(fields.adaptiveStreaming.checked, false);
+  assert.equal(fields.clipboardSync.checked, false);
   assert.match(renderer.element('encoding-quality-preset-note').textContent, /兼顾低延迟/);
   assert.match(renderer.element('source-note').textContent, /串流结束后|下次连接/);
 
   // Changing preset updates description immediately and submits both new fields
   fields.encodingQualityPreset.value = 'high_quality';
   fields.adaptiveStreaming.checked = true;
+  fields.clipboardSync.checked = true;
   renderer.element('stream-form').handlers.get('change')();
   assert.match(renderer.element('encoding-quality-preset-note').textContent, /低码率公网/);
 
@@ -1113,6 +1121,7 @@ test('host settings renders and saves encodingQualityPreset and adaptiveStreamin
   assert.equal(saved.length, 1);
   assert.equal(saved[0].encodingQualityPreset, 'high_quality');
   assert.equal(saved[0].adaptiveStreaming, true);
+  assert.equal(saved[0].clipboardSync, true);
 
   // Switching locale translates preset description to English
   renderer.publish(getState({
@@ -1447,7 +1456,7 @@ test('host pairing UX shows nav badge, Tailscale source, reject action, prompt a
   assert.match(hostSettingsMarkup, /id="host-port-card"[\s\S]*?data-i18n="hostPortTitle"/);
   assert.match(hostSettingsMarkup, /id="host-encoding-card"[\s\S]*?id="stream-form"/);
   assert.doesNotMatch(hostSettingsMarkup, /settings-section-header|hostPortSectionTitle|hostPortSectionIntro|streamingSettingsIntro/);
-  for (const tipKey of ['hostPortTip', 'hostSourceTip', 'encoderTip', 'encodingQualityPresetTip', 'bitrateTip', 'videoFormatTip', 'adaptiveStreamingTip']) {
+  for (const tipKey of ['hostPortTip', 'hostSourceTip', 'encoderTip', 'encodingQualityPresetTip', 'bitrateTip', 'videoFormatTip', 'adaptiveStreamingTip', 'clipboardSyncTip']) {
     assert.match(hostSettingsMarkup, new RegExp(`data-i18n-tip="${tipKey}"`));
   }
 

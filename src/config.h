@@ -277,6 +277,7 @@ namespace config {
 
     bool dscp_tagging;  ///< Allow DSCP tagging of audio and video traffic when requested by the client.
     bool adaptive_streaming;  ///< Enable adaptive FEC and lightweight congestion control (ABR).
+    bool clipboard_sync;  ///< Enable bidirectional UTF-8 clipboard synchronization during active streams.
   };
 
   /**

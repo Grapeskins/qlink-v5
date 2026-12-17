@@ -35,6 +35,7 @@ const { loadOrCreateClientIdentity } = require('./lib/client-identity.cjs');
 const { createClientStore, parseResolution, resolveStreamBitrateKbps } = require('./lib/client-store.cjs');
 const { createLanDiscovery } = require('./lib/lan-discovery.cjs');
 const { createPlayerController, resolveLaunchNetworkPlan } = require('./lib/player-controller.cjs');
+const { createClipboardSyncController } = require('./lib/clipboard-sync.cjs');
 const { createDiagnosticsLog } = require('./lib/diagnostics-log.cjs');
 const { mergeRemoteDevices } = require('./lib/remote-devices.cjs');
 const { createQuitGuard, executeQuitTeardown } = require('./lib/quit-guard.cjs');
@@ -133,6 +134,46 @@ function isPlayerActive() {
   return phase === 'connecting' || phase === 'streaming';
 }
 
+const clipboardSync = createClipboardSyncController({
+  clipboard,
+  fetchClipboard: gamestream.fetchClipboard,
+  pushClipboard: gamestream.pushClipboard,
+  onLog: message => logDesktop(message)
+});
+let clipboardSyncSessionKey = '';
+let clipboardSyncTransitionId = 0;
+
+function syncClipboardLifecycle(reason = '') {
+  const phase = player.getState().phase;
+  const enabled = clientStore.getState().streamSettings.clipboardSync !== false;
+  const endpoint = activeRemoteSession?.endpoint || null;
+
+  if (phase === 'streaming' && enabled && endpoint) {
+    const key = `${activeRemoteSession.hostId || ''}|${endpoint.host}|${endpoint.httpsPort}|${endpoint.hostHeader || ''}`;
+    if (clipboardSync.isActive() && clipboardSyncSessionKey === key) return;
+    clipboardSyncTransitionId += 1;
+    const token = clipboardSyncTransitionId;
+    clipboardSyncSessionKey = key;
+    void ensureClientIdentity().then(identity => {
+      if (token !== clipboardSyncTransitionId) return;
+      if (player.getState().phase !== 'streaming') return;
+      if (clientStore.getState().streamSettings.clipboardSync === false) return;
+      if (!activeRemoteSession?.endpoint) return;
+      clipboardSync.start({ endpoint: activeRemoteSession.endpoint, identity });
+    }).catch(error => {
+      if (token === clipboardSyncTransitionId) {
+        clipboardSyncSessionKey = '';
+        logDesktop(`clipboard sync failed to start: ${error?.message || error}`);
+      }
+    });
+    return;
+  }
+
+  clipboardSyncTransitionId += 1;
+  clipboardSyncSessionKey = '';
+  clipboardSync.stop(reason);
+}
+
 const player = createPlayerController({
   binaryPath: playerBinary,
   getLanguage: () => preferences.language,
@@ -149,6 +190,7 @@ const player = createPlayerController({
         void networkRouter.clearTarget(prevProviderId).catch(() => {});
       }
     }
+    syncClipboardLifecycle('stream_phase_changed');
     publish();
   }
 });
@@ -806,6 +848,7 @@ const quitGuard = createQuitGuard({
       {name: 'powerMonitor', run: () => unregisterPowerMonitor()},
       {name: 'activePairAbort', run: () => activePairAbort?.abort()},
       {name: 'lanDiscovery', run: () => lanDiscovery.stop()},
+      {name: 'clipboardSync', run: () => syncClipboardLifecycle('app_quit')},
       {name: 'player', run: () => player.teardown()},
       {name: 'host', run: () => host.stop()},
       {name: 'networkRouter', run: () => networkRouter.teardown()},
@@ -1272,6 +1315,7 @@ function registerIpc() {
       logDesktop(`stopping remote stream cancelRemote=${Boolean(value?.cancelRemote)}`);
       const current = activeRemoteSession;
       activeRemoteSession = null;
+      syncClipboardLifecycle('stream_stopped');
       try {
         await player.stop();
         if (value?.cancelRemote && current?.endpoint) {
@@ -1297,6 +1341,9 @@ function registerIpc() {
       }
       if (typeof patch?.showStatsOverlay === 'boolean' && player.getState().phase !== 'idle') {
         await player.setStatsOverlay(patch.showStatsOverlay).catch(() => {});
+      }
+      if (typeof patch?.clipboardSync === 'boolean') {
+        syncClipboardLifecycle(patch.clipboardSync ? '' : 'client_toggle_off');
       }
       return state();
     },

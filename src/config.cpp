@@ -880,6 +880,7 @@ namespace config {
     0,  // packetsize
     true,  // dscp_tagging
     true,  // adaptive_streaming
+    true,  // clipboard_sync
   };
 
   /**
@@ -1965,6 +1966,7 @@ namespace config {
     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
     bool_f(vars, "dscp_tagging", stream.dscp_tagging);
     bool_f(vars, "adaptive_streaming", stream.adaptive_streaming);
+    bool_f(vars, "clipboard_sync", stream.clipboard_sync);
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__

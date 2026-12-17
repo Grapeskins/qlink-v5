@@ -495,6 +495,13 @@
                     </div>
                     <label class="switch-label"><input type="checkbox" id="adaptive-streaming" name="adaptiveStreaming" checked><span data-i18n="enabled">启用</span></label>
                   </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="setting-title"><label for="clipboard-sync" data-i18n="clipboardSync">双向剪贴板同步</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clipboardSyncTip">?</span></div>
+                      <p data-i18n="clipboardSyncHelp">串流时在主机与已连接客户端之间自动同步剪贴板文本。</p>
+                    </div>
+                    <label class="switch-label"><input type="checkbox" id="clipboard-sync" name="clipboardSync" checked><span data-i18n="enabled">启用</span></label>
+                  </div>
                   <div class="form-actions settings-section-actions">
                     <button type="submit" class="button primary" id="save-settings" disabled data-i18n="saveAndApply">保存并应用</button>
                     <p id="stream-feedback" class="muted" role="status" data-i18n="startServiceForSettings">启动服务后可读取和修改主机编码设置。</p>
@@ -579,6 +586,10 @@
               <div class="setting-row">
                 <div><div class="setting-title"><label for="client-capture-keys" data-i18n="clientCaptureKeys">捕获系统快捷键</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientCaptureKeysTip">?</span></div><p data-i18n="clientCaptureKeysHelp">让串流窗口将可捕获的系统快捷键发送给远端电脑。</p></div>
                 <label class="switch-label"><input type="checkbox" id="client-capture-keys" name="captureSystemKeys"><span data-i18n="enabled">启用</span></label>
+              </div>
+              <div class="setting-row">
+                <div><div class="setting-title"><label for="client-clipboard-sync" data-i18n="clientClipboardSync">双向剪贴板同步</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientClipboardSyncTip">?</span></div><p data-i18n="clientClipboardSyncHelp">串流时在本机与远端主机之间自动同步复制的文本（支持串流中实时开关）。</p></div>
+                <label class="switch-label"><input type="checkbox" id="client-clipboard-sync" name="clipboardSync" checked><span data-i18n="enabled">启用</span></label>
               </div>
               <div class="setting-row">
                 <div><div class="setting-title"><label for="client-mouse-mode" data-i18n="clientMouseMode">鼠标模式</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientMouseModeTip">?</span></div><p data-i18n="clientMouseModeHelp">相对模式适合游戏与全屏操作，绝对模式贴合桌面指针。</p></div>

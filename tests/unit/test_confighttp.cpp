@@ -2547,3 +2547,48 @@ TEST_F(ConfigHttpTest, ConfigEndpointRoundTripsEncodingQualityPresetAndAdaptiveS
   EXPECT_EQ(cfg_json.at("encoding_quality_preset"), "high_quality");
   EXPECT_EQ(cfg_json.at("adaptive_streaming"), "disabled");
 }
+
+/**
+ * @brief Verify `/api/config` persists `clipboard_sync` and updates `config::stream.clipboard_sync` immediately.
+ */
+TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesClipboardSyncToggle) {
+  const auto original_config_file = config::sunshine.config_file;
+  const bool original_clipboard_sync = config::stream.clipboard_sync;
+  const auto temp_config_file = std::filesystem::temp_directory_path() / "sunshine_test_clipboard_config.conf";
+  auto cleanup = util::fail_guard([&] {
+    config::sunshine.config_file = original_config_file;
+    config::stream.clipboard_sync = original_clipboard_sync;
+    std::error_code ec;
+    std::filesystem::remove(temp_config_file, ec);
+  });
+
+  {
+    std::ofstream out(temp_config_file);
+    ASSERT_TRUE(out.good());
+  }
+  config::sunshine.config_file = temp_config_file.string();
+  config::stream.clipboard_sync = true;
+
+  const auto headers = authenticated_json_headers();
+  const auto disable_resp = client->request(
+    "POST",
+    "/api/config",
+    nlohmann::json {{"clipboard_sync", "disabled"}}.dump(),
+    headers
+  );
+  ASSERT_EQ(disable_resp->status_code, "200 OK");
+  EXPECT_FALSE(config::stream.clipboard_sync);
+
+  const auto get_disabled = client->request("GET", "/api/config", "", headers);
+  ASSERT_EQ(get_disabled->status_code, "200 OK");
+  EXPECT_EQ(nlohmann::json::parse(get_disabled->content.string()).at("clipboard_sync"), "disabled");
+
+  const auto enable_resp = client->request(
+    "POST",
+    "/api/config",
+    nlohmann::json {{"encoder", "auto"}}.dump(),
+    headers
+  );
+  ASSERT_EQ(enable_resp->status_code, "200 OK");
+  EXPECT_TRUE(config::stream.clipboard_sync);
+}

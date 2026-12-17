@@ -192,6 +192,12 @@
       'Sends OS shortcuts like Alt+Tab / Win / Cmd to the remote computer when focused. You can always press Ctrl+Alt+Shift+Q to quit or Ctrl+Alt+Shift+Z to release mouse capture.',
       '开启后会将 Alt+Tab、Win/Cmd 等系统组合键发送到远端电脑。任何时候都可按 Ctrl+Alt+Shift+Q 退出串流，或按 Ctrl+Alt+Shift+Z 释放鼠标。'
     ],
+    clientClipboardSync: ['Bidirectional clipboard sync', '双向剪贴板同步'],
+    clientClipboardSyncHelp: ['Automatically sync copied UTF-8 text between this device and the remote host while streaming (live-toggleable mid-stream).', '串流时在本机与远端主机之间自动同步复制的文本（支持串流中实时开关）。'],
+    clientClipboardSyncTip: [
+      'Syncs newly copied plain text (up to 1 MiB) over the paired HTTPS channel while streaming. Pre-existing clipboards are never overwritten on connect, and password-manager concealed entries are skipped.',
+      '串流时通过已配对加密 HTTPS 通道双向同步新复制的纯文本（最大 1 MiB）。连接瞬间不会覆盖双方原有剪贴板，并自动跳过密码管理器的隐藏敏感内容。'
+    ],
     clientMouseMode: ['Mouse mode', '鼠标模式'],
     clientMouseModeHelp: ['Relative works best for games; absolute aligns with desktop cursor.', '相对模式适合游戏与全屏操作，绝对模式贴合桌面指针。'],
     clientMouseModeTip: [
@@ -332,6 +338,9 @@
     adaptiveStreaming: ['Adaptive streaming', '自适应串流'],
     adaptiveStreamingHelp: ['Automatically adapts error correction and bitrate to network conditions.', '根据网络波动自动调节纠错与码率。'],
     adaptiveStreamingTip: ['Dynamically adjusts forward error correction (FEC) and video bitrate when packet loss or jitter occurs, reducing stutter and freezes over Wi-Fi or remote Tailscale links.', '检测到网络丢包或抖动时动态调整前向纠错（FEC）比例和输出码率，显著减少 Wi-Fi 或公网远程串流时的卡顿与花屏。'],
+    clipboardSync: ['Bidirectional clipboard sync', '双向剪贴板同步'],
+    clipboardSyncHelp: ['Automatically sync clipboard text between this host and connected clients during active streams.', '串流时在主机与已连接客户端之间自动同步剪贴板文本。'],
+    clipboardSyncTip: ['Allows only the currently streaming paired client to read and write UTF-8 clipboard text over mTLS HTTPS. Disabling immediately blocks all clipboard access without reading the OS pasteboard, and password-manager concealed items are always skipped.', '仅允许当前正在串流的已配对客户端通过 mTLS HTTPS 双向同步 UTF-8 剪贴板文本。关闭后会立即拒绝所有剪贴板请求且不访问系统剪贴板，密码管理器标记的敏感条目也会始终被跳过。'],
     automatic: ['Automatic', '自动'],
     softwareEncoding: ['Software encoding', '软件编码'],
     bitrateLimit: ['Bitrate limit', '码率上限'],

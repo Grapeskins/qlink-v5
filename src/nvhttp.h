@@ -28,6 +28,12 @@
 // local includes
 #include "crypto.h"
 
+#ifdef SUNSHINE_TESTS
+namespace clipboard_sync {
+  class service;
+}  // namespace clipboard_sync
+#endif
+
 /**
  * @brief Contains all the functions and variables related to the nvhttp (GameStream) server.
  */
@@ -451,6 +457,7 @@ namespace nvhttp {
      * @param handler_scope Receives the scope runner that prevents destruction during callbacks.
      * @param report_verified_client Whether to use production pairing authorization and expose the current test peer's UUID.
      * @param file_transfer_settings Temporary Windows file transfer settings for protocol tests, if provided.
+     * @param clipboard_service Optional injected clipboard service for protocol tests; defaults to the global service.
      * @return HTTPS server ready for test endpoint configuration.
      */
     std::unique_ptr<SimpleWeb::ServerBase<SunshineHTTPS>> make_https_server(
@@ -458,7 +465,8 @@ namespace nvhttp {
       const std::string &private_key_file,
       std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
       bool report_verified_client = false,
-      const std::filesystem::path &file_transfer_settings = {}
+      const std::filesystem::path &file_transfer_settings = {},
+      std::shared_ptr<clipboard_sync::service> clipboard_service = {}
     );
 
     /**

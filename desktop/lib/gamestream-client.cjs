@@ -95,7 +95,10 @@ function requestGameStream({
   protocol,
   host,
   port,
+  method = 'GET',
   path: reqPath,
+  headers: extraHeaders = null,
+  body = undefined,
   identity,
   serverCertPem = '',
   hostHeader = '',
@@ -105,8 +108,14 @@ function requestGameStream({
   return new Promise((resolve, reject) => {
     const isHttps = protocol === 'https';
     const transport = isHttps ? https : http;
-    const headers = { Connection: 'close' };
+    const headers = { Connection: 'close', ...(extraHeaders || {}) };
     if (hostHeader) headers.Host = hostHeader;
+    const payload = body === undefined || body === null
+      ? undefined
+      : (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8'));
+    if (payload !== undefined) {
+      headers['Content-Length'] = payload.length;
+    }
 
     let expectedCert = null;
     if (isHttps && serverCertPem) {
@@ -122,7 +131,7 @@ function requestGameStream({
       hostname: host,
       port,
       path: reqPath,
-      method: 'GET',
+      method,
       headers,
       timeout: timeoutMs,
       ...(isHttps
@@ -162,6 +171,7 @@ function requestGameStream({
       res.on('end', () => {
         resolve({
           httpStatus: res.statusCode || 0,
+          headers: res.headers || {},
           body: Buffer.concat(chunks).toString('utf8')
         });
       });
@@ -188,7 +198,7 @@ function requestGameStream({
     req.on('close', () => {
       signal?.removeEventListener('abort', onAbort);
     });
-    req.end();
+    req.end(payload);
   });
 }
 
@@ -562,6 +572,8 @@ async function fetchStreamModes(endpoint, identity, options = {}) {
     version: 0,
     joinCurrent: false,
     manualVideoVersion: 0,
+    clipboardVersion: 0,
+    clipboardEnabled: false,
     modes: [{ id: 'primary', available: true, reason: '' }]
   };
   const ep = normalizeEndpoint(endpoint);
@@ -615,7 +627,70 @@ async function fetchStreamModes(endpoint, identity, options = {}) {
     version: Number(root.attrs.version || 1) || 1,
     joinCurrent: root.attrs.join_current === '1',
     manualVideoVersion: Number(root.attrs.manual_video_version || 0) || 0,
+    clipboardVersion: Number(root.attrs.clipboard_version || 0) || 0,
+    clipboardEnabled: root.attrs.clipboard_enabled === '1' || root.attrs.clipboard_enabled === 'true',
     modes: modes.length ? modes : fallback.modes
+  };
+}
+
+function parseJsonOrNull(body) {
+  if (!body) return null;
+  try {
+    const parsed = JSON.parse(body);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchClipboard(endpoint, identity, options = {}) {
+  const ep = normalizeEndpoint(endpoint);
+  const query = buildQuery({
+    since: options.since !== undefined && options.since !== null ? options.since : undefined,
+    meta_only: options.metaOnly ? 1 : undefined
+  });
+  const reqPath = query ? `/sidelantern/v1/clipboard?${query}` : '/sidelantern/v1/clipboard';
+  const res = await requestGameStream({
+    protocol: 'https',
+    host: ep.host,
+    port: ep.httpsPort,
+    method: 'GET',
+    path: reqPath,
+    identity,
+    serverCertPem: ep.serverCertPem,
+    hostHeader: ep.hostHeader,
+    timeoutMs: options.timeoutMs ?? 5000,
+    signal: options.signal
+  });
+  return {
+    httpStatus: res.httpStatus,
+    headers: res.headers,
+    data: res.httpStatus === 304 ? null : parseJsonOrNull(res.body)
+  };
+}
+
+async function pushClipboard(endpoint, identity, text, options = {}) {
+  const ep = normalizeEndpoint(endpoint);
+  const res = await requestGameStream({
+    protocol: 'https',
+    host: ep.host,
+    port: ep.httpsPort,
+    method: 'PUT',
+    path: '/sidelantern/v1/clipboard',
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8'
+    },
+    body: JSON.stringify({ text: String(text) }),
+    identity,
+    serverCertPem: ep.serverCertPem,
+    hostHeader: ep.hostHeader,
+    timeoutMs: options.timeoutMs ?? 5000,
+    signal: options.signal
+  });
+  return {
+    httpStatus: res.httpStatus,
+    headers: res.headers,
+    data: parseJsonOrNull(res.body)
   };
 }
 
@@ -735,12 +810,14 @@ module.exports = {
   aes128EcbEncrypt,
   cancelApp,
   fetchAppList,
+  fetchClipboard,
   fetchServerInfo,
   fetchStreamModes,
   genAesKey,
   launchApp,
   pairHost,
   parseRootXml,
+  pushClipboard,
   resumeApp,
   unpairHost
 };

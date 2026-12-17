@@ -197,7 +197,7 @@ TEST_F(ClientAuthorizationTest, InterleavedHttpsRequestsUseTheirOwnPairedIdentit
     SimpleWeb::Client<SimpleWeb::HTTPS> upload {address, false, (directory / "second.cert").string(), (directory / "second.key").string()};
     upload.config.timeout = upload.config.timeout_connect = 2;
     // An oversized Content-Length must be rejected before the client sends its body.
-    const SimpleWeb::CaseInsensitiveMultimap headers {{"Content-Length", "65537"}, {"Expect", "100-continue"}};
+    const SimpleWeb::CaseInsensitiveMultimap headers {{"Content-Length", "2097153"}, {"Expect", "100-continue"}};
     try {
       const auto oversized = upload.request("POST", "/sidelantern/v1/manual-video", std::string {}, headers);
       EXPECT_TRUE(oversized->status_code.starts_with("413 "));
