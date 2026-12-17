@@ -134,3 +134,15 @@
 "easytier.footer.peers" = "点击在线主机即可直接通过 EasyTier 连接或配对。";
 "status.online_easytier_relay" = "在线 · EasyTier 中继";
 "status.online_easytier_relay_node" = "在线 · 中继 (%@)";
+"app_settings.title" = "应用设置";
+"app_settings.section.language" = "语言";
+"app_settings.language.system" = "跟随系统";
+"app_settings.language.zh_hans" = "简体中文";
+"app_settings.language.en" = "English";
+"app_settings.language.footer" = "切换后立即生效，部分系统控件将在下次启动时生效。";
+"app_settings.section.about" = "关于";
+"app_settings.about.app" = "应用";
+"app_settings.about.version" = "版本号";
+"app_settings.about.commit" = "Commit 版本";
+"app_settings.about.footer" = "轻点版本号或 Commit 版本可复制构建信息。";
+"app_settings.about.copied" = "已复制：%@";

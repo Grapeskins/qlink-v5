@@ -10,6 +10,7 @@
 #if !TARGET_OS_TV
 #import "SceneDelegate.h"
 #import "SLKeyboardFrameTracker.h"
+#import "SLLanguageManager.h"
 #import "SWRevealViewController.h"
 #endif
 
@@ -29,6 +30,7 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
 #if !TARGET_OS_TV
+    [SLLanguageManager installBundleOverrideIfNeeded];
     [SLKeyboardFrameTracker sharedTracker];
     UIApplicationShortcutItem* shortcut = [launchOptions valueForKey:UIApplicationLaunchOptionsShortcutItemKey];
     if (shortcut != nil) {

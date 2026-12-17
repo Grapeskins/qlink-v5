@@ -81,6 +81,8 @@
 		AABB00202026121700000009 /* SLEasyTierProvider.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00202026121700000008 /* SLEasyTierProvider.m */; };
 		AABB0020202612170000000C /* SLEasyTierViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB0020202612170000000B /* SLEasyTierViewController.m */; };
 		AABB0020202612170000000E /* EasytierMobile.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = AABB0020202612170000000D /* EasytierMobile.xcframework */; };
+		AABB00212026121800000003 /* SLLanguageManager.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00212026121800000002 /* SLLanguageManager.m */; };
+		AABB00212026121800000006 /* SLAppSettingsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00212026121800000005 /* SLAppSettingsViewController.m */; };
 		AABB00182026121100000003 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
 		AABB00182026121100000004 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
 		AABB00182026121100000007 /* OnScreenControlsEditorView.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000006 /* OnScreenControlsEditorView.m */; };
@@ -336,6 +338,10 @@
 		AABB0020202612170000000A /* SLEasyTierViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLEasyTierViewController.h; sourceTree = "<group>"; };
 		AABB0020202612170000000B /* SLEasyTierViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLEasyTierViewController.m; sourceTree = "<group>"; };
 		AABB0020202612170000000D /* EasytierMobile.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = EasytierMobile.xcframework; path = Frameworks/EasytierMobile.xcframework; sourceTree = "<group>"; };
+		AABB00212026121800000001 /* SLLanguageManager.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLLanguageManager.h; sourceTree = "<group>"; };
+		AABB00212026121800000002 /* SLLanguageManager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLLanguageManager.m; sourceTree = "<group>"; };
+		AABB00212026121800000004 /* SLAppSettingsViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLAppSettingsViewController.h; sourceTree = "<group>"; };
+		AABB00212026121800000005 /* SLAppSettingsViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLAppSettingsViewController.m; sourceTree = "<group>"; };
 		CC432DA58B6CA386C4081E0B /* RemoteFilesViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; name = RemoteFilesViewController.m; path = ViewControllers/RemoteFilesViewController.m; sourceTree = "<group>"; };
 		D4746EEA1CBC740C006FB401 /* Moonlight-Bridging-Header.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; name = "Moonlight-Bridging-Header.h"; path = "Input/Moonlight-Bridging-Header.h"; sourceTree = "<group>"; };
 		D757BF8AFCB4D07230333F8E /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Devices.strings; sourceTree = "<group>"; };
@@ -733,6 +739,8 @@
 				FB89462219F646E200339C8A /* Utils.m */,
 				FBD1C8E01A8AD69E00C6703C /* Logger.h */,
 				FBD1C8E11A8AD71400C6703C /* Logger.m */,
+				AABB00212026121800000001 /* SLLanguageManager.h */,
+				AABB00212026121800000002 /* SLLanguageManager.m */,
 			);
 			path = Utility;
 			sourceTree = "<group>";
@@ -750,6 +758,8 @@
 				AABB00172026120800000008 /* TailscaleViewController.m */,
 				AABB0020202612170000000A /* SLEasyTierViewController.h */,
 				AABB0020202612170000000B /* SLEasyTierViewController.m */,
+				AABB00212026121800000004 /* SLAppSettingsViewController.h */,
+				AABB00212026121800000005 /* SLAppSettingsViewController.m */,
 				FBD3495119FF36FB002D2A60 /* SWRevealViewController.h */,
 				FBD3495219FF36FB002D2A60 /* SWRevealViewController.m */,
 				FB89462419F646E200339C8A /* MainFrameViewController.h */,
@@ -935,6 +945,7 @@
 				FB290CEA19B2C406004C83CF /* Sources */,
 				FB290CEB19B2C406004C83CF /* Frameworks */,
 				FB290CEC19B2C406004C83CF /* Resources */,
+				AABB00212026121800000007 /* Inject Git Commit into Info.plist */,
 			);
 			buildRules = (
 			);
@@ -1091,6 +1102,25 @@
 			shellPath = /bin/sh;
 			shellScript = "\"${SRCROOT}/scripts/fetch-easytier-mobile.sh\"\n";
 		};
+		AABB00212026121800000007 /* Inject Git Commit into Info.plist */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Inject Git Commit into Info.plist";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "PLIST=\"${TARGET_BUILD_DIR}/${INFOPLIST_PATH}\"\nif [ -f \"$PLIST\" ]; then\n  COMMIT=\"$(git -C \"${SRCROOT}\" rev-parse --short HEAD 2>/dev/null || echo unknown)\"\n  if [ \"$COMMIT\" != \"unknown\" ] && [ -n \"$(git -C \"${SRCROOT}\" status --porcelain --untracked-files=no 2>/dev/null)\" ]; then\n    COMMIT=\"${COMMIT}-dirty\"\n  fi\n  /usr/libexec/PlistBuddy -c \"Set :SLGitCommit ${COMMIT}\" \"$PLIST\" 2>/dev/null || /usr/libexec/PlistBuddy -c \"Add :SLGitCommit string ${COMMIT}\" \"$PLIST\"\nfi\n";
+		};
 /* End PBXShellScriptBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
@@ -1184,6 +1214,8 @@
 				AABB00202026121700000006 /* SLEasyTierManager.m in Sources */,
 				AABB00202026121700000009 /* SLEasyTierProvider.m in Sources */,
 				AABB0020202612170000000C /* SLEasyTierViewController.m in Sources */,
+				AABB00212026121800000003 /* SLLanguageManager.m in Sources */,
+				AABB00212026121800000006 /* SLAppSettingsViewController.m in Sources */,
 				AABB00092026112000000003 /* ManualVideoController.m in Sources */,
 				AABB00032026112000000003 /* SettingsChoiceView.m in Sources */,
 				AABB00022026112000000003 /* SceneDelegate.m in Sources */,

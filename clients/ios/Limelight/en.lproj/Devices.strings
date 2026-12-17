@@ -134,3 +134,15 @@
 "easytier.footer.peers" = "Tap an online host to connect or pair directly over EasyTier.";
 "status.online_easytier_relay" = "Online · EasyTier Relay";
 "status.online_easytier_relay_node" = "Online · Relay (%@)";
+"app_settings.title" = "App Settings";
+"app_settings.section.language" = "Language";
+"app_settings.language.system" = "Follow System";
+"app_settings.language.zh_hans" = "简体中文";
+"app_settings.language.en" = "English";
+"app_settings.language.footer" = "Switches in-app text immediately. System controls update on next launch.";
+"app_settings.section.about" = "About";
+"app_settings.about.app" = "App";
+"app_settings.about.version" = "Version";
+"app_settings.about.commit" = "Commit";
+"app_settings.about.footer" = "Tap Version or Commit to copy build info.";
+"app_settings.about.copied" = "Copied: %@";

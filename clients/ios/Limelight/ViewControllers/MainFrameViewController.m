@@ -33,6 +33,8 @@
 #import "SLEasyTierManager.h"
 #import "SLEasyTierProvider.h"
 #import "SLEasyTierViewController.h"
+#import "SLAppSettingsViewController.h"
+#import "SLLanguageManager.h"
 #import "StreamModesResponse.h"
 #import "SideLanternNavigationController.h"
 #import "SettingsViewController.h"
@@ -204,6 +206,22 @@ static NSMutableSet* hostList;
     };
     UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:controller];
     [[self activeViewController] presentViewController:navigation animated:YES completion:nil];
+}
+
+- (void)openAppSettings {
+    UIViewController *presenter = [self activeViewController];
+    if (presenter == nil || presenter.presentedViewController != nil) return;
+    SLAppSettingsViewController *controller = [[SLAppSettingsViewController alloc] init];
+    SideLanternNavigationController *navigation = [[SideLanternNavigationController alloc] initWithRootViewController:controller];
+    navigation.modalPresentationStyle = UIModalPresentationPageSheet;
+    if (@available(iOS 15.0, *)) {
+        UISheetPresentationController *sheet = navigation.sheetPresentationController;
+        if (sheet != nil) {
+            sheet.detents = @[UISheetPresentationControllerDetent.largeDetent];
+            sheet.prefersGrabberVisible = YES;
+        }
+    }
+    [presenter presentViewController:navigation animated:YES completion:nil];
 }
 
 - (void)connectToEasyTierPeer:(SLEasyTierPeer *)peer loopbackAddress:(NSString *)loopbackAddress {
@@ -451,6 +469,7 @@ static NSMutableSet* hostList;
         [controller->_deviceBrowser showHost:host allApps:YES];
     };
     _deviceBrowser.openRemoteAccess = ^{ [weakSelf openRemoteAccess]; };
+    _deviceBrowser.onTapAppSettings = ^{ [weakSelf openAppSettings]; };
     _deviceBrowser.backToHosts = ^{ [weakSelf showHostSelectionView]; };
     [SLNetworkRouter.sharedRouter registerProvider:SLTailscaleProvider.sharedProvider];
     [SLNetworkRouter.sharedRouter registerProvider:SLEasyTierProvider.sharedProvider];
@@ -2065,6 +2084,15 @@ static NSMutableSet* hostList;
         [self updateHosts];
     }
 }
+
+- (void)handleLanguageDidChange {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handleLanguageDidChange]; });
+        return;
+    }
+    [self updateTitle];
+    [self updateHosts];
+}
 #endif
 
 -(void)handlePendingShortcutAction
@@ -2164,6 +2192,10 @@ static NSMutableSet* hostList;
     [[NSNotificationCenter defaultCenter] addObserver: self
                                              selector: @selector(handleEasyTierStateChanged)
                                                  name: SLEasyTierManagerDidUpdateStateNotification
+                                               object: nil];
+    [[NSNotificationCenter defaultCenter] addObserver: self
+                                             selector: @selector(handleLanguageDidChange)
+                                                 name: SLLanguageDidChangeNotification
                                                object: nil];
 #endif
 }
