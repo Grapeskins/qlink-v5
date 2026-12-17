@@ -9,3 +9,9 @@
 
 /releases.js
   Cache-Control: public, max-age=300
+
+/app.js
+  Cache-Control: public, max-age=300
+
+/styles.css
+  Cache-Control: public, max-age=300
