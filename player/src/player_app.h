@@ -7,7 +7,12 @@
 #include "audio_player.h"
 #include "input_map.h"
 #include "ipc.h"
+#include "macos_key_capture_logic.h"
 #include "video_decoder.h"
+
+#if defined(__APPLE__)
+  #include "macos_key_capture.h"
+#endif
 
 #include <array>
 #include <atomic>
@@ -77,6 +82,7 @@ namespace sidelantern::player {
       std::mutex sdl_mutex;  ///< Serializes `SDL_PushEvent` calls against `SDL_Quit` teardown.
       bool sdl_alive = false;  ///< `true` while SDL is initialized and safe for `SDL_PushEvent`.
       uint32_t sdl_wake_event = 0;  ///< Registered SDL user event ID for waking main loop.
+      uint32_t sdl_captured_key_event = 0;  ///< Registered SDL user event ID for tap-captured macOS keys.
       std::shared_ptr<IpcEmitter> emitter;  ///< Thread-safe stdout NDJSON emitter.
     };
 
@@ -101,6 +107,17 @@ namespace sidelantern::player {
      * @param shared Shared IPC state containing the registered SDL event type.
      */
     static void push_sdl_wake_event(const std::shared_ptr<SharedIpcState> &shared);
+
+    /**
+     * @brief Enqueue an intercepted macOS keyboard event onto the main-thread SDL event queue.
+     *
+     * @param shared Shared IPC state containing SDL liveness guard and custom event type.
+     * @param key_event Intercepted key payload from `MacosKeyCapture`.
+     */
+    static void push_sdl_captured_key_event(
+      const std::shared_ptr<SharedIpcState> &shared,
+      const CapturedKeyEvent &key_event
+    );
 
     /**
      * @brief Background reader loop parsing NDJSON commands from stdin.
@@ -147,6 +164,13 @@ namespace sidelantern::player {
     void handle_sdl_event(const SDL_Event &event);
 
     /**
+     * @brief Process a keyboard event captured by the macOS `CGEventTap` on the main thread.
+     *
+     * @param key_ev Unpacked captured key payload.
+     */
+    void handle_captured_key_event(const CapturedKeyEvent &key_ev);
+
+    /**
      * @brief Apply keyboard grab and relative mouse mode based on current capture state.
      */
     void apply_input_grab();
@@ -172,6 +196,36 @@ namespace sidelantern::player {
      * @brief Release all keys currently held down on the remote host.
      */
     void release_pressed_keys();
+
+    /**
+     * @brief Check and execute any built-in `Ctrl+Alt+Shift+<key>` local player hotkey.
+     *
+     * @param scancode Pressed physical key scancode.
+     * @param effective_mod Combined active SDL `SDL_KMOD_*` modifier bitmask.
+     * @return `true` if a local hotkey was handled and should not be forwarded to the host.
+     */
+    bool handle_local_hotkey(SDL_Scancode scancode, uint16_t effective_mod);
+
+    /**
+     * @brief Forward a key-down or key-up transition to the remote host and update `pressed_keys_`.
+     *
+     * @param scancode Physical SDL key scancode.
+     * @param is_down `true` for key press, `false` for key release.
+     * @param sdl_mod Active SDL `SDL_KMOD_*` modifier bitmask.
+     */
+    void send_key_event(SDL_Scancode scancode, bool is_down, uint16_t sdl_mod);
+
+    /**
+     * @brief Ensure modifiers reported in `sdl_mod` are pressed on the remote host before a captured chord key.
+     *
+     * @param sdl_mod Active SDL `SDL_KMOD_*` modifier bitmask from the intercepted event.
+     */
+    void sync_missing_modifiers_down(uint16_t sdl_mod);
+
+    /**
+     * @brief Emit a complete paired `VK_CAPITAL` key-down and key-up pulse without tracking it as held.
+     */
+    void send_capslock_tap_pulse();
 
     /**
      * @brief Announce all pre-connected game controllers to the host once streaming begins.
@@ -256,11 +310,17 @@ namespace sidelantern::player {
     DecodedFrame render_frame_;  ///< Main-thread reusable frame buffer.
     bool sdl_initialized_ = false;  ///< `true` when `SDL_Init` succeeded.
     uint32_t sdl_wake_event_ = 0;  ///< Main-thread cached SDL wake event ID.
+    uint32_t sdl_captured_key_event_ = 0;  ///< Main-thread cached SDL event ID for tap-captured macOS keys.
 
     bool capture_system_keys_ = false;  ///< Current `captureSystemKeys` setting.
     bool show_stats_overlay_ = false;  ///< Current `showStatsOverlay` HUD visibility flag.
     bool absolute_mouse_mode_ = false;  ///< `true` when configured for absolute mouse mode.
     bool mouse_captured_ = false;  ///< Current relative mouse capture toggle.
+    bool window_focused_ = false;  ///< `true` while the SDL player window holds input focus.
+#if defined(__APPLE__)
+    std::unique_ptr<MacosKeyCapture> macos_key_capture_;  ///< Native macOS `CGEventTap` shortcut/CapsLock capture.
+    bool macos_key_capture_attempted_ = false;  ///< Ensures Accessibility warning is only triggered once per session.
+#endif
     float rel_mouse_x_acc_ = 0.0f;  ///< Sub-pixel fractional X delta accumulator for relative mouse motion.
     float rel_mouse_y_acc_ = 0.0f;  ///< Sub-pixel fractional Y delta accumulator for relative mouse motion.
     bool initial_grab_applied_ = false;  ///< Ensures auto-capture runs only once on stream start.

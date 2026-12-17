@@ -4,10 +4,15 @@
  */
 #include "input_map.h"
 #include "ipc.h"
+#include "macos_key_capture_logic.h"
 #include "player_app.h"
 #include "stats_overlay.h"
 #include "stream_config.h"
 #include "video_decoder.h"
+
+#if defined(__APPLE__)
+  #include "macos_key_capture.h"
+#endif
 
 #include <array>
 #include <cstring>
@@ -15,6 +20,7 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -931,6 +937,447 @@ namespace {
     CHECK(lines_hdr[1] == "CODEC  HEVC 10B HDR (HW)  22.5 MBPS");
   }
 
+  /**
+   * @brief Verify macOS CGKeyCode/CGEventFlags translation, system-shortcut interception rules,
+   *        key-up consistency tracking, capture activation truth table, and CapsLock tap handling.
+   */
+  void test_macos_key_capture_logic() {
+    // 1. Keycode -> SDL_Scancode mapping across ANSI/ISO/Apple keys.
+    CHECK(macos_keycode_to_sdl_scancode(0x00) == SDL_SCANCODE_A);
+    CHECK(macos_keycode_to_sdl_scancode(0x0B) == SDL_SCANCODE_B);
+    CHECK(macos_keycode_to_sdl_scancode(0x08) == SDL_SCANCODE_C);
+    CHECK(macos_keycode_to_sdl_scancode(0x06) == SDL_SCANCODE_Z);
+    CHECK(macos_keycode_to_sdl_scancode(0x1D) == SDL_SCANCODE_0);
+    CHECK(macos_keycode_to_sdl_scancode(0x12) == SDL_SCANCODE_1);
+    CHECK(macos_keycode_to_sdl_scancode(0x19) == SDL_SCANCODE_9);
+    CHECK(macos_keycode_to_sdl_scancode(0x31) == SDL_SCANCODE_SPACE);
+    CHECK(macos_keycode_to_sdl_scancode(0x30) == SDL_SCANCODE_TAB);
+    CHECK(macos_keycode_to_sdl_scancode(0x24) == SDL_SCANCODE_RETURN);
+    CHECK(macos_keycode_to_sdl_scancode(0x35) == SDL_SCANCODE_ESCAPE);
+    CHECK(macos_keycode_to_sdl_scancode(0x33) == SDL_SCANCODE_BACKSPACE);
+    CHECK(macos_keycode_to_sdl_scancode(0x75) == SDL_SCANCODE_DELETE);
+    CHECK(macos_keycode_to_sdl_scancode(0x39) == SDL_SCANCODE_CAPSLOCK);
+    CHECK(macos_keycode_to_sdl_scancode(0x37) == SDL_SCANCODE_LGUI);
+    CHECK(macos_keycode_to_sdl_scancode(0x36) == SDL_SCANCODE_RGUI);
+    CHECK(macos_keycode_to_sdl_scancode(0x38) == SDL_SCANCODE_LSHIFT);
+    CHECK(macos_keycode_to_sdl_scancode(0x3C) == SDL_SCANCODE_RSHIFT);
+    CHECK(macos_keycode_to_sdl_scancode(0x3A) == SDL_SCANCODE_LALT);
+    CHECK(macos_keycode_to_sdl_scancode(0x3D) == SDL_SCANCODE_RALT);
+    CHECK(macos_keycode_to_sdl_scancode(0x3B) == SDL_SCANCODE_LCTRL);
+    CHECK(macos_keycode_to_sdl_scancode(0x3E) == SDL_SCANCODE_RCTRL);
+    CHECK(macos_keycode_to_sdl_scancode(0x7B) == SDL_SCANCODE_LEFT);
+    CHECK(macos_keycode_to_sdl_scancode(0x7C) == SDL_SCANCODE_RIGHT);
+    CHECK(macos_keycode_to_sdl_scancode(0x7D) == SDL_SCANCODE_DOWN);
+    CHECK(macos_keycode_to_sdl_scancode(0x7E) == SDL_SCANCODE_UP);
+    CHECK(macos_keycode_to_sdl_scancode(0x73) == SDL_SCANCODE_HOME);
+    CHECK(macos_keycode_to_sdl_scancode(0x77) == SDL_SCANCODE_END);
+    CHECK(macos_keycode_to_sdl_scancode(0x74) == SDL_SCANCODE_PAGEUP);
+    CHECK(macos_keycode_to_sdl_scancode(0x79) == SDL_SCANCODE_PAGEDOWN);
+    CHECK(macos_keycode_to_sdl_scancode(0x7A) == SDL_SCANCODE_F1);
+    CHECK(macos_keycode_to_sdl_scancode(0x78) == SDL_SCANCODE_F2);
+    CHECK(macos_keycode_to_sdl_scancode(0x63) == SDL_SCANCODE_F3);
+    CHECK(macos_keycode_to_sdl_scancode(0x76) == SDL_SCANCODE_F4);
+    CHECK(macos_keycode_to_sdl_scancode(0x60) == SDL_SCANCODE_F5);
+    CHECK(macos_keycode_to_sdl_scancode(0x61) == SDL_SCANCODE_F6);
+    CHECK(macos_keycode_to_sdl_scancode(0x62) == SDL_SCANCODE_F7);
+    CHECK(macos_keycode_to_sdl_scancode(0x64) == SDL_SCANCODE_F8);
+    CHECK(macos_keycode_to_sdl_scancode(0x65) == SDL_SCANCODE_F9);
+    CHECK(macos_keycode_to_sdl_scancode(0x6D) == SDL_SCANCODE_F10);
+    CHECK(macos_keycode_to_sdl_scancode(0x67) == SDL_SCANCODE_F11);
+    CHECK(macos_keycode_to_sdl_scancode(0x6F) == SDL_SCANCODE_F12);
+    CHECK(macos_keycode_to_sdl_scancode(0x1B) == SDL_SCANCODE_MINUS);
+    CHECK(macos_keycode_to_sdl_scancode(0x18) == SDL_SCANCODE_EQUALS);
+    CHECK(macos_keycode_to_sdl_scancode(0x21) == SDL_SCANCODE_LEFTBRACKET);
+    CHECK(macos_keycode_to_sdl_scancode(0x1E) == SDL_SCANCODE_RIGHTBRACKET);
+    CHECK(macos_keycode_to_sdl_scancode(0x2A) == SDL_SCANCODE_BACKSLASH);
+    CHECK(macos_keycode_to_sdl_scancode(0x29) == SDL_SCANCODE_SEMICOLON);
+    CHECK(macos_keycode_to_sdl_scancode(0x27) == SDL_SCANCODE_APOSTROPHE);
+    CHECK(macos_keycode_to_sdl_scancode(0x2B) == SDL_SCANCODE_COMMA);
+    CHECK(macos_keycode_to_sdl_scancode(0x2F) == SDL_SCANCODE_PERIOD);
+    CHECK(macos_keycode_to_sdl_scancode(0x2C) == SDL_SCANCODE_SLASH);
+    CHECK(macos_keycode_to_sdl_scancode(0x32) == SDL_SCANCODE_GRAVE);
+    CHECK(macos_keycode_to_sdl_scancode(0x52) == SDL_SCANCODE_KP_0);
+    CHECK(macos_keycode_to_sdl_scancode(0x4C) == SDL_SCANCODE_KP_ENTER);
+    CHECK(macos_keycode_to_sdl_scancode(0xFFFF) == SDL_SCANCODE_UNKNOWN);
+
+    // 2. CGEventFlags -> SDL_Keymod conversion (both generic and left/right device masks).
+    CHECK(macos_flags_to_sdl_mod(0) == SDL_KMOD_NONE);
+    CHECK(macos_flags_to_sdl_mod(kMacosFlagCommand) == SDL_KMOD_LGUI);
+    CHECK(macos_flags_to_sdl_mod(kMacosFlagCommand | kMacosDeviceRightCommand) == SDL_KMOD_RGUI);
+    CHECK(macos_flags_to_sdl_mod(kMacosFlagShift | kMacosDeviceRightShift) == SDL_KMOD_RSHIFT);
+    CHECK(macos_flags_to_sdl_mod(kMacosFlagControl | kMacosDeviceRightControl) == SDL_KMOD_RCTRL);
+    CHECK(macos_flags_to_sdl_mod(kMacosFlagAlternate | kMacosDeviceRightAlternate) == SDL_KMOD_RALT);
+    CHECK(
+      macos_flags_to_sdl_mod(kMacosFlagCommand | kMacosFlagShift | kMacosFlagAlphaShift) ==
+      static_cast<uint16_t>(SDL_KMOD_LGUI | SDL_KMOD_LSHIFT | SDL_KMOD_CAPS)
+    );
+
+    // 3. System shortcut interception rules.
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_SPACE, SDL_KMOD_LGUI, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_TAB, SDL_KMOD_LGUI, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_TAB, SDL_KMOD_LGUI | SDL_KMOD_LSHIFT, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_Q, SDL_KMOD_LGUI, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_H, SDL_KMOD_LGUI, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_M, SDL_KMOD_LGUI, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_GRAVE, SDL_KMOD_RGUI, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_SPACE, SDL_KMOD_LCTRL, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_LEFT, SDL_KMOD_LCTRL, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_RIGHT, SDL_KMOD_RCTRL, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_UP, SDL_KMOD_LCTRL, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_DOWN, SDL_KMOD_LCTRL, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_F2, SDL_KMOD_LCTRL, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_TAB, SDL_KMOD_LALT, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_SPACE, SDL_KMOD_LALT, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_ESCAPE, SDL_KMOD_RALT, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_F3, SDL_KMOD_NONE, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_F4, SDL_KMOD_NONE, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_F11, SDL_KMOD_NONE, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_F12, SDL_KMOD_NONE, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_CAPSLOCK, SDL_KMOD_NONE, false));
+    CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_CAPSLOCK, SDL_KMOD_NONE, true));
+
+    // SideLantern local escape hotkeys must NEVER be swallowed (even if Command is held too).
+    const uint16_t escape_chord = SDL_KMOD_LCTRL | SDL_KMOD_LALT | SDL_KMOD_LSHIFT;
+    const uint16_t escape_with_gui = static_cast<uint16_t>(escape_chord | SDL_KMOD_LGUI);
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_Q, escape_chord, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_Z, escape_chord, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_F, escape_chord, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_S, escape_chord, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_Q, escape_with_gui, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_Z, escape_with_gui, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_F, escape_with_gui, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_S, escape_with_gui, false));
+
+    // Non-CapsLock FlagsChanged and normal typing must pass through untouched to SDL.
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_LGUI, SDL_KMOD_LGUI, true));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL, true));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_A, SDL_KMOD_NONE, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_SPACE, SDL_KMOD_NONE, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_A, SDL_KMOD_LSHIFT, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_RETURN, SDL_KMOD_NONE, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_C, SDL_KMOD_LCTRL, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_F1, SDL_KMOD_NONE, false));
+    CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_UNKNOWN, SDL_KMOD_LGUI, false));
+
+    // 4. Tap-intercepted KeyUp consistency when modifier is released before the main key.
+    {
+      TapInterceptedScancodeSet tracked;
+      // Cmd+Space Down intercepted -> Space marked.
+      CHECK(should_macos_tap_intercept_key(SDL_SCANCODE_SPACE, SDL_KMOD_LGUI, false));
+      tracked.mark(SDL_SCANCODE_SPACE);
+      CHECK(tracked.contains(SDL_SCANCODE_SPACE));
+      // User releases Cmd first; Space Up arrives with sdl_mod == 0.
+      CHECK(!should_macos_tap_intercept_key(SDL_SCANCODE_SPACE, SDL_KMOD_NONE, false));
+      CHECK(tracked.take(SDL_SCANCODE_SPACE));
+      CHECK(!tracked.contains(SDL_SCANCODE_SPACE));
+      CHECK(!tracked.take(SDL_SCANCODE_SPACE));
+
+      // Non-intercepted key Up must return false.
+      CHECK(!tracked.take(SDL_SCANCODE_A));
+      // Clear resets all pending tracked keys.
+      tracked.mark(SDL_SCANCODE_TAB);
+      tracked.mark(SDL_SCANCODE_F11);
+      tracked.clear();
+      CHECK(!tracked.contains(SDL_SCANCODE_TAB));
+      CHECK(!tracked.contains(SDL_SCANCODE_F11));
+      // Out-of-range / unknown scancodes are ignored safely.
+      tracked.mark(SDL_SCANCODE_UNKNOWN);
+      CHECK(!tracked.take(SDL_SCANCODE_UNKNOWN));
+    }
+
+    // 5. Exhaustive truth table for macos_should_capture_system_keys().
+    for (int mask = 0; mask < 32; ++mask) {
+      const bool streaming = (mask & 1) != 0;
+      const bool capture_system_keys = (mask & 2) != 0;
+      const bool window_focused = (mask & 4) != 0;
+      const bool absolute_mouse_mode = (mask & 8) != 0;
+      const bool mouse_captured = (mask & 16) != 0;
+      const bool expected = streaming && capture_system_keys && window_focused && (absolute_mouse_mode || mouse_captured);
+      CHECK(
+        macos_should_capture_system_keys(
+          streaming,
+          capture_system_keys,
+          window_focused,
+          absolute_mouse_mode,
+          mouse_captured
+        ) == expected
+      );
+    }
+
+    // 6. MacosCapsLockTracker edge cases (exactly 1 pulse per physical tap).
+    {
+      MacosCapsLockTracker tracker;
+      // Case A: Press+release pairs where AlphaShift stays latched across release.
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, false, kMacosFlagAlphaShift));
+      CHECK(tracker.on_event(false, false, true, true, 0));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+
+      // Case B: Toggle-only FlagsChanged with HID down on each press.
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(tracker.on_event(false, false, true, true, 0));
+
+      // Case B2: Standard toggle-only mode (ABC-switch OFF):
+      // Press 1 (hid=true, alpha=true) -> pulse; Press 2 (hid=false, alpha=false) -> pulse.
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(tracker.on_event(false, false, true, false, 0));
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(tracker.on_event(false, false, true, false, 0));
+
+      // Case B3: CapsLock starts ON at focus gain (reset(true)): first press (hid=false, alpha=false) -> pulse.
+      tracker.reset(true);
+      CHECK(tracker.on_event(false, false, true, false, 0));
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+
+      // Case C: Chinese IME "Use Caps Lock key to switch to and from ABC" stateless short tap.
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosDeviceAlphaShiftStateless));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+
+      // Case D: Long-press ON transition from stateless ABC flag to held AlphaShift does not double-fire.
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosDeviceAlphaShiftStateless));
+      CHECK(!tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, false, kMacosFlagAlphaShift));
+
+      // Case D2: Long-press OFF in ABC-switch mode when CapsLock starts ON does not double-fire.
+      tracker.reset(true);
+      CHECK(tracker.on_event(false, false, true, true, kMacosDeviceAlphaShiftStateless | kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, true, 0));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+
+      // Case D3: Device-independent kMacosFlagAlphaShiftStateless (0x01000000ULL) behaves identically to 0x80ULL.
+      CHECK(kMacosFlagAlphaShiftStateless == 0x01000000ULL);
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShiftStateless));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, false, kMacosFlagAlphaShiftStateless));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShiftStateless));
+      CHECK(!tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, false, kMacosFlagAlphaShift));
+      tracker.reset(true);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShiftStateless | kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, true, 0));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+
+      // Case E: Ultra-fast tap where HID is already up when FlagsChanged runs.
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, false, kMacosDeviceAlphaShiftStateless));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+      CHECK(tracker.on_event(false, false, true, false, kMacosFlagAlphaShift));
+      CHECK(tracker.on_event(false, false, true, false, 0));
+
+      // Case F: Explicit KeyDown (with repeat) + KeyUp.
+      tracker.reset(false);
+      CHECK(tracker.on_event(true, false, false, true, 0));
+      CHECK(!tracker.on_event(true, false, false, true, 0));
+      CHECK(!tracker.on_event(false, true, false, false, 0));
+      CHECK(tracker.on_event(true, false, false, true, 0));
+    }
+
+    // 7. SDL user event pack/unpack round-trip.
+    {
+      SDL_Event ev {};
+      const CapturedKeyEvent original {SDL_SCANCODE_SPACE, CapturedKeyAction::Down, SDL_KMOD_LGUI | SDL_KMOD_LSHIFT};
+      pack_captured_key_user_event(ev, 0x8123, original);
+      CHECK(ev.type == 0x8123);
+      const CapturedKeyEvent decoded = unpack_captured_key_user_event(ev);
+      CHECK(decoded.scancode == original.scancode);
+      CHECK(decoded.action == original.action);
+      CHECK(decoded.sdl_mod == original.sdl_mod);
+
+      pack_captured_key_user_event(ev, 0x8123, {SDL_SCANCODE_CAPSLOCK, CapturedKeyAction::CapsLockTap, 0});
+      const CapturedKeyEvent caps_decoded = unpack_captured_key_user_event(ev);
+      CHECK(caps_decoded.scancode == SDL_SCANCODE_CAPSLOCK);
+      CHECK(caps_decoded.action == CapturedKeyAction::CapsLockTap);
+      CHECK(caps_decoded.sdl_mod == 0);
+    }
+
+    // 8. CapsLock pulse helper emits paired VK_CAPITAL DOWN + UP without sticking in pressed_keys.
+    {
+      struct SentEvent {
+        short key_code;
+        char action;
+        char modifiers;
+        char flags;
+      };
+      std::vector<SentEvent> sent;
+      std::unordered_map<int, KeyMapping> pressed_keys;
+      emit_capslock_tap_pulse([&](short key_code, char action, char modifiers, char flags) {
+        sent.push_back({key_code, action, modifiers, flags});
+      });
+      CHECK(sent.size() == 2);
+      CHECK(sent[0].key_code == static_cast<short>(0x8000 | kVkCapital));
+      CHECK(sent[0].action == KEY_ACTION_DOWN);
+      CHECK(sent[0].modifiers == 0 && sent[0].flags == 0);
+      CHECK(sent[1].key_code == static_cast<short>(0x8000 | kVkCapital));
+      CHECK(sent[1].action == KEY_ACTION_UP);
+      CHECK(sent[1].modifiers == 0 && sent[1].flags == 0);
+      CHECK(pressed_keys.empty());
+    }
+
+    // 9. Modifier release helper clears exact side, clears opposite side when group is cleared,
+    //    and stays idempotent when a key is not in pressed_keys.
+    {
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_LGUI, SDL_KMOD_NONE));
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_RGUI, SDL_KMOD_LGUI));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_LGUI, SDL_KMOD_LGUI));
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_LCTRL, SDL_KMOD_NONE));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_RCTRL, SDL_KMOD_RCTRL));
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_LSHIFT, SDL_KMOD_NONE));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_RSHIFT, SDL_KMOD_RSHIFT));
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_LALT, SDL_KMOD_NONE));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_RALT, SDL_KMOD_RALT));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_SPACE, SDL_KMOD_NONE));
+
+      std::unordered_map<int, KeyMapping> pressed_keys;
+      std::vector<SDL_Scancode> released;
+      const auto release_from_map = [&](SDL_Scancode sc, uint16_t /*mod*/) {
+        if (pressed_keys.erase(static_cast<int>(sc)) > 0) {
+          released.push_back(sc);
+        }
+      };
+
+      // Exact side release while opposite side remains held: only RGUI is released.
+      pressed_keys[static_cast<int>(SDL_SCANCODE_LGUI)] = sdl_scancode_to_vk(SDL_SCANCODE_LGUI);
+      pressed_keys[static_cast<int>(SDL_SCANCODE_RGUI)] = sdl_scancode_to_vk(SDL_SCANCODE_RGUI);
+      release_captured_key_up(SDL_SCANCODE_RGUI, SDL_KMOD_LGUI, release_from_map);
+      CHECK(released.size() == 1 && released[0] == SDL_SCANCODE_RGUI);
+      CHECK(pressed_keys.count(static_cast<int>(SDL_SCANCODE_LGUI)) == 1);
+      CHECK(pressed_keys.count(static_cast<int>(SDL_SCANCODE_RGUI)) == 0);
+
+      // Device-independent fallback mismatch: LGUI was synthetically inserted by sync_missing_modifiers_down,
+      // user releases RGUI with SDL_KMOD_GUI now cleared -> LGUI is released too.
+      released.clear();
+      release_captured_key_up(SDL_SCANCODE_RGUI, SDL_KMOD_NONE, release_from_map);
+      CHECK(released.size() == 1 && released[0] == SDL_SCANCODE_LGUI);
+      CHECK(pressed_keys.empty());
+
+      // Full group clear when both sides are present releases both exact and opposite sides.
+      released.clear();
+      pressed_keys[static_cast<int>(SDL_SCANCODE_LCTRL)] = sdl_scancode_to_vk(SDL_SCANCODE_LCTRL);
+      pressed_keys[static_cast<int>(SDL_SCANCODE_RCTRL)] = sdl_scancode_to_vk(SDL_SCANCODE_RCTRL);
+      pressed_keys[static_cast<int>(SDL_SCANCODE_LSHIFT)] = sdl_scancode_to_vk(SDL_SCANCODE_LSHIFT);
+      release_captured_key_up(SDL_SCANCODE_RCTRL, SDL_KMOD_LSHIFT, release_from_map);
+      CHECK(released.size() == 2);
+      CHECK(released[0] == SDL_SCANCODE_RCTRL && released[1] == SDL_SCANCODE_LCTRL);
+      CHECK(pressed_keys.size() == 1 && pressed_keys.count(static_cast<int>(SDL_SCANCODE_LSHIFT)) == 1);
+
+      // Idempotency: releasing a key/group not in pressed_keys emits zero UP events.
+      released.clear();
+      release_captured_key_up(SDL_SCANCODE_LALT, SDL_KMOD_NONE, release_from_map);
+      release_captured_key_up(SDL_SCANCODE_RGUI, SDL_KMOD_NONE, release_from_map);
+      CHECK(released.empty());
+      CHECK(pressed_keys.size() == 1 && pressed_keys.count(static_cast<int>(SDL_SCANCODE_LSHIFT)) == 1);
+    }
+
+    // 10. Autorepeat of a non-intercepted key while a modifier is held must NOT mark tracked
+    //     intercepted scancodes or steal KeyUp from SDL.
+    {
+      TapInterceptedScancodeSet tracked;
+      // Space pressed without modifiers -> PassThrough (owned by SDL, not marked in tracked).
+      CHECK(decide_macos_tap_key_down(SDL_SCANCODE_SPACE, SDL_KMOD_NONE, false) == TapKeyDownDecision::PassThrough);
+      CHECK(!tracked.contains(SDL_SCANCODE_SPACE));
+
+      // User presses Cmd while still holding Space; autorepeat Space Down arrives with LGUI held.
+      const TapKeyDownDecision repeat_decision =
+        decide_macos_tap_key_down(SDL_SCANCODE_SPACE, SDL_KMOD_LGUI, true);
+      CHECK(repeat_decision == TapKeyDownDecision::SwallowRepeat);
+      if (repeat_decision == TapKeyDownDecision::InterceptAndForward) {
+        tracked.mark(SDL_SCANCODE_SPACE);
+      }
+      // Space must remain unmarked so SDL still receives the matching KeyUp.
+      CHECK(!tracked.contains(SDL_SCANCODE_SPACE));
+      CHECK(!tracked.take(SDL_SCANCODE_SPACE));
+
+      // Conversely, a fresh intercepted Cmd+Space Down IS marked, autorepeat keeps it marked,
+      // and matching Space Up is taken by the tap.
+      const TapKeyDownDecision fresh_chord =
+        decide_macos_tap_key_down(SDL_SCANCODE_SPACE, SDL_KMOD_LGUI, false);
+      CHECK(fresh_chord == TapKeyDownDecision::InterceptAndForward);
+      if (fresh_chord == TapKeyDownDecision::InterceptAndForward) {
+        tracked.mark(SDL_SCANCODE_SPACE);
+      }
+      CHECK(decide_macos_tap_key_down(SDL_SCANCODE_SPACE, SDL_KMOD_LGUI, true) == TapKeyDownDecision::SwallowRepeat);
+      CHECK(tracked.contains(SDL_SCANCODE_SPACE));
+      CHECK(tracked.take(SDL_SCANCODE_SPACE));
+
+      // Non-intercepted autorepeat and local escape hotkeys always pass through.
+      CHECK(decide_macos_tap_key_down(SDL_SCANCODE_A, SDL_KMOD_NONE, true) == TapKeyDownDecision::PassThrough);
+      CHECK(
+        decide_macos_tap_key_down(
+          SDL_SCANCODE_Q,
+          static_cast<uint16_t>(SDL_KMOD_LCTRL | SDL_KMOD_LALT | SDL_KMOD_LSHIFT),
+          false
+        ) == TapKeyDownDecision::PassThrough
+      );
+    }
+
+    // 11. IPC set_capture_keys(false) releases held keys strictly before apply_input_grab().
+    {
+      bool capture_system_keys = true;
+      std::vector<std::string> call_order;
+      std::unordered_map<int, KeyMapping> pressed_keys;
+      pressed_keys[static_cast<int>(SDL_SCANCODE_SPACE)] = sdl_scancode_to_vk(SDL_SCANCODE_SPACE);
+
+      apply_capture_keys_toggle(
+        capture_system_keys,
+        false,
+        [&]() {
+          call_order.push_back("release_pressed_keys");
+          pressed_keys.clear();
+        },
+        [&]() {
+          call_order.push_back("apply_input_grab");
+          CHECK(!capture_system_keys);
+          CHECK(pressed_keys.empty());
+        }
+      );
+      CHECK(!capture_system_keys);
+      CHECK(call_order.size() == 2);
+      CHECK(call_order[0] == "release_pressed_keys");
+      CHECK(call_order[1] == "apply_input_grab");
+
+      // Transitions other than true -> false must not spuriously call release_pressed_keys().
+      for (const bool next : {false, true, true}) {
+        call_order.clear();
+        apply_capture_keys_toggle(
+          capture_system_keys,
+          next,
+          [&]() {
+            call_order.push_back("release_pressed_keys");
+          },
+          [&]() {
+            call_order.push_back("apply_input_grab");
+          }
+        );
+        CHECK(capture_system_keys == next);
+        CHECK(call_order.size() == 1 && call_order[0] == "apply_input_grab");
+      }
+    }
+
+#if defined(__APPLE__)
+    // 12. Native MacosKeyCapture start/set_active/stop lifecycle smoke test (safe with or without Accessibility).
+    {
+      MacosKeyCapture capture;
+      CHECK(!capture.is_available());
+      const bool started = capture.start([](const CapturedKeyEvent &) {});
+      CHECK(capture.is_available() == started);
+      capture.set_active(true);
+      capture.clear_intercepted_keys();
+      capture.set_active(false);
+      capture.stop();
+      CHECK(!capture.is_available());
+    }
+#endif
+  }
+
 }  // namespace
 
 /**
@@ -948,6 +1395,7 @@ int main() {
   test_video_decoder_setup();
   test_video_decoder_recovery();
   test_stats_overlay();
+  test_macos_key_capture_logic();
 
   if (g_failures == 0) {
     std::cout << "All sidelantern-player unit tests passed.\n";
