@@ -102,6 +102,14 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test --locked
 
+      - name: Clippy and Test easytier-mobile (Linux)
+        if: runner.os == 'Linux'
+        working-directory: desktop/native/easytier-mobile
+        run: |
+          set -euo pipefail
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
       - name: Install protoc and Setup Rust (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -121,6 +129,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         working-directory: desktop/native/easytier
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: Clippy and Test easytier-mobile (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: desktop/native/easytier-mobile
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true

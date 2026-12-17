@@ -1,0 +1,63 @@
+[package]
+name = "easytier_mobile"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Pure-userspace EasyTier native library for SideLantern iOS (C ABI) and Android (JNI)"
+publish = false
+
+[lib]
+name = "easytier_mobile"
+path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+# Note: "upnp" is intentionally omitted because natpmp -> netdev v0.31.0 fails to compile on iOS
+# (missing libc::RTAX_MAX), and mobile clients rely on UDP/TCP hole punching + IPv6 underlay.
+easytier = { git = "https://github.com/EasyTier/EasyTier.git", rev = "f7d6fc8787a89407ea69a82c8570928bce96fc5f", default-features = false, features = [
+    "smoltcp",
+    "aes-gcm",
+    "dhcp-ipv4",
+    "tcp-hole-punch",
+    "endpoint-discovery",
+] }
+easytier-core = { git = "https://github.com/EasyTier/EasyTier.git", rev = "f7d6fc8787a89407ea69a82c8570928bce96fc5f", default-features = false, features = [
+    "aes-gcm",
+    "dhcp-ipv4",
+    "tcp-hole-punch",
+    "endpoint-discovery",
+    "proxy-smoltcp-stack",
+] }
+easytier-proto = { git = "https://github.com/EasyTier/EasyTier.git", rev = "f7d6fc8787a89407ea69a82c8570928bce96fc5f", default-features = false, features = [
+    "core",
+] }
+
+anyhow = "1.0"
+cidr = "0.3.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tokio-util = { version = "0.7", features = ["rt"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.21", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+# Keep default panic = "unwind" so std::panic::catch_unwind protects the C ABI / JNI boundary.
+lto = true
+codegen-units = 1
+opt-level = 3
