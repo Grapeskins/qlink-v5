@@ -9,17 +9,30 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+EASYTIER_VERSION="${EASYTIER_VERSION:-easytier-mobile-v0.1.0}"
+EASYTIER_DOWNLOAD_BASE_URL="${EASYTIER_DOWNLOAD_BASE_URL:-https://github.com/Xu-Perry/SideLantern/releases/download/${EASYTIER_VERSION}}"
+EASYTIER_ARCHIVE="${EASYTIER_ARCHIVE:-EasytierMobile.xcframework.zip}"
+EASYTIER_SHA256="${EASYTIER_SHA256:-21820f6707bebabc0a2fddd7a71a283c66cde2bf2cf6566f2461ed82c5f74d26}"
+
 FRAMEWORKS_DIR="${REPO_ROOT}/Frameworks"
 TARGET_DIR="${FRAMEWORKS_DIR}/EasytierMobile.xcframework"
 STAMP_FILE="${FRAMEWORKS_DIR}/.easytier-mobile-sha256"
-EASYTIER_ARCHIVE="${EASYTIER_ARCHIVE:-EasytierMobile.xcframework.zip}"
 NATIVE_BUILD_SCRIPT="${REPO_ROOT}/../../desktop/native/easytier-mobile/build.sh"
 
-# If EasytierMobile.xcframework is already installed locally (e.g. built via desktop/native/easytier-mobile/build.sh),
-# preserve the local artifact and skip downloading.
+# If EasytierMobile.xcframework is already installed locally:
+# - If a stamp file exists and matches EASYTIER_SHA256, it is up to date.
+# - If no stamp file exists, preserve the locally built artifact (e.g. via desktop/native/easytier-mobile/build.sh).
 if [[ -d "${TARGET_DIR}" && -f "${TARGET_DIR}/Info.plist" ]]; then
-  echo "EasytierMobile.xcframework is already present at ${TARGET_DIR}."
-  exit 0
+  if [[ -f "${STAMP_FILE}" ]]; then
+    CURRENT_SHA256="$(tr -d '[:space:]' < "${STAMP_FILE}")"
+    if [[ "${CURRENT_SHA256}" == "${EASYTIER_SHA256}" ]]; then
+      echo "EasytierMobile.xcframework (${EASYTIER_VERSION}) is up to date."
+      exit 0
+    fi
+  else
+    echo "EasytierMobile.xcframework is already present locally at ${TARGET_DIR}."
+    exit 0
+  fi
 fi
 
 # 1. Download & SHA256-verify if download URL variables are configured.

@@ -107,8 +107,8 @@ android {
         minSdk 21
         targetSdk 36
 
-        versionName "0.0.4-rc.1"
-        versionCode = 319
+        versionName "0.0.4-rc.5"
+        versionCode = 320
 
         buildConfigField "String", "GIT_COMMIT", "\"${gitCommit}\""
 
