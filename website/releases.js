@@ -2,12 +2,12 @@
 // Update this single file on new releases, or swap URLs to a Cloudflare R2 custom domain
 // (e.g. "https://dl.yourdomain.com/v0.0.4-rc.1/...") for faster mainland China downloads.
 window.SIDELANTERN_RELEASE = {
-  version: "v0.0.4-rc.2",
-  releaseDate: "2026-12-16",
+  version: "v0.0.4-rc.4",
+  releaseDate: "2026-12-17",
   repoUrl: "https://github.com/Xu-Perry/SideLantern",
-  releasesUrl: "https://github.com/Xu-Perry/SideLantern/releases/tag/v0.0.4-rc.2",
+  releasesUrl: "https://github.com/Xu-Perry/SideLantern/releases/tag/v0.0.4-rc.4",
   allReleasesUrl: "https://github.com/Xu-Perry/SideLantern/releases",
-  checksumsUrl: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.2/SHA256SUMS.txt",
+  checksumsUrl: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.4/SHA256SUMS.txt",
   platforms: {
     macos: {
       id: "macos",
@@ -16,9 +16,9 @@ window.SIDELANTERN_RELEASE = {
       badgeEn: "Apple Silicon · Notarized",
       requirementZh: "macOS 15.0+ (arm64)",
       requirementEn: "macOS 15.0+ (arm64)",
-      filename: "SideLantern-0.0.4-rc.2-arm64.dmg",
-      size: "192 MB",
-      url: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.2/SideLantern-0.0.4-rc.2-arm64.dmg",
+      filename: "SideLantern-0.0.4-rc.4-arm64.dmg",
+      size: "184 MB",
+      url: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.4/SideLantern-0.0.4-rc.4-arm64.dmg",
       noteZh: "主控 + 被控双角色，含原生虚拟屏、SDL3 硬解播放器与内置 Tailscale",
       noteEn: "Dual-role host & client with native virtual display, SDL3 player & built-in Tailscale"
     },
@@ -29,9 +29,9 @@ window.SIDELANTERN_RELEASE = {
       badgeEn: "64-bit Installer · x64",
       requirementZh: "Windows 10 / 11 (x64)",
       requirementEn: "Windows 10 / 11 (x64)",
-      filename: "SideLantern-0.0.4-rc.2-win-x64-setup.exe",
+      filename: "SideLantern-0.0.4-rc.4-win-x64-setup.exe",
       size: "194 MB",
-      url: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.2/SideLantern-0.0.4-rc.2-win-x64-setup.exe",
+      url: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.4/SideLantern-0.0.4-rc.4-win-x64-setup.exe",
       noteZh: "主控 + 被控双角色，含 MttVDD 虚拟屏、ViGEmBus 驱动与移动端文件传输服务",
       noteEn: "Dual-role host & client with MttVDD virtual display, ViGEmBus & mobile file transfer server"
     },
