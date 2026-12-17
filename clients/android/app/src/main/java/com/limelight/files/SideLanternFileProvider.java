@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Zero-dependency read-only ContentProvider for previewing and sharing
@@ -108,7 +109,10 @@ public class SideLanternFileProvider extends ContentProvider {
             String name = file.getName();
             int dot = name.lastIndexOf('.');
             if (dot >= 0 && dot < name.length() - 1) {
-                String ext = name.substring(dot + 1).toLowerCase();
+                String ext = name.substring(dot + 1).toLowerCase(Locale.US);
+                if ("log".equals(ext)) {
+                    return "text/plain";
+                }
                 String mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
                 if (mime != null) {
                     return mime;

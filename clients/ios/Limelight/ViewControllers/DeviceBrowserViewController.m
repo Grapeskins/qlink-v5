@@ -2,6 +2,7 @@
 #import "TailscaleManager.h"
 #import "SLEasyTierManager.h"
 #import "SLNetworkRouter.h"
+#import "SLLanguageManager.h"
 #import "FileTransferManager.h"
 #import <QuartzCore/QuartzCore.h>
 
@@ -255,6 +256,7 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:TailscaleManagerDidUpdateStateNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:SLEasyTierManagerDidUpdateStateNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:SLNetworkRouterDidUpdateStateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleLanguageDidChange) name:SLLanguageDidChangeNotification object:nil];
     _scroll = [[UIScrollView alloc] init]; _scroll.translatesAutoresizingMaskIntoConstraints = NO; _scroll.alwaysBounceVertical = YES; _scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     _stack = [[UIStackView alloc] init]; _stack.axis = UILayoutConstraintAxisVertical; _stack.spacing = 16; _stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:_scroll]; [_scroll addSubview:_stack];
@@ -278,6 +280,14 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 - (void)handleTailscaleUpdate {
     [self refresh];
 }
+- (void)handleLanguageDidChange {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handleLanguageDidChange]; });
+        return;
+    }
+    _signature = nil;
+    [self refresh];
+}
 - (void)refresh {
     if (!self.isViewLoaded) return;
     TailscaleManager *tsManager = TailscaleManager.sharedManager;
@@ -297,7 +307,8 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
                             tsPhase == TailscalePhaseStarting ||
                             (tsManager.enabled && tsRecovering) ||
                             etPending;
-    NSMutableString *signature = [NSMutableString stringWithFormat:@"%d-%d-%d-%g", _onlineOnly, tailscaleRunning, tailscalePending, _width];
+    NSString *languageCode = SLLanguageManager.sharedManager.selectedLanguageCode ?: SLLanguageCodeSystem;
+    NSMutableString *signature = [NSMutableString stringWithFormat:@"%@-%d-%d-%d-%g", languageCode, _onlineOnly, tailscaleRunning, tailscalePending, _width];
     for (TemporaryHost *host in self.hosts) {
         TailscaleStatusBadgeKind badgeKind = DBStatusBadgeKindForHost(host, NO);
         [signature appendFormat:@"|%@:%@:%d:%d:%ld:%p", host.uuid, host.name, host.state, host.pairState, (long)badgeKind, DBArtwork(host, self.cache)];
@@ -329,13 +340,32 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     [remote addAction:[UIAction actionWithHandler:^(UIAction *action) { if (weakSelf.owner.openRemoteAccess) weakSelf.owner.openRemoteAccess(); }] forControlEvents:UIControlEventTouchUpInside];
 
     CGFloat iconSide = compactWidth ? 32 : 36;
-    UIButton *addBtn = DBIconButton(@"plus", DBText(@"devices.add"), ^(UIAction *action) { [weakSelf.owner.hostDelegate addHostClicked]; });
-    addBtn.accessibilityIdentifier = @"device-add-button";
-    [addBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [addBtn.widthAnchor constraintEqualToConstant:iconSide].active = YES;
-    [addBtn.heightAnchor constraintEqualToConstant:iconSide].active = YES;
+    UIAction *addAction = [UIAction actionWithTitle:DBText(@"devices.add")
+                                              image:[UIImage systemImageNamed:@"plus"]
+                                         identifier:nil
+                                            handler:^(__kindof UIAction * _Nonnull action) {
+        (void)action;
+        [weakSelf.owner.hostDelegate addHostClicked];
+    }];
+    UIAction *settingsAction = [UIAction actionWithTitle:DBText(@"app_settings.title")
+                                                   image:[UIImage systemImageNamed:@"gearshape"]
+                                              identifier:nil
+                                                 handler:^(__kindof UIAction * _Nonnull action) {
+        (void)action;
+        if (weakSelf.owner.onTapAppSettings) weakSelf.owner.onTapAppSettings();
+    }];
+    UIButton *moreBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [moreBtn setImage:[UIImage systemImageNamed:@"ellipsis"] forState:UIControlStateNormal];
+    moreBtn.tintColor = UIColor.labelColor;
+    moreBtn.accessibilityLabel = DBText(@"more");
+    moreBtn.accessibilityIdentifier = @"device-more-button";
+    moreBtn.menu = [UIMenu menuWithTitle:@"" children:@[addAction, settingsAction]];
+    moreBtn.showsMenuAsPrimaryAction = YES;
+    [moreBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [moreBtn.widthAnchor constraintEqualToConstant:iconSide].active = YES;
+    [moreBtn.heightAnchor constraintEqualToConstant:iconSide].active = YES;
 
-    UIStackView *heading = [[UIStackView alloc] initWithArrangedSubviews:@[title, remote, addBtn]]; heading.alignment = UIStackViewAlignmentCenter; heading.spacing = compactWidth ? 4 : 6; [_stack addArrangedSubview:heading];
+    UIStackView *heading = [[UIStackView alloc] initWithArrangedSubviews:@[title, remote, moreBtn]]; heading.alignment = UIStackViewAlignmentCenter; heading.spacing = compactWidth ? 4 : 6; [_stack addArrangedSubview:heading];
 
     UISegmentedControl *filterControl = [[UISegmentedControl alloc] initWithItems:@[DBText(@"devices.all"), DBText(@"devices.online_only")]];
     filterControl.selectedSegmentIndex = _onlineOnly ? 1 : 0;
@@ -541,10 +571,23 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
 }
 - (void)configure:(TemporaryHost *)host cache:(NSCache *)cache allApps:(BOOL)allApps {
     _host = host; _name.text = host.name; [_status update:host detailed:YES]; [_cover showImage:DBArtwork(host, cache)];
+    _back.accessibilityLabel = DBText(@"devices.title");
+    _more.accessibilityLabel = DBText(@"more");
+    _settings.accessibilityLabel = DBText(@"settings");
     TemporaryApp *desktop = [DeviceBrowserViewController desktopApplicationForHost:host];
     [_desktop setTitle:DBText(desktop ? @"desktop.enter" : host.appList.count ? @"desktop.choose" : @"desktop.unavailable") forState:UIControlStateNormal];
     _desktop.enabled = host.state == StateOnline && host.pairState == PairStatePaired && host.appList.count > 0;
     _desktop.alpha = _desktop.enabled ? 1 : 0.65;
+    NSArray<NSString *> *featureTitleKeys = @[@"files", @"wireless_display", @"apps.all"];
+    for (NSUInteger i = 0; i < _features.count && i < featureTitleKeys.count; i++) {
+        UIButtonConfiguration *cfg = _features[i].configuration;
+        cfg.attributedTitle = [[NSAttributedString alloc] initWithString:DBText(featureTitleKeys[i])
+                                                              attributes:@{NSFontAttributeName:[UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline]}];
+        _features[i].configuration = cfg;
+    }
+    UIButtonConfiguration *manageCfg = _manage.configuration;
+    manageCfg.title = DBText(@"apps.manage");
+    _manage.configuration = manageCfg;
     _features[0].enabled = self.owner.supportsFiles && self.owner.supportsFiles(host);
     _features[1].enabled = host.state == StateOnline && host.pairState == PairStatePaired && host.appList.count > 0;
     _features[2].enabled = host.state == StateOnline && host.pairState == PairStatePaired && host.appList.count > 0;
@@ -621,12 +664,21 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:TailscaleManagerDidUpdateStateNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:SLEasyTierManagerDidUpdateStateNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleTailscaleUpdate) name:SLNetworkRouterDidUpdateStateNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleLanguageDidChange) name:SLLanguageDidChangeNotification object:nil];
     [self refresh];
 }
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 - (void)handleTailscaleUpdate {
+    [self refresh];
+}
+- (void)handleLanguageDidChange {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handleLanguageDidChange]; });
+        return;
+    }
+    _signature = nil;
     [self refresh];
 }
 - (void)updateSafeAreaInsetsIfNeeded {
@@ -649,8 +701,9 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     TailscaleStatusBadgeKind badgeKind = DBStatusBadgeKindForHost(self.host, YES);
     NSString *providerId = [router hostProviderIdForUUID:self.host.uuid] ?: @"";
     NSString *relay = (badgeKind == TailscaleStatusBadgeOnlineRelayDetailed) ? ([router hostRelayForUUID:self.host.uuid] ?: [tsManager hostRelayForUUID:self.host.uuid] ?: @"") : @"";
-    NSMutableString *signature = [NSMutableString stringWithFormat:@"%d:%d:%d:%ld:%@:%@",
-                                  self.allApps, self.host.state, self.host.pairState,
+    NSString *languageCode = SLLanguageManager.sharedManager.selectedLanguageCode ?: SLLanguageCodeSystem;
+    NSMutableString *signature = [NSMutableString stringWithFormat:@"%@:%d:%d:%d:%ld:%@:%@",
+                                  languageCode, self.allApps, self.host.state, self.host.pairState,
                                   (long)badgeKind, providerId, relay];
     for (TemporaryApp *app in DBApps(self.host)) if (self.allApps || (!app.hidden && [selected containsObject:app.id])) {
         [apps addObject:app]; [signature appendFormat:@"|%@:%@:%d:%p:%@", app.id, app.name, app.hidden, [self.cache objectForKey:app], self.host.currentGame];
@@ -741,6 +794,17 @@ static NSString *DBStatusTextForHost(TemporaryHost *host, BOOL detailed) {
     _nav.interactivePopGestureRecognizer.delegate = self;
     _nav.interactivePopGestureRecognizer.enabled = NO;
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshArtwork) name:FileTransferManagerDidChange object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(handleLanguageDidChange) name:SLLanguageDidChangeNotification object:nil];
+}
+- (void)handleLanguageDidChange {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handleLanguageDidChange]; });
+        return;
+    }
+    [_list refresh];
+    if (_detail && !_programmaticPopInProgress) {
+        [_detail refresh];
+    }
 }
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -1025,6 +1089,7 @@ shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)otherGestureRec
 #if DEBUG && TARGET_OS_SIMULATOR
 #import "FileTransferPreview.h"
 #import "SettingsViewController.h"
+#import "SLAppSettingsViewController.h"
 #import "SideLanternNavigationController.h"
 
 @interface DBPreviewController : DeviceBrowserViewController <HostCallback, AppCallback>
@@ -1075,6 +1140,12 @@ UIViewController *DeviceBrowserPreview(BOOL detail, BOOL empty) {
         UINavigationController *navigation = [[UINavigationController alloc] initWithRootViewController:settings];
         navigation.modalPresentationStyle = UIModalPresentationPageSheet;
         navigation.presentationController.delegate = settings;
+        [weakBrowser presentViewController:navigation animated:YES completion:nil];
+    };
+    browser.onTapAppSettings = ^{
+        SLAppSettingsViewController *appSettings = [[SLAppSettingsViewController alloc] init];
+        SideLanternNavigationController *navigation = [[SideLanternNavigationController alloc] initWithRootViewController:appSettings];
+        navigation.modalPresentationStyle = UIModalPresentationPageSheet;
         [weakBrowser presentViewController:navigation animated:YES completion:nil];
     };
     [browser updateHosts:hosts];

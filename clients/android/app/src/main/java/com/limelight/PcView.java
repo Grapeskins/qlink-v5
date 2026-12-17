@@ -29,6 +29,8 @@ import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.http.PairingManager.PairState;
 import com.limelight.nvstream.wol.WakeOnLanSender;
 import com.limelight.preferences.AddComputerManually;
+import com.limelight.preferences.AppLanguageManager;
+import com.limelight.preferences.AppSettingsActivity;
 import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.DeviceBrowserPrefs;
@@ -57,6 +59,7 @@ import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.Service;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.res.Configuration;
@@ -108,6 +111,7 @@ public class PcView extends Activity {
     private LinearLayout listStack;
     private TextView filterButton;
     private String lastSignature;
+    private String appliedLanguage;
     private int lastRenderedOrientation = Configuration.ORIENTATION_UNDEFINED;
     private final AtomicBoolean tailscaleConnecting = new AtomicBoolean(false);
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -224,8 +228,14 @@ public class PcView extends Activity {
     }
 
     @Override
+    protected void attachBaseContext(Context newBase) {
+        super.attachBaseContext(AppLanguageManager.wrapContext(newBase));
+    }
+
+    @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        appliedLanguage = AppLanguageManager.getLanguage(this);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         inForeground = true;
         TailscaleManager.getInstance(this).registerLifecycleCallbacks(getApplication());
@@ -311,6 +321,10 @@ public class PcView extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (appliedLanguage != null && !appliedLanguage.equals(AppLanguageManager.getLanguage(this))) {
+            recreate();
+            return;
+        }
         if (getRequestedOrientation() != StreamOrientationHelper.exitRestoreOrientation()) {
             setRequestedOrientation(StreamOrientationHelper.exitRestoreOrientation());
         }
@@ -569,13 +583,29 @@ public class PcView extends Activity {
         remoteLp.rightMargin = dp(6);
         heading.addView(remoteBtn, remoteLp);
 
-        ImageButton addIconBtn = new ImageButton(this);
-        addIconBtn.setImageResource(R.drawable.ic_sl_add);
-        addIconBtn.setColorFilter(primary);
-        addIconBtn.setBackgroundColor(Color.TRANSPARENT);
-        addIconBtn.setContentDescription(getString(R.string.sl_devices_add));
-        addIconBtn.setOnClickListener(v -> startActivity(new Intent(PcView.this, AddComputerManually.class)));
-        heading.addView(addIconBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        ImageButton moreBtn = new ImageButton(this);
+        moreBtn.setImageResource(R.drawable.ic_sl_more);
+        moreBtn.setColorFilter(primary);
+        moreBtn.setBackgroundColor(Color.TRANSPARENT);
+        moreBtn.setContentDescription(getString(R.string.sl_more));
+        moreBtn.setOnClickListener(v -> {
+            android.widget.PopupMenu popup = new android.widget.PopupMenu(PcView.this, v);
+            popup.getMenu().add(0, 1, 0, R.string.sl_devices_add);
+            popup.getMenu().add(0, 2, 1, R.string.sl_app_settings_title);
+            popup.setOnMenuItemClickListener(item -> {
+                if (item.getItemId() == 1) {
+                    startActivity(new Intent(PcView.this, AddComputerManually.class));
+                    return true;
+                }
+                if (item.getItemId() == 2) {
+                    startActivity(new Intent(PcView.this, AppSettingsActivity.class));
+                    return true;
+                }
+                return false;
+            });
+            popup.show();
+        });
+        heading.addView(moreBtn, new LinearLayout.LayoutParams(dp(40), dp(40)));
         listStack.addView(heading, headingLp);
 
         // Pure filter row: All / Online Only

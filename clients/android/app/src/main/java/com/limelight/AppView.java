@@ -27,6 +27,7 @@ import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.http.StreamModesResponse;
 import com.limelight.nvstream.wol.WakeOnLanSender;
+import com.limelight.preferences.AppLanguageManager;
 import com.limelight.preferences.StreamSettings;
 import com.limelight.easytier.EasyTierManager;
 import com.limelight.easytier.EasyTierProvider;
@@ -51,6 +52,7 @@ import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.Service;
 import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.SharedPreferences;
@@ -175,6 +177,11 @@ public class AppView extends Activity implements FileTransferManager.Listener {
             managerBinder = null;
         }
     };
+
+    @Override
+    protected void attachBaseContext(Context newBase) {
+        super.attachBaseContext(AppLanguageManager.wrapContext(newBase));
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {

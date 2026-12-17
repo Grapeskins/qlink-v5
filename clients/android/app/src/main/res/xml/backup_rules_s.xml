@@ -3,8 +3,10 @@
   <!-- Don't sync preferences because it often contains device-specific data -->
   <cloud-backup disableIfNoEncryptionCapabilities="true">
     <exclude domain="sharedpref" path="."/>
+    <exclude domain="file" path="SideLanternTransfers/diagnostics"/>
   </cloud-backup>
   <device-transfer>
     <exclude domain="sharedpref" path="."/>
+    <exclude domain="file" path="SideLanternTransfers/diagnostics"/>
   </device-transfer>
 </data-extraction-rules>

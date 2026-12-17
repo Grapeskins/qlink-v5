@@ -20,6 +20,7 @@ import android.view.WindowManager;
 import com.limelight.Game;
 import com.limelight.R;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.preferences.AppLanguageManager;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.Locale;
@@ -70,6 +71,9 @@ public class UiHelper {
 
     public static void setLocale(Activity activity)
     {
+        if (!AppLanguageManager.LANG_SYSTEM.equals(AppLanguageManager.getLanguage(activity))) {
+            return;
+        }
         String locale = PreferenceConfiguration.readPreferences(activity).language;
         if (!locale.equals(PreferenceConfiguration.DEFAULT_LANGUAGE)) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
