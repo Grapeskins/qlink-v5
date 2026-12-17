@@ -125,6 +125,7 @@ public final class EasyTierDialog {
         statusModeBadge.setTextColor(Color.WHITE);
         statusModeBadge.setTextSize(11);
         statusModeBadge.setTypeface(null, Typeface.BOLD);
+        statusModeBadge.setSingleLine(true);
         statusModeBadge.setPadding(dp(activity, 8), dp(activity, 3), dp(activity, 8), dp(activity, 3));
         statusModeBadge.setVisibility(View.GONE);
         statusTop.addView(statusModeBadge);
@@ -596,7 +597,8 @@ public final class EasyTierDialog {
         nameTv.setTypeface(null, Typeface.BOLD);
         nameTv.setSingleLine(true);
         nameTv.setEllipsize(TextUtils.TruncateAt.END);
-        nameLine.addView(nameTv);
+        nameLine.addView(nameTv, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         if (peer.isSideLantern) {
             TextView badge = new TextView(activity);
@@ -604,6 +606,7 @@ public final class EasyTierDialog {
             badge.setTextColor(Color.WHITE);
             badge.setTextSize(10);
             badge.setTypeface(null, Typeface.BOLD);
+            badge.setSingleLine(true);
             badge.setBackground(SideLanternTheme.roundedRect(blue, dp(activity, 6)));
             badge.setPadding(dp(activity, 6), dp(activity, 2), dp(activity, 6), dp(activity, 2));
             LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
@@ -611,7 +614,8 @@ public final class EasyTierDialog {
             badgeLp.leftMargin = dp(activity, 6);
             nameLine.addView(badge, badgeLp);
         }
-        textCol.addView(nameLine);
+        textCol.addView(nameLine, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout subLine = new LinearLayout(activity);
         subLine.setOrientation(LinearLayout.HORIZONTAL);
@@ -626,13 +630,17 @@ public final class EasyTierDialog {
         subTv.setText(sub);
         subTv.setTextColor(secondary);
         subTv.setTextSize(12);
-        subLine.addView(subTv);
+        subTv.setSingleLine(true);
+        subTv.setEllipsize(TextUtils.TruncateAt.END);
+        subLine.addView(subTv, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         if (peer.online && (peer.isDirect() || peer.isRelay())) {
             TextView peerModeBadge = new TextView(activity);
             peerModeBadge.setTextColor(Color.WHITE);
             peerModeBadge.setTextSize(10);
             peerModeBadge.setTypeface(null, Typeface.BOLD);
+            peerModeBadge.setSingleLine(true);
             peerModeBadge.setPadding(dp(activity, 6), dp(activity, 1), dp(activity, 6), dp(activity, 1));
             applyModeBadge(activity, peerModeBadge, peer.connectionMode, peer.directIpFamily, peer.rttMs);
             LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
@@ -640,7 +648,10 @@ public final class EasyTierDialog {
             modeLp.leftMargin = dp(activity, 8);
             subLine.addView(peerModeBadge, modeLp);
         }
-        textCol.addView(subLine);
+        LinearLayout.LayoutParams subLineLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subLineLp.topMargin = dp(activity, 2);
+        textCol.addView(subLine, subLineLp);
 
         row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -649,7 +660,10 @@ public final class EasyTierDialog {
             arrow.setText("›");
             arrow.setTextColor(blue);
             arrow.setTextSize(20);
-            row.addView(arrow);
+            LinearLayout.LayoutParams arrowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            arrowLp.leftMargin = dp(activity, 8);
+            row.addView(arrow, arrowLp);
             row.setOnClickListener(v -> onClick.run());
         } else {
             row.setAlpha(0.6f);
