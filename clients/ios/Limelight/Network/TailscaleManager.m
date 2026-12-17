@@ -1333,6 +1333,17 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
 #if SIDELANTERN_HAS_TSNET
         SLTsnetTsnetmobileClient *client = [self ensureClientLocked:&error];
         if (client != nil) {
+            NSString *ownerBeforeResume = [SLNetworkRouter sharedRouter].activeProviderId;
+            BOOL otherOwnsLoopbackBeforeResume = (ownerBeforeResume.length > 0 && ![ownerBeforeResume isEqualToString:@"tailscale"]);
+            BOOL targetWasCleared = NO;
+            @synchronized(self) {
+                targetWasCleared = self->_targetCleared || (self->_targetGeneration != recoveryTargetGeneration);
+            }
+            BOOL skipLoopbackRestore = (otherOwnsLoopbackBeforeResume || targetWasCleared);
+            if (skipLoopbackRestore) {
+                // Ensure tsnet-mobile does not silently rebind 127.0.0.1 GameStream ports during Resume().
+                [client setTarget:@"" basePort:(long)TailscaleDefaultBasePort error:nil];
+            }
             TailscaleState *beforeState = [TailscaleState stateFromJSONString:[client getStateJSON]];
             if (beforeState.phase == TailscalePhaseStopped) {
                 [client start:&error];
@@ -1346,7 +1357,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                     error = nil;
                     [client stop:nil];
                     [client start:&error];
-                    if (error == nil && savedTargetIP.length > 0) {
+                    if (error == nil && !skipLoopbackRestore && savedTargetIP.length > 0) {
                         NSString *activeOwner = [SLNetworkRouter sharedRouter].activeProviderId;
                         BOOL anotherProviderOwnsLoopback = (activeOwner.length > 0 && ![activeOwner isEqualToString:@"tailscale"]);
                         BOOL shouldRestoreTarget = NO;
@@ -1364,7 +1375,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                 // Fallback before TsnetMobile.xcframework exposes resume:
                 [client stop:nil];
                 [client start:&error];
-                if (error == nil && savedTargetIP.length > 0) {
+                if (error == nil && !skipLoopbackRestore && savedTargetIP.length > 0) {
                     NSString *activeOwner = [SLNetworkRouter sharedRouter].activeProviderId;
                     BOOL anotherProviderOwnsLoopback = (activeOwner.length > 0 && ![activeOwner isEqualToString:@"tailscale"]);
                     BOOL shouldRestoreTarget = NO;
@@ -1388,7 +1399,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                     freshState = [TailscaleState stateFromJSONString:[client getStateJSON]];
                 }
             }
-            if (error == nil && freshState.phase == TailscalePhaseRunning &&
+            if (error == nil && !skipLoopbackRestore && freshState.phase == TailscalePhaseRunning &&
                 savedTargetIP.length > 0 && freshState.targetIp.length == 0) {
                 NSString *activeOwner = [SLNetworkRouter sharedRouter].activeProviderId;
                 BOOL anotherProviderOwnsLoopback = (activeOwner.length > 0 && ![activeOwner isEqualToString:@"tailscale"]);

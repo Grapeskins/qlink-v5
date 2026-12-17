@@ -206,6 +206,7 @@ int main(int argc, const char *argv[]) {
         }];
         assert([loop1 isEqualToString:@"127.0.0.1"]);
         assert([router.activeProviderId isEqualToString:@"tailscale"]);
+        [events removeAllObjects];
 
         __block NSString *loop2 = nil;
         [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"easytier" targetIP:@"10.126.126.1" basePort:47989 completion:^(NSString *addr, NSError *err) {
@@ -214,10 +215,25 @@ int main(int argc, const char *argv[]) {
         }];
         assert([loop2 isEqualToString:@"127.0.0.1"]);
         assert([router.activeProviderId isEqualToString:@"easytier"]);
-        assert(events.count == 3);
-        assert([events[0] isEqualToString:@"tailscale:select:100.64.0.10:48989"]);
-        assert([events[1] isEqualToString:@"tailscale:clear"]);
-        assert([events[2] isEqualToString:@"easytier:select:10.126.126.1:47989"]);
+        assert(events.count == 2);
+        assert([events[0] isEqualToString:@"tailscale:clear"]);
+        assert([events[1] isEqualToString:@"easytier:select:10.126.126.1:47989"]);
+
+        // 3b. Regression (real-device iPan EADDRINUSE 47998/udp): even when _activeProviderId is nil,
+        // selecting easytier MUST clear another provider holding loopback (tailscale) before binding 127.0.0.1.
+        [router clearActiveTarget];
+        [events removeAllObjects];
+        p1.proxiedLoopbackAddress = YES;
+        __block NSString *loop2b = nil;
+        [router selectTargetForHostUUID:@"HOST-UUID-1" providerId:@"easytier" targetIP:@"10.126.126.1" basePort:47989 completion:^(NSString *addr, NSError *err) {
+            assert(err == nil);
+            loop2b = addr;
+        }];
+        assert([loop2b isEqualToString:@"127.0.0.1"]);
+        assert(events.count == 2);
+        assert([events[0] isEqualToString:@"tailscale:clear"]);
+        assert([events[1] isEqualToString:@"easytier:select:10.126.126.1:47989"]);
+        p1.proxiedLoopbackAddress = NO;
 
         // 4. Regression (P1): nil/empty providerId resolves to first registered provider and clears previous provider
         [events removeAllObjects];

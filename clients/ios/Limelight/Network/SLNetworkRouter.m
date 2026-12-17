@@ -975,15 +975,32 @@ preservingProviderId:(nullable NSString *)providerIdToPreserve {
     NSString *canonicalHostUUID = SLCanonicalHostUUID(hostUUID);
     NSString *resolvedProviderId = [nextProvider.providerId copy];
     NSString *targetIPCopy = [targetIP copy];
-    id<SLMeshProvider> prevProvider = nil;
+    NSMutableArray<id<SLMeshProvider>> *providersToClear = [NSMutableArray array];
     uint64_t selectionGen = 0;
     @synchronized(self) {
         selectionGen = ++_targetGeneration;
+        NSString *previousOwnerId = _activeProviderId;
         if (_activeProviderId.length > 0 && ![_activeProviderId isEqualToString:resolvedProviderId]) {
-            prevProvider = _providers[_activeProviderId];
             _activeProviderId = nil;
             _activeTargetUUID = nil;
             _activeTargetIP = nil;
+        }
+        for (NSString *pid in _providers) {
+            if ([pid isEqualToString:resolvedProviderId]) {
+                continue;
+            }
+            id<SLMeshProvider> other = _providers[pid];
+            if (other == nil) {
+                continue;
+            }
+            BOOL mayHoldPorts = [other respondsToSelector:@selector(mayHoldLoopbackPorts)]
+                ? [other mayHoldLoopbackPorts]
+                : [other isProxiedLoopbackAddress:@"127.0.0.1"];
+            if ((previousOwnerId.length > 0 && [pid isEqualToString:previousOwnerId]) ||
+                mayHoldPorts ||
+                [other isProxiedLoopbackAddress:@"127.0.0.1"]) {
+                [providersToClear addObject:other];
+            }
         }
     }
 
@@ -1023,14 +1040,29 @@ preservingProviderId:(nullable NSString *)providerIdToPreserve {
         }];
     };
 
-    // Release previous provider's loopback slot and wait for socket teardown before binding the next provider.
-    if (prevProvider != nil) {
+    // Release every other provider that could hold the shared 127.0.0.1 loopback ports
+    // and wait for full socket teardown before binding the next provider.
+    if (providersToClear.count == 1) {
+        id<SLMeshProvider> prevProvider = providersToClear.firstObject;
         if ([prevProvider respondsToSelector:@selector(clearTargetWithCompletion:)]) {
             [prevProvider clearTargetWithCompletion:proceedSelect];
         } else {
             [prevProvider clearTarget];
             proceedSelect();
         }
+    } else if (providersToClear.count > 1) {
+        dispatch_group_t clearGroup = dispatch_group_create();
+        for (id<SLMeshProvider> other in providersToClear) {
+            if ([other respondsToSelector:@selector(clearTargetWithCompletion:)]) {
+                dispatch_group_enter(clearGroup);
+                [other clearTargetWithCompletion:^{
+                    dispatch_group_leave(clearGroup);
+                }];
+            } else {
+                [other clearTarget];
+            }
+        }
+        dispatch_group_notify(clearGroup, dispatch_get_main_queue(), proceedSelect);
     } else {
         proceedSelect();
     }

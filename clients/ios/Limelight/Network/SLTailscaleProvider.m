@@ -178,4 +178,10 @@ NSString *const SLTailscaleProviderId = @"tailscale";
     return [_manager isProxiedLoopbackAddress:addressPortString];
 }
 
+- (BOOL)mayHoldLoopbackPorts {
+    return _manager.activeTargetIP.length > 0 ||
+           _manager.state.targetIp.length > 0 ||
+           _manager.isRecovering;
+}
+
 @end

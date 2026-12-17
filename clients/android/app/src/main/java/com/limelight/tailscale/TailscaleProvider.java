@@ -172,6 +172,15 @@ public final class TailscaleProvider implements MeshProvider {
                 && !manager.getActiveTargetIp().isEmpty();
     }
 
+    @Override
+    public boolean mayHoldLoopbackPorts() {
+        TailscaleState st = manager.getState();
+        String activeIp = manager.getActiveTargetIp();
+        return (activeIp != null && !activeIp.isEmpty())
+                || (st.targetIp != null && !st.targetIp.isEmpty())
+                || TailscaleState.PHASE_RECOVERING.equals(st.phase);
+    }
+
     public static MeshRoute.Phase mapPhase(String phase) {
         if (TailscaleState.PHASE_STARTING.equals(phase)) return MeshRoute.Phase.STARTING;
         if (TailscaleState.PHASE_RECOVERING.equals(phase)) return MeshRoute.Phase.RECOVERING;

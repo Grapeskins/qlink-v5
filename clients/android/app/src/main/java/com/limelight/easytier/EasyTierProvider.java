@@ -168,6 +168,15 @@ public final class EasyTierProvider implements MeshProvider {
         return st.isConnected() && (!st.targetIp.isEmpty() || (activeIp != null && !activeIp.isEmpty()));
     }
 
+    @Override
+    public boolean mayHoldLoopbackPorts() {
+        EasyTierState st = manager.getState();
+        String activeIp = manager.getActiveTargetIp();
+        return (activeIp != null && !activeIp.isEmpty())
+                || !st.targetIp.isEmpty()
+                || st.phase == EasyTierState.Phase.RECONNECTING;
+    }
+
     /**
      * Maps {@link EasyTierState} into {@link MeshRoute.Phase}, enforcing the real signaling
      * connectivity gate: {@link MeshRoute.Phase#RUNNING} is ONLY reported when

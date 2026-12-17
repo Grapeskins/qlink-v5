@@ -185,6 +185,11 @@ BOOL SLIsTailscaleULAAddressString(NSString * _Nullable address);
 - (void)clearTargetWithCompletion:(nullable dispatch_block_t)completion;
 - (BOOL)isProxiedLoopbackAddress:(nullable NSString *)addressPortString;
 
+@optional
+/// Returns YES when the provider may currently own or be restoring the shared 127.0.0.1 GameStream loopback ports
+/// (even while recovering or before SLNetworkRouter.activeProviderId is updated).
+- (BOOL)mayHoldLoopbackPorts;
+
 @end
 
 NS_ASSUME_NONNULL_END

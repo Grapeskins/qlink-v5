@@ -797,13 +797,22 @@ public final class NetworkRouter {
         }
 
         synchronized (targetLock) {
+            String prevActiveProviderId = activeProviderId;
             if (!activeProviderId.isEmpty() && !activeProviderId.equals(resolvedProviderId)) {
-                MeshProvider prevProvider = getProvider(activeProviderId);
                 activeProviderId = "";
                 activeTargetUuid = "";
                 activeTargetIp = "";
-                if (prevProvider != null) {
-                    prevProvider.clearTarget();
+            }
+            for (MeshProvider other : getProviders()) {
+                if (other == null) {
+                    continue;
+                }
+                String otherId = other.getId();
+                if (otherId == null || otherId.equals(resolvedProviderId)) {
+                    continue;
+                }
+                if (otherId.equals(prevActiveProviderId) || other.mayHoldLoopbackPorts() || other.isProxyingLoopback()) {
+                    other.clearTarget();
                 }
             }
 
