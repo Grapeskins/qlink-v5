@@ -2,12 +2,12 @@
 // Update this single file on new releases, or swap URLs to a Cloudflare R2 custom domain
 // (e.g. "https://dl.yourdomain.com/v0.0.4-rc.1/...") for faster mainland China downloads.
 window.SIDELANTERN_RELEASE = {
-  version: "v0.0.4-rc.5",
+  version: "v0.0.4-rc.6",
   releaseDate: "2026-12-17",
   repoUrl: "https://github.com/Xu-Perry/SideLantern",
-  releasesUrl: "https://github.com/Xu-Perry/SideLantern/releases/tag/v0.0.4-rc.5",
+  releasesUrl: "https://github.com/Xu-Perry/SideLantern/releases/tag/v0.0.4-rc.6",
   allReleasesUrl: "https://github.com/Xu-Perry/SideLantern/releases",
-  checksumsUrl: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.5/SHA256SUMS.txt",
+  checksumsUrl: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.6/SHA256SUMS.txt",
   platforms: {
     macos: {
       id: "macos",
@@ -16,9 +16,9 @@ window.SIDELANTERN_RELEASE = {
       badgeEn: "Apple Silicon · Notarized",
       requirementZh: "macOS 15.0+ (arm64)",
       requirementEn: "macOS 15.0+ (arm64)",
-      filename: "SideLantern-0.0.4-rc.5-arm64.dmg",
+      filename: "SideLantern-0.0.4-rc.6-arm64.dmg",
       size: "188 MB",
-      url: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.5/SideLantern-0.0.4-rc.5-arm64.dmg",
+      url: "https://github.com/Xu-Perry/SideLantern/releases/download/v0.0.4-rc.6/SideLantern-0.0.4-rc.6-arm64.dmg",
       noteZh: "主控 + 被控双角色，含原生虚拟屏、SDL3 硬解播放器与内置 Tailscale / EasyTier",
       noteEn: "Dual-role host & client with native virtual display, SDL3 player & built-in Tailscale / EasyTier"
     },
