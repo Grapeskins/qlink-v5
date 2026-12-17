@@ -164,6 +164,13 @@ namespace sidelantern::player {
     void handle_sdl_event(const SDL_Event &event);
 
     /**
+     * @brief Process a keyboard event captured by the macOS `CGEventTap` on the main thread.
+     *
+     * @param key_ev Unpacked captured key payload.
+     */
+    void handle_captured_key_event(const CapturedKeyEvent &key_ev);
+
+    /**
      * @brief Apply keyboard grab and relative mouse mode based on current capture state.
      */
     void apply_input_grab();

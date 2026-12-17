@@ -22,6 +22,8 @@ namespace sidelantern::player {
   inline constexpr uint64_t kMacosFlagAlternate = 0x00080000ULL;
   /// Portable mirror of macOS `kCGEventFlagMaskCommand` (`NX_COMMANDMASK`).
   inline constexpr uint64_t kMacosFlagCommand = 0x00100000ULL;
+  /// Portable mirror of macOS `NX_ALPHASHIFT_STATELESS_MASK` (device-independent Caps Lock ABC-switch flag).
+  inline constexpr uint64_t kMacosFlagAlphaShiftStateless = 0x01000000ULL;
 
   /// Portable mirror of macOS `NX_DEVICELCTLKEYMASK`.
   inline constexpr uint64_t kMacosDeviceLeftControl = 0x00000001ULL;
@@ -95,6 +97,108 @@ namespace sidelantern::player {
    * @return `true` if the tap should swallow and forward the event, `false` to pass it through.
    */
   bool should_macos_tap_intercept_key(SDL_Scancode scancode, uint16_t sdl_mod, bool is_flags_changed);
+
+  /**
+   * @brief Outcome of evaluating a `kCGEventKeyDown` event inside the macOS `CGEventTap`.
+   */
+  enum class TapKeyDownDecision : uint8_t {
+    PassThrough = 0,  ///< Do not intercept; pass event through to macOS / SDL.
+    SwallowRepeat = 1,  ///< Swallow autorepeat from macOS without marking `intercepted_scancodes_` or pushing Down.
+    InterceptAndForward = 2,  ///< Mark `intercepted_scancodes_`, push Down to SDL, and swallow from macOS.
+  };
+
+  /**
+   * @brief Decide how `MacosKeyCapture` should handle a `kCGEventKeyDown` event.
+   *
+   * Autorepeat events of an intercepted chord are swallowed from macOS without marking
+   * `TapInterceptedScancodeSet`, preserving SDL ownership of `KeyUp` if the original
+   * `KeyDown` was non-intercepted (for example holding `Space` before pressing `Cmd`).
+   *
+   * @param scancode Physical SDL scancode of the key.
+   * @param sdl_mod Active `SDL_KMOD_*` modifier bitmask.
+   * @param is_autorepeat `true` when `kCGKeyboardEventAutorepeat != 0`.
+   * @return Handling decision for the tap callback.
+   */
+  TapKeyDownDecision decide_macos_tap_key_down(
+    SDL_Scancode scancode,
+    uint16_t sdl_mod,
+    bool is_autorepeat
+  );
+
+  /**
+   * @brief Descriptor mapping one physical modifier scancode to its SDL bit, group mask, and opposite side.
+   */
+  struct ModifierKeyInfo {
+    uint16_t mod_bit = 0;  ///< Single-side `SDL_KMOD_*` bit (`0` for non-modifiers).
+    uint16_t group_mask = 0;  ///< Combined left+right `SDL_KMOD_*` group mask (`0` for non-modifiers).
+    SDL_Scancode opposite = SDL_SCANCODE_UNKNOWN;  ///< Opposite-side modifier scancode.
+  };
+
+  /**
+   * @brief Look up modifier bit, group mask, and opposite-side scancode for a physical key.
+   *
+   * @param scancode Physical SDL scancode.
+   * @return Populated `ModifierKeyInfo`, or a zeroed descriptor if `scancode` is not a modifier.
+   */
+  ModifierKeyInfo macos_modifier_key_info(SDL_Scancode scancode);
+
+  /**
+   * @brief Decide whether a `kCGEventFlagsChanged` event represents a released modifier key
+   *        that should enqueue an idempotent `CapturedKeyAction::Up` event for `PlayerApp`.
+   *
+   * @param scancode Physical SDL scancode of the `FlagsChanged` event.
+   * @param sdl_mod Active SDL `SDL_KMOD_*` modifier bitmask after the event.
+   * @return `true` if `scancode` is one of the 8 modifiers and its bit is cleared in `sdl_mod`.
+   */
+  bool should_macos_tap_emit_modifier_up(SDL_Scancode scancode, uint16_t sdl_mod);
+
+  /**
+   * @brief Release a captured `KeyUp` event and clean up any opposite-side modifier when its
+   *        modifier group is completely cleared in `sdl_mod`.
+   *
+   * Handles the device-independent macOS flag fallback where `sync_missing_modifiers_down()`
+   * synthetically pressed the left-side scancode (e.g. `LGUI`) while the user released the
+   * right-side key (e.g. `RGUI`), and recovers when SDL drops modifier `KEY_UP` during chords.
+   *
+   * @tparam ReleaseKeyFn Callable accepting `(SDL_Scancode scancode, uint16_t sdl_mod)`.
+   * @param scancode Released physical key scancode.
+   * @param sdl_mod Active SDL `SDL_KMOD_*` modifier bitmask after the release.
+   * @param release_key Idempotent key-release callback (ignores keys not currently pressed).
+   */
+  template <typename ReleaseKeyFn>
+  void release_captured_key_up(SDL_Scancode scancode, uint16_t sdl_mod, ReleaseKeyFn &&release_key) {
+    release_key(scancode, sdl_mod);
+    const ModifierKeyInfo info = macos_modifier_key_info(scancode);
+    if (info.group_mask != 0 && (sdl_mod & info.group_mask) == 0 && info.opposite != SDL_SCANCODE_UNKNOWN) {
+      release_key(info.opposite, sdl_mod);
+    }
+  }
+
+  /**
+   * @brief Apply an IPC `set_capture_keys` transition, releasing held remote keys before
+   *        updating input grab whenever `captureSystemKeys` transitions from `true` to `false`.
+   *
+   * @tparam ReleaseKeysFn Zero-arg callable releasing all currently held remote keys.
+   * @tparam ApplyGrabFn Zero-arg callable updating SDL keyboard grab and macOS event tap state.
+   * @param capture_system_keys In/out current `captureSystemKeys` state.
+   * @param enabled Requested new `captureSystemKeys` state.
+   * @param release_keys Invoked before `apply_grab` on a `true -> false` transition.
+   * @param apply_grab Always invoked after updating `capture_system_keys`.
+   */
+  template <typename ReleaseKeysFn, typename ApplyGrabFn>
+  void apply_capture_keys_toggle(
+    bool &capture_system_keys,
+    bool enabled,
+    ReleaseKeysFn &&release_keys,
+    ApplyGrabFn &&apply_grab
+  ) {
+    const bool was_capturing = capture_system_keys;
+    capture_system_keys = enabled;
+    if (was_capturing && !enabled) {
+      release_keys();
+    }
+    apply_grab();
+  }
 
   /**
    * @brief Determine whether macOS system-shortcut capture should be active right now.
@@ -209,8 +313,11 @@ namespace sidelantern::player {
   public:
     /**
      * @brief Reset internal edge-tracking state when capture starts or stops.
+     *
+     * @param initial_alpha_shift Current HID `kCGEventFlagMaskAlphaShift` state used to seed
+     *        the AlphaShift toggle baseline so a first toggle-OFF press is never dropped.
      */
-    void reset();
+    void reset(bool initial_alpha_shift = false);
 
     /**
      * @brief Process a macOS CapsLock (`kVK_CapsLock`) event and decide whether to emit a tap pulse.

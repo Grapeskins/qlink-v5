@@ -11,6 +11,19 @@
 
 namespace sidelantern::player {
 
+  namespace {
+
+    /**
+     * @brief Sample the current macOS HID `kCGEventFlagMaskAlphaShift` (CapsLock) state.
+     *
+     * @return `true` if CapsLock is currently latched ON in the HID system state.
+     */
+    bool query_hid_alpha_shift() {
+      return (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskAlphaShift) != 0;
+    }
+
+  }  // namespace
+
   MacosKeyCapture::~MacosKeyCapture() {
     stop();
   }
@@ -22,6 +35,7 @@ namespace sidelantern::player {
     active_.store(false, std::memory_order_release);
     stopping_.store(false, std::memory_order_release);
     available_.store(false, std::memory_order_release);
+    pending_alpha_shift_baseline_.store(query_hid_alpha_shift(), std::memory_order_release);
     active_generation_.fetch_add(1, std::memory_order_acq_rel);
     intercepted_scancodes_.clear();
 
@@ -74,17 +88,24 @@ namespace sidelantern::player {
   }
 
   void MacosKeyCapture::set_active(bool active) {
-    const bool prev = active_.exchange(active, std::memory_order_acq_rel);
-    if (prev != active) {
-      active_generation_.fetch_add(1, std::memory_order_release);
-      if (!active) {
-        intercepted_scancodes_.clear();
+    if (active) {
+      if (!active_.load(std::memory_order_acquire)) {
+        pending_alpha_shift_baseline_.store(query_hid_alpha_shift(), std::memory_order_release);
+        active_generation_.fetch_add(1, std::memory_order_release);
+        active_.store(true, std::memory_order_release);
       }
+      return;
+    }
+    const bool prev = active_.exchange(false, std::memory_order_acq_rel);
+    if (prev) {
+      active_generation_.fetch_add(1, std::memory_order_release);
+      intercepted_scancodes_.clear();
     }
   }
 
   void MacosKeyCapture::clear_intercepted_keys() {
     intercepted_scancodes_.clear();
+    pending_alpha_shift_baseline_.store(query_hid_alpha_shift(), std::memory_order_release);
     active_generation_.fetch_add(1, std::memory_order_release);
   }
 
@@ -136,7 +157,7 @@ namespace sidelantern::player {
     CFRetain(rl);
     event_tap_ = tap;
     last_seen_generation_ = active_generation_.load(std::memory_order_acquire);
-    capslock_tracker_.reset();
+    capslock_tracker_.reset(pending_alpha_shift_baseline_.load(std::memory_order_acquire));
 
     CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
     CGEventTapEnable(tap, true);
@@ -192,7 +213,9 @@ namespace sidelantern::player {
     const uint64_t gen = self->active_generation_.load(std::memory_order_acquire);
     if (gen != self->last_seen_generation_) {
       self->last_seen_generation_ = gen;
-      self->capslock_tracker_.reset();
+      self->capslock_tracker_.reset(
+        self->pending_alpha_shift_baseline_.load(std::memory_order_acquire)
+      );
       self->intercepted_scancodes_.clear();
     }
 
@@ -236,18 +259,27 @@ namespace sidelantern::player {
     }
 
     if (is_key_down) {
-      if (!should_macos_tap_intercept_key(scancode, sdl_mod, false)) {
+      const bool is_autorepeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
+      const TapKeyDownDecision decision = decide_macos_tap_key_down(scancode, sdl_mod, is_autorepeat);
+      if (decision == TapKeyDownDecision::PassThrough) {
         return event;
       }
+      if (decision == TapKeyDownDecision::SwallowRepeat) {
+        return nullptr;
+      }
       self->intercepted_scancodes_.mark(scancode);
-      const bool is_autorepeat = CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat) != 0;
-      if (!is_autorepeat && self->push_fn_) {
+      if (self->push_fn_) {
         self->push_fn_({scancode, CapturedKeyAction::Down, sdl_mod});
       }
       return nullptr;
     }
 
     // Other FlagsChanged events (Shift/Ctrl/Alt/Cmd) pass through so SDL keeps accurate modifier state.
+    // Also push an idempotent Up event when a modifier transitions to released so modifiers pressed
+    // synthetically by `sync_missing_modifiers_down()` never stick if SDL drops KEY_UP.
+    if (should_macos_tap_emit_modifier_up(scancode, sdl_mod) && self->push_fn_) {
+      self->push_fn_({scancode, CapturedKeyAction::Up, sdl_mod});
+    }
     return event;
   }
 

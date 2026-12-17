@@ -382,6 +382,48 @@ namespace sidelantern::player {
     return false;
   }
 
+  TapKeyDownDecision decide_macos_tap_key_down(
+    SDL_Scancode scancode,
+    uint16_t sdl_mod,
+    bool is_autorepeat
+  ) {
+    if (!should_macos_tap_intercept_key(scancode, sdl_mod, false)) {
+      return TapKeyDownDecision::PassThrough;
+    }
+    if (is_autorepeat) {
+      return TapKeyDownDecision::SwallowRepeat;
+    }
+    return TapKeyDownDecision::InterceptAndForward;
+  }
+
+  ModifierKeyInfo macos_modifier_key_info(SDL_Scancode scancode) {
+    switch (scancode) {
+      case SDL_SCANCODE_LCTRL:
+        return {SDL_KMOD_LCTRL, SDL_KMOD_CTRL, SDL_SCANCODE_RCTRL};
+      case SDL_SCANCODE_RCTRL:
+        return {SDL_KMOD_RCTRL, SDL_KMOD_CTRL, SDL_SCANCODE_LCTRL};
+      case SDL_SCANCODE_LSHIFT:
+        return {SDL_KMOD_LSHIFT, SDL_KMOD_SHIFT, SDL_SCANCODE_RSHIFT};
+      case SDL_SCANCODE_RSHIFT:
+        return {SDL_KMOD_RSHIFT, SDL_KMOD_SHIFT, SDL_SCANCODE_LSHIFT};
+      case SDL_SCANCODE_LALT:
+        return {SDL_KMOD_LALT, SDL_KMOD_ALT, SDL_SCANCODE_RALT};
+      case SDL_SCANCODE_RALT:
+        return {SDL_KMOD_RALT, SDL_KMOD_ALT, SDL_SCANCODE_LALT};
+      case SDL_SCANCODE_LGUI:
+        return {SDL_KMOD_LGUI, SDL_KMOD_GUI, SDL_SCANCODE_RGUI};
+      case SDL_SCANCODE_RGUI:
+        return {SDL_KMOD_RGUI, SDL_KMOD_GUI, SDL_SCANCODE_LGUI};
+      default:
+        return {};
+    }
+  }
+
+  bool should_macos_tap_emit_modifier_up(SDL_Scancode scancode, uint16_t sdl_mod) {
+    const ModifierKeyInfo info = macos_modifier_key_info(scancode);
+    return info.mod_bit != 0 && (sdl_mod & info.mod_bit) == 0;
+  }
+
   bool macos_should_capture_system_keys(
     bool streaming,
     bool capture_system_keys,
@@ -456,12 +498,12 @@ namespace sidelantern::player {
     }
   }
 
-  void MacosCapsLockTracker::reset() {
+  void MacosCapsLockTracker::reset(bool initial_alpha_shift) {
     key_down_active_ = false;
     last_event_was_hid_down_ = false;
     stateless_pressed_ = false;
-    has_alpha_shift_baseline_ = false;
-    last_alpha_shift_ = false;
+    has_alpha_shift_baseline_ = true;
+    last_alpha_shift_ = initial_alpha_shift;
   }
 
   bool MacosCapsLockTracker::on_event(
@@ -489,12 +531,12 @@ namespace sidelantern::player {
     }
 
     const bool alpha_shift = (cg_flags & kMacosFlagAlphaShift) != 0;
-    const bool stateless = (cg_flags & kMacosDeviceAlphaShiftStateless) != 0;
+    const bool stateless = (cg_flags & (kMacosFlagAlphaShiftStateless | kMacosDeviceAlphaShiftStateless)) != 0;
 
     if (hid_key_down) {
       // If macOS ABC-switch mode transitions from short-tap stateless flag to held AlphaShift
-      // on the same physical hold, do not emit a second duplicate tap.
-      if (stateless_pressed_ && !stateless && alpha_shift) {
+      // (either turning CapsLock ON or OFF) on the same physical hold, do not emit a second duplicate tap.
+      if (stateless_pressed_ && !stateless) {
         stateless_pressed_ = false;
         has_alpha_shift_baseline_ = true;
         last_alpha_shift_ = alpha_shift;
@@ -518,7 +560,7 @@ namespace sidelantern::player {
       return true;
     }
 
-    if (last_event_was_hid_down_) {
+    if (last_event_was_hid_down_ && (stateless_pressed_ || alpha_shift == last_alpha_shift_)) {
       // Matching physical key-up event for the press we already emitted.
       last_event_was_hid_down_ = false;
       stateless_pressed_ = false;
@@ -535,7 +577,9 @@ namespace sidelantern::player {
       return false;
     }
 
-    // Toggle-only FlagsChanged (e.g. Bluetooth keyboard or fast tap) with AlphaShift edge.
+    // Toggle-only FlagsChanged (e.g. standard toggle-OFF press, Bluetooth keyboard, or fast tap)
+    // with an AlphaShift edge.
+    last_event_was_hid_down_ = false;
     const bool alpha_changed = !has_alpha_shift_baseline_ ? alpha_shift : (alpha_shift != last_alpha_shift_);
     has_alpha_shift_baseline_ = true;
     last_alpha_shift_ = alpha_shift;

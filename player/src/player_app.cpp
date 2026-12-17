@@ -637,8 +637,16 @@ namespace sidelantern::player {
       pending.pop();
       switch (cmd.type) {
         case IpcCommandType::SetCaptureKeys:
-          capture_system_keys_ = cmd.capture_keys_enabled;
-          apply_input_grab();
+          apply_capture_keys_toggle(
+            capture_system_keys_,
+            cmd.capture_keys_enabled,
+            [this]() {
+              release_pressed_keys();
+            },
+            [this]() {
+              apply_input_grab();
+            }
+          );
           break;
         case IpcCommandType::SetStatsOverlay:
           show_stats_overlay_ = cmd.stats_overlay_enabled;
@@ -843,6 +851,24 @@ namespace sidelantern::player {
     }
   }
 
+  void PlayerApp::handle_captured_key_event(const CapturedKeyEvent &key_ev) {
+    if (key_ev.action == CapturedKeyAction::CapsLockTap) {
+      send_capslock_tap_pulse();
+      return;
+    }
+    if (key_ev.action == CapturedKeyAction::Down) {
+      if (handle_local_hotkey(key_ev.scancode, key_ev.sdl_mod)) {
+        return;
+      }
+      sync_missing_modifiers_down(key_ev.sdl_mod);
+      send_key_event(key_ev.scancode, true, key_ev.sdl_mod);
+      return;
+    }
+    release_captured_key_up(key_ev.scancode, key_ev.sdl_mod, [this](SDL_Scancode sc, uint16_t mod) {
+      send_key_event(sc, false, mod);
+    });
+  }
+
   void PlayerApp::handle_sdl_event(const SDL_Event &ev) {
     if (sdl_wake_event_ != 0 && ev.type == sdl_wake_event_) {
       if (streaming_.load(std::memory_order_acquire)) {
@@ -865,19 +891,7 @@ namespace sidelantern::player {
     }
 
     if (sdl_captured_key_event_ != 0 && ev.type == sdl_captured_key_event_) {
-      const CapturedKeyEvent key_ev = unpack_captured_key_user_event(ev);
-      if (key_ev.action == CapturedKeyAction::CapsLockTap) {
-        send_capslock_tap_pulse();
-        return;
-      }
-      const bool is_down = (key_ev.action == CapturedKeyAction::Down);
-      if (is_down) {
-        if (handle_local_hotkey(key_ev.scancode, key_ev.sdl_mod)) {
-          return;
-        }
-        sync_missing_modifiers_down(key_ev.sdl_mod);
-      }
-      send_key_event(key_ev.scancode, is_down, key_ev.sdl_mod);
+      handle_captured_key_event(unpack_captured_key_user_event(ev));
       return;
     }
 

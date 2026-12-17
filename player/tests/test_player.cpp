@@ -1107,37 +1107,74 @@ namespace {
     // 6. MacosCapsLockTracker edge cases (exactly 1 pulse per physical tap).
     {
       MacosCapsLockTracker tracker;
-      // Case A: Standard macOS press+release pairs (even when AlphaShift reverts on swallowed release).
+      // Case A: Press+release pairs where AlphaShift stays latched across release.
+      tracker.reset(false);
       CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
-      CHECK(!tracker.on_event(false, false, true, false, 0));
-      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, false, kMacosFlagAlphaShift));
+      CHECK(tracker.on_event(false, false, true, true, 0));
       CHECK(!tracker.on_event(false, false, true, false, 0));
 
-      // Case B: Toggle-only FlagsChanged with no release event (HID down on each press).
-      tracker.reset();
+      // Case B: Toggle-only FlagsChanged with HID down on each press.
+      tracker.reset(false);
       CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
       CHECK(tracker.on_event(false, false, true, true, 0));
 
+      // Case B2: Standard toggle-only mode (ABC-switch OFF):
+      // Press 1 (hid=true, alpha=true) -> pulse; Press 2 (hid=false, alpha=false) -> pulse.
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(tracker.on_event(false, false, true, false, 0));
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(tracker.on_event(false, false, true, false, 0));
+
+      // Case B3: CapsLock starts ON at focus gain (reset(true)): first press (hid=false, alpha=false) -> pulse.
+      tracker.reset(true);
+      CHECK(tracker.on_event(false, false, true, false, 0));
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+
       // Case C: Chinese IME "Use Caps Lock key to switch to and from ABC" stateless short tap.
-      tracker.reset();
+      tracker.reset(false);
       CHECK(tracker.on_event(false, false, true, true, kMacosDeviceAlphaShiftStateless));
       CHECK(!tracker.on_event(false, false, true, false, 0));
 
-      // Case D: Long-press transition from stateless ABC flag to held AlphaShift does not double-fire.
-      tracker.reset();
+      // Case D: Long-press ON transition from stateless ABC flag to held AlphaShift does not double-fire.
+      tracker.reset(false);
       CHECK(tracker.on_event(false, false, true, true, kMacosDeviceAlphaShiftStateless));
       CHECK(!tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, false, kMacosFlagAlphaShift));
+
+      // Case D2: Long-press OFF in ABC-switch mode when CapsLock starts ON does not double-fire.
+      tracker.reset(true);
+      CHECK(tracker.on_event(false, false, true, true, kMacosDeviceAlphaShiftStateless | kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, true, 0));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+
+      // Case D3: Device-independent kMacosFlagAlphaShiftStateless (0x01000000ULL) behaves identically to 0x80ULL.
+      CHECK(kMacosFlagAlphaShiftStateless == 0x01000000ULL);
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShiftStateless));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, false, kMacosFlagAlphaShiftStateless));
+      CHECK(!tracker.on_event(false, false, true, false, 0));
+      tracker.reset(false);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShiftStateless));
+      CHECK(!tracker.on_event(false, false, true, true, kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, false, kMacosFlagAlphaShift));
+      tracker.reset(true);
+      CHECK(tracker.on_event(false, false, true, true, kMacosFlagAlphaShiftStateless | kMacosFlagAlphaShift));
+      CHECK(!tracker.on_event(false, false, true, true, 0));
       CHECK(!tracker.on_event(false, false, true, false, 0));
 
       // Case E: Ultra-fast tap where HID is already up when FlagsChanged runs.
-      tracker.reset();
+      tracker.reset(false);
       CHECK(tracker.on_event(false, false, true, false, kMacosDeviceAlphaShiftStateless));
       CHECK(!tracker.on_event(false, false, true, false, 0));
       CHECK(tracker.on_event(false, false, true, false, kMacosFlagAlphaShift));
       CHECK(tracker.on_event(false, false, true, false, 0));
 
       // Case F: Explicit KeyDown (with repeat) + KeyUp.
-      tracker.reset();
+      tracker.reset(false);
       CHECK(tracker.on_event(true, false, false, true, 0));
       CHECK(!tracker.on_event(true, false, false, true, 0));
       CHECK(!tracker.on_event(false, true, false, false, 0));
@@ -1185,8 +1222,148 @@ namespace {
       CHECK(pressed_keys.empty());
     }
 
+    // 9. Modifier release helper clears exact side, clears opposite side when group is cleared,
+    //    and stays idempotent when a key is not in pressed_keys.
+    {
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_LGUI, SDL_KMOD_NONE));
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_RGUI, SDL_KMOD_LGUI));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_LGUI, SDL_KMOD_LGUI));
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_LCTRL, SDL_KMOD_NONE));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_RCTRL, SDL_KMOD_RCTRL));
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_LSHIFT, SDL_KMOD_NONE));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_RSHIFT, SDL_KMOD_RSHIFT));
+      CHECK(should_macos_tap_emit_modifier_up(SDL_SCANCODE_LALT, SDL_KMOD_NONE));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_RALT, SDL_KMOD_RALT));
+      CHECK(!should_macos_tap_emit_modifier_up(SDL_SCANCODE_SPACE, SDL_KMOD_NONE));
+
+      std::unordered_map<int, KeyMapping> pressed_keys;
+      std::vector<SDL_Scancode> released;
+      const auto release_from_map = [&](SDL_Scancode sc, uint16_t /*mod*/) {
+        if (pressed_keys.erase(static_cast<int>(sc)) > 0) {
+          released.push_back(sc);
+        }
+      };
+
+      // Exact side release while opposite side remains held: only RGUI is released.
+      pressed_keys[static_cast<int>(SDL_SCANCODE_LGUI)] = sdl_scancode_to_vk(SDL_SCANCODE_LGUI);
+      pressed_keys[static_cast<int>(SDL_SCANCODE_RGUI)] = sdl_scancode_to_vk(SDL_SCANCODE_RGUI);
+      release_captured_key_up(SDL_SCANCODE_RGUI, SDL_KMOD_LGUI, release_from_map);
+      CHECK(released.size() == 1 && released[0] == SDL_SCANCODE_RGUI);
+      CHECK(pressed_keys.count(static_cast<int>(SDL_SCANCODE_LGUI)) == 1);
+      CHECK(pressed_keys.count(static_cast<int>(SDL_SCANCODE_RGUI)) == 0);
+
+      // Device-independent fallback mismatch: LGUI was synthetically inserted by sync_missing_modifiers_down,
+      // user releases RGUI with SDL_KMOD_GUI now cleared -> LGUI is released too.
+      released.clear();
+      release_captured_key_up(SDL_SCANCODE_RGUI, SDL_KMOD_NONE, release_from_map);
+      CHECK(released.size() == 1 && released[0] == SDL_SCANCODE_LGUI);
+      CHECK(pressed_keys.empty());
+
+      // Full group clear when both sides are present releases both exact and opposite sides.
+      released.clear();
+      pressed_keys[static_cast<int>(SDL_SCANCODE_LCTRL)] = sdl_scancode_to_vk(SDL_SCANCODE_LCTRL);
+      pressed_keys[static_cast<int>(SDL_SCANCODE_RCTRL)] = sdl_scancode_to_vk(SDL_SCANCODE_RCTRL);
+      pressed_keys[static_cast<int>(SDL_SCANCODE_LSHIFT)] = sdl_scancode_to_vk(SDL_SCANCODE_LSHIFT);
+      release_captured_key_up(SDL_SCANCODE_RCTRL, SDL_KMOD_LSHIFT, release_from_map);
+      CHECK(released.size() == 2);
+      CHECK(released[0] == SDL_SCANCODE_RCTRL && released[1] == SDL_SCANCODE_LCTRL);
+      CHECK(pressed_keys.size() == 1 && pressed_keys.count(static_cast<int>(SDL_SCANCODE_LSHIFT)) == 1);
+
+      // Idempotency: releasing a key/group not in pressed_keys emits zero UP events.
+      released.clear();
+      release_captured_key_up(SDL_SCANCODE_LALT, SDL_KMOD_NONE, release_from_map);
+      release_captured_key_up(SDL_SCANCODE_RGUI, SDL_KMOD_NONE, release_from_map);
+      CHECK(released.empty());
+      CHECK(pressed_keys.size() == 1 && pressed_keys.count(static_cast<int>(SDL_SCANCODE_LSHIFT)) == 1);
+    }
+
+    // 10. Autorepeat of a non-intercepted key while a modifier is held must NOT mark tracked
+    //     intercepted scancodes or steal KeyUp from SDL.
+    {
+      TapInterceptedScancodeSet tracked;
+      // Space pressed without modifiers -> PassThrough (owned by SDL, not marked in tracked).
+      CHECK(decide_macos_tap_key_down(SDL_SCANCODE_SPACE, SDL_KMOD_NONE, false) == TapKeyDownDecision::PassThrough);
+      CHECK(!tracked.contains(SDL_SCANCODE_SPACE));
+
+      // User presses Cmd while still holding Space; autorepeat Space Down arrives with LGUI held.
+      const TapKeyDownDecision repeat_decision =
+        decide_macos_tap_key_down(SDL_SCANCODE_SPACE, SDL_KMOD_LGUI, true);
+      CHECK(repeat_decision == TapKeyDownDecision::SwallowRepeat);
+      if (repeat_decision == TapKeyDownDecision::InterceptAndForward) {
+        tracked.mark(SDL_SCANCODE_SPACE);
+      }
+      // Space must remain unmarked so SDL still receives the matching KeyUp.
+      CHECK(!tracked.contains(SDL_SCANCODE_SPACE));
+      CHECK(!tracked.take(SDL_SCANCODE_SPACE));
+
+      // Conversely, a fresh intercepted Cmd+Space Down IS marked, autorepeat keeps it marked,
+      // and matching Space Up is taken by the tap.
+      const TapKeyDownDecision fresh_chord =
+        decide_macos_tap_key_down(SDL_SCANCODE_SPACE, SDL_KMOD_LGUI, false);
+      CHECK(fresh_chord == TapKeyDownDecision::InterceptAndForward);
+      if (fresh_chord == TapKeyDownDecision::InterceptAndForward) {
+        tracked.mark(SDL_SCANCODE_SPACE);
+      }
+      CHECK(decide_macos_tap_key_down(SDL_SCANCODE_SPACE, SDL_KMOD_LGUI, true) == TapKeyDownDecision::SwallowRepeat);
+      CHECK(tracked.contains(SDL_SCANCODE_SPACE));
+      CHECK(tracked.take(SDL_SCANCODE_SPACE));
+
+      // Non-intercepted autorepeat and local escape hotkeys always pass through.
+      CHECK(decide_macos_tap_key_down(SDL_SCANCODE_A, SDL_KMOD_NONE, true) == TapKeyDownDecision::PassThrough);
+      CHECK(
+        decide_macos_tap_key_down(
+          SDL_SCANCODE_Q,
+          static_cast<uint16_t>(SDL_KMOD_LCTRL | SDL_KMOD_LALT | SDL_KMOD_LSHIFT),
+          false
+        ) == TapKeyDownDecision::PassThrough
+      );
+    }
+
+    // 11. IPC set_capture_keys(false) releases held keys strictly before apply_input_grab().
+    {
+      bool capture_system_keys = true;
+      std::vector<std::string> call_order;
+      std::unordered_map<int, KeyMapping> pressed_keys;
+      pressed_keys[static_cast<int>(SDL_SCANCODE_SPACE)] = sdl_scancode_to_vk(SDL_SCANCODE_SPACE);
+
+      apply_capture_keys_toggle(
+        capture_system_keys,
+        false,
+        [&]() {
+          call_order.push_back("release_pressed_keys");
+          pressed_keys.clear();
+        },
+        [&]() {
+          call_order.push_back("apply_input_grab");
+          CHECK(!capture_system_keys);
+          CHECK(pressed_keys.empty());
+        }
+      );
+      CHECK(!capture_system_keys);
+      CHECK(call_order.size() == 2);
+      CHECK(call_order[0] == "release_pressed_keys");
+      CHECK(call_order[1] == "apply_input_grab");
+
+      // Transitions other than true -> false must not spuriously call release_pressed_keys().
+      for (const bool next : {false, true, true}) {
+        call_order.clear();
+        apply_capture_keys_toggle(
+          capture_system_keys,
+          next,
+          [&]() {
+            call_order.push_back("release_pressed_keys");
+          },
+          [&]() {
+            call_order.push_back("apply_input_grab");
+          }
+        );
+        CHECK(capture_system_keys == next);
+        CHECK(call_order.size() == 1 && call_order[0] == "apply_input_grab");
+      }
+    }
+
 #if defined(__APPLE__)
-    // 9. Native MacosKeyCapture start/set_active/stop lifecycle smoke test (safe with or without Accessibility).
+    // 12. Native MacosKeyCapture start/set_active/stop lifecycle smoke test (safe with or without Accessibility).
     {
       MacosKeyCapture capture;
       CHECK(!capture.is_available());

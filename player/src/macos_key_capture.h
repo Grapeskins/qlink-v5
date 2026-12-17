@@ -107,6 +107,7 @@ namespace sidelantern::player {
     std::atomic<bool> stopping_ {false};  ///< Signals the background run loop to terminate.
     std::atomic<bool> available_ {false};  ///< `true` once `CGEventTapCreate` succeeded.
     std::atomic<uint64_t> active_generation_ {0};  ///< Bumped on activation transitions to reset tap-thread state.
+    std::atomic<bool> pending_alpha_shift_baseline_ {false};  ///< HID AlphaShift state captured on activation/reset.
     uint64_t last_seen_generation_ = 0;  ///< Tap-thread copy of `active_generation_`.
 
     TapInterceptedScancodeSet intercepted_scancodes_;  ///< Tracks intercepted `KeyDown` scancodes for clean `KeyUp`.
