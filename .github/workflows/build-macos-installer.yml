@@ -58,6 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           npm ci
+          node node_modules/electron/install.js
           npm test
 
       - name: Test and Build Embedded Tailscale (side-lantern-tsnet)
