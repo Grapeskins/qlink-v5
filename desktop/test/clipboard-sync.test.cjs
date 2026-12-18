@@ -315,7 +315,9 @@ test('Electron 45 async Promise clipboard API syncs bidirectionally and honors o
   // Host -> Local pull retries cleanly when async writeText() rejects once
   writeFailuresRemaining = 1;
   mock.setHostText('copied-on-windows-host');
-  await sleep(160);
+  for (let i = 0; i < 40 && text !== 'copied-on-windows-host'; i += 1) {
+    await sleep(20);
+  }
   assert.equal(text, 'copied-on-windows-host');
 });
 
@@ -860,4 +862,125 @@ test('non-JSON HTTP 200 responses never prime baseline or reset lastHostRevision
   assert.equal(sync.getState().primed, true);
   assert.equal(sync.getState().lastHostRevision, 9);
   assert.equal(localCb.getText(), 'local-text');
+});
+
+test('hostWriteInFlight and hostWriteSeq prevent stale mid-read pollLocal and mid-writeText echoes', async (t) => {
+  // Case A: pollLocal is mid-await readText() while pollHost completes async writeText('from-host').
+  // Resumed pollLocal must discard its stale snapshot and NOT push 'old-local' back to host.
+  let textA = 'old-local';
+  let releaseSlowLocalRead = null;
+  let readCallsA = 0;
+  let hostRevA = 1;
+  let pushedA = [];
+  let hostSentA = false;
+
+  const cbA = {
+    async has() { return false; },
+    async readText() {
+      readCallsA += 1;
+      // Call 1 = primeLocalBaseline (0ms); Call 2 = first pollLocal tick (~10ms, before pollHost at 45ms).
+      if (readCallsA === 2) {
+        const stale = textA;
+        await new Promise(resolve => { releaseSlowLocalRead = resolve; });
+        return stale;
+      }
+      return textA;
+    },
+    async writeText(next) {
+      textA = String(next);
+    }
+  };
+
+  const syncA = createClipboardSyncController({
+    clipboard: cbA,
+    fetchClipboard: async (_ep, _id, opts = {}) => {
+      if (opts.metaOnly) {
+        return { httpStatus: 200, headers: {}, data: { revision: hostRevA, has_text: false, hash: '' } };
+      }
+      if (!hostSentA) {
+        hostSentA = true;
+        hostRevA = 2;
+        return {
+          httpStatus: 200,
+          headers: {},
+          data: { revision: hostRevA, has_text: true, text: 'from-host', hash: sha256Hex('from-host') }
+        };
+      }
+      return { httpStatus: 304, headers: {}, data: null };
+    },
+    pushClipboard: async (_ep, _id, pushed) => {
+      pushedA.push(pushed);
+      hostRevA += 1;
+      return { httpStatus: 200, headers: {}, data: { revision: hostRevA, applied: true } };
+    },
+    localIntervalMs: 10,
+    hostIntervalMs: 45
+  });
+  t.after(() => syncA.stop());
+
+  syncA.start({ endpoint: { host: '127.0.0.1', httpsPort: 47984 }, identity: { uniqueId: 'u' } });
+  for (let i = 0; i < 40 && !releaseSlowLocalRead; i += 1) {
+    await sleep(10);
+  }
+  assert.ok(releaseSlowLocalRead, 'expected pollLocal readText to be suspended');
+  // Wait for pollHost to write 'from-host' while pollLocal is suspended in readText().
+  for (let i = 0; i < 40 && textA !== 'from-host'; i += 1) {
+    await sleep(10);
+  }
+  assert.equal(textA, 'from-host');
+  releaseSlowLocalRead();
+  await sleep(80);
+  assert.deepEqual(pushedA, [], 'stale mid-read pollLocal must not overwrite host with pre-write local text');
+
+  // Case B: pollLocal ticks while pollHost's async writeText() has mutated OS clipboard but not yet settled.
+  let textB = 'initial-b';
+  let releaseWriteB = null;
+  let pushedB = [];
+  let hostSentB = false;
+
+  const cbB = {
+    async has() { return false; },
+    async readText() { return textB; },
+    async writeText(next) {
+      textB = String(next); // OS clipboard visibly changes before Promise resolves
+      await new Promise(resolve => { releaseWriteB = resolve; });
+    }
+  };
+
+  const syncB = createClipboardSyncController({
+    clipboard: cbB,
+    fetchClipboard: async (_ep, _id, opts = {}) => {
+      if (opts.metaOnly) {
+        return { httpStatus: 200, headers: {}, data: { revision: 1, has_text: false, hash: '' } };
+      }
+      if (!hostSentB) {
+        hostSentB = true;
+        return {
+          httpStatus: 200,
+          headers: {},
+          data: { revision: 2, has_text: true, text: 'from-host-b', hash: sha256Hex('from-host-b') }
+        };
+      }
+      return { httpStatus: 304, headers: {}, data: null };
+    },
+    pushClipboard: async (_ep, _id, pushed) => {
+      pushedB.push(pushed);
+      return { httpStatus: 200, headers: {}, data: { revision: 3, applied: true } };
+    },
+    localIntervalMs: 10,
+    hostIntervalMs: 20
+  });
+  t.after(() => syncB.stop());
+
+  syncB.start({ endpoint: { host: '127.0.0.1', httpsPort: 47984 }, identity: { uniqueId: 'u' } });
+  for (let i = 0; i < 40 && !releaseWriteB; i += 1) {
+    await sleep(10);
+  }
+  assert.ok(releaseWriteB, 'expected pollHost writeText to be in flight');
+  // Let several localIntervalMs ticks fire while writeText() is settling.
+  await sleep(60);
+  releaseWriteB();
+  await sleep(60);
+  assert.equal(textB, 'from-host-b');
+  assert.deepEqual(pushedB, [], 'pollLocal must not echo newly written host text while writeText is settling');
 });

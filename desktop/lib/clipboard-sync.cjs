@@ -158,6 +158,8 @@ function createClipboardSyncController({
   let hostPollTimer = null;
   let localPollTimer = null;
   let hostInFlight = false;
+  let hostWriteInFlight = false;
+  let hostWriteSeq = 0;
   let localCheckInFlight = false;
   let pushInFlight = false;
   let abortController = null;
@@ -194,6 +196,8 @@ function createClipboardSyncController({
     lastSentToHostHash = '';
     localChangeSeq = 0;
     hostInFlight = false;
+    hostWriteInFlight = false;
+    hostWriteSeq = 0;
     localCheckInFlight = false;
     pushInFlight = false;
     clearTimers();
@@ -316,14 +320,22 @@ function createClipboardSyncController({
                 freshSnap.status !== preFetchStatus ||
                 freshHash !== preFetchHash;
               if (!localChangedDuringFetch) {
-                await clipboard.writeText(data.text);
-                if (!active || runGen !== generation) return;
-                lastAppliedFromHostHash = hash;
-                lastLocalHash = hash;
-                lastSentToHostHash = '';
-                localBaselinePrimed = true;
-                advanceHostRevision(rawRev);
-                onLog(`clipboard host->local applied (rev=${lastHostRevision}, bytes=${bytes})`);
+                hostWriteInFlight = true;
+                hostWriteSeq += 1;
+                try {
+                  await clipboard.writeText(data.text);
+                  if (!active || runGen !== generation) return;
+                  lastAppliedFromHostHash = hash;
+                  lastLocalHash = hash;
+                  lastSentToHostHash = '';
+                  localBaselinePrimed = true;
+                  advanceHostRevision(rawRev);
+                  onLog(`clipboard host->local applied (rev=${lastHostRevision}, bytes=${bytes})`);
+                } finally {
+                  if (runGen === generation) {
+                    hostWriteInFlight = false;
+                  }
+                }
                 return;
               }
             }
@@ -379,8 +391,9 @@ function createClipboardSyncController({
   }
 
   async function pollLocal(runGen) {
-    if (!active || runGen !== generation || !localBaselinePrimed || localCheckInFlight || pushInFlight || hostDisabled || !session) return;
+    if (!active || runGen !== generation || !localBaselinePrimed || localCheckInFlight || hostWriteInFlight || pushInFlight || hostDisabled || !session) return;
     localCheckInFlight = true;
+    const writeSeqBeforeRead = hostWriteSeq;
     let snap;
     try {
       snap = await readLocalTextSnapshot(clipboard);
@@ -389,7 +402,7 @@ function createClipboardSyncController({
         localCheckInFlight = false;
       }
     }
-    if (!active || runGen !== generation || pushInFlight || hostDisabled || !session) return;
+    if (!active || runGen !== generation || hostWriteInFlight || hostWriteSeq !== writeSeqBeforeRead || pushInFlight || hostDisabled || !session) return;
 
     if (snap.status === 'concealed') {
       // Never read or push concealed items.
