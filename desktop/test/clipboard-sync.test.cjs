@@ -217,13 +217,15 @@ test('Electron 45 async Promise clipboard API syncs bidirectionally and honors o
   let writeFailuresRemaining = 0;
 
   // Mirrors Electron 45's W3C-style async clipboard (no readBuffer, all methods return Promises).
+  // Uses microtask yields instead of setTimeout(1) so Windows ~15.6 ms timer granularity does not
+  // stretch each readLocalTextSnapshot() call to ~140 ms.
   const electron45Clipboard = {
     async has(mime) {
-      await sleep(1);
+      await Promise.resolve();
       return osFormats.has(mime);
     },
     async read() {
-      await sleep(1);
+      await Promise.resolve();
       const types = ['text/plain', ...osFormats.keys()];
       return [{
         types,
@@ -239,11 +241,11 @@ test('Electron 45 async Promise clipboard API syncs bidirectionally and honors o
       }];
     },
     async readText() {
-      await sleep(1);
+      await Promise.resolve();
       return text;
     },
     async writeText(next) {
-      await sleep(1);
+      await Promise.resolve();
       if (writeFailuresRemaining > 0) {
         writeFailuresRemaining -= 1;
         throw new Error('transient async clipboard lock');
@@ -293,7 +295,11 @@ test('Electron 45 async Promise clipboard API syncs bidirectionally and honors o
   t.after(() => sync.stop());
 
   sync.start({ endpoint, identity });
-  await sleep(100);
+  for (let i = 0; i < 40 && !sync.getState().primed; i += 1) {
+    await sleep(15);
+  }
+  await sleep(40);
+  assert.equal(sync.getState().primed, true);
 
   // Baseline anti-clobber with async readText()
   assert.equal(text, 'pre-existing-local');
@@ -301,7 +307,9 @@ test('Electron 45 async Promise clipboard API syncs bidirectionally and honors o
 
   // Local -> Host push works with Electron 45 async clipboard
   text = 'copied-on-mac-electron45';
-  await sleep(120);
+  for (let i = 0; i < 40 && mock.getHostText() !== 'copied-on-mac-electron45'; i += 1) {
+    await sleep(20);
+  }
   assert.equal(mock.getHostText(), 'copied-on-mac-electron45');
 
   // Concealed copy via osclipboard format is skipped
@@ -311,6 +319,9 @@ test('Electron 45 async Promise clipboard API syncs bidirectionally and honors o
   assert.equal(mock.getHostText(), 'copied-on-mac-electron45');
   text = 'copied-on-mac-electron45';
   osFormats.clear();
+  // Let any in-flight pollHost that observed preFetchStatus='concealed' finish cleanly as 304
+  // before mutating host text so localChangedDuringFetch does not drop the new host revision.
+  await sleep(90);
 
   // Host -> Local pull retries cleanly when async writeText() rejects once
   writeFailuresRemaining = 1;
