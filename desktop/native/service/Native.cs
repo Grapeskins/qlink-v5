@@ -27,7 +27,6 @@ namespace SideLantern.HostService
         private const int TokenSessionId = 12;
         private const uint KeepJobLifetime = 0x00002000;
         private const int JobExtendedLimits = 9;
-        private const int TokenElevation = 20;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct SecurityAttributes
@@ -122,9 +121,6 @@ namespace SideLantern.HostService
         [DllImport("wtsapi32.dll")]
         private static extern void WTSFreeMemory(IntPtr buffer);
 
-        [DllImport("advapi32.dll", SetLastError = true)]
-        private static extern bool GetTokenInformation(SafeFileHandle token, int information, out int value, int size, out int required);
-
         [DllImport("userenv.dll", SetLastError = true)]
         private static extern bool CreateEnvironmentBlock(out IntPtr environment, SafeFileHandle token, bool inherit);
 
@@ -203,13 +199,6 @@ namespace SideLantern.HostService
         {
             using (var identity = new WindowsIdentity(token.DangerousGetHandle()))
                 return identity.User;
-        }
-
-        internal static bool IsElevated(SafeFileHandle token)
-        {
-            int elevated, required;
-            if (!GetTokenInformation(token, TokenElevation, out elevated, sizeof(int), out required)) ThrowLastError();
-            return elevated != 0;
         }
 
         internal static SafeFileHandle DuplicateProcessTokenForSession(uint sessionId)

@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { fork } = require('node:child_process');
 const { createHash } = require('node:crypto');
+const dgram = require('node:dgram');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const { createServer } = require('node:net');
@@ -8,7 +9,7 @@ const { tmpdir } = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { prepareProfile, syncProfilePort } = require('../lib/profile.cjs');
-const { engineArguments, ensurePortsAvailable } = require('../lib/engine.cjs');
+const { engineArguments, ensurePortsAvailable, parseWindowsNetstatPorts } = require('../lib/engine.cjs');
 
 const storage = {
   encryptString: value => Buffer.from(value, 'utf8'),
@@ -196,7 +197,210 @@ test('port preflight rejects an existing local management listener without closi
       error.conflictPort === occupied &&
       error.conflictProtocol === 'TCP' &&
       error.conflictBasePort === occupied - 1 &&
+      error.systemCode === 'EADDRINUSE' &&
       new RegExp(`${occupied}/TCP`).test(error.message)
+  );
+  assert.equal(listener.listening, true);
+});
+
+test('port preflight detects 127.0.0.1 TCP, :: TCP, and 0.0.0.0 UDP conflicts without binding 0.0.0.0', async t => {
+  const engineSource = await fs.readFile(path.join(__dirname, '..', 'lib', 'engine.cjs'), 'utf8');
+  assert.doesNotMatch(engineSource, /0\.0\.0\.0/);
+
+  const loopbackListener = createServer();
+  t.after(() => new Promise(resolve => loopbackListener.close(resolve)));
+  loopbackListener.listen(0, '127.0.0.1');
+  await once(loopbackListener, 'listening');
+  const loopbackPort = loopbackListener.address().port;
+  await assert.rejects(
+    ensurePortsAvailable(loopbackPort - 1),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === loopbackPort &&
+      error.conflictProtocol === 'TCP' &&
+      error.conflictBasePort === loopbackPort - 1 &&
+      error.systemCode === 'EADDRINUSE'
+  );
+  assert.equal(loopbackListener.listening, true);
+
+  const ipv6Listener = createServer();
+  let ipv6Available = false;
+  try {
+    await new Promise((resolve, reject) => {
+      ipv6Listener.once('error', reject);
+      ipv6Listener.listen({port: 0, host: '::', ipv6Only: false}, resolve);
+    });
+    ipv6Available = true;
+  } catch (error) {
+    if (error.code !== 'EAFNOSUPPORT' && error.code !== 'EADDRNOTAVAIL') throw error;
+  }
+  if (ipv6Available) {
+    t.after(() => new Promise(resolve => ipv6Listener.close(resolve)));
+    const ipv6Port = ipv6Listener.address().port;
+    await assert.rejects(
+      ensurePortsAvailable(ipv6Port - 1),
+      error => error.code === 'PORT_CONFLICT' &&
+        error.conflictPort === ipv6Port &&
+        error.conflictProtocol === 'TCP' &&
+        error.conflictBasePort === ipv6Port - 1 &&
+        error.systemCode === 'EADDRINUSE'
+    );
+    assert.equal(ipv6Listener.listening, true);
+  }
+
+  let freeBase = null;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const probe = dgram.createSocket('udp4');
+    await new Promise((resolve, reject) => {
+      probe.once('error', reject);
+      probe.bind(0, '127.0.0.1', resolve);
+    });
+    const candidatePort = probe.address().port;
+    await new Promise(resolve => probe.close(resolve));
+    const candidateBase = candidatePort - 9;
+    if (candidateBase < 1029 || candidateBase > 65514) continue;
+    try {
+      await ensurePortsAvailable(candidateBase);
+      freeBase = candidateBase;
+      break;
+    } catch (error) {
+      if (error.code !== 'PORT_CONFLICT') throw error;
+    }
+  }
+  assert.notEqual(freeBase, null, 'failed to find an available port block for UDP conflict test');
+
+  const udpListener = dgram.createSocket('udp4');
+  await new Promise((resolve, reject) => {
+    udpListener.once('error', reject);
+    udpListener.bind({port: freeBase + 9, address: '0.0.0.0', exclusive: true}, resolve);
+  });
+  t.after(() => new Promise(resolve => {
+    try {
+      udpListener.close(resolve);
+    } catch (error) {
+      if (error.code === 'ERR_SOCKET_DGRAM_NOT_RUNNING') resolve();
+      else throw error;
+    }
+  }));
+  await assert.rejects(
+    ensurePortsAvailable(freeBase),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === freeBase + 9 &&
+      error.conflictProtocol === 'UDP' &&
+      error.conflictBasePort === freeBase &&
+      (error.systemCode === 'EADDRINUSE' || error.systemCode === 'EACCES') &&
+      new RegExp(`${freeBase + 9}/UDP`).test(error.message)
+  );
+});
+
+test('parseWindowsNetstatPorts parses localized output, IPv4/IPv6 TCP LISTENING, and UDP endpoints', () => {
+  const sample = [
+    '',
+    '活动连接',
+    '',
+    '  协议  本地地址          外部地址        状态           PID',
+    '  TCP    0.0.0.0:47989          0.0.0.0:0              LISTENING       4321',
+    '  tcp    127.0.0.1:47990        0.0.0.0:0              listening       4321',
+    '  TCP    [::]:48010             [::]:0                 LISTENING       4321',
+    '  TCP    [fe80::1%12]:47984     [::]:0                 LISTENING       4321',
+    '  TCP    192.168.1.5:47989      192.168.1.10:55555     ESTABLISHED     5678',
+    '  TCP    127.0.0.1:47991        127.0.0.1:51234        TIME_WAIT       0',
+    '  TCP    127.0.0.1:47992        127.0.0.1:51235        CLOSE_WAIT      1234',
+    '  UDP    0.0.0.0:47998          *:*                                    4321',
+    '  udp    127.0.0.1:48000        *:*                                    4321',
+    '  UDP    [::]:47999             *:*                                    4321',
+    '  UDP    [::1]:48002            *:*                                    4321',
+    '  UDP    0.0.0.0:*              *:*                                    1000',
+    '  UDP    [::1]                  *:*                                    1000',
+    ''
+  ].join('\r\n');
+
+  const parsed = parseWindowsNetstatPorts(sample);
+  assert.deepEqual([...parsed.tcp].sort((a, b) => a - b), [47984, 47989, 47990, 48010]);
+  assert.deepEqual([...parsed.udp].sort((a, b) => a - b), [47998, 47999, 48000, 48002]);
+  assert.deepEqual(parseWindowsNetstatPorts(''), {tcp: new Set(), udp: new Set()});
+});
+
+test('Windows port preflight uses netstat snapshot for TCP/UDP conflicts and falls back when netstat fails', async t => {
+  await assert.rejects(
+    ensurePortsAvailable(47989, {
+      platform: 'win32',
+      queryWindowsOccupiedPorts: async () => ({
+        tcp: new Set([47990, 47984]),
+        udp: new Set([47998])
+      })
+    }),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === 47990 &&
+      error.conflictProtocol === 'TCP' &&
+      error.conflictBasePort === 47989 &&
+      error.systemCode === 'EADDRINUSE' &&
+      /47990\/TCP/.test(error.message)
+  );
+
+  await assert.rejects(
+    ensurePortsAvailable(47989, {
+      platform: 'win32',
+      queryWindowsOccupiedPorts: async () => ({
+        tcp: new Set([47984]),
+        udp: new Set()
+      })
+    }),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === 47984 &&
+      error.conflictProtocol === 'TCP' &&
+      error.conflictBasePort === 47989 &&
+      error.systemCode === 'EADDRINUSE' &&
+      /47984\/TCP/.test(error.message)
+  );
+
+  await assert.rejects(
+    ensurePortsAvailable(47989, {
+      platform: 'win32',
+      queryWindowsOccupiedPorts: async () => ({
+        tcp: new Set(),
+        udp: new Set([47998])
+      })
+    }),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === 47998 &&
+      error.conflictProtocol === 'UDP' &&
+      error.conflictBasePort === 47989 &&
+      error.systemCode === 'EADDRINUSE' &&
+      /47998\/UDP/.test(error.message)
+  );
+
+  const loopbackListener = createServer();
+  t.after(() => new Promise(resolve => loopbackListener.close(resolve)));
+  loopbackListener.listen(0, '127.0.0.1');
+  await once(loopbackListener, 'listening');
+  const loopbackOccupied = loopbackListener.address().port;
+  await assert.rejects(
+    ensurePortsAvailable(loopbackOccupied - 1, {
+      platform: 'win32',
+      queryWindowsOccupiedPorts: async () => ({tcp: new Set(), udp: new Set()})
+    }),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === loopbackOccupied &&
+      error.conflictProtocol === 'TCP' &&
+      error.conflictBasePort === loopbackOccupied - 1 &&
+      (error.systemCode === 'EADDRINUSE' || error.systemCode === 'EACCES')
+  );
+
+  const listener = createServer();
+  t.after(() => new Promise(resolve => listener.close(resolve)));
+  listener.listen(0, '0.0.0.0');
+  await once(listener, 'listening');
+  const occupied = listener.address().port;
+  await assert.rejects(
+    ensurePortsAvailable(occupied - 1, {
+      platform: 'win32',
+      queryWindowsOccupiedPorts: async () => null
+    }),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === occupied &&
+      error.conflictProtocol === 'TCP' &&
+      error.conflictBasePort === occupied - 1 &&
+      error.systemCode === 'EADDRINUSE'
   );
   assert.equal(listener.listening, true);
 });

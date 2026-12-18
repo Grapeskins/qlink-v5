@@ -1,4 +1,6 @@
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const { Duplex } = require('node:stream');
 const test = require('node:test');
 const { launchServiceEngine } = require('../lib/windows-service.cjs');
@@ -82,4 +84,20 @@ test('rejects malformed commands and fails closed on a rejected or disconnected 
   });
   await assert.rejects(engine.stop(), /shutdown/);
   assert.equal(engine.failure(), 'SIDE_LANTERN_SERVICE_DISCONNECTED');
+});
+
+test('SideLanternService enforces active session, image path, and owner SID checks without rejecting elevated tokens', async () => {
+  const serviceDir = path.join(__dirname, '..', 'native', 'service');
+  const serviceSource = await fs.readFile(path.join(serviceDir, 'SideLanternService.cs'), 'utf8');
+  const nativeSource = await fs.readFile(path.join(serviceDir, 'Native.cs'), 'utf8');
+
+  assert.match(serviceSource, /actualSession == 0 \|\| !Native\.IsActiveSession\(actualSession\)/);
+  assert.match(serviceSource, /String\.Equals\(DesktopBinary,\s*Native\.ImagePath\(desktop\),\s*StringComparison\.OrdinalIgnoreCase\)/);
+  assert.match(serviceSource, /!owner\.Equals\(Native\.User\(desktopToken\)\)/);
+  assert.match(serviceSource, /!owner\.Equals\(Native\.User\(userToken\)\)/);
+  assert.doesNotMatch(serviceSource, /\bIsElevated\b/);
+  assert.doesNotMatch(nativeSource, /\bIsElevated\b/);
+  assert.doesNotMatch(nativeSource, /\bTokenElevation\b/);
+  assert.doesNotMatch(serviceSource, /new Win32Exception\(5\)/);
+  assert.equal((serviceSource.match(/new Win32Exception\(5,\s*"[^"]+"/g) || []).length, 4);
 });

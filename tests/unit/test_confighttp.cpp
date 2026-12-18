@@ -2597,3 +2597,22 @@ TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesClipboardSyncToggle) {
   EXPECT_TRUE(config::stream.clipboard_sync.load());
   EXPECT_TRUE(clipboard_sync::global_service()->is_enabled());
 }
+
+TEST(ConfigHttpBindAddressTest, BindsLoopbackForPcOriginWhenNoBindAddressConfigured) {
+  EXPECT_EQ(confighttp::resolve_bind_address(net::IPV4, net::PC, ""), "127.0.0.1");
+  EXPECT_EQ(confighttp::resolve_bind_address(net::BOTH, net::PC, ""), "127.0.0.1");
+}
+
+TEST(ConfigHttpBindAddressTest, UsesWildcardForLanAndWanOriginsWhenNoBindAddressConfigured) {
+  EXPECT_EQ(confighttp::resolve_bind_address(net::IPV4, net::LAN, ""), "0.0.0.0");
+  EXPECT_EQ(confighttp::resolve_bind_address(net::BOTH, net::LAN, ""), "::");
+  EXPECT_EQ(confighttp::resolve_bind_address(net::IPV4, net::WAN, ""), "0.0.0.0");
+  EXPECT_EQ(confighttp::resolve_bind_address(net::BOTH, net::WAN, ""), "::");
+}
+
+TEST(ConfigHttpBindAddressTest, RespectsExplicitConfiguredBindAddress) {
+  EXPECT_EQ(confighttp::resolve_bind_address(net::IPV4, net::PC, "192.168.1.10"), "192.168.1.10");
+  EXPECT_EQ(confighttp::resolve_bind_address(net::BOTH, net::PC, "::1"), "::1");
+  EXPECT_EQ(confighttp::resolve_bind_address(net::IPV4, net::LAN, "10.0.0.5"), "10.0.0.5");
+  EXPECT_EQ(confighttp::resolve_bind_address(net::BOTH, net::WAN, "fd00::1"), "fd00::1");
+}

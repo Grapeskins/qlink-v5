@@ -149,24 +149,26 @@ namespace SideLantern.HostService
             uint processId, actualSession;
             if (!Native.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out processId)) Native.ThrowLastError();
             if (!Native.GetNamedPipeClientSessionId(pipe.SafePipeHandle, out actualSession)) Native.ThrowLastError();
-            if (actualSession == 0 || !Native.IsActiveSession(actualSession)) throw new Win32Exception(5);
+            if (actualSession == 0 || !Native.IsActiveSession(actualSession))
+                throw new Win32Exception(5, "Rejected desktop connection from inactive or service session " +
+                    actualSession.ToString(CultureInfo.InvariantCulture) + ".");
 
             using (var desktop = Native.OpenProcess(Native.Synchronize | Native.QueryProcess, false, processId))
             {
                 if (desktop.IsInvalid) Native.ThrowLastError();
                 if (!String.Equals(DesktopBinary, Native.ImagePath(desktop), StringComparison.OrdinalIgnoreCase))
-                    throw new Win32Exception(5);
+                    throw new Win32Exception(5, "Rejected desktop connection from unexpected executable path.");
                 SafeFileHandle desktopToken;
                 if (!Native.OpenProcessToken(desktop, Native.TokenQuery, out desktopToken)) Native.ThrowLastError();
                 using (desktopToken)
-                    if (!owner.Equals(Native.User(desktopToken)) || Native.IsElevated(desktopToken))
-                        throw new Win32Exception(5);
+                    if (!owner.Equals(Native.User(desktopToken)))
+                        throw new Win32Exception(5, "Rejected desktop connection because the desktop process owner SID does not match the registered service owner.");
                 SafeFileHandle userToken;
                 if (!Native.WTSQueryUserToken(actualSession, out userToken)) Native.ThrowLastError();
                 using (userToken)
                 {
-                    if (!owner.Equals(Native.User(userToken)) || Native.IsElevated(userToken))
-                        throw new Win32Exception(5);
+                    if (!owner.Equals(Native.User(userToken)))
+                        throw new Win32Exception(5, "Rejected desktop connection because the interactive session user SID does not match the registered service owner.");
                     sessionId = actualSession;
                     int port;
                     if (!HostProtocol.TryPort(ReadLine(pipe, desktop, null, 4500), out port))
