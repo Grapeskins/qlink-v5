@@ -28,6 +28,7 @@ public class KeyboardShortcutBar extends LinearLayout implements KeyboardShortcu
     public interface Callbacks {
         void onKeyPressed(int vkCode, int modifierFlag);
         void onShortcutPressed(KeyboardShortcut shortcut);
+        void onToggleInputMode();
         void onDismissKeyboard();
     }
 
@@ -66,10 +67,12 @@ public class KeyboardShortcutBar extends LinearLayout implements KeyboardShortcu
     }
 
     private final KeyboardShortcutStore store;
+    private final TextView modeToggleButton;
     private final LinearLayout keysRow;
     private final Map<Integer, TextView> modifierButtons = new HashMap<>();
     private Callbacks callbacks;
     private int activeModifiers = 0;
+    private boolean composeModeEnabled = KeyboardInputModePrefs.DEFAULT_COMPOSE_MODE;
 
     public KeyboardShortcutBar(Context context, KeyboardShortcutStore store) {
         super(context);
@@ -79,6 +82,25 @@ public class KeyboardShortcutBar extends LinearLayout implements KeyboardShortcu
         setGravity(Gravity.CENTER_VERTICAL);
         setBackgroundColor(SideLanternTheme.surface(context));
         setPadding(dp(6), dp(4), dp(4), dp(4));
+
+        // Pinned leading Compose / Direct mode toggle pill
+        modeToggleButton = new TextView(context);
+        modeToggleButton.setTextSize(12.5f);
+        modeToggleButton.setTypeface(null, Typeface.BOLD);
+        modeToggleButton.setGravity(Gravity.CENTER);
+        modeToggleButton.setSingleLine(true);
+        modeToggleButton.setFocusable(false);
+        modeToggleButton.setFocusableInTouchMode(false);
+        modeToggleButton.setMinWidth(dp(56));
+        modeToggleButton.setPadding(dp(10), dp(6), dp(10), dp(6));
+        modeToggleButton.setOnClickListener(v -> {
+            if (callbacks != null) callbacks.onToggleInputMode();
+        });
+        LinearLayout.LayoutParams modeLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        modeLp.rightMargin = dp(6);
+        addView(modeToggleButton, modeLp);
+        updateModeToggleVisual();
 
         DragAwareHorizontalScrollView scroll = new DragAwareHorizontalScrollView(context);
         scroll.setHorizontalScrollBarEnabled(false);
@@ -100,6 +122,8 @@ public class KeyboardShortcutBar extends LinearLayout implements KeyboardShortcu
         dismissBtn.setTextColor(SideLanternTheme.textPrimary(context));
         dismissBtn.setTextSize(16);
         dismissBtn.setGravity(Gravity.CENTER);
+        dismissBtn.setFocusable(false);
+        dismissBtn.setFocusableInTouchMode(false);
         dismissBtn.setContentDescription(context.getString(R.string.sl_kb_hide));
         dismissBtn.setBackground(SideLanternTheme.roundedRect(SideLanternTheme.secondarySurface(context), dp(8)));
         dismissBtn.setOnClickListener(v -> {
@@ -112,6 +136,37 @@ public class KeyboardShortcutBar extends LinearLayout implements KeyboardShortcu
 
     public void setCallbacks(Callbacks callbacks) {
         this.callbacks = callbacks;
+    }
+
+    public void setComposeMode(boolean composeMode) {
+        this.composeModeEnabled = composeMode;
+        updateModeToggleVisual();
+    }
+
+    public boolean isComposeMode() {
+        return composeModeEnabled;
+    }
+
+    private void updateModeToggleVisual() {
+        Context ctx = getContext();
+        int onAccent = SideLanternTheme.isDarkMode(ctx) ? 0xFF0E1210 : Color.WHITE;
+        if (composeModeEnabled) {
+            modeToggleButton.setText(ctx.getString(R.string.sl_kb_mode_compose));
+            modeToggleButton.setTextColor(onAccent);
+            modeToggleButton.setBackground(SideLanternTheme.roundedRect(SideLanternTheme.accent(ctx), dp(8)));
+            modeToggleButton.setContentDescription(ctx.getString(R.string.sl_kb_mode_switch_to_direct));
+            modeToggleButton.setSelected(true);
+        } else {
+            modeToggleButton.setText(ctx.getString(R.string.sl_kb_mode_direct));
+            modeToggleButton.setTextColor(SideLanternTheme.textPrimary(ctx));
+            modeToggleButton.setBackground(SideLanternTheme.roundedRectBordered(
+                    SideLanternTheme.secondarySurface(ctx),
+                    SideLanternTheme.divider(ctx),
+                    Math.max(1, dp(1)),
+                    dp(8)));
+            modeToggleButton.setContentDescription(ctx.getString(R.string.sl_kb_mode_switch_to_compose));
+            modeToggleButton.setSelected(false);
+        }
     }
 
     public void setActiveModifiers(int modifiers) {
@@ -198,6 +253,8 @@ public class KeyboardShortcutBar extends LinearLayout implements KeyboardShortcu
         btn.setTypeface(null, Typeface.BOLD);
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
+        btn.setFocusable(false);
+        btn.setFocusableInTouchMode(false);
         btn.setMinWidth(dp(44));
         btn.setPadding(dp(11), dp(6), dp(11), dp(6));
         btn.setBackground(SideLanternTheme.roundedRect(SideLanternTheme.secondarySurface(ctx), dp(8)));

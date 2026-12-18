@@ -181,6 +181,14 @@
 
     <!-- Keyboard & shortcuts -->
     <string name="sl_kb_hide">Hide keyboard</string>
+    <string name="sl_kb_mode_compose">Compose</string>
+    <string name="sl_kb_mode_direct">Direct</string>
+    <string name="sl_kb_mode_switch_to_direct">Switch to direct keyboard input</string>
+    <string name="sl_kb_mode_switch_to_compose">Switch to compose input bar</string>
+    <string name="sl_compose_hint">Type or dictate…</string>
+    <string name="sl_compose_send">Send</string>
+    <string name="sl_compose_send_enter">Send ↵</string>
+    <string name="sl_compose_clear">Clear draft</string>
     <string name="sl_shortcut_copy">Copy</string>
     <string name="sl_shortcut_paste">Paste</string>
     <string name="sl_shortcut_cut">Cut</string>

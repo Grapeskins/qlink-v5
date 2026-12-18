@@ -904,7 +904,7 @@ public class NvConnection {
     }
 
     public void sendUtf8Text(final String text) {
-        if (!isMonkey) {
+        if (!isMonkey && text != null && !text.isEmpty()) {
             MoonBridge.sendUtf8Text(text);
         }
     }
