@@ -41,8 +41,11 @@ namespace confighttp {
    * @brief Resolve the listening address for the configuration HTTPS server.
    *
    * Returns an explicit bind address when configured. Otherwise binds to IPv4
-   * loopback when Web UI access is restricted to the local PC, or falls back to
-   * the wildcard address for the configured address family.
+   * loopback (`"127.0.0.1"`) when Web UI access is restricted to the local PC,
+   * or falls back to the wildcard address for the configured address family.
+   * `net::PC` intentionally binds IPv4 loopback `"127.0.0.1"` even for
+   * `net::BOTH` because `Simple-Web-Server` binds a single socket and the local
+   * desktop client connects on `127.0.0.1`.
    *
    * @param address_family Configured listening address family.
    * @param origin_allowed Allowed origin scope for Web UI requests.

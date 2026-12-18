@@ -1,12 +1,16 @@
-const { fork } = require('node:child_process');
+const { execFile, fork } = require('node:child_process');
 const dgram = require('node:dgram');
 const { readFile } = require('node:fs/promises');
 const net = require('node:net');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
+const { promisify } = require('node:util');
 
+const execFileAsync = promisify(execFile);
 const LOOPBACK_HOST = '127.0.0.1';
 const TCP_PROBE_TIMEOUT_MS = 300;
+const TCP_PORT_OFFSETS = [-5, 0, 21];
+const UDP_PORT_OFFSETS = [9, 10, 11, 13];
 
 function createPortConflictError(port, udp, base, systemCode) {
   const protocol = udp ? 'UDP' : 'TCP';
@@ -17,6 +21,51 @@ function createPortConflictError(port, udp, base, systemCode) {
   wrapped.conflictBasePort = base;
   wrapped.systemCode = systemCode || '';
   return wrapped;
+}
+
+function extractNetstatPort(endpoint) {
+  if (!endpoint) return null;
+  const colon = endpoint.lastIndexOf(':');
+  if (colon === -1) return null;
+  const raw = endpoint.slice(colon + 1);
+  if (!/^\d+$/.test(raw)) return null;
+  const port = Number(raw);
+  return port >= 1 && port <= 65535 ? port : null;
+}
+
+function parseWindowsNetstatPorts(output) {
+  const tcp = new Set();
+  const udp = new Set();
+  if (typeof output !== 'string' || !output) return {tcp, udp};
+
+  for (const line of output.split(/\r?\n/)) {
+    const tokens = line.trim().split(/\s+/);
+    if (tokens.length < 3) continue;
+    const proto = tokens[0].toUpperCase();
+    if (proto === 'TCP') {
+      if (tokens.length < 4 || tokens[3].toUpperCase() !== 'LISTENING') continue;
+      const port = extractNetstatPort(tokens[1]);
+      if (port !== null) tcp.add(port);
+    } else if (proto === 'UDP') {
+      const port = extractNetstatPort(tokens[1]);
+      if (port !== null) udp.add(port);
+    }
+  }
+  return {tcp, udp};
+}
+
+async function queryWindowsOccupiedPorts() {
+  const netstatPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe');
+  try {
+    const {stdout} = await execFileAsync(netstatPath, ['-ano'], {
+      windowsHide: true,
+      timeout: 5000,
+      maxBuffer: 4 * 1024 * 1024
+    });
+    return parseWindowsNetstatPorts(stdout);
+  } catch {
+    return null;
+  }
 }
 
 function probeTcpLoopback(port, timeoutMs = TCP_PROBE_TIMEOUT_MS) {
@@ -46,14 +95,20 @@ async function closeSocket(socket, udp) {
     return;
   }
   if (!socket.listening) return;
-  await new Promise(resolve => socket.close(() => resolve()));
+  await new Promise(resolve => {
+    socket.close(() => resolve());
+    socket.closeAllConnections?.();
+  });
 }
 
-async function checkPort(port, udp, base) {
-  if (!udp && await probeTcpLoopback(port)) {
+async function checkPort(port, udp, base, options = {}) {
+  if (!udp && !options.skipTcpConnect && await probeTcpLoopback(port)) {
     throw createPortConflictError(port, false, base, 'EADDRINUSE');
   }
   const socket = udp ? dgram.createSocket('udp4') : net.createServer();
+  if (!udp) {
+    socket.on('connection', conn => conn.destroy());
+  }
   try {
     await new Promise((resolve, reject) => {
       socket.once('error', reject);
@@ -67,11 +122,38 @@ async function checkPort(port, udp, base) {
   }
 }
 
-async function ensurePortsAvailable(base) {
-  await checkPort(base + 1, false, base);
+async function ensurePortsAvailable(base, options = {}) {
+  const platform = options.platform ?? process.platform;
+  const queryOccupied = options.queryWindowsOccupiedPorts ?? queryWindowsOccupiedPorts;
+  let occupied = null;
+  if (platform === 'win32') {
+    try {
+      occupied = await queryOccupied();
+    } catch {
+      occupied = null;
+    }
+    if (occupied) {
+      if (occupied.tcp?.has(base + 1)) {
+        throw createPortConflictError(base + 1, false, base, 'EADDRINUSE');
+      }
+      for (const offset of TCP_PORT_OFFSETS) {
+        if (occupied.tcp?.has(base + offset)) {
+          throw createPortConflictError(base + offset, false, base, 'EADDRINUSE');
+        }
+      }
+      for (const offset of UDP_PORT_OFFSETS) {
+        if (occupied.udp?.has(base + offset)) {
+          throw createPortConflictError(base + offset, true, base, 'EADDRINUSE');
+        }
+      }
+    }
+  }
+
+  const probeOptions = {skipTcpConnect: Boolean(occupied)};
+  await checkPort(base + 1, false, base, probeOptions);
   await Promise.all([
-    ...[-5, 0, 21].map(offset => checkPort(base + offset, false, base)),
-    ...[9, 10, 11, 13].map(offset => checkPort(base + offset, true, base))
+    ...TCP_PORT_OFFSETS.map(offset => checkPort(base + offset, false, base, probeOptions)),
+    ...UDP_PORT_OFFSETS.map(offset => checkPort(base + offset, true, base, probeOptions))
   ]);
 }
 
@@ -152,4 +234,4 @@ async function waitForEngine({engine, profile, port, createClient, timeout = 200
   throw new Error(`测试串流引擎未就绪。请查看引擎日志。`, {cause: lastError});
 }
 
-module.exports = {engineArguments, ensurePortsAvailable, launchEngine, waitForEngine};
+module.exports = {engineArguments, ensurePortsAvailable, launchEngine, parseWindowsNetstatPorts, waitForEngine};
