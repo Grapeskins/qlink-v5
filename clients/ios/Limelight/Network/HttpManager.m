@@ -44,6 +44,14 @@
     BOOL _cancelled;
 }
 
++ (NSURLSessionConfiguration *)ephemeralDirectSessionConfiguration {
+    NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    // Disable system HTTP/HTTPS/SOCKS/PAC proxy inheritance (e.g. NEProxySettings from VPN apps)
+    // so loopback proxy (127.0.0.1) and LAN requests always connect directly.
+    configuration.connectionProxyDictionary = @{};
+    return configuration;
+}
+
 + (NSData*) fixXmlVersion:(NSData*) xmlData {
     NSString* dataString = [[NSString alloc] initWithData:xmlData encoding:NSUTF8StringEncoding];
     NSString* xmlString = [dataString stringByReplacingOccurrencesOfString:@"UTF-16" withString:@"UTF-8" options:NSCaseInsensitiveSearch range:NSMakeRange(0, [dataString length])];
@@ -143,7 +151,7 @@
     __block dispatch_semaphore_t requestLock = dispatch_semaphore_create(0);
 
     Log(LOG_D, @"Making Request: %@", request);
-    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
+    NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[HttpManager ephemeralDirectSessionConfiguration] delegate:self delegateQueue:nil];
     NSURLSessionDataTask *task = [urlSession dataTaskWithRequest:request.request completionHandler:^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable error) {
 
         if (error != NULL) {
@@ -355,7 +363,7 @@
 }
 
 - (NSURLSession *)newFileTransferSession {
-    NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    NSURLSessionConfiguration *configuration = [HttpManager ephemeralDirectSessionConfiguration];
     configuration.URLCache = nil;
     configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     configuration.timeoutIntervalForRequest = 15;
@@ -368,7 +376,7 @@
 }
 
 - (NSURLSession *)newClipboardSession {
-    NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    NSURLSessionConfiguration *configuration = [HttpManager ephemeralDirectSessionConfiguration];
     configuration.URLCache = nil;
     configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     configuration.timeoutIntervalForRequest = [self isRemoteTransport] ? DERP_PROXY_TIMEOUT_SEC : MANUAL_VIDEO_LAN_TIMEOUT_SEC;

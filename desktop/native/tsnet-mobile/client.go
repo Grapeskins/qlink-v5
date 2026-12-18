@@ -22,9 +22,17 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
+
+func init() {
+	// tsnet-mobile runs purely in userspace (gVisor netstack) with no kernel TUN or OS routes,
+	// so netns interface binding (IP_BOUND_IF / IP_UNICAST_IF) is unnecessary and breaks TUN +
+	// Fake-IP VPNs (e.g. Shadowrocket) where Fake-IPs only route via the VPN tunnel interface.
+	netns.SetEnabled(false)
+}
 
 const (
 	defaultProbeTimeout        = 3 * time.Second
@@ -67,6 +75,7 @@ type realTsnetBackend struct {
 }
 
 func newRealTsnetBackend(stateDir, hostname string) tsnetBackend {
+	netns.SetEnabled(false)
 	ensureRuntimeEnv(stateDir)
 	return &realTsnetBackend{
 		srv: &tsnet.Server{

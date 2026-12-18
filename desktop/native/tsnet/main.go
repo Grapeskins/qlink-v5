@@ -19,9 +19,17 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
+
+func init() {
+	// side-lantern-tsnet runs purely in userspace (gVisor netstack) with no kernel TUN or OS routes,
+	// so netns interface binding (IP_BOUND_IF / IP_UNICAST_IF) is unnecessary and breaks TUN +
+	// Fake-IP VPNs (e.g. Clash Verge TUN) where Fake-IPs only route via the VPN tunnel interface.
+	netns.SetEnabled(false)
+}
 
 const (
 	defaultWarmupCooldown     = 2 * time.Second
@@ -160,6 +168,7 @@ func (h *helper) start(cmd Command) {
 	wgPort := PickListenPort(DefaultWGPortStart, DefaultWGPortEnd)
 	log.Printf("tsnet wireguard listen udp port=%d (preferred range %d-%d)", wgPort, DefaultWGPortStart, DefaultWGPortEnd)
 
+	netns.SetEnabled(false)
 	srv := &tsnet.Server{
 		Dir:       stateDir,
 		Hostname:  hostname,

@@ -19,6 +19,8 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
@@ -1502,4 +1504,16 @@ func TestHelperPeerDiscoveryPreservesUniqueIDOnTransientEmptyAndClearsOnRefusal(
 	}, "active refusal cleared cached peerDiscovery entry")
 
 	h.stop()
+}
+
+func TestNetnsDisabledForUserspaceHelper(t *testing.T) {
+	nm := netmon.NewStatic()
+	if lc := netns.Listener(t.Logf, nm); lc.Control != nil {
+		t.Fatalf("expected netns to be disabled at package init (Listener.Control == nil), got non-nil Control")
+	}
+	d := &net.Dialer{}
+	netns.FromDialer(t.Logf, nm, d)
+	if d.ControlContext != nil {
+		t.Fatalf("expected netns to be disabled at package init (Dialer.ControlContext == nil), got non-nil ControlContext")
+	}
 }
