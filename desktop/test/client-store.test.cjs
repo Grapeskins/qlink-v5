@@ -36,6 +36,7 @@ test('fresh install defaults allowRemoteControl to false and persists stream set
     hdr: true,
     displayMode: 'extend',
     captureSystemKeys: true,
+    clipboardSync: false,
     mouseMode: 'absolute',
     windowMode: 'fullscreen'
   });
@@ -71,6 +72,8 @@ test('fresh install defaults allowRemoteControl to false and persists stream set
   assert.equal(resolveStreamBitrateKbps(state.streamSettings, 'tailscale'), 35000);
   assert.equal(state.streamSettings.hdr, true);
   assert.equal(state.streamSettings.captureSystemKeys, true);
+  assert.equal(state.streamSettings.clipboardSync, false);
+  assert.equal(DEFAULT_STREAM_SETTINGS.clipboardSync, true);
   assert.equal(state.hosts.length, 1);
   assert.equal(state.hosts[0].paired, true);
   assert.equal(state.hosts[0].platform, 'windows');

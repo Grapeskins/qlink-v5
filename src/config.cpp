@@ -23,6 +23,7 @@
 #include <boost/property_tree/ptree.hpp>
 
 // local includes
+#include "clipboard_sync.h"
 #include "config.h"
 #include "entry_handler.h"
 #include "file_handler.h"
@@ -880,6 +881,7 @@ namespace config {
     0,  // packetsize
     true,  // dscp_tagging
     true,  // adaptive_streaming
+    true,  // clipboard_sync
   };
 
   /**
@@ -1965,6 +1967,10 @@ namespace config {
     int_between_f(vars, "packetsize", stream.packetsize, {0, PACKETSIZE_MAX});
     bool_f(vars, "dscp_tagging", stream.dscp_tagging);
     bool_f(vars, "adaptive_streaming", stream.adaptive_streaming);
+    bool clipboard_sync_enabled = stream.clipboard_sync.load();
+    bool_f(vars, "clipboard_sync", clipboard_sync_enabled);
+    stream.clipboard_sync.store(clipboard_sync_enabled);
+    clipboard_sync::global_service()->set_enabled(clipboard_sync_enabled);
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__

@@ -8,6 +8,8 @@ NSString *StreamModeFailureMessage(NSString *reason);
 
 @property (nonatomic, readonly) BOOL supportsDisplayModes;
 @property (nonatomic, readonly) BOOL supportsManualVideo;
+@property (nonatomic, readonly) BOOL supportsClipboard;
+@property (nonatomic, readonly) BOOL clipboardEnabled;
 @property (nonatomic, readonly) BOOL isLegacyHost;
 
 - (BOOL)isModeAvailable:(NSString *)mode;

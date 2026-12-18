@@ -20,6 +20,7 @@
 #import "StreamWorkspaceViewController.h"
 #import "ManualVideoController.h"
 #import "HttpManager.h"
+#import "SLClipboardSyncManager.h"
 #import "OnScreenControlsEditorView.h"
 #import "SLNetworkRouter.h"
 #import "TailscaleState.h"
@@ -106,6 +107,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     SettingsSidebar *_settingsSidebar;
     StreamWorkspaceViewController *_workspace;
     ManualVideoController *_manualVideoController;
+    SLClipboardSyncManager *_clipboardSyncManager;
     TailscaleRelayUpgradeController *_relayUpgradeController;
     BOOL _observingNetworkRouteForUpgrade;
     UIView *_streamNoticeBanner;
@@ -466,6 +468,13 @@ static BOOL StreamHasTextResponder(UIView *view) {
         }
         [controller->_manualVideoController requestSettings:settings fields:fields bitrateBudget:settings.bitrate];
     };
+    _settingsSidebar.clipboardSyncEnabled = [SLClipboardSyncManager isClipboardSyncEnabled];
+    _settingsSidebar.clipboardSyncChangedHandler = ^(BOOL enabled) {
+        [weakSelf handleClipboardSyncToggled:enabled];
+    };
+    _settingsSidebar.sendClipboardHandler = ^(void (^completion)(NSString *statusMessage, BOOL isError)) {
+        [weakSelf handleSendClipboardToHostWithCompletion:completion];
+    };
     _settingsSidebar.visibilityChanged = ^(BOOL visible) {
         StreamFrameViewController *controller = weakSelf;
         if (controller) {
@@ -649,6 +658,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     _settingsSidebar.remoteRoute = self.streamConfig.remoteRoute;
     [_settingsSidebar showForHost:self.streamConfig.settingsHost frame:[self streamSidebarFrame] streaming:YES];
     [self updateManualVideoUI];
+    [self updateClipboardUI];
     if (_settingsSidebar.visible) [_manualVideoController refresh];
     [self.view setNeedsLayout];
 }
@@ -958,6 +968,143 @@ static BOOL StreamHasTextResponder(UIView *view) {
         audioChannels:CHANNEL_COUNT_FROM_AUDIO_CONFIGURATION(self.streamConfig.audioConfiguration)];
 }
 
+- (SLClipboardSyncManager *)ensureClipboardSyncManager {
+    if (_clipboardSyncManager != nil) {
+        return _clipboardSyncManager;
+    }
+    if (self.streamConfig.host.length == 0 || self.streamConfig.serverCert.length == 0) {
+        return nil;
+    }
+    HttpManager *http = [[HttpManager alloc] initWithAddress:self.streamConfig.host
+                                                   httpsPort:self.streamConfig.httpsPort
+                                                  serverCert:self.streamConfig.serverCert];
+    http.remoteRoute = self.streamConfig.remoteRoute;
+    NSURLSession *session = [http newClipboardSession];
+    SLClipboardSyncManager *manager = [[SLClipboardSyncManager alloc] initWithTransport:^SLClipboardCancelBlock _Nullable(
+        NSString *method,
+        uint64_t sinceRevision,
+        BOOL metaOnly,
+        NSString * _Nullable text,
+        void (^completion)(SLClipboardResponse *response)) {
+        NSURLRequest *request = nil;
+        if ([method isEqualToString:@"PUT"]) {
+            SLClipboardPayloadValidationResult validation = SLClipboardPayloadValid;
+            request = [http newClipboardPutRequestWithText:text validationResult:&validation];
+        } else {
+            request = [http newClipboardGetRequestSince:sinceRevision metaOnly:metaOnly];
+        }
+        NSURLSessionDataTask *task = [http performClipboardRequest:request session:session completion:completion];
+        if (task == nil) {
+            return nil;
+        }
+        __weak NSURLSessionDataTask *weakTask = task;
+        return ^{
+            [weakTask cancel];
+        };
+    }];
+    manager.cleanupHandler = ^{
+        [session invalidateAndCancel];
+    };
+    __weak typeof(self) weakSelf = self;
+    manager.stateChangedHandler = ^(SLClipboardSyncState state) {
+        (void)state;
+        [weakSelf updateClipboardUI];
+    };
+    _clipboardSyncManager = manager;
+    return manager;
+}
+
+- (void)startClipboardSync {
+    SLClipboardSyncManager *manager = [self ensureClipboardSyncManager];
+    if (manager != nil && [SLClipboardSyncManager isClipboardSyncEnabled]) {
+        [manager start];
+    }
+    [self updateClipboardUI];
+}
+
+- (void)stopClipboardSync {
+    [_clipboardSyncManager invalidate];
+    _clipboardSyncManager = nil;
+}
+
+- (void)handleClipboardSyncToggled:(BOOL)enabled {
+    [SLClipboardSyncManager setClipboardSyncEnabled:enabled];
+    if (enabled) {
+        if (_connectionStarted) {
+            [[self ensureClipboardSyncManager] start];
+        }
+    } else {
+        [_clipboardSyncManager stop];
+    }
+    [self updateClipboardUI];
+}
+
+- (void)handleSendClipboardToHostWithCompletion:(void (^)(NSString *statusMessage, BOOL isError))completion {
+    if (completion == nil) {
+        return;
+    }
+    if (!_connectionStarted) {
+        completion(NSLocalizedStringFromTable(@"clipboard.status.no_active_stream", @"StreamTarget", nil), YES);
+        return;
+    }
+    SLClipboardSyncManager *manager = [self ensureClipboardSyncManager];
+    if (manager == nil) {
+        completion(NSLocalizedStringFromTable(@"clipboard.status.failed", @"StreamTarget", nil), YES);
+        return;
+    }
+    [manager sendCurrentPasteboardToHostWithCompletion:^(SLClipboardSendResult result) {
+        NSString *key = @"clipboard.status.failed";
+        BOOL isError = YES;
+        switch (result) {
+            case SLClipboardSendResultSent:
+                key = @"clipboard.status.sent";
+                isError = NO;
+                break;
+            case SLClipboardSendResultUnchanged:
+                key = @"clipboard.status.unchanged";
+                isError = NO;
+                break;
+            case SLClipboardSendResultEmpty:
+                key = @"clipboard.status.empty";
+                break;
+            case SLClipboardSendResultTooLarge:
+                key = @"clipboard.status.too_large";
+                break;
+            case SLClipboardSendResultInvalidPayload:
+                key = @"clipboard.status.invalid";
+                break;
+            case SLClipboardSendResultHostDisabled:
+                key = @"clipboard.status.host_disabled";
+                break;
+            case SLClipboardSendResultUnsupported:
+                key = @"clipboard.status.unsupported";
+                break;
+            case SLClipboardSendResultNoActiveStream:
+                key = @"clipboard.status.no_active_stream";
+                break;
+            case SLClipboardSendResultFailed:
+                key = @"clipboard.status.failed";
+                break;
+        }
+        completion(NSLocalizedStringFromTable(key, @"StreamTarget", nil), isError);
+    }];
+}
+
+- (void)updateClipboardUI {
+    BOOL enabled = [SLClipboardSyncManager isClipboardSyncEnabled];
+    NSString *statusMessage = nil;
+    BOOL isError = NO;
+    SLClipboardSyncState state = _clipboardSyncManager ? _clipboardSyncManager.state : SLClipboardSyncStateStopped;
+    if (state == SLClipboardSyncStateHostDisabled) {
+        statusMessage = NSLocalizedStringFromTable(@"clipboard.status.host_disabled", @"StreamTarget", nil);
+        isError = YES;
+    } else if (state == SLClipboardSyncStateUnsupported) {
+        statusMessage = NSLocalizedStringFromTable(@"clipboard.status.unsupported", @"StreamTarget", nil);
+        isError = YES;
+    }
+    [_settingsSidebar updateClipboardSyncEnabled:enabled statusMessage:statusMessage isError:isError];
+}
+
 - (void)relayBitrateCappedFromBitrate:(int)originalBitrateKbps toBitrate:(int)cappedBitrateKbps {
     (void)originalBitrateKbps;
     (void)cappedBitrateKbps;
@@ -1164,6 +1311,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
             _lockedOrientationMask = 0;
         }
         [_manualVideoController cancel];
+        [self stopClipboardSync];
         [self teardownRelayUpgradeObserver];
         [self cancelEditingGamepadLayout];
         [_settingsSidebar closeImmediately];
@@ -1356,6 +1504,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     [self cancelEditingGamepadLayout];
     [_streamView cancelTouchInput];
     [_manualVideoController cancel];
+    [self stopClipboardSync];
     [self teardownRelayUpgradeObserver];
     [_settingsSidebar close];
 #endif
@@ -1375,6 +1524,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 - (void)applicationWillResignActive:(NSNotification *)notification {
 #if !TARGET_OS_TV
     [_streamView cancelTouchInput];
+    [_clipboardSyncManager pause];
 #endif
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
@@ -1406,17 +1556,25 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [_inactivityTimer invalidate];
         _inactivityTimer = nil;
     }
+#if !TARGET_OS_TV
+    if (_connectionStarted && [SLClipboardSyncManager isClipboardSyncEnabled]) {
+        [_clipboardSyncManager resume];
+    }
+#endif
 }
 
 // This fires when the home button is pressed
 - (void)applicationDidEnterBackground:(UIApplication *)application {
     Log(LOG_I, @"Terminating stream immediately for backgrounding");
 
+#if !TARGET_OS_TV
+    [self stopClipboardSync];
+#endif
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
         _inactivityTimer = nil;
     }
-    
+
     [self returnToMainFrame];
 }
 
@@ -1437,6 +1595,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 #if !TARGET_OS_TV
         self->_connectionStarted = YES;
         [self startManualVideo];
+        [self startClipboardSync];
         [self setupRelayUpgradeObserverIfNeeded];
 #endif
         // Leave the spinner spinning until it's obscured by
@@ -1471,6 +1630,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     dispatch_async(dispatch_get_main_queue(), ^{
 #if !TARGET_OS_TV
         [self->_manualVideoController cancel];
+        [self stopClipboardSync];
         [self teardownRelayUpgradeObserver];
 #endif
         // Allow the display to go to sleep now

@@ -49,6 +49,7 @@
 #endif
 
 // local includes
+#include "clipboard_sync.h"
 #include "config.h"
 #include "confighttp.h"
 #include "crypto.h"
@@ -2086,6 +2087,29 @@ namespace confighttp {
         config_stream << k << " = " << (v.is_string() ? v.get<std::string>() : v.dump()) << std::endl;
       }
       file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
+
+      // Immediately apply clipboard_sync toggle so disabling takes effect before engine restart.
+      bool next_clipboard_sync = true;
+      if (const auto it = input_tree.find("clipboard_sync"); it != input_tree.end() && !it->is_null()) {
+        if (it->is_boolean()) {
+          next_clipboard_sync = it->get<bool>();
+        } else if (it->is_string()) {
+          std::string raw = it->get<std::string>();
+          boost::trim(raw);
+          if (!raw.empty()) {
+            boost::to_lower(raw);
+            next_clipboard_sync = raw == "true" || raw == "yes" || raw == "enable" || raw == "enabled" || raw == "on" ||
+                                  raw.find('1') != std::string::npos;
+          }
+        } else {
+          std::string raw = it->dump();
+          boost::to_lower(raw);
+          next_clipboard_sync = raw == "true" || raw.find('1') != std::string::npos;
+        }
+      }
+      config::stream.clipboard_sync.store(next_clipboard_sync, std::memory_order_release);
+      clipboard_sync::global_service()->set_enabled(next_clipboard_sync);
+
       output_tree["status"] = true;
       send_response(response, output_tree);
     } catch (std::exception &e) {

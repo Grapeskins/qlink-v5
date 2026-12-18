@@ -5,6 +5,7 @@
 #pragma once
 
 // standard includes
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <optional>
@@ -259,6 +260,82 @@ namespace config {
   constexpr int ENCRYPTION_MODE_MANDATORY = 2;  // Always use video encryption and refuse clients that can't encrypt
 
   /**
+   * @brief Thread-safe boolean configuration field that preserves copyability of owning config structs.
+   */
+  struct atomic_bool_t {
+    std::atomic<bool> value {false};  ///< Underlying atomic boolean state.
+
+    /**
+     * @brief Construct an atomic boolean field with an initial value.
+     *
+     * @param initial Initial boolean state.
+     */
+    constexpr atomic_bool_t(bool initial = false) noexcept:
+        value {initial} {
+    }
+
+    /**
+     * @brief Copy-construct from another atomic boolean using acquire ordering.
+     *
+     * @param other Source atomic boolean to snapshot.
+     */
+    atomic_bool_t(const atomic_bool_t &other) noexcept:
+        value {other.load()} {
+    }
+
+    /**
+     * @brief Copy-assign from another atomic boolean using acquire/release ordering.
+     *
+     * @param other Source atomic boolean to snapshot.
+     * @return Reference to this wrapper.
+     */
+    atomic_bool_t &operator=(const atomic_bool_t &other) noexcept {
+      store(other.load());
+      return *this;
+    }
+
+    /**
+     * @brief Store a new boolean value with release ordering.
+     *
+     * @param next New boolean state.
+     * @return Reference to this wrapper.
+     */
+    atomic_bool_t &operator=(bool next) noexcept {
+      store(next);
+      return *this;
+    }
+
+    /**
+     * @brief Load the current boolean value atomically.
+     *
+     * @param order Atomic memory ordering to use for the load.
+     * @return Current boolean state.
+     */
+    [[nodiscard]] bool load(std::memory_order order = std::memory_order_acquire) const noexcept {
+      return value.load(order);
+    }
+
+    /**
+     * @brief Store a new boolean value atomically.
+     *
+     * @param next New boolean state.
+     * @param order Atomic memory ordering to use for the store.
+     */
+    void store(bool next, std::memory_order order = std::memory_order_release) noexcept {
+      value.store(next, order);
+    }
+
+    /**
+     * @brief Implicitly convert to `bool` via an acquire load.
+     *
+     * @return Current boolean state.
+     */
+    operator bool() const noexcept {
+      return load();
+    }
+  };
+
+  /**
    * @brief Network stream settings shared by audio, video, and control channels.
    */
   struct stream_t {
@@ -277,6 +354,7 @@ namespace config {
 
     bool dscp_tagging;  ///< Allow DSCP tagging of audio and video traffic when requested by the client.
     bool adaptive_streaming;  ///< Enable adaptive FEC and lightweight congestion control (ABR).
+    atomic_bool_t clipboard_sync;  ///< Enable bidirectional UTF-8 clipboard synchronization during active streams.
   };
 
   /**

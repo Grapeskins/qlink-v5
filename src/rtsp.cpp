@@ -621,6 +621,25 @@ namespace rtsp_stream {
       return sessions;
     }
 
+    /**
+     * @brief Check whether a paired client owns a connected active streaming session.
+     *
+     * @param client_id Persistent paired device UUID.
+     * @return True when any active session matches `client_id`.
+     */
+    bool has_active_session(std::string_view client_id) {
+      if (client_id.empty()) {
+        return false;
+      }
+      auto lock = _session_slots.lock();
+      for (const auto &session : *_session_slots) {
+        if (auto identity = stream::session::active_identity(*session); identity && identity->device_id == client_id) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     /** @brief Resolve a connected manual-video session. @param client_id Paired UUID. @return The matching session, if one exists. */
     std::optional<manual_video_session_t> manual_video_session(std::string_view client_id) {
       auto lock = _session_slots.lock();
@@ -784,6 +803,10 @@ namespace rtsp_stream {
     auto sessions = server.active_sessions();
     std::ranges::sort(sessions, {}, &active_session_t::device_id);
     return sessions;
+  }
+
+  bool has_active_session(std::string_view client_id) {
+    return server.has_active_session(client_id);
   }
 
   std::optional<manual_video_session_t> manual_video_session(std::string_view client_id) {

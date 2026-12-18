@@ -370,6 +370,7 @@ TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
   // Options that are internal/special or SideLantern desktop-managed and shouldn't be in upstream Web UI/docs
   const std::set<std::string, std::less<>> internalOptions = {
     "adaptive_streaming",  // SideLantern desktop-managed adaptive FEC/ABR toggle
+    "clipboard_sync",  // SideLantern desktop-managed bidirectional clipboard sync toggle
     "encoding_quality_preset",  // SideLantern desktop-managed host encoding quality preset
     "flags"  // Internal config flags, not user-configurable
   };

@@ -17,10 +17,13 @@
 @property (nonatomic) BOOL remoteRoute;
 @property (nonatomic) BOOL keyboardVisible;
 @property (nonatomic) BOOL bottomSheetMode;
+@property (nonatomic) BOOL clipboardSyncEnabled;
 @property (nonatomic, copy) void (^keyboardToggleHandler)(void);
 @property (nonatomic, copy) void (^keyboardShortcutHandler)(KeyboardShortcut *shortcut);
 @property (nonatomic, copy) void (^shortcutEditingHandler)(void);
 @property (nonatomic, copy) void (^customizeGamepadLayoutHandler)(void);
+@property (nonatomic, copy) void (^clipboardSyncChangedHandler)(BOOL enabled);
+@property (nonatomic, copy) void (^sendClipboardHandler)(void (^completion)(NSString *statusMessage, BOOL isError));
 - (instancetype)initWithParent:(UIViewController *)parent;
 - (instancetype)initWithParent:(UIViewController *)parent overlayParent:(UIViewController *)overlayParent;
 - (void)showForHost:(TemporaryHost *)host frame:(CGRect)frame streaming:(BOOL)streaming;
@@ -34,4 +37,5 @@
                           message:(NSString *)message
                           isError:(BOOL)isError
            confirmedBitrateBudget:(NSInteger)confirmedBitrateBudget;
+- (void)updateClipboardSyncEnabled:(BOOL)enabled statusMessage:(NSString *)message isError:(BOOL)isError;
 @end

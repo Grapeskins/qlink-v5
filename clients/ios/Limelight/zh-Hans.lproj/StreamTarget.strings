@@ -121,3 +121,16 @@
 "gamepad.layout.hidden_label" = "已隐藏";
 "gamepad.layout.group_abxy" = "ABXY 联动";
 "gamepad.layout.hint" = "点击或拖动控件调整布局";
+"clipboard.title" = "剪贴板同步";
+"clipboard.description" = "主机复制的文本会自动同步到本机；点击下方按钮可将本机剪贴板发送到主机。";
+"clipboard.send_to_host" = "发送本机剪贴板到主机";
+"clipboard.sending" = "正在发送剪贴板…";
+"clipboard.status.sent" = "已将剪贴板发送到主机。";
+"clipboard.status.unchanged" = "主机剪贴板内容已是最新。";
+"clipboard.status.empty" = "本机剪贴板为空。";
+"clipboard.status.too_large" = "剪贴板文本超过 1 MB 限制。";
+"clipboard.status.invalid" = "剪贴板文本格式无法发送。";
+"clipboard.status.host_disabled" = "主机未开启剪贴板同步。";
+"clipboard.status.unsupported" = "当前主机不支持剪贴板同步。";
+"clipboard.status.no_active_stream" = "当前没有活动串流会话。";
+"clipboard.status.failed" = "发送到主机失败，请重试。";

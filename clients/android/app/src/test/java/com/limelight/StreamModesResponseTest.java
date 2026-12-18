@@ -22,6 +22,8 @@ public class StreamModesResponseTest {
         StreamModesResponse resp = new StreamModesResponse(200, VALID_XML);
         assertTrue(resp.supportsDisplayModes());
         assertTrue(resp.supportsManualVideo());
+        assertFalse(resp.supportsClipboardSync());
+        assertFalse(resp.isClipboardSyncEnabled());
         assertFalse(resp.isLegacyHost());
 
         assertTrue(resp.isModeAvailable(StreamModesResponse.MODE_PRIMARY));
@@ -95,5 +97,29 @@ public class StreamModesResponseTest {
                 StreamModesResponse.getFailureMessageResId("unsupported_platform"));
         assertEquals(R.string.sl_target_error_unavailable,
                 StreamModesResponse.getFailureMessageResId("something_else"));
+    }
+
+    @Test
+    public void parsesClipboardCapabilityAttributes() {
+        String enabledXml =
+                "<root status_code=\"200\" version=\"1\" manual_video_version=\"1\""
+                        + " clipboard_version=\"1\" clipboard_enabled=\"1\">"
+                        + "<mode id=\"primary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"secondary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"extend\" available=\"1\" reason=\"\"/>"
+                        + "</root>";
+        StreamModesResponse enabledResp = new StreamModesResponse(200, enabledXml);
+        assertTrue(enabledResp.supportsClipboardSync());
+        assertTrue(enabledResp.isClipboardSyncEnabled());
+
+        String disabledXml =
+                "<root status_code=\"200\" version=\"1\" clipboard_version=\"1\" clipboard_enabled=\"0\">"
+                        + "<mode id=\"primary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"secondary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"extend\" available=\"1\" reason=\"\"/>"
+                        + "</root>";
+        StreamModesResponse disabledResp = new StreamModesResponse(200, disabledXml);
+        assertTrue(disabledResp.supportsClipboardSync());
+        assertFalse(disabledResp.isClipboardSyncEnabled());
     }
 }

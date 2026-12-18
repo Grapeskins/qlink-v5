@@ -35,6 +35,7 @@ const { loadOrCreateClientIdentity } = require('./lib/client-identity.cjs');
 const { createClientStore, parseResolution, resolveStreamBitrateKbps } = require('./lib/client-store.cjs');
 const { createLanDiscovery } = require('./lib/lan-discovery.cjs');
 const { createPlayerController, resolveLaunchNetworkPlan } = require('./lib/player-controller.cjs');
+const { createClipboardSyncController, createClipboardSyncLifecycle } = require('./lib/clipboard-sync.cjs');
 const { createDiagnosticsLog } = require('./lib/diagnostics-log.cjs');
 const { mergeRemoteDevices } = require('./lib/remote-devices.cjs');
 const { createQuitGuard, executeQuitTeardown } = require('./lib/quit-guard.cjs');
@@ -133,6 +134,29 @@ function isPlayerActive() {
   return phase === 'connecting' || phase === 'streaming';
 }
 
+const clipboardSync = createClipboardSyncController({
+  clipboard,
+  fetchClipboard: gamestream.fetchClipboard,
+  pushClipboard: gamestream.pushClipboard,
+  onLog: message => logDesktop(message)
+});
+const clipboardSyncLifecycle = createClipboardSyncLifecycle({
+  controller: clipboardSync,
+  getPhase: () => player.getState().phase,
+  isEnabled: () => clientStore.getState().streamSettings.clipboardSync !== false,
+  getActiveSession: () => activeRemoteSession,
+  ensureIdentity: () => ensureClientIdentity(),
+  onLog: message => logDesktop(message)
+});
+
+function stopClipboardSync(reason = '') {
+  clipboardSyncLifecycle.stop(reason);
+}
+
+function syncClipboardLifecycle(reason = '') {
+  clipboardSyncLifecycle.sync(reason);
+}
+
 const player = createPlayerController({
   binaryPath: playerBinary,
   getLanguage: () => preferences.language,
@@ -149,6 +173,7 @@ const player = createPlayerController({
         void networkRouter.clearTarget(prevProviderId).catch(() => {});
       }
     }
+    syncClipboardLifecycle('stream_phase_changed');
     publish();
   }
 });
@@ -806,6 +831,7 @@ const quitGuard = createQuitGuard({
       {name: 'powerMonitor', run: () => unregisterPowerMonitor()},
       {name: 'activePairAbort', run: () => activePairAbort?.abort()},
       {name: 'lanDiscovery', run: () => lanDiscovery.stop()},
+      {name: 'clipboardSync', run: () => stopClipboardSync('app_quit')},
       {name: 'player', run: () => player.teardown()},
       {name: 'host', run: () => host.stop()},
       {name: 'networkRouter', run: () => networkRouter.teardown()},
@@ -1272,6 +1298,7 @@ function registerIpc() {
       logDesktop(`stopping remote stream cancelRemote=${Boolean(value?.cancelRemote)}`);
       const current = activeRemoteSession;
       activeRemoteSession = null;
+      syncClipboardLifecycle('stream_stopped');
       try {
         await player.stop();
         if (value?.cancelRemote && current?.endpoint) {
@@ -1297,6 +1324,9 @@ function registerIpc() {
       }
       if (typeof patch?.showStatsOverlay === 'boolean' && player.getState().phase !== 'idle') {
         await player.setStatsOverlay(patch.showStatsOverlay).catch(() => {});
+      }
+      if (typeof patch?.clipboardSync === 'boolean') {
+        syncClipboardLifecycle(patch.clipboardSync ? '' : 'client_toggle_off');
       }
       return state();
     },

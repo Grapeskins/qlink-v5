@@ -16,6 +16,7 @@ const defaults = {
   av1: 'auto',
   audio: true,
   adaptiveStreaming: true,
+  clipboardSync: true,
 };
 
 async function fixture(t, respond, identity = issued) {
@@ -81,6 +82,7 @@ test('writes owned settings without metadata or losing advanced configuration', 
     av1: 'auto',
     audio: false,
     adaptiveStreaming: true,
+    clipboardSync: true,
   });
   const selected = { ...defaults, encoder: 'software', maxBitrateMbps: 42.125, av1: 'disabled' };
   assert.deepEqual(await client.saveSettings(selected), selected);
@@ -169,9 +171,20 @@ test('reads and writes encoding_quality_preset and adaptive_streaming with backw
   assert.equal(fallback.encodingQualityPreset, 'auto');
   assert.equal(fallback.adaptiveStreaming, false);
 
-  // Validation rejects invalid preset values or non-boolean adaptiveStreaming
+  // Validation rejects invalid preset values or non-boolean adaptiveStreaming / clipboardSync
   await assert.rejects(client.saveSettings({ ...defaults, encodingQualityPreset: 'invalid' }), /串流设置无效/);
   await assert.rejects(client.saveSettings({ ...defaults, adaptiveStreaming: 'yes' }), /串流设置无效/);
+  await assert.rejects(client.saveSettings({ ...defaults, clipboardSync: 'yes' }), /串流设置无效/);
+
+  // clipboard_sync round-trips cleanly with default true when omitted
+  configOnHost = { status: true, port: '48989' };
+  assert.equal((await client.getSettings()).clipboardSync, true);
+  await client.saveSettings({ ...defaults, clipboardSync: false });
+  assert.equal(requests.at(-1).body.clipboard_sync, 'disabled');
+  assert.equal((await client.getSettings()).clipboardSync, false);
+  await client.saveSettings({ ...defaults, clipboardSync: true });
+  assert.equal(requests.at(-1).body.clipboard_sync, 'enabled');
+  assert.equal((await client.getSettings()).clipboardSync, true);
 });
 
 test('manages stream applications by index and preserves advanced settings on edit', async (t) => {

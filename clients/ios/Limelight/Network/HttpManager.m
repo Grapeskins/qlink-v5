@@ -317,11 +317,68 @@
     return [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:nil];
 }
 
+- (NSURL *)clipboardBaseURL {
+    if (!_serverCert || ![self ensureHttpsUrlPopulated:NO]) return nil;
+    return [NSURL URLWithString:_baseHTTPSURL];
+}
+
+- (NSURLSession *)newClipboardSession {
+    NSURLSessionConfiguration *configuration = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    configuration.URLCache = nil;
+    configuration.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    configuration.timeoutIntervalForRequest = [self isRemoteTransport] ? DERP_PROXY_TIMEOUT_SEC : MANUAL_VIDEO_LAN_TIMEOUT_SEC;
+    return [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:nil];
+}
+
+- (NSURLRequest *)newClipboardGetRequestSince:(uint64_t)sinceRevision metaOnly:(BOOL)metaOnly {
+    NSURL *baseURL = [self clipboardBaseURL];
+    if (baseURL == nil) return nil;
+    NSTimeInterval timeout = [self isRemoteTransport] ? DERP_PROXY_TIMEOUT_SEC : MANUAL_VIDEO_LAN_TIMEOUT_SEC;
+    return SLClipboardGetRequest(baseURL, sinceRevision, metaOnly, timeout);
+}
+
+- (NSURLRequest *)newClipboardPutRequestWithText:(NSString *)text
+                                validationResult:(SLClipboardPayloadValidationResult *)validationOut {
+    NSURL *baseURL = [self clipboardBaseURL];
+    if (baseURL == nil) {
+        if (validationOut != NULL) *validationOut = SLClipboardPayloadInvalid;
+        return nil;
+    }
+    NSTimeInterval timeout = [self isRemoteTransport] ? DERP_PROXY_TIMEOUT_SEC : MANUAL_VIDEO_LAN_TIMEOUT_SEC;
+    return SLClipboardPutRequest(baseURL, text, timeout, validationOut);
+}
+
+- (NSURLSessionDataTask *)performClipboardRequest:(NSURLRequest *)request
+                                          session:(NSURLSession *)session
+                                       completion:(void (^)(SLClipboardResponse *response))completion {
+    if (request == nil || session == nil) {
+        if (completion != nil) {
+            NSError *error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorBadURL userInfo:nil];
+            completion([SLClipboardResponse parseWithStatusCode:0 headers:nil data:nil error:error]);
+        }
+        return nil;
+    }
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
+                                            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSHTTPURLResponse *httpResponse = [response isKindOfClass:NSHTTPURLResponse.class]
+            ? (NSHTTPURLResponse *)response
+            : nil;
+        SLClipboardResponse *parsed = [SLClipboardResponse parseWithData:data
+                                                                response:httpResponse
+                                                                   error:error];
+        if (completion != nil) {
+            completion(parsed);
+        }
+    }];
+    [task resume];
+    return task;
+}
+
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
-    // Keep paired SideLantern file transfer payloads on the paired HTTPS endpoint.
+    // Keep paired SideLantern file transfer and clipboard payloads on the paired HTTPS endpoint.
     NSString *path = task.originalRequest.URL.path;
-    BOOL blockRedirect = [path hasPrefix:@"/sidelantern/v1/files"];
+    BOOL blockRedirect = [path hasPrefix:@"/sidelantern/v1/files"] || [path hasPrefix:@"/sidelantern/v1/clipboard"];
     completionHandler(blockRedirect ? nil : request);
 }
 

@@ -1,4 +1,5 @@
 #import "SettingsSidebar.h"
+#import "SLClipboardSyncManager.h"
 #import "SLKeyboardFrameTracker.h"
 #import "StreamSettingsContainerViewController.h"
 
@@ -19,6 +20,7 @@
         _parent = parent;
         _overlayParent = overlayParent;
         _onScreenControlsAvailable = YES;
+        _clipboardSyncEnabled = [SLClipboardSyncManager isClipboardSyncEnabled];
     }
     return self;
 }
@@ -35,6 +37,7 @@
     _container.remoteRoute = self.remoteRoute;
     _container.keyboardVisible = self.keyboardVisible;
     _container.bottomSheetMode = self.bottomSheetMode;
+    _container.clipboardSyncEnabled = self.clipboardSyncEnabled;
     __weak typeof(self) weakSelf = self;
     _container.settingsChanged = ^{ if (weakSelf.settingsChanged) weakSelf.settingsChanged(); };
     _container.dismissHandler = ^{ [weakSelf close]; };
@@ -47,6 +50,12 @@
     _container.bitrateInteractionStartedHandler = ^{ if (weakSelf.bitrateInteractionStartedHandler) weakSelf.bitrateInteractionStartedHandler(); };
     _container.videoSettingsChanged = ^(ManualVideoSettings *settings, ManualVideoFields fields) {
         if (weakSelf.videoSettingsChanged) weakSelf.videoSettingsChanged(settings, fields);
+    };
+    _container.clipboardSyncChangedHandler = ^(BOOL enabled) {
+        if (weakSelf.clipboardSyncChangedHandler) weakSelf.clipboardSyncChangedHandler(enabled);
+    };
+    _container.sendClipboardHandler = ^(void (^completion)(NSString *statusMessage, BOOL isError)) {
+        if (weakSelf.sendClipboardHandler) weakSelf.sendClipboardHandler(completion);
     };
     [_parent addChildViewController:_container];
     _container.view.frame = _parent.view.bounds;
@@ -119,6 +128,16 @@
 - (void)setRemoteRoute:(BOOL)remoteRoute {
     _remoteRoute = remoteRoute;
     _container.remoteRoute = remoteRoute;
+}
+
+- (void)setClipboardSyncEnabled:(BOOL)clipboardSyncEnabled {
+    _clipboardSyncEnabled = clipboardSyncEnabled;
+    _container.clipboardSyncEnabled = clipboardSyncEnabled;
+}
+
+- (void)updateClipboardSyncEnabled:(BOOL)enabled statusMessage:(NSString *)message isError:(BOOL)isError {
+    _clipboardSyncEnabled = enabled;
+    [_container updateClipboardSyncEnabled:enabled statusMessage:message isError:isError];
 }
 
 - (void)updateManualVideoSettings:(ManualVideoSettings *)settings available:(BOOL)available updating:(BOOL)updating message:(NSString *)message {

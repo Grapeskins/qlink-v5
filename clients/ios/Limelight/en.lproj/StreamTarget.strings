@@ -121,3 +121,16 @@
 "gamepad.layout.hidden_label" = "Hidden";
 "gamepad.layout.group_abxy" = "Group ABXY";
 "gamepad.layout.hint" = "Tap or drag controls to customize";
+"clipboard.title" = "Clipboard Sync";
+"clipboard.description" = "Host copies sync automatically. Tap below to send this device's clipboard to the host.";
+"clipboard.send_to_host" = "Send Clipboard to Host";
+"clipboard.sending" = "Sending clipboard…";
+"clipboard.status.sent" = "Clipboard sent to host.";
+"clipboard.status.unchanged" = "Host clipboard is already up to date.";
+"clipboard.status.empty" = "Clipboard is empty.";
+"clipboard.status.too_large" = "Clipboard text exceeds the 1 MB limit.";
+"clipboard.status.invalid" = "Clipboard text could not be encoded.";
+"clipboard.status.host_disabled" = "Clipboard sync is disabled on the host.";
+"clipboard.status.unsupported" = "This host does not support clipboard sync.";
+"clipboard.status.no_active_stream" = "No active stream for clipboard sync.";
+"clipboard.status.failed" = "Failed to send clipboard to host.";

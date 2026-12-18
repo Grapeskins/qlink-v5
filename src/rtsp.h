@@ -181,6 +181,14 @@ namespace rtsp_stream {
   std::vector<active_session_t> active_sessions();
 
   /**
+   * @brief Check whether the specified paired client currently owns an active streaming session.
+   *
+   * @param client_id Persistent paired device UUID.
+   * @return True when an active session matches `client_id`.
+   */
+  bool has_active_session(std::string_view client_id);
+
+  /**
    * @brief Terminates all running streaming sessions.
    */
   void terminate_sessions();

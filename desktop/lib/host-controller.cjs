@@ -5,7 +5,8 @@ const defaultSettings = {
   hevc: 'auto',
   av1: 'auto',
   audio: true,
-  adaptiveStreaming: true
+  adaptiveStreaming: true,
+  clipboardSync: true
 };
 
 function createHostController({open, onChange = () => {}, resolvePermissions = permissions => permissions}) {

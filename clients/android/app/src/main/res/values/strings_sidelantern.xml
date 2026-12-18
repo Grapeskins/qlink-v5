@@ -332,4 +332,8 @@
     <string name="sl_app_settings_version">Version</string>
     <string name="sl_app_settings_commit">Commit</string>
     <string name="sl_app_settings_build_copied">Copied: %1$s</string>
+
+    <!-- Clipboard Sync -->
+    <string name="sl_settings_clipboard_sync_title">Clipboard Sync</string>
+    <string name="sl_settings_clipboard_sync_summary">Automatically sync copied text between this device and the host while streaming</string>
 </resources>

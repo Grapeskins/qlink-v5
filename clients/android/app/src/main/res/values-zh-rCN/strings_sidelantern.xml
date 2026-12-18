@@ -332,4 +332,8 @@
     <string name="sl_app_settings_version">版本号</string>
     <string name="sl_app_settings_commit">Commit 版本</string>
     <string name="sl_app_settings_build_copied">已复制：%1$s</string>
+
+    <!-- Clipboard Sync -->
+    <string name="sl_settings_clipboard_sync_title">剪贴板同步</string>
+    <string name="sl_settings_clipboard_sync_summary">串流期间自动在本设备与主机之间双向同步复制的文本</string>
 </resources>

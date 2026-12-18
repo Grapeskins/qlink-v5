@@ -24,6 +24,7 @@ import com.limelight.binding.video.PerfOverlayListener;
 import com.limelight.network.MeshProvider;
 import com.limelight.network.MeshRoute;
 import com.limelight.network.NetworkRouter;
+import com.limelight.nvstream.ClipboardSyncManager;
 import com.limelight.nvstream.ManualVideoController;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.NvConnectionListener;
@@ -62,6 +63,7 @@ import android.annotation.TargetApi;
 import android.app.Activity;
 import android.app.PictureInPictureParams;
 import android.app.Service;
+import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -229,6 +231,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ManualVideoController manualVideoController;
     private ExecutorService manualVideoExecutor;
+    private ClipboardSyncManager clipboardSyncManager;
+    private ClipboardManager androidClipboardManager;
+    private ClipboardManager.OnPrimaryClipChangedListener primaryClipChangedListener;
+    private boolean clipboardSyncPendingStart = false;
+    private boolean applyingRemoteClipboard = false;
+    private final Runnable clipboardSyncDeferredStartRunnable = () -> {
+        if (clipboardSyncPendingStart && connected && clipboardSyncManager != null) {
+            clipboardSyncPendingStart = false;
+            clipboardSyncManager.start();
+        }
+    };
     private final AtomicBoolean connectionLaunchCancelled = new AtomicBoolean(false);
     private final TailscaleFastP2pHelper.RelayBitrateSession relayBitrateSession =
             new TailscaleFastP2pHelper.RelayBitrateSession();
@@ -889,6 +902,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         // With Android native pointer capture, capture is lost when focus is lost,
         // so it must be requested again when focus is regained.
         inputCaptureProvider.onWindowFocusChanged(hasFocus);
+
+        if (hasFocus && clipboardSyncManager != null) {
+            if (clipboardSyncPendingStart) {
+                clipboardSyncPendingStart = false;
+                mainHandler.removeCallbacks(clipboardSyncDeferredStartRunnable);
+                clipboardSyncManager.start();
+            } else {
+                clipboardSyncManager.onWindowFocusGained();
+            }
+        }
     }
 
     @Override
@@ -1227,17 +1250,24 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             manualVideoExecutor.shutdownNow();
             manualVideoExecutor = null;
         }
+        stopClipboardSync();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
         startDirectUpgradeObservationIfNeeded();
+        if (clipboardSyncManager != null) {
+            clipboardSyncManager.resume();
+        }
     }
 
     @Override
     protected void onPause() {
         stopDirectUpgradeObservation(false);
+        if (clipboardSyncManager != null) {
+            clipboardSyncManager.pause();
+        }
         if (isFinishing()) {
             // Stop any further input device notifications before we lose focus (and pointer capture)
             if (controllerHandler != null) {
@@ -2571,6 +2601,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             manualVideoController.cancel();
             manualVideoController = null;
         }
+        stopClipboardSync();
         if (connecting || connected) {
             connecting = connected = false;
             updatePipAutoEnter();
@@ -2781,6 +2812,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                 // Start live manual-video controller when host supports it
                 startManualVideoController();
+                startClipboardSync();
                 startDirectUpgradeObservationIfNeeded();
 
                 hideSystemUi(1000);
@@ -3854,6 +3886,107 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         manualVideoController.setListener(this::onManualVideoStateChanged);
         manualVideoController.refreshWithBitrateBudget(
                 activeBitrateKbps, prefConfig.audioConfiguration.channelCount);
+    }
+
+    private void startClipboardSync() {
+        stopClipboardSync();
+        if (prefConfig == null || !prefConfig.clipboardSync
+                || conn == null || hostServerCert == null || hostAddress == null) {
+            return;
+        }
+
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm == null) {
+            return;
+        }
+
+        final int effectiveHttpsPort = conn.getHttpsPort();
+        final NvHTTP clipboardHttp;
+        try {
+            clipboardHttp = new NvHTTP(
+                    this,
+                    new ComputerDetails.AddressTuple(hostAddress, hostPort),
+                    effectiveHttpsPort,
+                    hostUniqueId,
+                    hostServerCert,
+                    PlatformBinding.getCryptoProvider(this));
+            if (isRemoteRoute) {
+                clipboardHttp.setUseRemoteTimeouts(true);
+            }
+        } catch (java.io.IOException e) {
+            LimeLog.warning("Failed to initialize clipboard HTTP client: " + e.getClass().getSimpleName());
+            return;
+        }
+
+        androidClipboardManager = cm;
+        ClipboardSyncManager.LocalClipboard localClipboard = new ClipboardSyncManager.LocalClipboard() {
+            @Override
+            public ClipboardSyncManager.LocalClip readPrimaryClip() {
+                return ClipboardSyncManager.readFromClipboardManager(androidClipboardManager, hasWindowFocus());
+            }
+
+            @Override
+            public boolean writePrimaryClip(final String text) {
+                if (androidClipboardManager == null) {
+                    return false;
+                }
+                return mainHandler.post(() -> {
+                    if (clipboardSyncManager == null || !clipboardSyncManager.isRunning() || androidClipboardManager == null) {
+                        return;
+                    }
+                    applyingRemoteClipboard = true;
+                    try {
+                        ClipboardSyncManager.writeToClipboardManager(androidClipboardManager, text);
+                    } finally {
+                        applyingRemoteClipboard = false;
+                    }
+                });
+            }
+        };
+
+        clipboardSyncManager = new ClipboardSyncManager(
+                localClipboard,
+                ClipboardSyncManager.createNvHttpTransport(clipboardHttp));
+
+        primaryClipChangedListener = () -> {
+            if (applyingRemoteClipboard || clipboardSyncManager == null) {
+                return;
+            }
+            clipboardSyncManager.onLocalClipboardChanged();
+        };
+        try {
+            androidClipboardManager.addPrimaryClipChangedListener(primaryClipChangedListener);
+        } catch (RuntimeException e) {
+            LimeLog.warning("Failed to register clipboard listener: " + e.getClass().getSimpleName());
+            primaryClipChangedListener = null;
+        }
+
+        if (hasWindowFocus()) {
+            clipboardSyncPendingStart = false;
+            clipboardSyncManager.start();
+        } else {
+            // SpinnerDialog may still be detaching on this frame; start once focus lands
+            // (with a short fallback for multi-window mode).
+            clipboardSyncPendingStart = true;
+            mainHandler.postDelayed(clipboardSyncDeferredStartRunnable, 500);
+        }
+    }
+
+    private void stopClipboardSync() {
+        clipboardSyncPendingStart = false;
+        mainHandler.removeCallbacks(clipboardSyncDeferredStartRunnable);
+        if (androidClipboardManager != null && primaryClipChangedListener != null) {
+            try {
+                androidClipboardManager.removePrimaryClipChangedListener(primaryClipChangedListener);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        primaryClipChangedListener = null;
+        androidClipboardManager = null;
+        if (clipboardSyncManager != null) {
+            clipboardSyncManager.stop();
+            clipboardSyncManager = null;
+        }
     }
 
     private void onManualVideoStateChanged(ManualVideoController ctrl) {

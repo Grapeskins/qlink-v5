@@ -1303,6 +1303,9 @@ function renderStream(snapshot) {
     if (fields.adaptiveStreaming) {
       fields.adaptiveStreaming.checked = snapshot.settings.adaptiveStreaming !== false;
     }
+    if (fields.clipboardSync) {
+      fields.clipboardSync.checked = snapshot.settings.clipboardSync !== false;
+    }
     source.value = configured ? 'configured' : snapshot.outputId ? 'virtual' : 'primary';
   }
   const activePreset = fields.encodingQualityPreset?.value || snapshot.settings?.encodingQualityPreset || 'auto';
@@ -1395,6 +1398,7 @@ function renderClientSettings(snapshot) {
   if (clientFields.hdr) clientFields.hdr.checked = cs.hdr === true;
   if (clientFields.displayMode) clientFields.displayMode.value = cs.displayMode;
   if (clientFields.captureSystemKeys) clientFields.captureSystemKeys.checked = cs.captureSystemKeys === true;
+  if (clientFields.clipboardSync) clientFields.clipboardSync.checked = cs.clipboardSync !== false;
   if (clientFields.showStatsOverlay) clientFields.showStatsOverlay.checked = cs.showStatsOverlay === true;
   if (clientFields.mouseMode) clientFields.mouseMode.value = cs.mouseMode;
   if (clientFields.windowMode) clientFields.windowMode.value = cs.windowMode;
@@ -2154,6 +2158,7 @@ async function saveClientStreamSettings({ resolutionOverride, requireValidCustom
     hdr: Boolean(clientFields.hdr?.checked),
     displayMode: clientFields.displayMode?.value,
     captureSystemKeys: Boolean(clientFields.captureSystemKeys?.checked),
+    clipboardSync: clientFields.clipboardSync ? Boolean(clientFields.clipboardSync.checked) : true,
     showStatsOverlay: Boolean(clientFields.showStatsOverlay?.checked),
     mouseMode: clientFields.mouseMode?.value,
     windowMode: clientFields.windowMode?.value,
@@ -2414,7 +2419,8 @@ byId('stream-form').addEventListener('submit', (event) => {
     hevc: fields.hevc.value,
     av1: fields.av1.value,
     audio: fields.audio.checked,
-    adaptiveStreaming: fields.adaptiveStreaming ? fields.adaptiveStreaming.checked : true
+    adaptiveStreaming: fields.adaptiveStreaming ? fields.adaptiveStreaming.checked : true,
+    clipboardSync: fields.clipboardSync ? fields.clipboardSync.checked : true
   };
   const selected = byId('source');
   if (!selected.disabled && selected.value === 'primary' && state.outputId) changes.source = 'primary';
