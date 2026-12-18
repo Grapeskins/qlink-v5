@@ -56,7 +56,7 @@ public static class SetupFirewallTest
             if (RefuseRemoval) return;
             for (int i = 0; i < Items.Count; i++)
             {
-                if (String.Equals(Items[i].Name, name, StringComparison.OrdinalIgnoreCase))
+                if (String.Equals(Items[i].Name, name, StringComparison.Ordinal))
                 {
                     Items.RemoveAt(i);
                     return;
@@ -227,6 +227,14 @@ public static class SetupFirewallTest
         removeAllRules.Invoke(null, new object[] { duplicateRules, EasytierUdpRule });
         if (duplicateRules.Items.Count != 1 || !String.Equals(duplicateRules.Items[0].Name, "Keep-Other-Rule", StringComparison.Ordinal))
             throw new InvalidOperationException("RemoveAllRulesByName failed to remove all duplicates while preserving unrelated rules (remaining: " + duplicateRules.Items.Count + ").");
+
+        var mixedCaseRules = new MockRules();
+        mixedCaseRules.Add(new MockRule(EasytierUdpRule.ToLowerInvariant(), FirewallGroup, easytier, true));
+        mixedCaseRules.Add(new MockRule(EasytierUdpRule, FirewallGroup, easytier, true));
+        AssertState("owned-stale-mixed-case", InvokeInspect(inspectAppRule, mixedCaseRules, EasytierUdpRule, easytier, true), "OwnedStale");
+        removeAllRules.Invoke(null, new object[] { mixedCaseRules, EasytierUdpRule });
+        if (mixedCaseRules.Items.Count != 0)
+            throw new InvalidOperationException("RemoveAllRulesByName left a mixed-case duplicate behind.");
 
         var stubbornRules = new MockRules();
         stubbornRules.RefuseRemoval = true;

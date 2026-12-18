@@ -171,7 +171,7 @@ test('SetupSupport provisions narrow desktop LAN discovery firewall rules and re
 
   const installFn = setupSupport.match(/private static void Install\(\)[\s\S]*?\n    \}/);
   assert.ok(installFn, 'Install method must exist in SetupSupport.cs');
-  const installTryIdx = installFn[0].indexOf('try\n');
+  const installTryIdx = installFn[0].search(/\btry\r?\n/);
   assert.ok(installTryIdx > 0, 'Install must wrap mutations in a try block');
   const installPreMutation = installFn[0].slice(0, installTryIdx);
   const installTryBody = installFn[0].slice(installTryIdx);
@@ -249,7 +249,8 @@ test('SetupSupport reclaims stale SideLantern firewall rules while rejecting for
   const removeAllFn = setupSupport.match(/private static void RemoveAllRulesByName\(dynamic rules, string name\)[\s\S]*?\n    \}/);
   assert.ok(removeAllFn, 'RemoveAllRulesByName helper must exist in SetupSupport.cs');
   assert.match(removeAllFn[0], /for \(int i = 0; i < 64; i\+\+\)/);
-  assert.match(removeAllFn[0], /rules\.Remove\(name\);/);
+  assert.match(removeAllFn[0], /string matchedName = FindRuleName\(rules, name\);\s*if \(matchedName == null\) return;\s*rules\.Remove\(matchedName\);/);
+  assert.match(removeAllFn[0], /if \(FindRuleName\(rules, name\) != null\)/);
   assert.match(removeAllFn[0], /"Unable to remove existing firewall rule " \+ name \+ "\."/);
 });
 

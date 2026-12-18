@@ -444,25 +444,28 @@ internal static class SetupSupport
         return RuleOwnership.OwnedStale;
     }
 
-    private static bool HasRuleByName(dynamic rules, string name)
+    /// @brief Return the stored spelling of the first matching rule, or null if absent.
+    private static string FindRuleName(dynamic rules, string name)
     {
         foreach (dynamic rule in (IEnumerable)rules)
         {
-            if (String.Equals((string)rule.Name, name, StringComparison.OrdinalIgnoreCase))
-                return true;
+            string storedName = (string)rule.Name;
+            if (String.Equals(storedName, name, StringComparison.OrdinalIgnoreCase))
+                return storedName;
         }
-        return false;
+        return null;
     }
 
+    /// @brief Remove each match by its exact name after enumeration has ended.
     private static void RemoveAllRulesByName(dynamic rules, string name)
     {
         for (int i = 0; i < 64; i++)
         {
-            if (!HasRuleByName(rules, name))
-                return;
-            rules.Remove(name);
+            string matchedName = FindRuleName(rules, name);
+            if (matchedName == null) return;
+            rules.Remove(matchedName);
         }
-        if (HasRuleByName(rules, name))
+        if (FindRuleName(rules, name) != null)
             throw new InvalidOperationException("Unable to remove existing firewall rule " + name + ".");
     }
 
