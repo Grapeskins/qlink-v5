@@ -927,10 +927,7 @@ BOOL isCustomResolution(CGSize res) {
     UIView *sendActionView = nil;
 #if !TARGET_OS_TV
     if (@available(iOS 16.0, *)) {
-        self.pasteConfiguration = [[UIPasteConfiguration alloc] initWithAcceptableTypeIdentifiers:@[
-            UTTypeUTF8PlainText.identifier,
-            UTTypePlainText.identifier,
-        ]];
+        self.pasteConfiguration = [[UIPasteConfiguration alloc] initWithTypeIdentifiersForAcceptingClass:NSString.class];
         UIPasteControlConfiguration *pasteConfig = [[UIPasteControlConfiguration alloc] init];
         pasteConfig.displayMode = UIPasteControlDisplayModeIconAndLabel;
         pasteConfig.cornerStyle = UIButtonConfigurationCornerStyleMedium;
@@ -1118,7 +1115,19 @@ BOOL isCustomResolution(CGSize res) {
             : UTTypePlainText.identifier;
         [textProvider loadDataRepresentationForTypeIdentifier:typeId completionHandler:^(NSData * _Nullable data, NSError * _Nullable error) {
             (void)error;
-            NSString *text = data.length > 0 ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+            NSString *text = nil;
+            if (data.length > 0) {
+                text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+                if (text == nil) {
+                    NSString *converted = nil;
+                    if ([NSString stringEncodingForData:data
+                                        encodingOptions:nil
+                                        convertedString:&converted
+                                    usedLossyConversion:NULL] != 0) {
+                        text = converted;
+                    }
+                }
+            }
             deliverText(text);
         }];
     }

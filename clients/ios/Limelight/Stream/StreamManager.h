@@ -17,6 +17,7 @@
 - (void) stopStreamWithCompletion:(dispatch_block_t)completion;
 - (void) pauseMediaForBackground;
 - (void) resumeMediaFromBackground;
+- (StreamConfiguration*) copyConfigSnapshot;
 
 - (NSString*) getStatsOverlayText;
 + (NSString*) formatStatsOverlayTextWithStats:(const video_stats_t*)stats

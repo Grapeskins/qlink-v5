@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "SLStreamBackgroundStateMachine.h"
+#import "StreamConfiguration.h"
 #import "SLEasyTierManager.h"
 #import "TailscaleManager.h"
 #import "SLNetworkRouter.h"
@@ -146,12 +147,13 @@ static void CheckTier2GraceTimeoutAndAutoResumeWithinTTL(void) {
     [sm onDidEnterBackground];
     assert(sm.state == SLStreamBackgroundStateBackgroundGrace);
 
-    // Grace timer expires at 20s -> BackgroundStopping
+    // Grace timer expires at 20s -> BackgroundStopping (releases overlay grace immediately)
     now += 20.0;
     SLStreamBackgroundTransition *timeout = [sm onGraceTimeout];
     assert(timeout.didTransition);
     assert(timeout.state == SLStreamBackgroundStateBackgroundStopping);
     assert((timeout.actions & SLStreamBackgroundActionCancelGraceTimer) != 0);
+    assert((timeout.actions & SLStreamBackgroundActionReleaseOverlayGrace) != 0);
     assert((timeout.actions & SLStreamBackgroundActionBeginTeardown) != 0);
     assert(sm.shouldSuppressDisconnectError);
 
@@ -186,12 +188,13 @@ static void CheckEarlyIOSExpirationAndTTLExpiry(void) {
     [sm onConnected];
     [sm onDidEnterBackground];
 
-    // iOS triggers expirationHandler early at 7s
+    // iOS triggers expirationHandler early at 7s -> must release overlay grace BEFORE OS freezes process
     now += 7.0;
     SLStreamBackgroundTransition *expired = [sm onBackgroundTaskExpired];
     assert(expired.didTransition);
     assert(expired.state == SLStreamBackgroundStateBackgroundStopping);
     assert((expired.actions & SLStreamBackgroundActionCancelGraceTimer) != 0);
+    assert((expired.actions & SLStreamBackgroundActionReleaseOverlayGrace) != 0);
     assert((expired.actions & SLStreamBackgroundActionBeginTeardown) != 0);
 
     SLStreamBackgroundTransition *stopped = [sm onStopComplete];
@@ -272,12 +275,13 @@ static void CheckBackgroundDisconnectSuppressesErrorPopups(void) {
     [sm onDidEnterBackground];
     assert(sm.state == SLStreamBackgroundStateBackgroundGrace);
 
-    // Host drops connection during grace -> suppress error, tear down cleanly
+    // Host drops connection during grace -> suppress error, release overlay grace, tear down cleanly
     SLStreamBackgroundTransition *term = [sm onConnectionTerminated];
     assert(term.didTransition);
     assert(term.errorSuppressed);
     assert(term.state == SLStreamBackgroundStateBackgroundStopping);
     assert((term.actions & SLStreamBackgroundActionCancelGraceTimer) != 0);
+    assert((term.actions & SLStreamBackgroundActionReleaseOverlayGrace) != 0);
     assert((term.actions & SLStreamBackgroundActionBeginTeardown) != 0);
 
     // Additional termination / failure callbacks while stopping or suspended remain suppressed
@@ -524,6 +528,428 @@ static void CheckOverlayGraceDeferral(void) {
     [defaults removePersistentDomainForName:suiteName];
 }
 
+// Regression test for P1-1: Early expirationHandler -> OS freeze before onStopComplete
+// must release overlay grace immediately so TailscaleManager and SLEasyTierManager mark needsRecovery = YES.
+static void CheckEarlyExpirationOverlayFreezeRecovery(void) {
+    NSString *suiteName = [NSString stringWithFormat:@"com.sidelantern.test.bgresume.freeze.%@", NSUUID.UUID.UUIDString];
+    NSUserDefaults *defaults = [[NSUserDefaults alloc] initWithSuiteName:suiteName];
+    [defaults setBool:YES forKey:@"SideLanternTailscaleEnabled"];
+    [defaults setBool:YES forKey:@"SideLanternEasyTierEnabled"];
+    [defaults setObject:@[@"tcp://127.0.0.1:11010"] forKey:@"SideLanternEasyTierCustomPeers"];
+
+    NSTimeInterval now = 8000.0;
+    SLStreamBackgroundStateMachine *sm = MakeMachine(&now);
+    [sm onConnected];
+
+    TailscaleManager *ts = [[TailscaleManager alloc] initWithUserDefaults:defaults enableSystemObservers:NO];
+    SLNetworkRouter *router = [[SLNetworkRouter alloc] initWithUserDefaults:defaults];
+    SLFakeEasyTierSecretStore *secretStore = [[SLFakeEasyTierSecretStore alloc] init];
+    SLEasyTierManager *et = [[SLEasyTierManager alloc] initWithUserDefaults:defaults
+                                                                secretStore:secretStore
+                                                                     router:router
+                                                      enableSystemObservers:NO];
+
+    // Arm grace on Active and enter background
+    [ts beginStreamBackgroundGrace];
+    [et beginStreamBackgroundGrace];
+    [ts handleDidEnterBackground];
+    [et handleDidEnterBackground];
+    [sm onDidEnterBackground];
+    assert(sm.state == SLStreamBackgroundStateBackgroundGrace);
+    assert(!ts.needsRecovery);
+    assert(!et.needsRecovery);
+
+    // iOS fires expirationHandler early at 7s -> BackgroundStopping emits ReleaseOverlayGrace immediately
+    now += 7.0;
+    SLStreamBackgroundTransition *expired = [sm onBackgroundTaskExpired];
+    assert(expired.state == SLStreamBackgroundStateBackgroundStopping);
+    assert((expired.actions & SLStreamBackgroundActionReleaseOverlayGrace) != 0);
+
+    // StreamFrameViewController applies ReleaseOverlayGrace with stillInBackground = YES (state == BackgroundStopping)
+    BOOL stillInBackground = (expired.state == SLStreamBackgroundStateBackgroundStopping) ||
+                             (expired.state == SLStreamBackgroundStateBackgroundSuspended);
+    assert(stillInBackground);
+    [ts endStreamBackgroundGraceWithStillInBackground:stillInBackground];
+    [et endStreamBackgroundGraceWithStillInBackground:stillInBackground];
+    assert(ts.needsRecovery);
+    assert(et.needsRecovery);
+
+    // OS freezes process for 4 minutes BEFORE onStopComplete runs; user returns to foreground.
+    // Even if WillEnterForeground clears _deferredBackgroundSuspend, _needsRecovery was ALREADY latched YES!
+    now += 240.0;
+    SLStreamBackgroundTransition *fg = [sm onDidEnterForeground];
+    assert(fg.state == SLStreamBackgroundStateBackgroundStopping);
+    assert(sm.pendingForegroundResume);
+    assert(ts.needsRecovery);
+    assert(et.needsRecovery);
+
+    // Teardown completes -> Resuming starts with needsRecovery still YES so overlay recovers before serverinfo!
+    SLStreamBackgroundTransition *stopDone = [sm onStopComplete];
+    assert(stopDone.state == SLStreamBackgroundStateResuming);
+    assert((stopDone.actions & SLStreamBackgroundActionStartResume) != 0);
+    assert(ts.needsRecovery);
+    assert(et.needsRecovery);
+
+    [defaults removePersistentDomainForName:suiteName];
+}
+
+// Regression test for P1-4: onConnected returns didTransition == NO in BackgroundGrace / ErrorOverlay /
+// BackgroundStopping / BackgroundSuspended / Exiting / Active, and emits HideResumeOverlay on Resuming -> Active.
+static void CheckOnConnectedTransitionGuards(void) {
+    NSTimeInterval now = 9000.0;
+    SLStreamBackgroundStateMachine *sm = MakeMachine(&now);
+
+    // Connecting -> Active
+    SLStreamBackgroundTransition *t1 = [sm onConnected];
+    assert(t1.didTransition);
+    assert(t1.state == SLStreamBackgroundStateActive);
+    assert(t1.actions == SLStreamBackgroundActionNone);
+
+    // Duplicate onConnected in Active is a no-op
+    SLStreamBackgroundTransition *dupActive = [sm onConnected];
+    assert(!dupActive.didTransition);
+    assert(dupActive.actions == SLStreamBackgroundActionNone);
+
+    // onConnected in BackgroundGrace must NOT transition or start helpers
+    [sm onDidEnterBackground];
+    assert(sm.state == SLStreamBackgroundStateBackgroundGrace);
+    SLStreamBackgroundTransition *inGrace = [sm onConnected];
+    assert(!inGrace.didTransition);
+    assert(inGrace.state == SLStreamBackgroundStateBackgroundGrace);
+    assert(inGrace.actions == SLStreamBackgroundActionNone);
+
+    // onConnected in BackgroundStopping must NOT transition
+    now += 20.0;
+    [sm onGraceTimeout];
+    assert(sm.state == SLStreamBackgroundStateBackgroundStopping);
+    SLStreamBackgroundTransition *inStopping = [sm onConnected];
+    assert(!inStopping.didTransition);
+    assert(inStopping.state == SLStreamBackgroundStateBackgroundStopping);
+
+    // onConnected in BackgroundSuspended must NOT transition
+    [sm onStopComplete];
+    assert(sm.state == SLStreamBackgroundStateBackgroundSuspended);
+    SLStreamBackgroundTransition *inSuspended = [sm onConnected];
+    assert(!inSuspended.didTransition);
+    assert(inSuspended.state == SLStreamBackgroundStateBackgroundSuspended);
+
+    // Foreground -> Resuming -> onResumeFailed -> ErrorOverlay
+    now += 10.0;
+    [sm onDidEnterForeground];
+    assert(sm.state == SLStreamBackgroundStateResuming);
+    [sm onResumeFailed];
+    assert(sm.state == SLStreamBackgroundStateErrorOverlay);
+
+    // onConnected in ErrorOverlay must NOT transition
+    SLStreamBackgroundTransition *inError = [sm onConnected];
+    assert(!inError.didTransition);
+    assert(inError.state == SLStreamBackgroundStateErrorOverlay);
+    assert(inError.actions == SLStreamBackgroundActionNone);
+
+    // Retry -> Resuming -> onConnected -> Active with HideResumeOverlay!
+    [sm onRetryRequested];
+    assert(sm.state == SLStreamBackgroundStateResuming);
+    SLStreamBackgroundTransition *resumed = [sm onConnected];
+    assert(resumed.didTransition);
+    assert(resumed.state == SLStreamBackgroundStateActive);
+    assert((resumed.actions & SLStreamBackgroundActionHideResumeOverlay) != 0);
+
+    // onConnected in Exiting must NOT transition
+    [sm onUserExit];
+    assert(sm.state == SLStreamBackgroundStateExiting);
+    SLStreamBackgroundTransition *inExiting = [sm onConnected];
+    assert(!inExiting.didTransition);
+    assert(inExiting.state == SLStreamBackgroundStateExiting);
+}
+
+// Regression test for P1-5: Secondary connectionTerminated / stageFailed / launchFailed in ErrorOverlay
+// must be suppressed so they never pop a fatal UIAlertController over the Retry/Exit overlay.
+static void CheckErrorOverlaySuppressesSecondaryCallbacks(void) {
+    NSTimeInterval now = 10000.0;
+    SLStreamBackgroundStateMachine *sm = MakeMachine(&now);
+    [sm onConnected];
+    [sm onDidEnterBackground];
+    now += 20.0;
+    [sm onGraceTimeout];
+    [sm onStopComplete];
+    now += 15.0;
+    [sm onDidEnterForeground];
+    assert(sm.state == SLStreamBackgroundStateResuming);
+
+    // Primary resume failure enters ErrorOverlay (error NOT suppressed; shows ErrorOverlay)
+    SLStreamBackgroundTransition *primary = [sm onResumeFailed];
+    assert(primary.didTransition);
+    assert(!primary.errorSuppressed);
+    assert(primary.state == SLStreamBackgroundStateErrorOverlay);
+    assert((primary.actions & SLStreamBackgroundActionShowErrorOverlay) != 0);
+    assert(sm.shouldSuppressDisconnectError);
+
+    // Secondary connectionTerminated in ErrorOverlay MUST be suppressed (no fatal alert!)
+    SLStreamBackgroundTransition *secTerm = [sm onConnectionTerminated];
+    assert(!secTerm.didTransition);
+    assert(secTerm.errorSuppressed);
+    assert(secTerm.state == SLStreamBackgroundStateErrorOverlay);
+    assert(secTerm.actions == SLStreamBackgroundActionNone);
+
+    // Secondary onResumeFailed (stageFailed / launchFailed) in ErrorOverlay MUST be suppressed
+    SLStreamBackgroundTransition *secFail = [sm onResumeFailed];
+    assert(!secFail.didTransition);
+    assert(secFail.errorSuppressed);
+    assert(secFail.state == SLStreamBackgroundStateErrorOverlay);
+    assert(secFail.actions == SLStreamBackgroundActionNone);
+
+    // Retry still recovers cleanly out of ErrorOverlay
+    SLStreamBackgroundTransition *retry = [sm onRetryRequested];
+    assert(retry.didTransition);
+    assert(retry.state == SLStreamBackgroundStateResuming);
+    assert(!sm.shouldSuppressDisconnectError);
+}
+
+// Regression test for P0-2: SLStreamAttemptCallbackProxy fences stale callbacks by attempt generation.
+@interface SLFakeAttemptCallbackReceiver : NSObject <SLStreamAttemptCallbackReceiver>
+@property (nonatomic) NSUInteger currentGeneration;
+@property (nonatomic) NSInteger callbackCount;
+@property (nonatomic) NSUInteger lastGeneration;
+@property (nonatomic, copy) NSString *lastCallbackName;
+@end
+
+@implementation SLFakeAttemptCallbackReceiver
+- (BOOL)isStreamAttemptGenerationCurrent:(NSUInteger)generation {
+    return self.currentGeneration == generation;
+}
+- (void)record:(NSString *)name generation:(NSUInteger)generation {
+    self.callbackCount++;
+    self.lastGeneration = generation;
+    self.lastCallbackName = name;
+}
+- (void)connectionStartedForGeneration:(NSUInteger)generation { [self record:@"connectionStarted" generation:generation]; }
+- (void)connectionTerminated:(int)errorCode forGeneration:(NSUInteger)generation { (void)errorCode; [self record:@"connectionTerminated" generation:generation]; }
+- (void)stageStarting:(const char *)stageName forGeneration:(NSUInteger)generation { (void)stageName; [self record:@"stageStarting" generation:generation]; }
+- (void)stageComplete:(const char *)stageName forGeneration:(NSUInteger)generation { (void)stageName; [self record:@"stageComplete" generation:generation]; }
+- (void)stageFailed:(const char *)stageName withError:(int)errorCode portTestFlags:(int)portTestFlags forGeneration:(NSUInteger)generation {
+    (void)stageName; (void)errorCode; (void)portTestFlags;
+    [self record:@"stageFailed" generation:generation];
+}
+- (void)launchFailed:(NSString *)message forGeneration:(NSUInteger)generation { (void)message; [self record:@"launchFailed" generation:generation]; }
+- (void)rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor forGeneration:(NSUInteger)generation {
+    (void)controllerNumber; (void)lowFreqMotor; (void)highFreqMotor;
+    [self record:@"rumble" generation:generation];
+}
+- (void)connectionStatusUpdate:(int)status forGeneration:(NSUInteger)generation { (void)status; [self record:@"connectionStatusUpdate" generation:generation]; }
+- (void)setHdrMode:(bool)enabled forGeneration:(NSUInteger)generation { (void)enabled; [self record:@"setHdrMode" generation:generation]; }
+- (void)rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger forGeneration:(NSUInteger)generation {
+    (void)controllerNumber; (void)leftTrigger; (void)rightTrigger;
+    [self record:@"rumbleTriggers" generation:generation];
+}
+- (void)setMotionEventState:(uint16_t)controllerNumber motionType:(uint8_t)motionType reportRateHz:(uint16_t)reportRateHz forGeneration:(NSUInteger)generation {
+    (void)controllerNumber; (void)motionType; (void)reportRateHz;
+    [self record:@"setMotionEventState" generation:generation];
+}
+- (void)setControllerLed:(uint16_t)controllerNumber r:(uint8_t)r g:(uint8_t)g b:(uint8_t)b forGeneration:(NSUInteger)generation {
+    (void)controllerNumber; (void)r; (void)g; (void)b;
+    [self record:@"setControllerLed" generation:generation];
+}
+- (void)videoContentShownForGeneration:(NSUInteger)generation { [self record:@"videoContentShown" generation:generation]; }
+- (void)videoSizeChangedWithWidth:(int)width height:(int)height forGeneration:(NSUInteger)generation {
+    (void)width; (void)height;
+    [self record:@"videoSizeChanged" generation:generation];
+}
+- (void)relayBitrateCappedFromBitrate:(int)originalBitrateKbps toBitrate:(int)cappedBitrateKbps forGeneration:(NSUInteger)generation {
+    (void)originalBitrateKbps; (void)cappedBitrateKbps;
+    [self record:@"relayBitrateCapped" generation:generation];
+}
+@end
+
+static void CheckStreamAttemptCallbackProxyGenerationFencing(void) {
+    SLFakeAttemptCallbackReceiver *receiver = [[SLFakeAttemptCallbackReceiver alloc] init];
+    receiver.currentGeneration = 1;
+
+    SLStreamAttemptCallbackProxy *proxyGen1 = [[SLStreamAttemptCallbackProxy alloc] initWithReceiver:receiver attemptGeneration:1];
+    SLStreamAttemptCallbackProxy *proxyGen2 = [[SLStreamAttemptCallbackProxy alloc] initWithReceiver:receiver attemptGeneration:2];
+    assert(proxyGen1.attemptGeneration == 1);
+    assert(proxyGen2.attemptGeneration == 2);
+
+    // Gen 1 active: gen 1 delivers, gen 2 dropped
+    [proxyGen1 connectionStarted];
+    assert(receiver.callbackCount == 1);
+    assert(receiver.lastGeneration == 1);
+    assert([receiver.lastCallbackName isEqualToString:@"connectionStarted"]);
+
+    [proxyGen2 connectionStarted];
+    assert(receiver.callbackCount == 1);
+
+    // Advance to gen 2 (simulating teardown + Tier 2 auto-resume)
+    receiver.currentGeneration = 2;
+
+    // EVERY callback from stale gen 1 must be fenced out
+    [proxyGen1 connectionStarted];
+    [proxyGen1 connectionTerminated:-1];
+    [proxyGen1 stageStarting:"RTSP handshake"];
+    [proxyGen1 stageComplete:"RTSP handshake"];
+    [proxyGen1 stageFailed:"RTSP handshake" withError:-1 portTestFlags:0];
+    [proxyGen1 launchFailed:@"stale error"];
+    [proxyGen1 rumble:0 lowFreqMotor:1 highFreqMotor:1];
+    [proxyGen1 connectionStatusUpdate:1];
+    [proxyGen1 setHdrMode:true];
+    [proxyGen1 rumbleTriggers:0 leftTrigger:1 rightTrigger:1];
+    [proxyGen1 setMotionEventState:0 motionType:1 reportRateHz:100];
+    [proxyGen1 setControllerLed:0 r:1 g:2 b:3];
+    [proxyGen1 videoContentShown];
+    [proxyGen1 videoSizeChangedWithWidth:1920 height:1080];
+    [proxyGen1 relayBitrateCappedFromBitrate:20000 toBitrate:8000];
+    assert(receiver.callbackCount == 1);
+
+    // Gen 2 callbacks deliver cleanly
+    [proxyGen2 connectionStarted];
+    assert(receiver.callbackCount == 2);
+    assert(receiver.lastGeneration == 2);
+    [proxyGen2 videoContentShown];
+    assert(receiver.callbackCount == 3);
+    assert([receiver.lastCallbackName isEqualToString:@"videoContentShown"]);
+    [proxyGen2 relayBitrateCappedFromBitrate:20000 toBitrate:8000];
+    assert(receiver.callbackCount == 4);
+    assert([receiver.lastCallbackName isEqualToString:@"relayBitrateCapped"]);
+
+    // Weak receiver safety after deallocation
+    @autoreleasepool {
+        SLFakeAttemptCallbackReceiver *ephemeral = [[SLFakeAttemptCallbackReceiver alloc] init];
+        ephemeral.currentGeneration = 5;
+        SLStreamAttemptCallbackProxy *weakProxy = [[SLStreamAttemptCallbackProxy alloc] initWithReceiver:ephemeral attemptGeneration:5];
+        [weakProxy connectionStarted];
+        assert(ephemeral.callbackCount == 1);
+        ephemeral = nil;
+        [weakProxy connectionTerminated:-1];
+    }
+}
+
+// Regression test for P0-3: StreamConfiguration NSCopying isolates per-attempt mutations.
+static void CheckStreamConfigurationCopyIsolation(void) {
+    StreamConfiguration *orig = [[StreamConfiguration alloc] init];
+    orig.host = @"100.64.0.10:47989";
+    orig.httpsPort = 47984;
+    orig.appVersion = @"7.1.431.-1";
+    orig.gfeVersion = @"3.23.0.74";
+    orig.appID = @"881448767";
+    orig.appName = @"Desktop";
+    orig.sideLanternMode = @"virtual";
+    orig.manualVideoEnabled = YES;
+    orig.remoteRoute = YES;
+    orig.remoteTargetIP = @"100.64.0.10";
+    orig.relayBitrateCapped = NO;
+    orig.savedTargetRemoteBitrateKbps = 25000;
+    orig.rtspSessionUrl = @"rtsp://100.64.0.10:48010";
+    orig.width = 1920;
+    orig.height = 1080;
+    orig.frameRate = 60;
+    orig.bitRate = 25000;
+    orig.riKeyId = 42;
+    orig.riKey = [NSData dataWithBytes:"0123456789ABCDEF" length:16];
+    orig.serverCert = [NSData dataWithBytes:"CERT" length:4];
+    orig.useFramePacing = YES;
+
+    StreamConfiguration *copy = [orig copy];
+    assert(copy != orig);
+    assert([copy.host isEqualToString:orig.host]);
+    assert(copy.httpsPort == orig.httpsPort);
+    assert([copy.appVersion isEqualToString:orig.appVersion]);
+    assert([copy.gfeVersion isEqualToString:orig.gfeVersion]);
+    assert([copy.appID isEqualToString:orig.appID]);
+    assert([copy.appName isEqualToString:orig.appName]);
+    assert([copy.sideLanternMode isEqualToString:orig.sideLanternMode]);
+    assert(copy.manualVideoEnabled == orig.manualVideoEnabled);
+    assert(copy.remoteRoute == orig.remoteRoute);
+    assert([copy.remoteTargetIP isEqualToString:orig.remoteTargetIP]);
+    assert(copy.relayBitrateCapped == orig.relayBitrateCapped);
+    assert(copy.savedTargetRemoteBitrateKbps == orig.savedTargetRemoteBitrateKbps);
+    assert([copy.rtspSessionUrl isEqualToString:orig.rtspSessionUrl]);
+    assert(copy.width == orig.width && copy.height == orig.height);
+    assert(copy.frameRate == orig.frameRate && copy.bitRate == orig.bitRate);
+    assert(copy.riKeyId == orig.riKeyId);
+    assert([copy.riKey isEqualToData:orig.riKey]);
+    assert([copy.serverCert isEqualToData:orig.serverCert]);
+    assert(copy.useFramePacing == orig.useFramePacing);
+
+    // Mutating the copy must never affect the original
+    copy.riKeyId = 9999;
+    copy.riKey = [NSData dataWithBytes:"FEDCBA9876543210" length:16];
+    copy.appVersion = @"9.9.9.-1";
+    copy.gfeVersion = nil;
+    copy.rtspSessionUrl = @"rtsp://changed";
+    copy.sideLanternMode = nil;
+    copy.manualVideoEnabled = NO;
+    copy.remoteTargetIP = @"100.64.0.99";
+    copy.relayBitrateCapped = YES;
+    copy.savedTargetRemoteBitrateKbps = 15000;
+    copy.bitRate = 8000;
+
+    assert(orig.riKeyId == 42);
+    assert([orig.riKey isEqualToData:[NSData dataWithBytes:"0123456789ABCDEF" length:16]]);
+    assert([orig.appVersion isEqualToString:@"7.1.431.-1"]);
+    assert([orig.gfeVersion isEqualToString:@"3.23.0.74"]);
+    assert([orig.rtspSessionUrl isEqualToString:@"rtsp://100.64.0.10:48010"]);
+    assert([orig.sideLanternMode isEqualToString:@"virtual"]);
+    assert(orig.manualVideoEnabled == YES);
+    assert([orig.remoteTargetIP isEqualToString:@"100.64.0.10"]);
+    assert(orig.relayBitrateCapped == NO);
+    assert(orig.savedTargetRemoteBitrateKbps == 25000);
+    assert(orig.bitRate == 25000);
+}
+
+// Source-level invariant verification for P0-1, P0-3, P1-2, P1-3, P2-1, P2-2, P2-3 & iOS constraints.
+static void CheckSourceLevelSafetyInvariants(NSString *iosRoot) {
+    NSError *err = nil;
+    NSString *connectionSrc = [NSString stringWithContentsOfFile:[iosRoot stringByAppendingPathComponent:@"Limelight/Stream/Connection.m"]
+                                                        encoding:NSUTF8StringEncoding
+                                                           error:&err];
+    assert(connectionSrc != nil && err == nil);
+    // P0-1: Connection.main fences against _terminateState / isCancelled under initLock before LiStartConnection
+    assert([connectionSrc containsString:@"shouldAbort = (_terminateState != 0 || self.isCancelled)"]);
+    assert([connectionSrc containsString:@"[self cancel];"]);
+    assert([connectionSrc containsString:@"[self->_renderer stop];"]);
+    // P1-3: resumeAudioFromBackground reactivates AVAudioSession
+    assert([connectionSrc containsString:@"setCategory:AVAudioSessionCategoryPlayback"]);
+    assert([connectionSrc containsString:@"setActive:YES error:&activeError"]);
+
+    NSString *rendererSrc = [NSString stringWithContentsOfFile:[iosRoot stringByAppendingPathComponent:@"Limelight/Stream/VideoDecoderRenderer.m"]
+                                                      encoding:NSUTF8StringEncoding
+                                                         error:&err];
+    assert(rendererSrc != nil && err == nil);
+    // P1-2: VideoDecoderRenderer.stop flushes & removes displayLayer and releases formatDesc (+ dealloc)
+    assert([rendererSrc containsString:@"[self->displayLayer flushAndRemoveImage];"]);
+    assert([rendererSrc containsString:@"[self->displayLayer removeFromSuperlayer];"]);
+    assert([rendererSrc containsString:@"- (void)dealloc"]);
+
+    NSString *streamManSrc = [NSString stringWithContentsOfFile:[iosRoot stringByAppendingPathComponent:@"Limelight/Stream/StreamManager.m"]
+                                                       encoding:NSUTF8StringEncoding
+                                                          error:&err];
+    assert(streamManSrc != nil && err == nil);
+    // P0-3: StreamManager copies config and cancels active HTTP requests on stop
+    assert([streamManSrc containsString:@"_config = [config copy];"]);
+    assert([streamManSrc containsString:@"[httpManager cancelActiveRequests];"]);
+    // P2-1: /resume -> /launch fallback on 503/400
+    assert([streamManSrc containsString:@"resumeResp.statusCode == 503 || resumeResp.statusCode == 400"]);
+
+    NSString *streamVcSrc = [NSString stringWithContentsOfFile:[iosRoot stringByAppendingPathComponent:@"Limelight/ViewControllers/StreamFrameViewController.m"]
+                                                      encoding:NSUTF8StringEncoding
+                                                         error:&err];
+    assert(streamVcSrc != nil && err == nil);
+    // P0-2: generation proxy used
+    assert([streamVcSrc containsString:@"SLStreamAttemptCallbackProxy"]);
+    // P1-4: onConnected transition checked & applied
+    assert([streamVcSrc containsString:@"SLStreamBackgroundTransition *transition = [self->_backgroundStateMachine onConnected];"]);
+    // P2-2: expirationHandler uses dispatch_sync when off-main
+    assert([streamVcSrc containsString:@"dispatch_sync(dispatch_get_main_queue(), expireBlock);"]);
+    assert(![streamVcSrc containsString:@"keyboardLayoutGuide"]);
+
+    NSString *settingsVcSrc = [NSString stringWithContentsOfFile:[iosRoot stringByAppendingPathComponent:@"Limelight/ViewControllers/SettingsViewController.m"]
+                                                        encoding:NSUTF8StringEncoding
+                                                           error:&err];
+    assert(settingsVcSrc != nil && err == nil);
+    // P2-3: UIPasteConfiguration accepts NSString types cleanly, zero keyboardLayoutGuide
+    assert([settingsVcSrc containsString:@"initWithTypeIdentifiersForAcceptingClass:NSString.class"]);
+    assert(![settingsVcSrc containsString:@"keyboardLayoutGuide"]);
+}
+
 static void CheckLocalizationKeys(NSString *iosRoot) {
     NSArray<NSString *> *requiredKeys = @[
         @"stream.resume.reconnecting",
@@ -556,11 +982,17 @@ int main(int argc, const char * argv[]) {
         CheckConnectingAndResumingEdgeCasesAndErrorOverlay();
         CheckExplicitUserExitFromAllStates();
         CheckOverlayGraceDeferral();
+        CheckEarlyExpirationOverlayFreezeRecovery();
+        CheckOnConnectedTransitionGuards();
+        CheckErrorOverlaySuppressesSecondaryCallbacks();
+        CheckStreamAttemptCallbackProxyGenerationFencing();
+        CheckStreamConfigurationCopyIsolation();
         if (argc > 1) {
             NSString *iosRoot = [NSString stringWithUTF8String:argv[1]];
             CheckLocalizationKeys(iosRoot);
+            CheckSourceLevelSafetyInvariants(iosRoot);
         }
-        printf("Background resume state machine, overlay grace, and localization checks passed.\n");
+        printf("Background resume state machine, overlay grace, generation fencing, config isolation, and localization checks passed.\n");
     }
     return 0;
 }

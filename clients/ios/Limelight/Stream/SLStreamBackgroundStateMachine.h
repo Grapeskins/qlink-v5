@@ -6,6 +6,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import "ConnectionCallbacks.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -91,6 +92,63 @@ typedef NSTimeInterval (^SLStreamBackgroundClockBlock)(void);
 - (SLStreamBackgroundTransition *)onResumeFailed;
 - (SLStreamBackgroundTransition *)onRetryRequested;
 - (SLStreamBackgroundTransition *)onUserExit;
+
+@end
+
+/**
+ * @brief Generation-tagged receiver for ConnectionCallbacks routed through SLStreamAttemptCallbackProxy.
+ */
+@protocol SLStreamAttemptCallbackReceiver <NSObject>
+
+- (BOOL)isStreamAttemptGenerationCurrent:(NSUInteger)generation;
+- (void)connectionStartedForGeneration:(NSUInteger)generation;
+- (void)connectionTerminated:(int)errorCode forGeneration:(NSUInteger)generation;
+- (void)stageStarting:(const char *)stageName forGeneration:(NSUInteger)generation;
+- (void)stageComplete:(const char *)stageName forGeneration:(NSUInteger)generation;
+- (void)stageFailed:(const char *)stageName
+          withError:(int)errorCode
+      portTestFlags:(int)portTestFlags
+      forGeneration:(NSUInteger)generation;
+- (void)launchFailed:(NSString *)message forGeneration:(NSUInteger)generation;
+- (void)rumble:(unsigned short)controllerNumber
+  lowFreqMotor:(unsigned short)lowFreqMotor
+ highFreqMotor:(unsigned short)highFreqMotor
+ forGeneration:(NSUInteger)generation;
+- (void)connectionStatusUpdate:(int)status forGeneration:(NSUInteger)generation;
+- (void)setHdrMode:(bool)enabled forGeneration:(NSUInteger)generation;
+- (void)rumbleTriggers:(uint16_t)controllerNumber
+           leftTrigger:(uint16_t)leftTrigger
+          rightTrigger:(uint16_t)rightTrigger
+         forGeneration:(NSUInteger)generation;
+- (void)setMotionEventState:(uint16_t)controllerNumber
+                 motionType:(uint8_t)motionType
+               reportRateHz:(uint16_t)reportRateHz
+              forGeneration:(NSUInteger)generation;
+- (void)setControllerLed:(uint16_t)controllerNumber
+                       r:(uint8_t)r
+                       g:(uint8_t)g
+                       b:(uint8_t)b
+           forGeneration:(NSUInteger)generation;
+- (void)videoContentShownForGeneration:(NSUInteger)generation;
+
+@optional
+- (void)videoSizeChangedWithWidth:(int)width height:(int)height forGeneration:(NSUInteger)generation;
+- (void)relayBitrateCappedFromBitrate:(int)originalBitrateKbps
+                            toBitrate:(int)cappedBitrateKbps
+                        forGeneration:(NSUInteger)generation;
+
+@end
+
+/**
+ * @brief Lightweight per-attempt ConnectionCallbacks proxy that fences stale callbacks by generation.
+ */
+@interface SLStreamAttemptCallbackProxy : NSObject <ConnectionCallbacks>
+
+@property (nonatomic, readonly) NSUInteger attemptGeneration;
+
+- (instancetype)initWithReceiver:(id<SLStreamAttemptCallbackReceiver>)receiver
+               attemptGeneration:(NSUInteger)attemptGeneration NS_DESIGNATED_INITIALIZER;
+- (instancetype)init NS_UNAVAILABLE;
 
 @end
 

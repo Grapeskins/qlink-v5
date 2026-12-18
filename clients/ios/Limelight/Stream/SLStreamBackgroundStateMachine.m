@@ -119,6 +119,7 @@ static NSTimeInterval SLDefaultMonotonicClockSeconds(void) {
         return _state == SLStreamBackgroundStateBackgroundGrace ||
                _state == SLStreamBackgroundStateBackgroundStopping ||
                _state == SLStreamBackgroundStateBackgroundSuspended ||
+               _state == SLStreamBackgroundStateErrorOverlay ||
                _state == SLStreamBackgroundStateExiting;
     }
 }
@@ -292,6 +293,7 @@ static NSTimeInterval SLDefaultMonotonicClockSeconds(void) {
     _suspendedAt = [self nowLocked];
     return [self transitionTo:SLStreamBackgroundStateBackgroundStopping
                       actions:(SLStreamBackgroundActionCancelGraceTimer |
+                               SLStreamBackgroundActionReleaseOverlayGrace |
                                SLStreamBackgroundActionBeginTeardown)
               errorSuppressed:errorSuppressed];
 }
@@ -355,6 +357,7 @@ static NSTimeInterval SLDefaultMonotonicClockSeconds(void) {
 
             case SLStreamBackgroundStateBackgroundStopping:
             case SLStreamBackgroundStateBackgroundSuspended:
+            case SLStreamBackgroundStateErrorOverlay:
             case SLStreamBackgroundStateExiting:
                 return [self noOpWithErrorSuppressed:YES];
 
@@ -366,7 +369,6 @@ static NSTimeInterval SLDefaultMonotonicClockSeconds(void) {
 
             case SLStreamBackgroundStateConnecting:
             case SLStreamBackgroundStateActive:
-            case SLStreamBackgroundStateErrorOverlay:
                 return [self noOpWithErrorSuppressed:NO];
         }
     }
@@ -386,12 +388,12 @@ static NSTimeInterval SLDefaultMonotonicClockSeconds(void) {
 
             case SLStreamBackgroundStateBackgroundStopping:
             case SLStreamBackgroundStateBackgroundSuspended:
+            case SLStreamBackgroundStateErrorOverlay:
             case SLStreamBackgroundStateExiting:
                 return [self noOpWithErrorSuppressed:YES];
 
             case SLStreamBackgroundStateConnecting:
             case SLStreamBackgroundStateActive:
-            case SLStreamBackgroundStateErrorOverlay:
                 return [self noOpWithErrorSuppressed:NO];
         }
     }
@@ -429,6 +431,121 @@ static NSTimeInterval SLDefaultMonotonicClockSeconds(void) {
         return [self transitionTo:SLStreamBackgroundStateExiting
                           actions:actions
                   errorSuppressed:YES];
+    }
+}
+
+@end
+
+@implementation SLStreamAttemptCallbackProxy {
+    __weak id<SLStreamAttemptCallbackReceiver> _receiver;
+    NSUInteger _attemptGeneration;
+}
+
+- (instancetype)initWithReceiver:(id<SLStreamAttemptCallbackReceiver>)receiver
+               attemptGeneration:(NSUInteger)attemptGeneration {
+    self = [super init];
+    if (self != nil) {
+        _receiver = receiver;
+        _attemptGeneration = attemptGeneration;
+    }
+    return self;
+}
+
+- (NSUInteger)attemptGeneration {
+    return _attemptGeneration;
+}
+
+- (nullable id<SLStreamAttemptCallbackReceiver>)currentReceiver {
+    id<SLStreamAttemptCallbackReceiver> receiver = _receiver;
+    if (receiver == nil || ![receiver isStreamAttemptGenerationCurrent:_attemptGeneration]) {
+        return nil;
+    }
+    return receiver;
+}
+
+- (void)connectionStarted {
+    [[self currentReceiver] connectionStartedForGeneration:_attemptGeneration];
+}
+
+- (void)connectionTerminated:(int)errorCode {
+    [[self currentReceiver] connectionTerminated:errorCode forGeneration:_attemptGeneration];
+}
+
+- (void)stageStarting:(const char *)stageName {
+    [[self currentReceiver] stageStarting:stageName forGeneration:_attemptGeneration];
+}
+
+- (void)stageComplete:(const char *)stageName {
+    [[self currentReceiver] stageComplete:stageName forGeneration:_attemptGeneration];
+}
+
+- (void)stageFailed:(const char *)stageName withError:(int)errorCode portTestFlags:(int)portTestFlags {
+    [[self currentReceiver] stageFailed:stageName
+                              withError:errorCode
+                          portTestFlags:portTestFlags
+                          forGeneration:_attemptGeneration];
+}
+
+- (void)launchFailed:(NSString *)message {
+    [[self currentReceiver] launchFailed:message forGeneration:_attemptGeneration];
+}
+
+- (void)rumble:(unsigned short)controllerNumber
+  lowFreqMotor:(unsigned short)lowFreqMotor
+ highFreqMotor:(unsigned short)highFreqMotor {
+    [[self currentReceiver] rumble:controllerNumber
+                      lowFreqMotor:lowFreqMotor
+                     highFreqMotor:highFreqMotor
+                     forGeneration:_attemptGeneration];
+}
+
+- (void)connectionStatusUpdate:(int)status {
+    [[self currentReceiver] connectionStatusUpdate:status forGeneration:_attemptGeneration];
+}
+
+- (void)setHdrMode:(bool)enabled {
+    [[self currentReceiver] setHdrMode:enabled forGeneration:_attemptGeneration];
+}
+
+- (void)rumbleTriggers:(uint16_t)controllerNumber
+           leftTrigger:(uint16_t)leftTrigger
+          rightTrigger:(uint16_t)rightTrigger {
+    [[self currentReceiver] rumbleTriggers:controllerNumber
+                               leftTrigger:leftTrigger
+                              rightTrigger:rightTrigger
+                             forGeneration:_attemptGeneration];
+}
+
+- (void)setMotionEventState:(uint16_t)controllerNumber
+                 motionType:(uint8_t)motionType
+               reportRateHz:(uint16_t)reportRateHz {
+    [[self currentReceiver] setMotionEventState:controllerNumber
+                                     motionType:motionType
+                                   reportRateHz:reportRateHz
+                                  forGeneration:_attemptGeneration];
+}
+
+- (void)setControllerLed:(uint16_t)controllerNumber r:(uint8_t)r g:(uint8_t)g b:(uint8_t)b {
+    [[self currentReceiver] setControllerLed:controllerNumber r:r g:g b:b forGeneration:_attemptGeneration];
+}
+
+- (void)videoContentShown {
+    [[self currentReceiver] videoContentShownForGeneration:_attemptGeneration];
+}
+
+- (void)videoSizeChangedWithWidth:(int)width height:(int)height {
+    id<SLStreamAttemptCallbackReceiver> receiver = [self currentReceiver];
+    if ([receiver respondsToSelector:@selector(videoSizeChangedWithWidth:height:forGeneration:)]) {
+        [receiver videoSizeChangedWithWidth:width height:height forGeneration:_attemptGeneration];
+    }
+}
+
+- (void)relayBitrateCappedFromBitrate:(int)originalBitrateKbps toBitrate:(int)cappedBitrateKbps {
+    id<SLStreamAttemptCallbackReceiver> receiver = [self currentReceiver];
+    if ([receiver respondsToSelector:@selector(relayBitrateCappedFromBitrate:toBitrate:forGeneration:)]) {
+        [receiver relayBitrateCappedFromBitrate:originalBitrateKbps
+                                     toBitrate:cappedBitrateKbps
+                                 forGeneration:_attemptGeneration];
     }
 }
 

@@ -26,6 +26,7 @@ xcrun --sdk macosx clang -fobjc-arc -framework Foundation -framework Security \
     -I "$ios_root/Limelight/Utility" \
     "$ios_root/Tests/BackgroundResumeCheck.m" \
     "$ios_root/Limelight/Stream/SLStreamBackgroundStateMachine.m" \
+    "$ios_root/Limelight/Stream/StreamConfiguration.m" \
     "$ios_root/Limelight/Network/SLMeshProvider.m" \
     "$ios_root/Limelight/Network/SLNetworkRouter.m" \
     "$ios_root/Limelight/Network/TailscaleState.m" \

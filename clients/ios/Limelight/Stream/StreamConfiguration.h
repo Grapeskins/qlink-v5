@@ -7,7 +7,7 @@
 //
 
 @class TemporaryHost;
-@interface StreamConfiguration : NSObject
+@interface StreamConfiguration : NSObject <NSCopying>
 
 @property NSString* host;
 @property unsigned short httpsPort;

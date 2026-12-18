@@ -40,6 +40,10 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     BOOL framePacing;
     _Atomic BOOL _backgroundPaused;
     _Atomic BOOL _needsIdrAfterResume;
+    _Atomic BOOL _stopped;
+#if !TARGET_OS_TV
+    dispatch_block_t _installedVideoLayoutChanged;
+#endif
 }
 
 - (void)layoutVideoLayer {
@@ -97,13 +101,16 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     _view = view;
 #if !TARGET_OS_TV
     __weak typeof(self) weakSelf = self;
-    _view.videoLayoutChanged = ^{ [weakSelf layoutVideoLayer]; };
+    dispatch_block_t layoutBlock = ^{ [weakSelf layoutVideoLayer]; };
+    _installedVideoLayoutChanged = layoutBlock;
+    _view.videoLayoutChanged = layoutBlock;
 #endif
     _callbacks = callbacks;
     _streamAspectRatio = aspectRatio;
     framePacing = useFramePacing;
     atomic_init(&_backgroundPaused, NO);
     atomic_init(&_needsIdrAfterResume, NO);
+    atomic_init(&_stopped, NO);
 
     parameterSetBuffers = [[NSMutableArray alloc] init];
 
@@ -135,6 +142,9 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 - (void)resumeFromBackground
 {
     void (^resumeMain)(void) = ^{
+        if (atomic_load(&self->_stopped)) {
+            return;
+        }
         if (self->displayLayer == nil || self->displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
             [self reinitializeDisplayLayer];
         } else {
@@ -176,6 +186,9 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 
 - (void)start
 {
+    if (atomic_load(&_stopped)) {
+        return;
+    }
     if (@available(iOS 27.0, tvOS 27.0, *)) {
         _displayLink = [_view.window.windowScene displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
     }
@@ -216,7 +229,54 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
 - (void)stop
 {
-    [_displayLink invalidate];
+    atomic_store(&_stopped, YES);
+    void (^cleanupMain)(void) = ^{
+        [self->_displayLink invalidate];
+        self->_displayLink = nil;
+#if !TARGET_OS_TV
+        if (self->_installedVideoLayoutChanged != nil &&
+            self->_view.videoLayoutChanged == self->_installedVideoLayoutChanged) {
+            self->_view.videoLayoutChanged = nil;
+        }
+        self->_installedVideoLayoutChanged = nil;
+#endif
+        if (self->displayLayer != nil) {
+            [self->displayLayer flushAndRemoveImage];
+            [self->displayLayer removeFromSuperlayer];
+            self->displayLayer = nil;
+        }
+        [self->parameterSetBuffers removeAllObjects];
+        if (self->formatDesc != NULL) {
+            CFRelease(self->formatDesc);
+            self->formatDesc = NULL;
+        }
+    };
+    if ([NSThread isMainThread]) {
+        cleanupMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), cleanupMain);
+    }
+}
+
+- (void)dealloc
+{
+    if (formatDesc != NULL) {
+        CFRelease(formatDesc);
+        formatDesc = NULL;
+    }
+    if (displayLayer != nil) {
+        AVSampleBufferDisplayLayer *layerToRemove = displayLayer;
+        displayLayer = nil;
+        if ([NSThread isMainThread]) {
+            [layerToRemove flushAndRemoveImage];
+            [layerToRemove removeFromSuperlayer];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [layerToRemove flushAndRemoveImage];
+                [layerToRemove removeFromSuperlayer];
+            });
+        }
+    }
 }
 
 #define NALU_START_PREFIX_SIZE 3
@@ -480,7 +540,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 {
     OSStatus status;
 
-    if (atomic_load(&_backgroundPaused)) {
+    if (atomic_load(&_stopped) || atomic_load(&_backgroundPaused)) {
         if (bufferType == BUFFER_TYPE_PICDATA && data != NULL) {
             free(data);
         }
