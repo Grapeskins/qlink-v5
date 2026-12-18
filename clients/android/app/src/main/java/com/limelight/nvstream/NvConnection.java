@@ -22,6 +22,7 @@ import java.security.cert.X509Certificate;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -53,6 +54,9 @@ public class NvConnection {
     private final boolean isMonkey;
     private final Context appContext;
     private volatile int sessionBitrateOverrideKbps = 0;
+    private final AtomicBoolean stopped = new AtomicBoolean(false);
+    private final AtomicBoolean permitAcquired = new AtomicBoolean(false);
+    private volatile Thread startThread = null;
 
     public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId, StreamConfiguration config, LimelightCryptoProvider cryptoProvider, X509Certificate serverCert)
     {
@@ -108,8 +112,16 @@ public class NvConnection {
     }
 
     public void stop() {
+        stopped.set(true);
+
         // Interrupt any pending connection. This is thread-safe.
         MoonBridge.interruptConnection();
+
+        // Interrupt start thread if waiting on connectionAllowed.acquire()
+        Thread t = startThread;
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+        }
 
         // Moonlight-core is not thread-safe with respect to connection start and stop, so
         // we must not invoke that functionality in parallel.
@@ -118,8 +130,10 @@ public class NvConnection {
             MoonBridge.cleanupBridge();
         }
 
-        // Now a pending connection can be processed
-        connectionAllowed.release();
+        // Release the permit strictly once and only if this connection actually acquired it.
+        if (permitAcquired.compareAndSet(true, false)) {
+            connectionAllowed.release();
+        }
     }
 
     private InetAddress resolveServerAddress() throws IOException {
@@ -466,8 +480,11 @@ public class NvConnection {
 
     public void start(final AudioRenderer audioRenderer, final VideoDecoderRenderer videoDecoderRenderer, final NvConnectionListener connectionListener)
     {
-        new Thread(new Runnable() {
+        Thread t = new Thread(new Runnable() {
             public void run() {
+                if (stopped.get()) {
+                    return;
+                }
                 context.connListener = connectionListener;
                 context.videoCapabilities = videoDecoderRenderer.getCapabilities();
 
@@ -477,22 +494,35 @@ public class NvConnection {
 
                 try {
                     if (!startApp()) {
-                        context.connListener.stageFailed(appName, 0, 0);
+                        if (!stopped.get()) {
+                            context.connListener.stageFailed(appName, 0, 0);
+                        }
+                        return;
+                    }
+                    if (stopped.get()) {
                         return;
                     }
                     context.connListener.stageComplete(appName);
                 } catch (HostHttpResponseException e) {
                     e.printStackTrace();
-                    String errorMessage = e.getSideLanternReason() != null
-                            ? StreamModesResponse.getFailureMessage(appContext, e.getSideLanternReason())
-                            : e.getMessage();
-                    context.connListener.displayMessage(errorMessage);
-                    context.connListener.stageFailed(appName, 0, e.getErrorCode());
+                    if (!stopped.get()) {
+                        String errorMessage = e.getSideLanternReason() != null
+                                ? StreamModesResponse.getFailureMessage(appContext, e.getSideLanternReason())
+                                : e.getMessage();
+                        context.connListener.displayMessage(errorMessage);
+                        context.connListener.stageFailed(appName, 0, e.getErrorCode());
+                    }
                     return;
                 } catch (XmlPullParserException | IOException e) {
                     e.printStackTrace();
-                    context.connListener.displayMessage(e.getMessage());
-                    context.connListener.stageFailed(appName, MoonBridge.ML_PORT_FLAG_TCP_47984 | MoonBridge.ML_PORT_FLAG_TCP_47989, 0);
+                    if (!stopped.get()) {
+                        context.connListener.displayMessage(e.getMessage());
+                        context.connListener.stageFailed(appName, MoonBridge.ML_PORT_FLAG_TCP_47984 | MoonBridge.ML_PORT_FLAG_TCP_47989, 0);
+                    }
+                    return;
+                }
+
+                if (stopped.get()) {
                     return;
                 }
 
@@ -504,8 +534,18 @@ public class NvConnection {
                 try {
                     connectionAllowed.acquire();
                 } catch (InterruptedException e) {
-                    context.connListener.displayMessage(e.getMessage());
-                    context.connListener.stageFailed(appName, 0, 0);
+                    if (!stopped.get()) {
+                        context.connListener.displayMessage(e.getMessage());
+                        context.connListener.stageFailed(appName, 0, 0);
+                    }
+                    return;
+                }
+                permitAcquired.set(true);
+
+                if (stopped.get()) {
+                    if (permitAcquired.compareAndSet(true, false)) {
+                        connectionAllowed.release();
+                    }
                     return;
                 }
 
@@ -515,6 +555,12 @@ public class NvConnection {
                         ? sessionBitrateOverrideKbps
                         : context.streamConfig.getBitrate();
                 synchronized (MoonBridge.class) {
+                    if (stopped.get()) {
+                        if (permitAcquired.compareAndSet(true, false)) {
+                            connectionAllowed.release();
+                        }
+                        return;
+                    }
                     MoonBridge.setupBridge(videoDecoderRenderer, audioRenderer, connectionListener);
                     int ret = MoonBridge.startConnection(context.serverAddress.address,
                             context.serverAppVersion, context.serverGfeVersion, context.rtspSessionUrl,
@@ -533,12 +579,16 @@ public class NvConnection {
                         // LiStartConnection() failed, so the caller is not expected
                         // to stop the connection themselves. We need to release their
                         // semaphore count for them.
-                        connectionAllowed.release();
+                        if (permitAcquired.compareAndSet(true, false)) {
+                            connectionAllowed.release();
+                        }
                         return;
                     }
                 }
             }
-        }).start();
+        });
+        startThread = t;
+        t.start();
     }
     
     public void sendMouseMove(final short deltaX, final short deltaY)

@@ -317,12 +317,35 @@ public class ClipboardSyncManager {
      * either clipboard.
      */
     public void start() {
-        LocalClip initialClip = safeReadLocalClip();
-        boolean initialPrimed = !initialClip.isUnreadable();
-        String initialLocalHash = "";
-        if (initialPrimed && !initialClip.sensitive
-                && ClipboardProtocol.isValidTextPayload(initialClip.text)) {
-            initialLocalHash = ClipboardProtocol.sha256Hex(initialClip.text);
+        startWithPreservedBaseline(null);
+    }
+
+    /**
+     * Starts clipboard sync while optionally preserving a pre-background local clipboard baseline
+     * hash across Tier 2 auto-resume reconnect.
+     *
+     * <p>When {@code preservedLocalHash != null}, seeds {@code lastLocalHash = preservedLocalHash}
+     * and {@code localBaselinePrimed = true} instead of overwriting the baseline with the current
+     * clipboard, then immediately checks the local clipboard (if currently readable/focused) so
+     * text copied in another app while backgrounded pushes to the host as soon as the stream
+     * reconnects. Fresh stream starts pass {@code null} to preserve connect-time anti-clobber.
+     */
+    public void startWithPreservedBaseline(String preservedLocalHash) {
+        final boolean hasPreservedBaseline = (preservedLocalHash != null);
+        final boolean initialPrimed;
+        final String initialLocalHash;
+        if (hasPreservedBaseline) {
+            initialPrimed = true;
+            initialLocalHash = preservedLocalHash;
+        } else {
+            LocalClip initialClip = safeReadLocalClip();
+            initialPrimed = !initialClip.isUnreadable();
+            if (initialPrimed && !initialClip.sensitive
+                    && ClipboardProtocol.isValidTextPayload(initialClip.text)) {
+                initialLocalHash = ClipboardProtocol.sha256Hex(initialClip.text);
+            } else {
+                initialLocalHash = "";
+            }
         }
 
         final int gen;
@@ -357,8 +380,15 @@ public class ClipboardSyncManager {
             activeScheduler = scheduler;
         }
 
-        LimeLog.info("Clipboard sync started (priming baseline)");
+        LimeLog.info("Clipboard sync started (priming baseline, preserved=" + hasPreservedBaseline + ")");
         activeScheduler.execute(() -> executePoll(gen, 0L, true));
+
+        if (hasPreservedBaseline) {
+            // If window focus is already held upon reconnect, immediately push any text copied
+            // while backgrounded (if unfocused, safeReadLocalClip returns unreadable and the
+            // subsequent onWindowFocusGained() pushes it once focus lands).
+            checkAndPushLocalClipboard();
+        }
     }
 
     /**

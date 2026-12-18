@@ -336,4 +336,10 @@
     <!-- Clipboard Sync -->
     <string name="sl_settings_clipboard_sync_title">剪贴板同步</string>
     <string name="sl_settings_clipboard_sync_summary">串流期间自动在本设备与主机之间双向同步复制的文本</string>
+
+    <!-- Background Continuity & Auto-Resume -->
+    <string name="sl_bg_reconnecting">正在恢复连接…</string>
+    <string name="sl_bg_reconnect_failed">未能恢复串流连接。</string>
+    <string name="sl_bg_retry">重试</string>
+    <string name="sl_bg_exit_stream">退出串流</string>
 </resources>
