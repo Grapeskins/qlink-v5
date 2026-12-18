@@ -1332,7 +1332,7 @@ function registerIpc() {
     },
     copyText: async value => {
       if (typeof value !== 'string' || !value || value.length > 512 * 1024) throw new Error('复制内容无效。');
-      clipboard.writeText(value);
+      await clipboard.writeText(value);
       return true;
     },
     saveSettings: async value => {
