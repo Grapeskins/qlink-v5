@@ -51,6 +51,7 @@
 @property (nonatomic, copy) void (^videoSettingsChanged)(ManualVideoSettings *settings, ManualVideoFields fields);
 @property (nonatomic, copy) void (^clipboardSyncChangedHandler)(BOOL enabled);
 @property (nonatomic, copy) void (^sendClipboardHandler)(void (^completion)(NSString *statusMessage, BOOL isError));
+@property (nonatomic, copy) void (^sendClipboardTextHandler)(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError));
 - (void)updateManualVideoSettings:(ManualVideoSettings *)settings available:(BOOL)available updating:(BOOL)updating message:(NSString *)message;
 - (void)updateManualVideoSettings:(ManualVideoSettings *)settings
                         available:(BOOL)available

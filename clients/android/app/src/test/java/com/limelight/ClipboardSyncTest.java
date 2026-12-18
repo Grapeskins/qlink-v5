@@ -769,6 +769,40 @@ public class ClipboardSyncTest {
         assertEquals(42L, mgr.getLastHostRevision());
     }
 
+    @Test
+    public void startWithPreservedBaselinePushesBackgroundCopyAndPreservesNullAntiClobber() {
+        String oldHash = ClipboardProtocol.sha256Hex("before-background");
+        FakeLocalClipboard local = new FakeLocalClipboard(ClipboardSyncManager.LocalClip.ofText("copied-away"));
+        FakeTransport transport = new FakeTransport();
+        FakeScheduler scheduler = new FakeScheduler();
+
+        transport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 15L, false, "", null, null, false, true));
+        transport.enqueuePut(new ClipboardProtocol.ClipboardResponse(
+                200, 16L, false, ClipboardProtocol.sha256Hex("copied-away"), null, null, true, true));
+
+        ClipboardSyncManager resumed = new ClipboardSyncManager(local, transport, scheduler);
+        resumed.startWithPreservedBaseline(oldHash);
+        scheduler.runAllImmediate();
+
+        assertEquals(1, transport.putCalls.size());
+        assertEquals("copied-away", transport.putCalls.get(0));
+        assertEquals(16L, resumed.getLastHostRevision());
+
+        // Passing null keeps connect-time anti-clobber
+        FakeTransport freshTransport = new FakeTransport();
+        FakeScheduler freshScheduler = new FakeScheduler();
+        freshTransport.enqueueGet(new ClipboardProtocol.ClipboardResponse(
+                200, 16L, false, "", null, null, false, true));
+
+        ClipboardSyncManager fresh = new ClipboardSyncManager(local, freshTransport, freshScheduler);
+        fresh.startWithPreservedBaseline(null);
+        freshScheduler.runAllImmediate();
+        fresh.onWindowFocusGained();
+        freshScheduler.runAllImmediate();
+        assertEquals(0, freshTransport.putCalls.size());
+    }
+
     // --- Test fakes ---
 
     private static final class FakeLocalClipboard implements ClipboardSyncManager.LocalClipboard {

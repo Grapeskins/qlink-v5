@@ -89,6 +89,8 @@
 		AABB00232026121800000006 /* SLClipboardProtocol.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000002 /* SLClipboardProtocol.m */; };
 		AABB00232026121800000007 /* SLClipboardSyncManager.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000004 /* SLClipboardSyncManager.m */; };
 		AABB00232026121800000008 /* SLClipboardSyncManager.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000004 /* SLClipboardSyncManager.m */; };
+		AABB00242026121800000003 /* SLStreamBackgroundStateMachine.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00242026121800000002 /* SLStreamBackgroundStateMachine.m */; };
+		AABB00242026121800000004 /* SLStreamBackgroundStateMachine.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00242026121800000002 /* SLStreamBackgroundStateMachine.m */; };
 		AABB00182026121100000003 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
 		AABB00182026121100000004 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
 		AABB00182026121100000007 /* OnScreenControlsEditorView.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000006 /* OnScreenControlsEditorView.m */; };
@@ -310,6 +312,8 @@
 		AABB00232026121800000002 /* SLClipboardProtocol.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLClipboardProtocol.m; sourceTree = "<group>"; };
 		AABB00232026121800000003 /* SLClipboardSyncManager.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLClipboardSyncManager.h; sourceTree = "<group>"; };
 		AABB00232026121800000004 /* SLClipboardSyncManager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLClipboardSyncManager.m; sourceTree = "<group>"; };
+		AABB00242026121800000001 /* SLStreamBackgroundStateMachine.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLStreamBackgroundStateMachine.h; sourceTree = "<group>"; };
+		AABB00242026121800000002 /* SLStreamBackgroundStateMachine.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLStreamBackgroundStateMachine.m; sourceTree = "<group>"; };
 		AABB00092026112000000001 /* ManualVideoController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ManualVideoController.h; sourceTree = "<group>"; };
 		AABB00092026112000000002 /* ManualVideoController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ManualVideoController.m; sourceTree = "<group>"; };
 		AABB00112026112100000001 /* SideLanternNavigationController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SideLanternNavigationController.h; sourceTree = "<group>"; };
@@ -740,6 +744,8 @@
 				FB89461B19F646E200339C8A /* StreamManager.m */,
 				AABB00092026112000000001 /* ManualVideoController.h */,
 				AABB00092026112000000002 /* ManualVideoController.m */,
+				AABB00242026121800000001 /* SLStreamBackgroundStateMachine.h */,
+				AABB00242026121800000002 /* SLStreamBackgroundStateMachine.m */,
 				FB89461C19F646E200339C8A /* VideoDecoderRenderer.h */,
 				FB89461D19F646E200339C8A /* VideoDecoderRenderer.m */,
 				9803CCAB254F9EAF00EE185E /* ConnectionCallbacks.h */,
@@ -1153,6 +1159,7 @@
 				AABB00082026112000000004 /* ManualVideoSettings.m in Sources */,
 				AABB00232026121800000006 /* SLClipboardProtocol.m in Sources */,
 				AABB00232026121800000008 /* SLClipboardSyncManager.m in Sources */,
+				AABB00242026121800000004 /* SLStreamBackgroundStateMachine.m in Sources */,
 				AABB0001202611200000000F /* StreamTargetPreferences.m in Sources */,
 				9827E7A42514366900F25707 /* HapticContext.m in Sources */,
 				9897B6A62212732C00966419 /* Controller.m in Sources */,
@@ -1229,6 +1236,7 @@
 				AABB00082026112000000003 /* ManualVideoSettings.m in Sources */,
 				AABB00232026121800000005 /* SLClipboardProtocol.m in Sources */,
 				AABB00232026121800000007 /* SLClipboardSyncManager.m in Sources */,
+				AABB00242026121800000003 /* SLStreamBackgroundStateMachine.m in Sources */,
 				AABB00172026120800000003 /* TailscaleState.m in Sources */,
 				AABB00172026120800000006 /* TailscaleManager.m in Sources */,
 				AABB00172026121500000003 /* SLMeshProvider.m in Sources */,

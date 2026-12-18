@@ -316,6 +316,8 @@ static void SLEasyTierStateCallback(void *user_data, const char *state_json) {
     BOOL _needsRecovery;
     BOOL _inBackground;
     BOOL _shutdown;
+    NSUInteger _streamBackgroundGraceCount;
+    BOOL _deferredBackgroundSuspend;
 #if TARGET_OS_IOS
     nw_path_monitor_t _pathMonitor;
     dispatch_queue_t _pathMonitorQueue;
@@ -547,17 +549,50 @@ static void SLEasyTierStateCallback(void *user_data, const char *state_json) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kEasyTierPathDebounceNsec), _pathMonitorQueue, block);
     }
 }
+#endif
+
+- (BOOL)isStreamBackgroundGraceActive {
+    @synchronized(self) {
+        return _streamBackgroundGraceCount > 0;
+    }
+}
+
+- (void)beginStreamBackgroundGrace {
+    @synchronized(self) {
+        _streamBackgroundGraceCount++;
+    }
+}
+
+- (void)endStreamBackgroundGraceWithStillInBackground:(BOOL)stillInBackground {
+    @synchronized(self) {
+        if (_streamBackgroundGraceCount > 0) {
+            _streamBackgroundGraceCount--;
+        }
+        if (_streamBackgroundGraceCount == 0) {
+            if (stillInBackground && (_deferredBackgroundSuspend || _inBackground) && _enabled) {
+                _needsRecovery = YES;
+            }
+            _deferredBackgroundSuspend = NO;
+        }
+    }
+}
 
 - (void)handleDidEnterBackground {
     @synchronized(self) {
         _inBackground = YES;
         if (_enabled) {
-            _needsRecovery = YES;
+            if (_streamBackgroundGraceCount > 0) {
+                _deferredBackgroundSuspend = YES;
+            } else {
+                _needsRecovery = YES;
+            }
         }
+#if TARGET_OS_IOS
         if (_pendingPathRecoveryBlock != nil) {
             dispatch_block_cancel(_pendingPathRecoveryBlock);
             _pendingPathRecoveryBlock = nil;
         }
+#endif
     }
 }
 
@@ -565,6 +600,7 @@ static void SLEasyTierStateCallback(void *user_data, const char *state_json) {
     BOOL shouldRecover = NO;
     @synchronized(self) {
         _inBackground = NO;
+        _deferredBackgroundSuspend = NO;
         shouldRecover = _enabled && _needsRecovery;
     }
     if (!self.enabled) {
@@ -581,13 +617,13 @@ static void SLEasyTierStateCallback(void *user_data, const char *state_json) {
     BOOL shouldRecover = NO;
     @synchronized(self) {
         _inBackground = NO;
+        _deferredBackgroundSuspend = NO;
         shouldRecover = _enabled && _needsRecovery;
     }
     if (shouldRecover) {
         [self recoverIfNeededWithCompletion:nil];
     }
 }
-#endif
 
 #pragma mark - Properties
 
@@ -1066,6 +1102,7 @@ static void SLEasyTierStateCallback(void *user_data, const char *state_json) {
         _enabled = enabled;
         if (!enabled) {
             _needsRecovery = NO;
+            _deferredBackgroundSuspend = NO;
         }
     }
     [_defaults setBool:enabled forKey:kEasyTierEnabledDefaultsKey];

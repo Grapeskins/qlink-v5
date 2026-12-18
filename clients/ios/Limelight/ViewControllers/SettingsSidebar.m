@@ -57,6 +57,9 @@
     _container.sendClipboardHandler = ^(void (^completion)(NSString *statusMessage, BOOL isError)) {
         if (weakSelf.sendClipboardHandler) weakSelf.sendClipboardHandler(completion);
     };
+    _container.sendClipboardTextHandler = ^(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError)) {
+        if (weakSelf.sendClipboardTextHandler) weakSelf.sendClipboardTextHandler(text, completion);
+    };
     [_parent addChildViewController:_container];
     _container.view.frame = _parent.view.bounds;
     _container.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;

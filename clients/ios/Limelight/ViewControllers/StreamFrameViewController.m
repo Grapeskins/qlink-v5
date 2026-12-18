@@ -12,6 +12,7 @@
 #import "StreamManager.h"
 #import "ControllerSupport.h"
 #import "DataManager.h"
+#import "SLStreamBackgroundStateMachine.h"
 #if !TARGET_OS_TV
 #import "SettingsSidebar.h"
 #import "SLKeyboardFrameTracker.h"
@@ -24,6 +25,8 @@
 #import "OnScreenControlsEditorView.h"
 #import "SLNetworkRouter.h"
 #import "TailscaleState.h"
+#import "TailscaleManager.h"
+#import "SLEasyTierManager.h"
 
 static BOOL StreamHasTextResponder(UIView *view) {
     if (view.isFirstResponder && [view conformsToProtocol:@protocol(UITextInput)]) return YES;
@@ -67,6 +70,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <stdatomic.h>
 #include <Limelight.h>
 
 #if TARGET_OS_TV
@@ -79,6 +83,9 @@ static BOOL StreamHasTextResponder(UIView *view) {
 @property(readonly) int videoDynamicRange;
 @property(readonly, nonatomic) float refreshRate;
 - (id)initWithRefreshRate:(float)arg1 videoDynamicRange:(int)arg2;
+@end
+
+@interface StreamFrameViewController () <SLStreamAttemptCallbackReceiver>
 @end
 
 @implementation StreamFrameViewController {
@@ -99,6 +106,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     BOOL _userIsInteracting;
     BOOL _isReturningToMainFrame;
     CGSize _keyboardSize;
+    _Atomic NSUInteger _streamAttemptGeneration;
     
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
@@ -130,6 +138,18 @@ static BOOL StreamHasTextResponder(UIView *view) {
     BOOL _hasCapturedEntryOrientation;
     BOOL _didForceOrientation;
     BOOL _didRestoreOrientationOnExit;
+    SLStreamBackgroundStateMachine *_backgroundStateMachine;
+    UIBackgroundTaskIdentifier _backgroundGraceTask;
+    dispatch_source_t _backgroundGraceTimer;
+    BOOL _overlayGraceArmed;
+    BOOL _stopInFlight;
+    NSMutableArray<dispatch_block_t> *_pendingStopCompletions;
+    UIView *_resumeOverlayView;
+    UIActivityIndicatorView *_resumeOverlaySpinner;
+    UILabel *_resumeOverlayTitleLabel;
+    UILabel *_resumeOverlayDetailLabel;
+    UIButton *_resumeRetryButton;
+    UIButton *_resumeExitButton;
 #if DEBUG && TARGET_OS_SIMULATOR
     UIView *_previewCanvas;
     NSString *_lastPreviewGeometry;
@@ -317,9 +337,16 @@ static BOOL StreamHasTextResponder(UIView *view) {
     _tipLabel.textAlignment = NSTextAlignmentCenter;
     _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
     
+#if !TARGET_OS_TV
+    _backgroundStateMachine = [[SLStreamBackgroundStateMachine alloc] init];
+    _backgroundGraceTask = UIBackgroundTaskInvalid;
+    _pendingStopCompletions = [NSMutableArray array];
+#endif
+    atomic_init(&_streamAttemptGeneration, 1);
+
     _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
                                             renderView:_streamView
-                                   connectionCallbacks:self];
+                                   connectionCallbacks:[self makeCallbackProxyForGeneration:1]];
 #if DEBUG && TARGET_OS_SIMULATOR
     BOOL layoutPreview = [NSProcessInfo.processInfo.arguments containsObject:@"--sidelantern-stream-preview"];
     if (!layoutPreview) {
@@ -329,21 +356,27 @@ static BOOL StreamHasTextResponder(UIView *view) {
 #if DEBUG && TARGET_OS_SIMULATOR
     }
 #endif
-    
+
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(applicationWillResignActive:)
                                                  name:UIApplicationWillResignActiveNotification
                                                object:nil];
-    
+
     [[NSNotificationCenter defaultCenter] addObserver: self
                                              selector: @selector(applicationDidBecomeActive:)
                                                  name: UIApplicationDidBecomeActiveNotification
                                                object: nil];
-    
+
     [[NSNotificationCenter defaultCenter] addObserver: self
                                              selector: @selector(applicationDidEnterBackground:)
                                                  name: UIApplicationDidEnterBackgroundNotification
                                                object: nil];
+#if !TARGET_OS_TV
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(applicationWillEnterForeground:)
+                                                 name:UIApplicationWillEnterForegroundNotification
+                                               object:nil];
+#endif
 
 #if 0
     // FIXME: This doesn't work reliably on iPad for some reason. Showing and hiding the keyboard
@@ -474,6 +507,9 @@ static BOOL StreamHasTextResponder(UIView *view) {
     };
     _settingsSidebar.sendClipboardHandler = ^(void (^completion)(NSString *statusMessage, BOOL isError)) {
         [weakSelf handleSendClipboardToHostWithCompletion:completion];
+    };
+    _settingsSidebar.sendClipboardTextHandler = ^(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError)) {
+        [weakSelf handleSendClipboardTextToHost:text completion:completion];
     };
     _settingsSidebar.visibilityChanged = ^(BOOL visible) {
         StreamFrameViewController *controller = weakSelf;
@@ -615,7 +651,8 @@ static BOOL StreamHasTextResponder(UIView *view) {
             buttonArea.size.height = MAX(0, CGRectGetMinY(keyboard) - CGRectGetMinY(buttonArea));
         }
     }
-    _settingsFloatButton.hidden = _isEditingGamepadLayout || (_settingsSidebar.visible && (separate || bottomSheet || buttonArea.size.width < 76));
+    BOOL resumeOverlayVisible = (_resumeOverlayView != nil && !_resumeOverlayView.hidden);
+    _settingsFloatButton.hidden = resumeOverlayVisible || _isEditingGamepadLayout || (_settingsSidebar.visible && (separate || bottomSheet || buttonArea.size.width < 76));
     if (!CGRectIsEmpty(buttonArea)) _settingsFloatButton.movementBounds = buttonArea;
     if (_settingsSidebar.view && !bottomSheet) [self.view bringSubviewToFront:_settingsSidebar.view];
     [self layoutStreamNoticeBannerInVideoFrame:videoFrame];
@@ -625,6 +662,12 @@ static BOOL StreamHasTextResponder(UIView *view) {
         _layoutEditorView.separateControlsSurface = separate;
         _layoutEditorView.frame = separate ? _workspace.operationsFrame : workspaceFrame;
         [self.view bringSubviewToFront:_layoutEditorView];
+    }
+    if (_resumeOverlayView != nil) {
+        _resumeOverlayView.frame = self.view.bounds;
+        if (!_resumeOverlayView.hidden) {
+            [self.view bringSubviewToFront:_resumeOverlayView];
+        }
     }
     _stageLabel.center = CGPointMake(CGRectGetMidX(videoFrame), CGRectGetMidY(videoFrame));
     _spinner.center = CGPointMake(CGRectGetMidX(videoFrame), CGRectGetMidY(videoFrame) - 50);
@@ -853,7 +896,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 }
 
 - (BOOL)shouldAllowGestureRecognizer:(UIGestureRecognizer *)gestureRecognizer forTouch:(UITouch *)touch {
-    if (_isEditingGamepadLayout) {
+    if (_isEditingGamepadLayout || (_resumeOverlayView != nil && !_resumeOverlayView.hidden)) {
         return NO;
     }
     if ([_streamView shouldOnScreenControlsClaimTouch:touch] || [_streamView hasActiveOnScreenControlTouches]) {
@@ -867,7 +910,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
-    if (_isEditingGamepadLayout) return NO;
+    if (_isEditingGamepadLayout || (_resumeOverlayView != nil && !_resumeOverlayView.hidden)) return NO;
     // A drag starting on the docked button or an interactive virtual gamepad control must not trigger exit.
     if (gestureRecognizer == _exitSwipeRecognizer) {
         if ([touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_settingsFloatButton]) return NO;
@@ -878,7 +921,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
-    if (_isEditingGamepadLayout) return NO;
+    if (_isEditingGamepadLayout || (_resumeOverlayView != nil && !_resumeOverlayView.hidden)) return NO;
     if (gestureRecognizer == _exitSwipeRecognizer) {
         if ([_streamView hasActiveInteractiveOnScreenControlTouches]) return NO;
     }
@@ -1039,6 +1082,44 @@ static BOOL StreamHasTextResponder(UIView *view) {
     [self updateClipboardUI];
 }
 
+- (void)completeClipboardSendWithResult:(SLClipboardSendResult)result
+                             completion:(void (^)(NSString *statusMessage, BOOL isError))completion {
+    NSString *key = @"clipboard.status.failed";
+    BOOL isError = YES;
+    switch (result) {
+        case SLClipboardSendResultSent:
+            key = @"clipboard.status.sent";
+            isError = NO;
+            break;
+        case SLClipboardSendResultUnchanged:
+            key = @"clipboard.status.unchanged";
+            isError = NO;
+            break;
+        case SLClipboardSendResultEmpty:
+            key = @"clipboard.status.empty";
+            break;
+        case SLClipboardSendResultTooLarge:
+            key = @"clipboard.status.too_large";
+            break;
+        case SLClipboardSendResultInvalidPayload:
+            key = @"clipboard.status.invalid";
+            break;
+        case SLClipboardSendResultHostDisabled:
+            key = @"clipboard.status.host_disabled";
+            break;
+        case SLClipboardSendResultUnsupported:
+            key = @"clipboard.status.unsupported";
+            break;
+        case SLClipboardSendResultNoActiveStream:
+            key = @"clipboard.status.no_active_stream";
+            break;
+        case SLClipboardSendResultFailed:
+            key = @"clipboard.status.failed";
+            break;
+    }
+    completion(NSLocalizedStringFromTable(key, @"StreamTarget", nil), isError);
+}
+
 - (void)handleSendClipboardToHostWithCompletion:(void (^)(NSString *statusMessage, BOOL isError))completion {
     if (completion == nil) {
         return;
@@ -1052,41 +1133,35 @@ static BOOL StreamHasTextResponder(UIView *view) {
         completion(NSLocalizedStringFromTable(@"clipboard.status.failed", @"StreamTarget", nil), YES);
         return;
     }
+    __weak typeof(self) weakSelf = self;
     [manager sendCurrentPasteboardToHostWithCompletion:^(SLClipboardSendResult result) {
-        NSString *key = @"clipboard.status.failed";
-        BOOL isError = YES;
-        switch (result) {
-            case SLClipboardSendResultSent:
-                key = @"clipboard.status.sent";
-                isError = NO;
-                break;
-            case SLClipboardSendResultUnchanged:
-                key = @"clipboard.status.unchanged";
-                isError = NO;
-                break;
-            case SLClipboardSendResultEmpty:
-                key = @"clipboard.status.empty";
-                break;
-            case SLClipboardSendResultTooLarge:
-                key = @"clipboard.status.too_large";
-                break;
-            case SLClipboardSendResultInvalidPayload:
-                key = @"clipboard.status.invalid";
-                break;
-            case SLClipboardSendResultHostDisabled:
-                key = @"clipboard.status.host_disabled";
-                break;
-            case SLClipboardSendResultUnsupported:
-                key = @"clipboard.status.unsupported";
-                break;
-            case SLClipboardSendResultNoActiveStream:
-                key = @"clipboard.status.no_active_stream";
-                break;
-            case SLClipboardSendResultFailed:
-                key = @"clipboard.status.failed";
-                break;
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf != nil) {
+            [strongSelf completeClipboardSendWithResult:result completion:completion];
         }
-        completion(NSLocalizedStringFromTable(key, @"StreamTarget", nil), isError);
+    }];
+}
+
+- (void)handleSendClipboardTextToHost:(NSString *)text
+                           completion:(void (^)(NSString *statusMessage, BOOL isError))completion {
+    if (completion == nil) {
+        return;
+    }
+    if (!_connectionStarted) {
+        completion(NSLocalizedStringFromTable(@"clipboard.status.no_active_stream", @"StreamTarget", nil), YES);
+        return;
+    }
+    SLClipboardSyncManager *manager = [self ensureClipboardSyncManager];
+    if (manager == nil) {
+        completion(NSLocalizedStringFromTable(@"clipboard.status.failed", @"StreamTarget", nil), YES);
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [manager sendTextToHost:text completion:^(SLClipboardSendResult result) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf != nil) {
+            [strongSelf completeClipboardSendWithResult:result completion:completion];
+        }
     }];
 }
 
@@ -1106,9 +1181,23 @@ static BOOL StreamHasTextResponder(UIView *view) {
 }
 
 - (void)relayBitrateCappedFromBitrate:(int)originalBitrateKbps toBitrate:(int)cappedBitrateKbps {
-    (void)originalBitrateKbps;
-    (void)cappedBitrateKbps;
-    [self showStreamNoticeToast:NSLocalizedStringFromTable(@"stream.relay_bitrate_capped", @"StreamTarget", nil)];
+    [self relayBitrateCappedFromBitrate:originalBitrateKbps
+                              toBitrate:cappedBitrateKbps
+                          forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)relayBitrateCappedFromBitrate:(int)originalBitrateKbps
+                            toBitrate:(int)cappedBitrateKbps
+                        forGeneration:(NSUInteger)generation {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isStreamAttemptGenerationCurrent:generation]) {
+            return;
+        }
+        self.streamConfig.relayBitrateCapped = YES;
+        self.streamConfig.savedTargetRemoteBitrateKbps = originalBitrateKbps;
+        self.streamConfig.bitRate = cappedBitrateKbps;
+        [self showStreamNoticeToast:NSLocalizedStringFromTable(@"stream.relay_bitrate_capped", @"StreamTarget", nil)];
+    });
 }
 
 - (void)showStreamNoticeToast:(NSString *)message {
@@ -1305,6 +1394,12 @@ static BOOL StreamHasTextResponder(UIView *view) {
     // Only cleanup when we're being destroyed
     if (parent == nil) {
 #if !TARGET_OS_TV
+        [_backgroundStateMachine onUserExit];
+        [self cancelBackgroundGraceTimer];
+        [self endBackgroundGraceTask];
+        [self hideResumeOverlay];
+        BOOL inBackground = (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+        [self disarmOverlayBackgroundGraceWithStillInBackground:inBackground];
         if (!_didRestoreOrientationOnExit) {
             [self restoreOrientationOnExit];
         } else {
@@ -1320,6 +1415,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [_controllerSupport cleanup];
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [_streamMan stopStream];
+        _streamMan = nil;
         if (_inactivityTimer != nil) {
             [_inactivityTimer invalidate];
             _inactivityTimer = nil;
@@ -1327,6 +1423,14 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [[NSNotificationCenter defaultCenter] removeObserver:self];
     }
 }
+
+#if !TARGET_OS_TV
+- (void)dealloc {
+    [self cancelBackgroundGraceTimer];
+    [self endBackgroundGraceTask];
+    [self disarmOverlayBackgroundGraceWithStillInBackground:NO];
+}
+#endif
 
 #if 0
 - (void)keyboardWillShow:(NSNotification *)notification {
@@ -1492,14 +1596,534 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [UIViewController attemptRotationToDeviceOrientation];
     }
 }
+#pragma mark - Two-Tier Background Continuity & Auto-Resume
+
+- (void)armOverlayBackgroundGrace {
+    if (_overlayGraceArmed) {
+        return;
+    }
+    _overlayGraceArmed = YES;
+    [[TailscaleManager sharedManager] beginStreamBackgroundGrace];
+    [[SLEasyTierManager sharedManager] beginStreamBackgroundGrace];
+}
+
+- (void)disarmOverlayBackgroundGraceWithStillInBackground:(BOOL)stillInBackground {
+    if (!_overlayGraceArmed) {
+        return;
+    }
+    _overlayGraceArmed = NO;
+    [[TailscaleManager sharedManager] endStreamBackgroundGraceWithStillInBackground:stillInBackground];
+    [[SLEasyTierManager sharedManager] endStreamBackgroundGraceWithStillInBackground:stillInBackground];
+}
+
+- (void)startBackgroundGraceTimerAndTask {
+    [self cancelBackgroundGraceTimer];
+    if (_backgroundGraceTask == UIBackgroundTaskInvalid) {
+        __weak typeof(self) weakSelf = self;
+        _backgroundGraceTask = [[UIApplication sharedApplication] beginBackgroundTaskWithName:@"SideLanternStreamGrace"
+                                                                            expirationHandler:^{
+            void (^expireBlock)(void) = ^{
+                StreamFrameViewController *strongSelf = weakSelf;
+                if (strongSelf == nil) {
+                    return;
+                }
+                Log(LOG_I, @"iOS background task expired early during stream grace");
+                [strongSelf handleBackgroundTaskExpired];
+                // Always end the background task promptly inside expirationHandler so iOS never terminates us.
+                [strongSelf endBackgroundGraceTask];
+            };
+            if ([NSThread isMainThread]) {
+                expireBlock();
+            } else {
+                dispatch_sync(dispatch_get_main_queue(), expireBlock);
+            }
+        }];
+    }
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    uint64_t delayNs = (uint64_t)(_backgroundStateMachine.graceTimeoutSeconds * (double)NSEC_PER_SEC);
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)delayNs),
+                              DISPATCH_TIME_FOREVER,
+                              200 * NSEC_PER_MSEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        [strongSelf cancelBackgroundGraceTimer];
+        [strongSelf handleBackgroundGraceTimeout];
+    });
+    _backgroundGraceTimer = timer;
+    dispatch_resume(timer);
+}
+
+- (void)cancelBackgroundGraceTimer {
+    if (_backgroundGraceTimer != nil) {
+        dispatch_source_cancel(_backgroundGraceTimer);
+        _backgroundGraceTimer = nil;
+    }
+}
+
+- (void)endBackgroundGraceTask {
+    if (_backgroundGraceTask != UIBackgroundTaskInvalid) {
+        UIBackgroundTaskIdentifier taskId = _backgroundGraceTask;
+        _backgroundGraceTask = UIBackgroundTaskInvalid;
+        [[UIApplication sharedApplication] endBackgroundTask:taskId];
+    }
+}
+
+- (void)stopCurrentStreamSerializedWithCompletion:(void (^)(void))completion {
+    if (completion != nil) {
+        [_pendingStopCompletions addObject:[completion copy]];
+    }
+    StreamManager *stoppingMan = _streamMan;
+    _streamMan = nil;
+    if (stoppingMan == nil) {
+        if (!_stopInFlight) {
+            NSArray<dispatch_block_t> *callbacks = [_pendingStopCompletions copy];
+            [_pendingStopCompletions removeAllObjects];
+            for (dispatch_block_t block in callbacks) {
+                block();
+            }
+        }
+        return;
+    }
+
+    _stopInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    [stoppingMan stopStreamWithCompletion:^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        strongSelf->_stopInFlight = NO;
+        NSArray<dispatch_block_t> *callbacks = [strongSelf->_pendingStopCompletions copy];
+        [strongSelf->_pendingStopCompletions removeAllObjects];
+        for (dispatch_block_t block in callbacks) {
+            block();
+        }
+    }];
+}
+
+- (void)teardownLiveStreamHelpers {
+    _connectionStarted = NO;
+    [_manualVideoController cancel];
+    _manualVideoController = nil;
+    [self stopClipboardSync];
+    [self teardownRelayUpgradeObserver];
+    [_statsUpdateTimer invalidate];
+    _statsUpdateTimer = nil;
+    [self updateOverlayText:nil];
+}
+
+- (void)beginSerializedBackgroundTeardown {
+    [self advanceStreamAttemptGeneration];
+    [self teardownLiveStreamHelpers];
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+
+    __weak typeof(self) weakSelf = self;
+    [self stopCurrentStreamSerializedWithCompletion:^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        SLStreamBackgroundTransition *transition = [strongSelf->_backgroundStateMachine onStopComplete];
+        [strongSelf applyBackgroundTransition:transition];
+        if (strongSelf->_backgroundStateMachine.state == SLStreamBackgroundStateBackgroundSuspended ||
+            strongSelf->_backgroundStateMachine.state == SLStreamBackgroundStateExiting) {
+            [strongSelf endBackgroundGraceTask];
+        }
+    }];
+}
+
+- (void)handleBackgroundGraceTimeout {
+    Log(LOG_I, @"Background grace timer expired; tearing down stream cleanly");
+    SLStreamBackgroundTransition *transition = [_backgroundStateMachine onGraceTimeout];
+    [self applyBackgroundTransition:transition];
+}
+
+- (void)handleBackgroundTaskExpired {
+    SLStreamBackgroundTransition *transition = [_backgroundStateMachine onBackgroundTaskExpired];
+    [self applyBackgroundTransition:transition];
+}
+
+- (void)handleForegroundReturn {
+    if (_isReturningToMainFrame) {
+        return;
+    }
+    SLStreamBackgroundTransition *transition = [_backgroundStateMachine onDidEnterForeground];
+    [self applyBackgroundTransition:transition];
+}
+
+- (void)applyBackgroundTransition:(SLStreamBackgroundTransition *)transition {
+    SLStreamBackgroundAction actions = transition.actions;
+    if (actions == SLStreamBackgroundActionNone) {
+        return;
+    }
+
+    if (actions & SLStreamBackgroundActionCancelGraceTimer) {
+        [self cancelBackgroundGraceTimer];
+        if (!(actions & SLStreamBackgroundActionBeginTeardown)) {
+            [self endBackgroundGraceTask];
+        }
+    }
+
+    if (actions & SLStreamBackgroundActionPauseMedia) {
+        [_statsUpdateTimer invalidate];
+        _statsUpdateTimer = nil;
+        [_clipboardSyncManager pause];
+        [_streamMan pauseMediaForBackground];
+    }
+
+    if (actions & SLStreamBackgroundActionStartGraceTimer) {
+        [self startBackgroundGraceTimerAndTask];
+    }
+
+    if (actions & SLStreamBackgroundActionResumeMedia) {
+        [UIApplication sharedApplication].idleTimerDisabled = YES;
+        [_streamMan resumeMediaFromBackground];
+        if (_connectionStarted && [SLClipboardSyncManager isClipboardSyncEnabled]) {
+            [_clipboardSyncManager resume];
+        }
+        [self applyLiveSettings];
+        [self hideResumeOverlay];
+    }
+
+    if (actions & SLStreamBackgroundActionHideResumeOverlay) {
+        [self hideResumeOverlay];
+    }
+
+    if (actions & SLStreamBackgroundActionShowResumeOverlay) {
+        [self showResumeOverlayLoading];
+    }
+
+    if (actions & SLStreamBackgroundActionReleaseOverlayGrace) {
+        BOOL stillInBackground = (transition.state == SLStreamBackgroundStateBackgroundStopping) ||
+                                 (transition.state == SLStreamBackgroundStateBackgroundSuspended) ||
+                                 (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+        [self disarmOverlayBackgroundGraceWithStillInBackground:stillInBackground];
+    }
+
+    if (actions & SLStreamBackgroundActionBeginTeardown) {
+        [self beginSerializedBackgroundTeardown];
+    }
+
+    if (actions & SLStreamBackgroundActionStartResume) {
+        [self endBackgroundGraceTask];
+        [self disarmOverlayBackgroundGraceWithStillInBackground:NO];
+        [self startAutoResumeAttempt];
+    }
+
+    if (actions & SLStreamBackgroundActionShowErrorOverlay) {
+        [self showResumeOverlayErrorWithMessage:nil];
+    }
+
+    if (actions & SLStreamBackgroundActionExitStream) {
+        [self endBackgroundGraceTask];
+        [self returnToMainFrame];
+    }
+}
+
+- (void)startAutoResumeAttempt {
+    if (_isReturningToMainFrame || _backgroundStateMachine.state != SLStreamBackgroundStateResuming) {
+        return;
+    }
+
+    NSUInteger attemptGeneration = [self advanceStreamAttemptGeneration];
+
+    [self showResumeOverlayLoading];
+    _stageLabel.hidden = YES;
+    _tipLabel.hidden = YES;
+    [_spinner stopAnimating];
+    [UIApplication sharedApplication].idleTimerDisabled = YES;
+
+    __weak typeof(self) weakSelf = self;
+    void (^launchFreshStream)(void) = ^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil ||
+            strongSelf->_isReturningToMainFrame ||
+            ![strongSelf isStreamAttemptGenerationCurrent:attemptGeneration] ||
+            strongSelf->_backgroundStateMachine.state != SLStreamBackgroundStateResuming) {
+            return;
+        }
+
+        if (strongSelf.streamConfig.relayBitrateCapped && strongSelf.streamConfig.savedTargetRemoteBitrateKbps > 0) {
+            strongSelf.streamConfig.bitRate = strongSelf.streamConfig.savedTargetRemoteBitrateKbps;
+            strongSelf.streamConfig.relayBitrateCapped = NO;
+        }
+        strongSelf.streamConfig.rtspSessionUrl = nil;
+
+        StreamManager *freshManager = [[StreamManager alloc] initWithConfig:strongSelf.streamConfig
+                                                                 renderView:strongSelf->_streamView
+                                                        connectionCallbacks:[strongSelf makeCallbackProxyForGeneration:attemptGeneration]];
+        strongSelf->_streamMan = freshManager;
+        NSOperationQueue *opQueue = [[NSOperationQueue alloc] init];
+        [opQueue addOperation:freshManager];
+    };
+
+    void (^ensureOverlayAndLaunch)(void) = ^{
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil ||
+            strongSelf->_isReturningToMainFrame ||
+            ![strongSelf isStreamAttemptGenerationCurrent:attemptGeneration] ||
+            strongSelf->_backgroundStateMachine.state != SLStreamBackgroundStateResuming) {
+            return;
+        }
+
+        SLNetworkRouter *router = SLNetworkRouter.sharedRouter;
+        NSString *hostUUID = strongSelf.streamConfig.settingsHost.uuid;
+        NSString *targetIP = strongSelf.streamConfig.remoteTargetIP;
+        if (targetIP.length == 0) {
+            targetIP = [router targetIPForStreamAddress:strongSelf.streamConfig.host hostUUID:hostUUID];
+        }
+        BOOL isRemoteOverlay = strongSelf.streamConfig.remoteRoute ||
+                               [router isAnyProviderProxyingLoopbackAddress:strongSelf.streamConfig.host] ||
+                               [router isActiveLoopbackAddress:strongSelf.streamConfig.host];
+        id<SLMeshProvider> provider = isRemoteOverlay
+            ? [router providerForHostUUID:hostUUID targetIP:targetIP]
+            : nil;
+
+        if (provider != nil && provider.enabled) {
+            [provider recoverIfNeededWithCompletion:^(NSError * _Nullable error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    StreamFrameViewController *recoveredSelf = weakSelf;
+                    if (recoveredSelf == nil ||
+                        recoveredSelf->_isReturningToMainFrame ||
+                        ![recoveredSelf isStreamAttemptGenerationCurrent:attemptGeneration] ||
+                        recoveredSelf->_backgroundStateMachine.state != SLStreamBackgroundStateResuming) {
+                        return;
+                    }
+                    if (error != nil) {
+                        Log(LOG_W, @"Overlay route recovery failed during auto-resume: %@", error.localizedDescription);
+                        [recoveredSelf handleAutoResumeFailureWithMessage:error.localizedDescription];
+                        return;
+                    }
+                    launchFreshStream();
+                });
+            }];
+            return;
+        }
+
+        launchFreshStream();
+    };
+
+    if (_stopInFlight) {
+        [_pendingStopCompletions addObject:[ensureOverlayAndLaunch copy]];
+    } else {
+        ensureOverlayAndLaunch();
+    }
+}
+
+- (void)handleAutoResumeFailureWithMessage:(NSString *)message {
+    SLStreamBackgroundTransition *transition = [_backgroundStateMachine onResumeFailed];
+    if (transition.errorSuppressed) {
+        [self applyBackgroundTransition:transition];
+        return;
+    }
+    if (transition.actions & SLStreamBackgroundActionShowErrorOverlay) {
+        [self advanceStreamAttemptGeneration];
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
+        [self teardownLiveStreamHelpers];
+        [self stopCurrentStreamSerializedWithCompletion:nil];
+        [self showResumeOverlayErrorWithMessage:message];
+    }
+}
+
+- (void)ensureResumeOverlayView {
+    if (_resumeOverlayView != nil) {
+        return;
+    }
+
+    UIView *overlay = [[UIView alloc] initWithFrame:self.view.bounds];
+    overlay.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.68];
+    overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.hidden = YES;
+    overlay.accessibilityIdentifier = @"stream-resume-overlay";
+
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.94];
+    card.layer.cornerRadius = 18.0;
+    card.layer.borderWidth = 0.5;
+    card.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    [overlay addSubview:card];
+
+    _resumeOverlaySpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    _resumeOverlaySpinner.color = UIColor.whiteColor;
+    _resumeOverlaySpinner.hidesWhenStopped = YES;
+
+    _resumeOverlayTitleLabel = [[UILabel alloc] init];
+    _resumeOverlayTitleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    _resumeOverlayTitleLabel.adjustsFontForContentSizeCategory = YES;
+    _resumeOverlayTitleLabel.textColor = UIColor.whiteColor;
+    _resumeOverlayTitleLabel.textAlignment = NSTextAlignmentCenter;
+    _resumeOverlayTitleLabel.numberOfLines = 0;
+
+    _resumeOverlayDetailLabel = [[UILabel alloc] init];
+    _resumeOverlayDetailLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    _resumeOverlayDetailLabel.adjustsFontForContentSizeCategory = YES;
+    _resumeOverlayDetailLabel.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
+    _resumeOverlayDetailLabel.textAlignment = NSTextAlignmentCenter;
+    _resumeOverlayDetailLabel.numberOfLines = 0;
+    _resumeOverlayDetailLabel.hidden = YES;
+
+    UIButton *retryButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *retryConfig = [UIButtonConfiguration filledButtonConfiguration];
+    retryConfig.title = NSLocalizedStringFromTable(@"stream.resume.retry", @"StreamTarget", nil);
+    retryConfig.baseBackgroundColor = [UIColor colorWithRed:42.0 / 255.0 green:128.0 / 255.0 blue:92.0 / 255.0 alpha:1.0];
+    retryConfig.baseForegroundColor = UIColor.whiteColor;
+    retryConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 18, 10, 18);
+    retryButton.configuration = retryConfig;
+    retryButton.accessibilityIdentifier = @"stream-resume-retry-button";
+    [retryButton.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [retryButton addTarget:self action:@selector(resumeOverlayRetryTapped) forControlEvents:UIControlEventTouchUpInside];
+    retryButton.hidden = YES;
+    _resumeRetryButton = retryButton;
+
+    UIButton *exitButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *exitConfig = [UIButtonConfiguration tintedButtonConfiguration];
+    exitConfig.title = NSLocalizedStringFromTable(@"stream.resume.exit", @"StreamTarget", nil);
+    exitConfig.baseBackgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+    exitConfig.baseForegroundColor = UIColor.whiteColor;
+    exitConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 18, 10, 18);
+    exitButton.configuration = exitConfig;
+    exitButton.accessibilityIdentifier = @"stream-resume-exit-button";
+    [exitButton.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [exitButton addTarget:self action:@selector(resumeOverlayExitTapped) forControlEvents:UIControlEventTouchUpInside];
+    _resumeExitButton = exitButton;
+
+    UIStackView *buttonStack = [[UIStackView alloc] initWithArrangedSubviews:@[retryButton, exitButton]];
+    buttonStack.axis = UILayoutConstraintAxisHorizontal;
+    buttonStack.spacing = 12;
+    buttonStack.distribution = UIStackViewDistributionFillEqually;
+
+    UIStackView *cardStack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        _resumeOverlaySpinner,
+        _resumeOverlayTitleLabel,
+        _resumeOverlayDetailLabel,
+        buttonStack,
+    ]];
+    cardStack.translatesAutoresizingMaskIntoConstraints = NO;
+    cardStack.axis = UILayoutConstraintAxisVertical;
+    cardStack.alignment = UIStackViewAlignmentFill;
+    cardStack.spacing = 14;
+    [card addSubview:cardStack];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [card.centerXAnchor constraintEqualToAnchor:overlay.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:overlay.centerYAnchor],
+        [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:overlay.safeAreaLayoutGuide.leadingAnchor constant:24],
+        [card.trailingAnchor constraintLessThanOrEqualToAnchor:overlay.safeAreaLayoutGuide.trailingAnchor constant:-24],
+        [card.widthAnchor constraintLessThanOrEqualToConstant:340],
+        [card.widthAnchor constraintGreaterThanOrEqualToConstant:240],
+
+        [cardStack.topAnchor constraintEqualToAnchor:card.topAnchor constant:22],
+        [cardStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-20],
+        [cardStack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [cardStack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+    ]];
+
+    _resumeOverlayView = overlay;
+    [self.view addSubview:overlay];
+}
+
+- (void)showResumeOverlayLoading {
+    [self ensureResumeOverlayView];
+    [_settingsSidebar closeImmediately];
+    _resumeOverlayTitleLabel.text = NSLocalizedStringFromTable(@"stream.resume.reconnecting", @"StreamTarget", nil);
+    _resumeOverlayDetailLabel.text = nil;
+    _resumeOverlayDetailLabel.hidden = YES;
+    _resumeRetryButton.hidden = YES;
+    [_resumeOverlaySpinner startAnimating];
+    _resumeOverlayView.frame = self.view.bounds;
+    _resumeOverlayView.hidden = NO;
+    [self.view bringSubviewToFront:_resumeOverlayView];
+    [self.view setNeedsLayout];
+}
+
+- (void)showResumeOverlayErrorWithMessage:(NSString *)message {
+    [self ensureResumeOverlayView];
+    [_settingsSidebar closeImmediately];
+    [_resumeOverlaySpinner stopAnimating];
+    _resumeOverlayTitleLabel.text = NSLocalizedStringFromTable(@"stream.resume.failed_title", @"StreamTarget", nil);
+    NSString *detail = message.length > 0
+        ? message
+        : NSLocalizedStringFromTable(@"stream.resume.failed_detail", @"StreamTarget", nil);
+    _resumeOverlayDetailLabel.text = detail;
+    _resumeOverlayDetailLabel.hidden = NO;
+    _resumeRetryButton.hidden = NO;
+    _resumeOverlayView.frame = self.view.bounds;
+    _resumeOverlayView.hidden = NO;
+    [self.view bringSubviewToFront:_resumeOverlayView];
+    [self.view setNeedsLayout];
+}
+
+- (void)hideResumeOverlay {
+    if (_resumeOverlayView == nil) {
+        return;
+    }
+    [_resumeOverlaySpinner stopAnimating];
+    _resumeOverlayView.hidden = YES;
+    [self.view setNeedsLayout];
+}
+
+- (void)resumeOverlayRetryTapped {
+    SLStreamBackgroundTransition *transition = [_backgroundStateMachine onRetryRequested];
+    [self applyBackgroundTransition:transition];
+}
+
+- (void)resumeOverlayExitTapped {
+    [self returnToMainFrame];
+}
 #endif
+
+- (NSUInteger)currentStreamAttemptGeneration {
+    return atomic_load(&_streamAttemptGeneration);
+}
+
+- (NSUInteger)advanceStreamAttemptGeneration {
+    return atomic_fetch_add(&_streamAttemptGeneration, 1) + 1;
+}
+
+- (BOOL)isStreamAttemptGenerationCurrent:(NSUInteger)generation {
+    return atomic_load(&_streamAttemptGeneration) == generation;
+}
+
+- (id<ConnectionCallbacks>)makeCallbackProxyForGeneration:(NSUInteger)generation {
+    return [[SLStreamAttemptCallbackProxy alloc] initWithReceiver:self attemptGeneration:generation];
+}
+
+- (void)syncActiveStreamConfigFromManager {
+    StreamConfiguration *snapshot = [_streamMan copyConfigSnapshot];
+    if (snapshot == nil) {
+        return;
+    }
+    self.streamConfig.appVersion = snapshot.appVersion;
+    self.streamConfig.gfeVersion = snapshot.gfeVersion;
+    self.streamConfig.sideLanternMode = snapshot.sideLanternMode;
+    self.streamConfig.manualVideoEnabled = snapshot.manualVideoEnabled;
+    self.streamConfig.remoteTargetIP = snapshot.remoteTargetIP;
+    self.streamConfig.relayBitrateCapped = snapshot.relayBitrateCapped;
+    self.streamConfig.savedTargetRemoteBitrateKbps = snapshot.savedTargetRemoteBitrateKbps;
+    self.streamConfig.bitRate = snapshot.bitRate;
+    self.streamConfig.rtspSessionUrl = snapshot.rtspSessionUrl;
+}
 
 - (void) returnToMainFrame {
     if (_isReturningToMainFrame) {
         return;
     }
     _isReturningToMainFrame = YES;
+    [self advanceStreamAttemptGeneration];
 #if !TARGET_OS_TV
+    [_backgroundStateMachine onUserExit];
+    [self cancelBackgroundGraceTimer];
+    [self endBackgroundGraceTask];
+    [self hideResumeOverlay];
+    BOOL inBackground = (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground);
+    [self disarmOverlayBackgroundGraceWithStillInBackground:inBackground];
     [self restoreOrientationOnExit];
     [self cancelEditingGamepadLayout];
     [_streamView cancelTouchInput];
@@ -1507,6 +2131,8 @@ static BOOL StreamHasTextResponder(UIView *view) {
     [self stopClipboardSync];
     [self teardownRelayUpgradeObserver];
     [_settingsSidebar close];
+    [_streamMan stopStream];
+    _streamMan = nil;
 #endif
     // Reset display mode back to default
     [self updatePreferredDisplayMode:NO];
@@ -1525,19 +2151,28 @@ static BOOL StreamHasTextResponder(UIView *view) {
 #if !TARGET_OS_TV
     [_streamView cancelTouchInput];
     [_clipboardSyncManager pause];
+    if (_backgroundStateMachine.state == SLStreamBackgroundStateActive) {
+        // Ensure overlay managers have grace armed before DidEnterBackground can reach them.
+        [self armOverlayBackgroundGrace];
+    }
 #endif
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
+        _inactivityTimer = nil;
     }
-    
+
 #if !TARGET_OS_TV
-    // Terminate the stream if the app is inactive for 60 seconds
-    Log(LOG_I, @"Starting inactivity termination timer");
-    _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:60
-                                                      target:self
-                                                    selector:@selector(inactiveTimerExpired:)
-                                                    userInfo:nil
-                                                     repeats:NO];
+    if (_backgroundStateMachine.state == SLStreamBackgroundStateConnecting ||
+        _backgroundStateMachine.state == SLStreamBackgroundStateActive ||
+        _backgroundStateMachine.state == SLStreamBackgroundStateResuming) {
+        // Terminate the stream if the app remains inactive in foreground (e.g. Control Center) for 60 seconds
+        Log(LOG_I, @"Starting inactivity termination timer");
+        _inactivityTimer = [NSTimer scheduledTimerWithTimeInterval:60
+                                                          target:self
+                                                        selector:@selector(inactiveTimerExpired:)
+                                                        userInfo:nil
+                                                         repeats:NO];
+    }
 #endif
 }
 
@@ -1545,9 +2180,19 @@ static BOOL StreamHasTextResponder(UIView *view) {
     Log(LOG_I, @"Terminating stream after inactivity");
 
     [self returnToMainFrame];
-    
+
     _inactivityTimer = nil;
 }
+
+#if !TARGET_OS_TV
+- (void)applicationWillEnterForeground:(NSNotification *)notification {
+    if (_inactivityTimer != nil) {
+        [_inactivityTimer invalidate];
+        _inactivityTimer = nil;
+    }
+    [self handleForegroundReturn];
+}
+#endif
 
 - (void)applicationDidBecomeActive:(NSNotification *)notification {
     // Stop the background timer, since we're foregrounded again
@@ -1557,25 +2202,34 @@ static BOOL StreamHasTextResponder(UIView *view) {
         _inactivityTimer = nil;
     }
 #if !TARGET_OS_TV
-    if (_connectionStarted && [SLClipboardSyncManager isClipboardSyncEnabled]) {
+    [self handleForegroundReturn];
+    if (_backgroundStateMachine.state == SLStreamBackgroundStateActive &&
+        _connectionStarted &&
+        [SLClipboardSyncManager isClipboardSyncEnabled]) {
         [_clipboardSyncManager resume];
     }
 #endif
 }
 
 // This fires when the home button is pressed
-- (void)applicationDidEnterBackground:(UIApplication *)application {
-    Log(LOG_I, @"Terminating stream immediately for backgrounding");
-
-#if !TARGET_OS_TV
-    [self stopClipboardSync];
-#endif
+- (void)applicationDidEnterBackground:(NSNotification *)notification {
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
         _inactivityTimer = nil;
     }
 
+#if TARGET_OS_TV
+    Log(LOG_I, @"Terminating stream immediately for backgrounding");
     [self returnToMainFrame];
+#else
+    Log(LOG_I, @"Entering two-tier background handling (state=%ld)", (long)_backgroundStateMachine.state);
+    [_streamView cancelTouchInput];
+    [self.view endEditing:YES];
+    [_streamView hideKeyboard];
+
+    SLStreamBackgroundTransition *transition = [_backgroundStateMachine onDidEnterBackground];
+    [self applyBackgroundTransition:transition];
+#endif
 }
 
 #if !TARGET_OS_TV
@@ -1589,10 +2243,24 @@ static BOOL StreamHasTextResponder(UIView *view) {
 }
 #endif
 
-- (void) connectionStarted {
+- (void)connectionStarted {
+    [self connectionStartedForGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)connectionStartedForGeneration:(NSUInteger)generation {
     Log(LOG_I, @"Connection started");
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isStreamAttemptGenerationCurrent:generation] || self->_isReturningToMainFrame) {
+            return;
+        }
 #if !TARGET_OS_TV
+        SLStreamBackgroundTransition *transition = [self->_backgroundStateMachine onConnected];
+        if (!transition.didTransition) {
+            return;
+        }
+        [self syncActiveStreamConfigFromManager];
+        [self applyBackgroundTransition:transition];
+        [self armOverlayBackgroundGrace];
         self->_connectionStarted = YES;
         [self startManualVideo];
         [self startClipboardSync];
@@ -1602,11 +2270,11 @@ static BOOL StreamHasTextResponder(UIView *view) {
         // the first frame of video.
         self->_stageLabel.hidden = YES;
         self->_tipLabel.hidden = YES;
-        
+
         [self->_streamView showOnScreenControls];
-        
+
         [self->_controllerSupport connectionEstablished];
-        
+
 #if !TARGET_OS_TV
         [self applyLiveSettings];
 #else
@@ -1622,23 +2290,45 @@ static BOOL StreamHasTextResponder(UIView *view) {
 }
 
 - (void)connectionTerminated:(int)errorCode {
+    [self connectionTerminated:errorCode forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)connectionTerminated:(int)errorCode forGeneration:(NSUInteger)generation {
+    if (![self isStreamAttemptGenerationCurrent:generation]) {
+        return;
+    }
     Log(LOG_I, @"Connection terminated: %d", errorCode);
-    
+
+#if !TARGET_OS_TV
+    BOOL suppressPortTest = _backgroundStateMachine.shouldSuppressDisconnectError;
+    unsigned int portFlags = suppressPortTest ? 0 : LiGetPortFlagsFromTerminationErrorCode(errorCode);
+    unsigned int portTestResults = suppressPortTest
+        ? ML_TEST_RESULT_INCONCLUSIVE
+        : LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
+#else
     unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
-    
+#endif
+
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isStreamAttemptGenerationCurrent:generation]) {
+            return;
+        }
 #if !TARGET_OS_TV
-        [self->_manualVideoController cancel];
-        [self stopClipboardSync];
-        [self teardownRelayUpgradeObserver];
+        SLStreamBackgroundTransition *bgTransition = [self->_backgroundStateMachine onConnectionTerminated];
+        if (bgTransition.errorSuppressed) {
+            [self teardownLiveStreamHelpers];
+            [self applyBackgroundTransition:bgTransition];
+            return;
+        }
+        [self teardownLiveStreamHelpers];
 #endif
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
-        
+
         NSString* title;
         NSString* message;
-        
+
         if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
             title = @"Connection Error";
             message = @"Your device's network connection is blocking Moonlight. Streaming may not work while connected to this network.";
@@ -1646,9 +2336,17 @@ static BOOL StreamHasTextResponder(UIView *view) {
         else {
             switch (errorCode) {
                 case ML_ERROR_GRACEFUL_TERMINATION:
+#if !TARGET_OS_TV
+                    if (bgTransition.actions & SLStreamBackgroundActionShowErrorOverlay) {
+                        [self advanceStreamAttemptGeneration];
+                        [self stopCurrentStreamSerializedWithCompletion:nil];
+                        [self showResumeOverlayErrorWithMessage:nil];
+                        return;
+                    }
+#endif
                     [self returnToMainFrame];
                     return;
-                    
+
                 case ML_ERROR_NO_VIDEO_TRAFFIC:
                     title = @"Connection Error";
                     message = @"No video received from host.";
@@ -1658,23 +2356,23 @@ static BOOL StreamHasTextResponder(UIView *view) {
                         message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nCheck your firewall and port forwarding rules for port(s):\n%s", failingPorts]];
                     }
                     break;
-                    
+
                 case ML_ERROR_NO_VIDEO_FRAME:
                     title = @"Connection Error";
                     message = @"Your network connection isn't performing well. Reduce your video bitrate setting or try a faster connection.";
                     break;
-                    
+
                 case ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
                 case ML_ERROR_PROTECTED_CONTENT:
                     title = @"Connection Error";
                     message = @"Something went wrong on your host PC when starting the stream.\n\nMake sure you don't have any DRM-protected content open on your host PC. You can also try restarting your host PC.\n\nIf the issue persists, try reinstalling your GPU drivers and GeForce Experience.";
                     break;
-                    
+
                 case ML_ERROR_FRAME_CONVERSION:
                     title = @"Connection Error";
                     message = @"The host PC reported a fatal video encoding error.\n\nTry disabling HDR mode, changing the streaming resolution, or changing your host PC's display resolution.";
                     break;
-                    
+
                 default:
                 {
                     NSString* errorString;
@@ -1686,14 +2384,29 @@ static BOOL StreamHasTextResponder(UIView *view) {
                         // Smaller values will just be printed as decimal (probably errno.h values)
                         errorString = [NSString stringWithFormat:@"%d", errorCode];
                     }
-                    
+
                     title = @"Connection Terminated";
                     message = [NSString stringWithFormat: @"The connection was terminated\n\nError code: %@", errorString];
                     break;
                 }
             }
         }
-        
+
+#if !TARGET_OS_TV
+        if (bgTransition.actions & SLStreamBackgroundActionShowErrorOverlay) {
+            [self advanceStreamAttemptGeneration];
+            [self stopCurrentStreamSerializedWithCompletion:nil];
+            [self showResumeOverlayErrorWithMessage:message];
+            return;
+        }
+        [self advanceStreamAttemptGeneration];
+        [self disarmOverlayBackgroundGraceWithStillInBackground:NO];
+        [self stopCurrentStreamSerializedWithCompletion:nil];
+#else
+        [self advanceStreamAttemptGeneration];
+        [self->_streamMan stopStream];
+#endif
+
         UIAlertController* conTermAlert = [UIAlertController alertControllerWithTitle:title
                                                                               message:message
                                                                        preferredStyle:UIAlertControllerStyleAlert];
@@ -1703,13 +2416,24 @@ static BOOL StreamHasTextResponder(UIView *view) {
         }]];
         [self presentViewController:conTermAlert animated:YES completion:nil];
     });
-
-    [_streamMan stopStream];
 }
 
-- (void) stageStarting:(const char*)stageName {
+- (void)stageStarting:(const char*)stageName {
+    [self stageStarting:stageName forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)stageStarting:(const char*)stageName forGeneration:(NSUInteger)generation {
     Log(LOG_I, @"Starting %s", stageName);
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isStreamAttemptGenerationCurrent:generation]) {
+            return;
+        }
+#if !TARGET_OS_TV
+        if (self->_resumeOverlayView != nil && !self->_resumeOverlayView.hidden) {
+            self->_stageLabel.hidden = YES;
+            return;
+        }
+#endif
         NSString* lowerCase = [NSString stringWithFormat:@"%s in progress...", stageName];
         NSString* titleCase = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
         [self->_stageLabel setText:titleCase];
@@ -1718,18 +2442,44 @@ static BOOL StreamHasTextResponder(UIView *view) {
     });
 }
 
-- (void) stageComplete:(const char*)stageName {
+- (void)stageComplete:(const char*)stageName {
+    [self stageComplete:stageName forGeneration:[self currentStreamAttemptGeneration]];
 }
 
-- (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFlags:(int)portTestFlags {
+- (void)stageComplete:(const char*)stageName forGeneration:(NSUInteger)generation {
+    (void)stageName;
+    (void)generation;
+}
+
+- (void)stageFailed:(const char*)stageName withError:(int)errorCode portTestFlags:(int)portTestFlags {
+    [self stageFailed:stageName
+            withError:errorCode
+        portTestFlags:portTestFlags
+        forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)stageFailed:(const char*)stageName
+          withError:(int)errorCode
+      portTestFlags:(int)portTestFlags
+      forGeneration:(NSUInteger)generation {
+    if (![self isStreamAttemptGenerationCurrent:generation]) {
+        return;
+    }
     Log(LOG_I, @"Stage %s failed: %d", stageName, errorCode);
-    
+
+#if !TARGET_OS_TV
+    BOOL suppressPortTest = _backgroundStateMachine.shouldSuppressDisconnectError;
+    unsigned int portTestResults = suppressPortTest
+        ? ML_TEST_RESULT_INCONCLUSIVE
+        : LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
+#else
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
+#endif
 
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Allow the display to go to sleep now
-        [UIApplication sharedApplication].idleTimerDisabled = NO;
-        
+        if (![self isStreamAttemptGenerationCurrent:generation]) {
+            return;
+        }
         NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
         if (portTestFlags != 0) {
             char failingPorts[256];
@@ -1739,7 +2489,32 @@ static BOOL StreamHasTextResponder(UIView *view) {
         if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
             message = [message stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
         }
-        
+
+#if !TARGET_OS_TV
+        SLStreamBackgroundTransition *bgTransition = [self->_backgroundStateMachine onResumeFailed];
+        if (bgTransition.errorSuppressed) {
+            [self applyBackgroundTransition:bgTransition];
+            return;
+        }
+        // Allow the display to go to sleep now
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
+        if (bgTransition.actions & SLStreamBackgroundActionShowErrorOverlay) {
+            [self advanceStreamAttemptGeneration];
+            [self teardownLiveStreamHelpers];
+            [self stopCurrentStreamSerializedWithCompletion:nil];
+            [self showResumeOverlayErrorWithMessage:message];
+            return;
+        }
+        [self advanceStreamAttemptGeneration];
+        [self disarmOverlayBackgroundGraceWithStillInBackground:NO];
+        [self stopCurrentStreamSerializedWithCompletion:nil];
+#else
+        // Allow the display to go to sleep now
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
+        [self advanceStreamAttemptGeneration];
+        [self->_streamMan stopStream];
+#endif
+
         UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];
@@ -1749,17 +2524,42 @@ static BOOL StreamHasTextResponder(UIView *view) {
         }]];
         [self presentViewController:alert animated:YES completion:nil];
     });
-    
-    [_streamMan stopStream];
 }
 
-- (void) launchFailed:(NSString*)message {
+- (void)launchFailed:(NSString*)message {
+    [self launchFailed:message forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)launchFailed:(NSString*)message forGeneration:(NSUInteger)generation {
     Log(LOG_I, @"Launch failed: %@", message);
-    
+
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isStreamAttemptGenerationCurrent:generation]) {
+            return;
+        }
+#if !TARGET_OS_TV
+        SLStreamBackgroundTransition *bgTransition = [self->_backgroundStateMachine onResumeFailed];
+        if (bgTransition.errorSuppressed) {
+            [self applyBackgroundTransition:bgTransition];
+            return;
+        }
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
-        
+        if (bgTransition.actions & SLStreamBackgroundActionShowErrorOverlay) {
+            [self advanceStreamAttemptGeneration];
+            [self teardownLiveStreamHelpers];
+            [self stopCurrentStreamSerializedWithCompletion:nil];
+            [self showResumeOverlayErrorWithMessage:message];
+            return;
+        }
+        [self advanceStreamAttemptGeneration];
+        [self disarmOverlayBackgroundGraceWithStillInBackground:NO];
+#else
+        // Allow the display to go to sleep now
+        [UIApplication sharedApplication].idleTimerDisabled = NO;
+        [self advanceStreamAttemptGeneration];
+#endif
+
         UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];
@@ -1772,43 +2572,95 @@ static BOOL StreamHasTextResponder(UIView *view) {
 }
 
 - (void)rumble:(unsigned short)controllerNumber lowFreqMotor:(unsigned short)lowFreqMotor highFreqMotor:(unsigned short)highFreqMotor {
+    [self rumble:controllerNumber
+    lowFreqMotor:lowFreqMotor
+   highFreqMotor:highFreqMotor
+   forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)rumble:(unsigned short)controllerNumber
+  lowFreqMotor:(unsigned short)lowFreqMotor
+ highFreqMotor:(unsigned short)highFreqMotor
+ forGeneration:(NSUInteger)generation {
+    if (![self isStreamAttemptGenerationCurrent:generation]) {
+        return;
+    }
     Log(LOG_I, @"Rumble on gamepad %d: %04x %04x", controllerNumber, lowFreqMotor, highFreqMotor);
-    
+
     [_controllerSupport rumble:controllerNumber lowFreqMotor:lowFreqMotor highFreqMotor:highFreqMotor];
 }
 
-- (void) rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger {
+- (void)rumbleTriggers:(uint16_t)controllerNumber leftTrigger:(uint16_t)leftTrigger rightTrigger:(uint16_t)rightTrigger {
+    [self rumbleTriggers:controllerNumber
+             leftTrigger:leftTrigger
+            rightTrigger:rightTrigger
+           forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)rumbleTriggers:(uint16_t)controllerNumber
+           leftTrigger:(uint16_t)leftTrigger
+          rightTrigger:(uint16_t)rightTrigger
+         forGeneration:(NSUInteger)generation {
+    if (![self isStreamAttemptGenerationCurrent:generation]) {
+        return;
+    }
     Log(LOG_I, @"Trigger rumble on gamepad %d: %04x %04x", controllerNumber, leftTrigger, rightTrigger);
-    
+
     [_controllerSupport rumbleTriggers:controllerNumber leftTrigger:leftTrigger rightTrigger:rightTrigger];
 }
 
-- (void) setMotionEventState:(uint16_t)controllerNumber motionType:(uint8_t)motionType reportRateHz:(uint16_t)reportRateHz {
+- (void)setMotionEventState:(uint16_t)controllerNumber motionType:(uint8_t)motionType reportRateHz:(uint16_t)reportRateHz {
+    [self setMotionEventState:controllerNumber
+                   motionType:motionType
+                 reportRateHz:reportRateHz
+                forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)setMotionEventState:(uint16_t)controllerNumber
+                 motionType:(uint8_t)motionType
+               reportRateHz:(uint16_t)reportRateHz
+              forGeneration:(NSUInteger)generation {
+    if (![self isStreamAttemptGenerationCurrent:generation]) {
+        return;
+    }
     Log(LOG_I, @"Set motion state on gamepad %d: %02x %u Hz", controllerNumber, motionType, reportRateHz);
-    
+
     [_controllerSupport setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
 }
 
-- (void) setControllerLed:(uint16_t)controllerNumber r:(uint8_t)r g:(uint8_t)g b:(uint8_t)b {
+- (void)setControllerLed:(uint16_t)controllerNumber r:(uint8_t)r g:(uint8_t)g b:(uint8_t)b {
+    [self setControllerLed:controllerNumber r:r g:g b:b forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)setControllerLed:(uint16_t)controllerNumber r:(uint8_t)r g:(uint8_t)g b:(uint8_t)b forGeneration:(NSUInteger)generation {
+    if (![self isStreamAttemptGenerationCurrent:generation]) {
+        return;
+    }
     Log(LOG_I, @"Set controller LED on gamepad %d: l%02x%02x%02x", controllerNumber, r, g, b);
-    
+
     [_controllerSupport setControllerLed:controllerNumber r:r g:g b:b];
 }
 
 - (void)connectionStatusUpdate:(int)status {
+    [self connectionStatusUpdate:status forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)connectionStatusUpdate:(int)status forGeneration:(NSUInteger)generation {
     Log(LOG_W, @"Connection status update: %d", status);
 
-    // The stats overlay takes precedence over these warnings
-    if (_statsUpdateTimer != nil) {
-        return;
-    }
-    
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isStreamAttemptGenerationCurrent:generation]) {
+            return;
+        }
+        // The stats overlay takes precedence over these warnings
+        if (self->_statsUpdateTimer != nil) {
+            return;
+        }
         switch (status) {
             case CONN_STATUS_OKAY:
                 [self updateOverlayText:nil];
                 break;
-                
+
             case CONN_STATUS_POOR:
                 if (self->_streamConfig.bitRate > 5000) {
                     [self updateOverlayText:@"Slow connection to PC\nReduce your bitrate"];
@@ -1826,18 +2678,18 @@ static BOOL StreamHasTextResponder(UIView *view) {
     if (@available(tvOS 11.2, *)) {
         UIWindow* window = [[[UIApplication sharedApplication] delegate] window];
         AVDisplayManager* displayManager = [window avDisplayManager];
-        
+
         // This logic comes from Kodi and MrMC
         if (streamActive) {
             int dynamicRange;
-            
+
             if (LiGetCurrentHostDisplayHdrMode()) {
                 dynamicRange = 2; // HDR10
             }
             else {
                 dynamicRange = 0; // SDR
             }
-            
+
             AVDisplayCriteria* displayCriteria = [[AVDisplayCriteria alloc] initWithRefreshRate:[_settings.framerate floatValue]
                                                                               videoDynamicRange:dynamicRange];
             displayManager.preferredDisplayCriteria = displayCriteria;
@@ -1850,19 +2702,48 @@ static BOOL StreamHasTextResponder(UIView *view) {
 #endif
 }
 
-- (void) setHdrMode:(bool)enabled {
+- (void)setHdrMode:(bool)enabled {
+    [self setHdrMode:enabled forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)setHdrMode:(bool)enabled forGeneration:(NSUInteger)generation {
     Log(LOG_I, @"HDR is now: %s", enabled ? "active" : "inactive");
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (![self isStreamAttemptGenerationCurrent:generation]) {
+            return;
+        }
         [self updatePreferredDisplayMode:YES];
     });
 }
 
-- (void) videoContentShown {
+- (void)videoContentShown {
+    [self videoContentShownForGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)videoContentShownForGeneration:(NSUInteger)generation {
+    if (![self isStreamAttemptGenerationCurrent:generation]) {
+        return;
+    }
     [_spinner stopAnimating];
     [self.view setBackgroundColor:[UIColor blackColor]];
+#if !TARGET_OS_TV
+    SLStreamBackgroundState state = _backgroundStateMachine.state;
+    if (state == SLStreamBackgroundStateActive ||
+        state == SLStreamBackgroundStateConnecting ||
+        state == SLStreamBackgroundStateResuming) {
+        [self hideResumeOverlay];
+    }
+#endif
 }
 
 - (void)videoSizeChangedWithWidth:(int)width height:(int)height {
+    [self videoSizeChangedWithWidth:width height:height forGeneration:[self currentStreamAttemptGeneration]];
+}
+
+- (void)videoSizeChangedWithWidth:(int)width height:(int)height forGeneration:(NSUInteger)generation {
+    if (![self isStreamAttemptGenerationCurrent:generation]) {
+        return;
+    }
     self.streamConfig.width = width;
     self.streamConfig.height = height;
     [_streamView updateVideoWidth:width height:height];

@@ -17,8 +17,10 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     private final Context context;
     private final boolean enableAudioFx;
+    private final Object trackLock = new Object();
 
     private AudioTrack track;
+    private volatile boolean paused = false;
 
     public AndroidAudioRenderer(Context context, boolean enableAudioFx) {
         this.context = context;
@@ -159,8 +161,16 @@ public class AndroidAudioRenderer implements AudioRenderer {
             }
 
             try {
-                track = createAudioTrack(channelConfig, sampleRate, bufferSize, lowLatency);
-                track.play();
+                AudioTrack created = createAudioTrack(channelConfig, sampleRate, bufferSize, lowLatency);
+                synchronized (trackLock) {
+                    track = created;
+                    if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                        throw new IllegalStateException("AudioTrack failed to initialize (state=" + track.getState() + ")");
+                    }
+                    if (!paused) {
+                        track.play();
+                    }
+                }
 
                 // Successfully created working AudioTrack. We're done here.
                 LimeLog.info("Audio track configuration: "+bufferSize+" "+lowLatency);
@@ -168,31 +178,94 @@ public class AndroidAudioRenderer implements AudioRenderer {
             } catch (Exception e) {
                 // Try to release the AudioTrack if we got far enough
                 e.printStackTrace();
-                try {
-                    if (track != null) {
-                        track.release();
-                        track = null;
-                    }
-                } catch (Exception ignored) {}
+                synchronized (trackLock) {
+                    try {
+                        if (track != null) {
+                            track.release();
+                            track = null;
+                        }
+                    } catch (Exception ignored) {}
+                }
             }
         }
 
-        if (track == null) {
-            // Couldn't create any audio track for playback
-            return -2;
+        synchronized (trackLock) {
+            if (track == null) {
+                // Couldn't create any audio track for playback
+                return -2;
+            }
         }
 
         return 0;
     }
 
+    public boolean isPaused() {
+        return paused;
+    }
+
+    /**
+     * Thread-safely pauses local {@link AudioTrack} playback and drops incoming PCM samples
+     * while backgrounded so zero audio leaks during Tier 1 background grace.
+     */
+    public void pausePlayback() {
+        paused = true;
+        synchronized (trackLock) {
+            if (track != null && track.getState() == AudioTrack.STATE_INITIALIZED) {
+                try {
+                    if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+                        track.pause();
+                    }
+                    track.flush();
+                } catch (IllegalStateException e) {
+                    LimeLog.warning("AudioTrack pausePlayback ignored: " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    /**
+     * Thread-safely resumes {@link AudioTrack} playback after {@link #pausePlayback()}.
+     */
+    public void resumePlayback() {
+        synchronized (trackLock) {
+            paused = false;
+            if (track != null) {
+                try {
+                    if (track.getState() == AudioTrack.STATE_INITIALIZED
+                            && track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+                        track.play();
+                    }
+                } catch (IllegalStateException e) {
+                    LimeLog.warning("AudioTrack resumePlayback ignored: " + e.getMessage());
+                }
+            }
+        }
+    }
+
     @Override
     public void playDecodedAudio(short[] audioData) {
+        if (paused) {
+            return;
+        }
+        AudioTrack activeTrack;
+        synchronized (trackLock) {
+            if (paused || track == null) {
+                return;
+            }
+            activeTrack = track;
+        }
         // Only queue up to 40 ms of pending audio data in addition to what AudioTrack is buffering for us.
         if (MoonBridge.getPendingAudioDuration() < 40) {
             // This will block until the write is completed. That can cause a backlog
             // of pending audio data, so we do the above check to be able to bound
             // latency at 40 ms in that situation.
-            track.write(audioData, 0, audioData.length);
+            try {
+                activeTrack.write(audioData, 0, audioData.length);
+            } catch (IllegalStateException e) {
+                if (!paused) {
+                    LimeLog.warning("AudioTrack write failed: " + e.getMessage());
+                }
+            }
         }
         else {
             LimeLog.info("Too much pending audio data: " + MoonBridge.getPendingAudioDuration() +" ms");
@@ -202,9 +275,16 @@ public class AndroidAudioRenderer implements AudioRenderer {
     @Override
     public void start() {
         if (enableAudioFx) {
+            int sessionId;
+            synchronized (trackLock) {
+                if (track == null) {
+                    return;
+                }
+                sessionId = track.getAudioSessionId();
+            }
             // Open an audio effect control session to allow equalizers to apply audio effects
             Intent i = new Intent(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION);
-            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, track.getAudioSessionId());
+            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId);
             i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
             i.putExtra(AudioEffect.EXTRA_CONTENT_TYPE, AudioEffect.CONTENT_TYPE_GAME);
             context.sendBroadcast(i);
@@ -214,9 +294,16 @@ public class AndroidAudioRenderer implements AudioRenderer {
     @Override
     public void stop() {
         if (enableAudioFx) {
+            int sessionId;
+            synchronized (trackLock) {
+                if (track == null) {
+                    return;
+                }
+                sessionId = track.getAudioSessionId();
+            }
             // Close our audio effect control session when we're stopping
             Intent i = new Intent(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION);
-            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, track.getAudioSessionId());
+            i.putExtra(AudioEffect.EXTRA_AUDIO_SESSION, sessionId);
             i.putExtra(AudioEffect.EXTRA_PACKAGE_NAME, context.getPackageName());
             context.sendBroadcast(i);
         }
@@ -224,10 +311,17 @@ public class AndroidAudioRenderer implements AudioRenderer {
 
     @Override
     public void cleanup() {
-        // Immediately drop all pending data
-        track.pause();
-        track.flush();
-
-        track.release();
+        synchronized (trackLock) {
+            if (track != null) {
+                // Immediately drop all pending data
+                try {
+                    track.pause();
+                    track.flush();
+                    track.release();
+                } catch (IllegalStateException ignored) {
+                }
+                track = null;
+            }
+        }
     }
 }

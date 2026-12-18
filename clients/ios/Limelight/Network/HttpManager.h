@@ -36,6 +36,7 @@
 - (NSURLRequest*) newQuitAppRequest;
 - (NSURLRequest*) newAppAssetRequestWithAppId:(NSString*)appId;
 - (void) executeRequestSynchronously:(HttpRequest*)request;
+- (void) cancelActiveRequests;
 - (NSURL *)fileTransferBaseURL;
 - (NSURLSession *)newFileTransferSession;
 - (NSURL *)clipboardBaseURL;

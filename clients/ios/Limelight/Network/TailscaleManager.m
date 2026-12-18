@@ -2,8 +2,10 @@
 #import "SLNetworkRouter.h"
 #import "TemporaryHost.h"
 #import "Utils.h"
+#if TARGET_OS_IOS || TARGET_OS_TV
 #import <UIKit/UIKit.h>
-#if !TARGET_OS_TV
+#endif
+#if TARGET_OS_IOS
 #import <Network/Network.h>
 #endif
 
@@ -79,7 +81,9 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     BOOL _isRecovering;
     BOOL _needsRecovery;
     BOOL _inBackground;
-#if !TARGET_OS_TV
+    NSUInteger _streamBackgroundGraceCount;
+    BOOL _deferredBackgroundSuspend;
+#if TARGET_OS_IOS
     nw_path_monitor_t _pathMonitor;
     dispatch_queue_t _pathMonitorQueue;
     NSString *_lastPathSignature;
@@ -128,6 +132,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         _lastActiveTargetIP = savedIP.length > 0 ? [savedIP copy] : nil;
 
         if (enableSystemObservers) {
+#if TARGET_OS_IOS || TARGET_OS_TV
             [NSNotificationCenter.defaultCenter addObserver:self
                                                    selector:@selector(handleDidEnterBackground)
                                                        name:UIApplicationDidEnterBackgroundNotification
@@ -140,7 +145,8 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
                                                    selector:@selector(handleDidBecomeActive)
                                                        name:UIApplicationDidBecomeActiveNotification
                                                      object:nil];
-#if !TARGET_OS_TV
+#endif
+#if TARGET_OS_IOS
             [self startPathMonitor];
 #endif
         }
@@ -154,7 +160,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         dispatch_block_cancel(_graceExpiryBlock);
         _graceExpiryBlock = nil;
     }
-#if !TARGET_OS_TV
+#if TARGET_OS_IOS
     if (_pendingPathRecoveryBlock != nil) {
         dispatch_block_cancel(_pendingPathRecoveryBlock);
         _pendingPathRecoveryBlock = nil;
@@ -166,7 +172,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
 #endif
 }
 
-#if !TARGET_OS_TV
+#if TARGET_OS_IOS
 - (void)startPathMonitor {
     _pathMonitorQueue = dispatch_queue_create("SideLantern.TailscalePathMonitor", DISPATCH_QUEUE_SERIAL);
     _pathMonitor = nw_path_monitor_create();
@@ -952,14 +958,44 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
 }
 #endif
 
+- (BOOL)isStreamBackgroundGraceActive {
+    @synchronized(self) {
+        return _streamBackgroundGraceCount > 0;
+    }
+}
+
+- (void)beginStreamBackgroundGrace {
+    @synchronized(self) {
+        _streamBackgroundGraceCount++;
+    }
+}
+
+- (void)endStreamBackgroundGraceWithStillInBackground:(BOOL)stillInBackground {
+    @synchronized(self) {
+        if (_streamBackgroundGraceCount > 0) {
+            _streamBackgroundGraceCount--;
+        }
+        if (_streamBackgroundGraceCount == 0) {
+            if (stillInBackground && (_deferredBackgroundSuspend || _inBackground) && _enabled) {
+                _needsRecovery = YES;
+            }
+            _deferredBackgroundSuspend = NO;
+        }
+    }
+}
+
 - (void)handleDidEnterBackground {
     @synchronized(self) {
         _inBackground = YES;
         _backgroundedAt = [NSDate date];
         if (_enabled) {
-            _needsRecovery = YES;
+            if (_streamBackgroundGraceCount > 0) {
+                _deferredBackgroundSuspend = YES;
+            } else {
+                _needsRecovery = YES;
+            }
         }
-#if !TARGET_OS_TV
+#if TARGET_OS_IOS
         if (_pendingPathRecoveryBlock != nil) {
             dispatch_block_cancel(_pendingPathRecoveryBlock);
             _pendingPathRecoveryBlock = nil;
@@ -972,6 +1008,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     BOOL shouldRecover = NO;
     @synchronized(self) {
         _inBackground = NO;
+        _deferredBackgroundSuspend = NO;
         shouldRecover = _enabled && _needsRecovery;
     }
     if (!self.enabled) {
@@ -994,6 +1031,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     BOOL shouldRecover = NO;
     @synchronized(self) {
         _inBackground = NO;
+        _deferredBackgroundSuspend = NO;
         shouldRecover = _enabled && _needsRecovery;
     }
     if (shouldRecover) {
@@ -1013,6 +1051,7 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
         _enabled = enabled;
         if (!enabled) {
             _needsRecovery = NO;
+            _deferredBackgroundSuspend = NO;
             [self clearDirectGraceWindowLocked];
         }
     }
@@ -1655,9 +1694,11 @@ static NSString *TailscaleNormalizedHostName(NSString * _Nullable name) {
     if (url == nil) {
         return NO;
     }
+#if TARGET_OS_IOS || TARGET_OS_TV
     dispatch_async(dispatch_get_main_queue(), ^{
         [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
     });
+#endif
     return YES;
 }
 

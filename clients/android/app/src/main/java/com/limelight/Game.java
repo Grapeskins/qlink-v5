@@ -21,6 +21,7 @@ import com.limelight.binding.video.CrashListener;
 import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.binding.video.PerfOverlayListener;
+import com.limelight.easytier.EasyTierManager;
 import com.limelight.network.MeshProvider;
 import com.limelight.network.MeshRoute;
 import com.limelight.network.NetworkRouter;
@@ -28,6 +29,7 @@ import com.limelight.nvstream.ClipboardSyncManager;
 import com.limelight.nvstream.ManualVideoController;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.NvConnectionListener;
+import com.limelight.nvstream.StreamBackgroundStateMachine;
 import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.ManualVideoSettings;
@@ -42,6 +44,7 @@ import com.limelight.preferences.AppLanguageManager;
 import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.tailscale.TailscaleFastP2pHelper;
+import com.limelight.tailscale.TailscaleManager;
 import com.limelight.ui.GameGestures;
 import com.limelight.ui.ImeProxyView;
 import com.limelight.ui.KeyboardShortcutBar;
@@ -72,6 +75,7 @@ import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Color;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.hardware.input.InputManager;
@@ -104,7 +108,10 @@ import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -117,6 +124,7 @@ import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -182,6 +190,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private TextView performanceOverlayView;
 
     private MediaCodecDecoderRenderer decoderRenderer;
+    private AndroidAudioRenderer audioRenderer;
     private boolean reportedCrash;
 
     private WifiManager.WifiLock highPerfWifiLock;
@@ -222,12 +231,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // SideLantern connection metadata & live controls
     private String hostAddress;
     private int hostPort;
+    private int hostHttpsPort = 0;
     private String hostUniqueId;
     private String hostPlatform;
     private String hostPcUuid;
+    private String hostSideLanternMode = StreamModesResponse.MODE_PRIMARY;
+    private boolean hostResumeAnySession = false;
     private String remoteTargetIp = "";
     private boolean isRemoteRoute = false;
     private X509Certificate hostServerCert;
+    private boolean willStreamHdr = false;
+    private String glRendererName;
+    private float cachedDisplayRefreshRate = 60f;
+    private int cachedChosenFrameRate = 60;
+    private int cachedSupportedVideoFormats = MoonBridge.VIDEO_FORMAT_H264;
+    private int cachedGamepadMask = 0;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ManualVideoController manualVideoController;
     private ExecutorService manualVideoExecutor;
@@ -236,12 +254,28 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private ClipboardManager.OnPrimaryClipChangedListener primaryClipChangedListener;
     private boolean clipboardSyncPendingStart = false;
     private boolean applyingRemoteClipboard = false;
+    private String savedLocalClipboardHash = null;
     private final Runnable clipboardSyncDeferredStartRunnable = () -> {
         if (clipboardSyncPendingStart && connected && clipboardSyncManager != null) {
             clipboardSyncPendingStart = false;
-            clipboardSyncManager.start();
+            startClipboardSyncManagerWithBaseline();
         }
     };
+
+    // Two-tier background continuity & serialized auto-resume state
+    private final StreamBackgroundStateMachine backgroundStateMachine = new StreamBackgroundStateMachine();
+    private SurfaceHolder activeSurfaceHolder = null;
+    private boolean pendingGraceMediaResume = false;
+    private boolean pendingAutoResumeLaunch = false;
+    private boolean restoreInputGrabOnGraceResume = false;
+    private String pendingResumeErrorMessage = null;
+    private volatile int connectionGeneration = 0;
+    private final Runnable graceTimeoutRunnable = this::onBackgroundGraceTimeout;
+    private FrameLayout resumeOverlayContainer;
+    private ProgressBar resumeOverlayProgress;
+    private TextView resumeOverlayStatusText;
+    private Button resumeOverlayRetryButton;
+    private Button resumeOverlayExitButton;
     private final AtomicBoolean connectionLaunchCancelled = new AtomicBoolean(false);
     private final TailscaleFastP2pHelper.RelayBitrateSession relayBitrateSession =
             new TailscaleFastP2pHelper.RelayBitrateSession();
@@ -408,59 +442,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             e.printStackTrace();
         }
 
-        appName = Game.this.getIntent().getStringExtra(EXTRA_APP_NAME);
-        pcName = Game.this.getIntent().getStringExtra(EXTRA_PC_NAME);
-
-        String host = Game.this.getIntent().getStringExtra(EXTRA_HOST);
-        int port = Game.this.getIntent().getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
-        int httpsPort = Game.this.getIntent().getIntExtra(EXTRA_HTTPS_PORT, 0); // 0 is treated as unknown
-        int appId = Game.this.getIntent().getIntExtra(EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID);
-        String uniqueId = Game.this.getIntent().getStringExtra(EXTRA_UNIQUEID);
-        String pcUuid = Game.this.getIntent().getStringExtra(EXTRA_PC_UUID);
-        boolean appSupportsHdr = Game.this.getIntent().getBooleanExtra(EXTRA_APP_HDR, false);
-        byte[] derCertData = Game.this.getIntent().getByteArrayExtra(EXTRA_SERVER_CERT);
-        String sideLanternMode = Game.this.getIntent().getStringExtra(EXTRA_SIDELANTERN_MODE);
-        if (sideLanternMode == null || sideLanternMode.isEmpty()) {
-            sideLanternMode = StreamModesResponse.MODE_PRIMARY;
-        }
-        boolean resumeAnySession = Game.this.getIntent().getBooleanExtra(EXTRA_RESUME_ANY_SESSION, false);
-        hostPlatform = Game.this.getIntent().getStringExtra(EXTRA_HOST_PLATFORM);
-        boolean explicitRemoteRoute = Game.this.getIntent().getBooleanExtra(EXTRA_IS_REMOTE_ROUTE, false);
-        NetworkRouter networkRouter = NetworkRouter.getInstance(this);
-        isRemoteRoute = NetHelper.isRemoteRoute(this, host, pcUuid, explicitRemoteRoute);
-
-        hostAddress = host;
-        hostPort = port;
-        hostUniqueId = uniqueId;
-        hostPcUuid = pcUuid;
-        if (isRemoteRoute) {
-            remoteTargetIp = networkRouter.resolveTargetIpForHost(pcUuid, host);
-        }
-
-        app = new NvApp(appName != null ? appName : "app", appId, appSupportsHdr);
-
-        X509Certificate serverCert = null;
-        try {
-            if (derCertData != null) {
-                serverCert = (X509Certificate) CertificateFactory.getInstance("X.509")
-                        .generateCertificate(new ByteArrayInputStream(derCertData));
-            }
-        } catch (CertificateException e) {
-            e.printStackTrace();
-        }
-        hostServerCert = serverCert;
-
-        if (appId == StreamConfiguration.INVALID_APP_ID) {
+        if (!applyIntentTargetMetadata(Game.this.getIntent())) {
             finish();
             return;
         }
 
         // Initialize the MediaCodec helper before creating the decoder
         GlPreferences glPrefs = GlPreferences.readPreferences(this);
-        MediaCodecHelper.initialize(this, glPrefs.glRenderer);
+        glRendererName = glPrefs.glRenderer;
+        MediaCodecHelper.initialize(this, glRendererName);
 
         // Check if the user has enabled HDR
-        boolean willStreamHdr = false;
+        boolean requestedHdr = false;
         if (prefConfig.enableHdr) {
             // Start our HDR checklist
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -472,13 +465,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     // getHdrCapabilities() returns null on Lenovo Lenovo Mirage Solo (vega), Android 8.0
                     for (int hdrType : hdrCaps.getSupportedHdrTypes()) {
                         if (hdrType == Display.HdrCapabilities.HDR_TYPE_HDR10) {
-                            willStreamHdr = true;
+                            requestedHdr = true;
                             break;
                         }
                     }
                 }
 
-                if (!willStreamHdr) {
+                if (!requestedHdr) {
                     // Nope, no HDR for us :(
                     Toast.makeText(this, "Display does not support HDR10", Toast.LENGTH_LONG).show();
                 }
@@ -493,25 +486,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             performanceOverlayView.setVisibility(View.VISIBLE);
         }
 
-        decoderRenderer = new MediaCodecDecoderRenderer(
-                this,
-                prefConfig,
-                new CrashListener() {
-                    @Override
-                    public void notifyCrash(Exception e) {
-                        // The MediaCodec instance is going down due to a crash
-                        // let's tell the user something when they open the app again
-
-                        // We must use commit because the app will crash when we return from this function
-                        tombstonePrefs.edit().putInt("CrashCount", tombstonePrefs.getInt("CrashCount", 0) + 1).commit();
-                        reportedCrash = true;
-                    }
-                },
-                tombstonePrefs.getInt("CrashCount", 0),
-                connMgr.isActiveNetworkMetered(),
-                willStreamHdr,
-                glPrefs.glRenderer,
-                this);
+        willStreamHdr = requestedHdr;
+        decoderRenderer = createDecoderRenderer(willStreamHdr);
 
         // Don't stream HDR if the decoder can't support it
         if (willStreamHdr && !decoderRenderer.isHevcMain10Hdr10Supported() && !decoderRenderer.isAv1Main10Supported()) {
@@ -582,43 +558,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
         }
 
+        cachedSupportedVideoFormats = supportedVideoFormats;
+        cachedGamepadMask = gamepadMask;
+        cachedDisplayRefreshRate = displayRefreshRate;
+        cachedChosenFrameRate = chosenFrameRate;
+
         relayBitrateSession.initSessionBitrate(NetHelper.selectBitrateKbps(
                 isRemoteRoute, prefConfig.bitrate, prefConfig.remoteBitrate));
         int activeBitrateKbps = getActiveBitrateKbps();
         LimeLog.info("Starting stream route=" + (isRemoteRoute ? "remote" : "lan")
                 + " bitrate=" + activeBitrateKbps + " kbps");
 
-        StreamConfiguration config = new StreamConfiguration.Builder()
-                .setResolution(prefConfig.width, prefConfig.height)
-                .setLaunchRefreshRate(prefConfig.fps)
-                .setRefreshRate(chosenFrameRate)
-                .setApp(app)
-                .setBitrate(activeBitrateKbps)
-                .setEnableSops(prefConfig.enableSops)
-                .enableLocalAudioPlayback(prefConfig.playHostAudio)
-                .setMaxPacketSize(NetHelper.maxPacketSizeForRoute(isRemoteRoute))
-                .setRemoteConfiguration(isRemoteRoute
-                        ? StreamConfiguration.STREAM_CFG_REMOTE
-                        : StreamConfiguration.STREAM_CFG_AUTO)
-                .setSupportedVideoFormats(supportedVideoFormats)
-                .setAttachedGamepadMask(gamepadMask)
-                .setClientRefreshRateX100((int)(displayRefreshRate * 100))
-                .setAudioConfiguration(prefConfig.audioConfiguration)
-                .setColorSpace(decoderRenderer.getPreferredColorSpace())
-                .setColorRange(decoderRenderer.getPreferredColorRange())
-                .setPersistGamepadsAfterDisconnect(!prefConfig.multiController)
-                .setSideLanternMode(sideLanternMode)
-                .setResumeAnyRunningSession(resumeAnySession)
-                .build();
-
-        decoderRenderer.setVideoSizeListener((newWidth, newHeight) ->
-                runOnUiThread(() -> onDecoderVideoSizeChanged(newWidth, newHeight)));
+        StreamConfiguration config = buildStreamConfiguration(activeBitrateKbps);
 
         // Initialize the connection
-        conn = new NvConnection(getApplicationContext(),
-                new ComputerDetails.AddressTuple(host, port),
-                httpsPort, uniqueId, config,
-                PlatformBinding.getCryptoProvider(this), serverCert);
+        conn = createNvConnection(config);
         controllerHandler = new ControllerHandler(this, conn, this, prefConfig);
         keyboardTranslator = new KeyboardTranslator();
 
@@ -907,7 +861,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             if (clipboardSyncPendingStart) {
                 clipboardSyncPendingStart = false;
                 mainHandler.removeCallbacks(clipboardSyncDeferredStartRunnable);
-                clipboardSyncManager.start();
+                startClipboardSyncManagerWithBaseline();
             } else {
                 clipboardSyncManager.onWindowFocusGained();
             }
@@ -916,6 +870,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void onBackPressed() {
+        if (resumeOverlayContainer != null && resumeOverlayContainer.getVisibility() == View.VISIBLE) {
+            exitStreamSession();
+            return;
+        }
         if (gamepadLayoutEditorOverlay != null && gamepadLayoutEditorOverlay.isOpen()) {
             gamepadLayoutEditorOverlay.cancelAndClose();
             return;
@@ -1212,9 +1170,100 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         hideSystemUi(50);
     }
 
+    private boolean isInPictureInPictureModeCompat() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent == null) {
+            return;
+        }
+
+        String newHost = intent.getStringExtra(EXTRA_HOST);
+        int newAppId = intent.getIntExtra(EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID);
+        if (newHost == null || newHost.isEmpty() || newAppId == StreamConfiguration.INVALID_APP_ID) {
+            // Task brought to front without explicit stream launch extras; let normal lifecycle resume.
+            return;
+        }
+
+        String newPcUuid = intent.getStringExtra(EXTRA_PC_UUID);
+        int newPort = intent.getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
+        String newMode = intent.getStringExtra(EXTRA_SIDELANTERN_MODE);
+        int currentAppId = app != null ? app.getAppId() : StreamConfiguration.INVALID_APP_ID;
+
+        setIntent(intent);
+
+        if (isSameStreamTarget(hostPcUuid, hostAddress, hostPort, currentAppId, hostSideLanternMode,
+                newPcUuid, newHost, newPort, newAppId, newMode)) {
+            mainHandler.removeCallbacks(graceTimeoutRunnable);
+            StreamBackgroundStateMachine.Action action = backgroundStateMachine.onExplicitRelaunchSameTarget();
+            if (action == StreamBackgroundStateMachine.Action.START_AUTO_RESUME
+                    || action == StreamBackgroundStateMachine.Action.WAIT_FOR_STOP_THEN_RESUME
+                    || action == StreamBackgroundStateMachine.Action.RESUME_FROM_GRACE
+                    || action == StreamBackgroundStateMachine.Action.STOP_CONNECTION) {
+                handleForegroundReturnAction(action);
+            }
+            return;
+        }
+
+        LimeLog.info("onNewIntent targeting different stream (" + newHost + ", appId=" + newAppId
+                + "); switching cleanly");
+        mainHandler.removeCallbacks(graceTimeoutRunnable);
+        endOverlayBackgroundGrace(false);
+        pendingGraceMediaResume = false;
+        pendingAutoResumeLaunch = false;
+        restoreInputGrabOnGraceResume = false;
+        savedLocalClipboardHash = null;
+        displayedFailureDialog = false;
+
+        if (!applyIntentTargetMetadata(intent)) {
+            return;
+        }
+        relayBitrateSession.initSessionBitrate(NetHelper.selectBitrateKbps(
+                isRemoteRoute, prefConfig.bitrate, prefConfig.remoteBitrate));
+        if (sidebarOverlay != null) {
+            sidebarOverlay.setHostPlatform(hostPlatform);
+        }
+        updatePipAutoEnter();
+
+        StreamBackgroundStateMachine.Action action = backgroundStateMachine.onSwitchTarget();
+        if (action == StreamBackgroundStateMachine.Action.STOP_CONNECTION) {
+            showResumeOverlayReconnecting();
+            stopConnectionForBackgroundSuspend();
+        } else if (action == StreamBackgroundStateMachine.Action.WAIT_FOR_STOP_THEN_RESUME
+                || action == StreamBackgroundStateMachine.Action.START_AUTO_RESUME) {
+            handleForegroundReturnAction(action);
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+
+        StreamBackgroundStateMachine.State prevState = backgroundStateMachine.getState();
+        if (prevState == StreamBackgroundStateMachine.State.BACKGROUND_GRACE
+                || prevState == StreamBackgroundStateMachine.State.BACKGROUND_STOPPING
+                || prevState == StreamBackgroundStateMachine.State.BACKGROUND_SUSPENDED
+                || prevState == StreamBackgroundStateMachine.State.ERROR_OVERLAY) {
+            mainHandler.removeCallbacks(graceTimeoutRunnable);
+            StreamBackgroundStateMachine.Action action = backgroundStateMachine.onEnterForeground();
+            handleForegroundReturnAction(action);
+        }
+    }
+
     @Override
     protected void onDestroy() {
         super.onDestroy();
+
+        mainHandler.removeCallbacks(graceTimeoutRunnable);
+        endOverlayBackgroundGrace(false);
+        backgroundStateMachine.onUserExit();
+
+        if (conn != null && (connecting || connected)) {
+            stopConnection();
+        }
 
         if (controllerHandler != null) {
             controllerHandler.destroy();
@@ -1256,9 +1305,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     protected void onResume() {
         super.onResume();
-        startDirectUpgradeObservationIfNeeded();
-        if (clipboardSyncManager != null) {
-            clipboardSyncManager.resume();
+        if (backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.ACTIVE) {
+            startDirectUpgradeObservationIfNeeded();
+            if (clipboardSyncManager != null) {
+                clipboardSyncManager.resume();
+            }
         }
     }
 
@@ -1283,74 +1334,145 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     protected void onStop() {
-        super.onStop();
+        boolean realExit = isFinishing()
+                || isChangingConfigurations()
+                || isInPictureInPictureModeCompat()
+                || backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.EXITING;
 
+        if (realExit) {
+            mainHandler.removeCallbacks(graceTimeoutRunnable);
+            endOverlayBackgroundGrace(false);
+            backgroundStateMachine.onUserExit();
+            super.onStop();
+
+            SpinnerDialog.closeDialogs(this);
+            Dialog.closeDialogs();
+
+            if (virtualController != null) {
+                virtualController.hide();
+            }
+
+            if (conn != null) {
+                int videoFormat = decoderRenderer != null ? decoderRenderer.getActiveVideoFormat() : 0;
+
+                displayedFailureDialog = true;
+                stopConnection();
+
+                if (prefConfig.enableLatencyToast && decoderRenderer != null) {
+                    int averageEndToEndLat = decoderRenderer.getAverageEndToEndLatency();
+                    int averageDecoderLat = decoderRenderer.getAverageDecoderLatency();
+                    String message = null;
+                    if (averageEndToEndLat > 0) {
+                        message = getResources().getString(R.string.conn_client_latency)+" "+averageEndToEndLat+" ms";
+                        if (averageDecoderLat > 0) {
+                            message += " ("+getResources().getString(R.string.conn_client_latency_hw)+" "+averageDecoderLat+" ms)";
+                        }
+                    }
+                    else if (averageDecoderLat > 0) {
+                        message = getResources().getString(R.string.conn_hardware_latency)+" "+averageDecoderLat+" ms";
+                    }
+
+                    // Add the video codec to the post-stream toast
+                    if (message != null) {
+                        message += " [";
+
+                        if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H264) != 0) {
+                            message += "H.264";
+                        }
+                        else if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H265) != 0) {
+                            message += "HEVC";
+                        }
+                        else if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0) {
+                            message += "AV1";
+                        }
+                        else {
+                            message += "UNKNOWN";
+                        }
+
+                        if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0) {
+                            message += " HDR";
+                        }
+
+                        message += "]";
+                    }
+
+                    if (message != null) {
+                        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                    }
+                }
+
+                // Clear the tombstone count if we terminated normally
+                if (!reportedCrash && tombstonePrefs.getInt("CrashCount", 0) != 0) {
+                    tombstonePrefs.edit()
+                            .putInt("CrashCount", 0)
+                            .putInt("LastNotifiedCrashCount", 0)
+                            .apply();
+                }
+            }
+
+            finish();
+            return;
+        }
+
+        // Two-tier background continuity: keep Activity alive, release local media/input safely.
         SpinnerDialog.closeDialogs(this);
         Dialog.closeDialogs();
-
+        cancelAllTouches();
+        resetLocalGestureState();
+        releaseLockedModifiers();
+        hideSoftKeyboard();
+        if (sidebarOverlay != null && sidebarOverlay.isOpen()) {
+            sidebarOverlay.dismiss();
+        }
         if (virtualController != null) {
+            virtualController.resetActiveTouches();
             virtualController.hide();
         }
-
-        if (conn != null) {
-            int videoFormat = decoderRenderer.getActiveVideoFormat();
-
-            displayedFailureDialog = true;
-            stopConnection();
-
-            if (prefConfig.enableLatencyToast) {
-                int averageEndToEndLat = decoderRenderer.getAverageEndToEndLatency();
-                int averageDecoderLat = decoderRenderer.getAverageDecoderLatency();
-                String message = null;
-                if (averageEndToEndLat > 0) {
-                    message = getResources().getString(R.string.conn_client_latency)+" "+averageEndToEndLat+" ms";
-                    if (averageDecoderLat > 0) {
-                        message += " ("+getResources().getString(R.string.conn_client_latency_hw)+" "+averageDecoderLat+" ms)";
-                    }
-                }
-                else if (averageDecoderLat > 0) {
-                    message = getResources().getString(R.string.conn_hardware_latency)+" "+averageDecoderLat+" ms";
-                }
-
-                // Add the video codec to the post-stream toast
-                if (message != null) {
-                    message += " [";
-
-                    if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H264) != 0) {
-                        message += "H.264";
-                    }
-                    else if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_H265) != 0) {
-                        message += "HEVC";
-                    }
-                    else if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_AV1) != 0) {
-                        message += "AV1";
-                    }
-                    else {
-                        message += "UNKNOWN";
-                    }
-
-                    if ((videoFormat & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0) {
-                        message += " HDR";
-                    }
-
-                    message += "]";
-                }
-
-                if (message != null) {
-                    Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-                }
-            }
-
-            // Clear the tombstone count if we terminated normally
-            if (!reportedCrash && tombstonePrefs.getInt("CrashCount", 0) != 0) {
-                tombstonePrefs.edit()
-                        .putInt("CrashCount", 0)
-                        .putInt("LastNotifiedCrashCount", 0)
-                        .apply();
-            }
+        if (backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.ACTIVE) {
+            restoreInputGrabOnGraceResume = grabbedInput;
+        } else {
+            restoreInputGrabOnGraceResume = false;
+        }
+        setInputGrabState(false);
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (controllerHandler != null) {
+            controllerHandler.disableSensors();
         }
 
-        finish();
+        captureLocalClipboardBaselineHash();
+        if (clipboardSyncManager != null) {
+            clipboardSyncManager.pause();
+        }
+
+        pendingGraceMediaResume = false;
+        pendingAutoResumeLaunch = false;
+
+        StreamBackgroundStateMachine.Action action = backgroundStateMachine.onEnterBackground();
+        if (action == StreamBackgroundStateMachine.Action.ENTER_BACKGROUND_GRACE) {
+            // Defer overlay background suspend BEFORE super.onStop() dispatches ActivityLifecycleCallbacks
+            beginOverlayBackgroundGrace();
+            if (audioRenderer != null) {
+                audioRenderer.pausePlayback();
+            }
+            if (decoderRenderer != null) {
+                decoderRenderer.pauseForSurfaceLoss();
+            }
+            mainHandler.removeCallbacks(graceTimeoutRunnable);
+            mainHandler.postDelayed(graceTimeoutRunnable, backgroundStateMachine.getGraceTimeoutMs());
+            LimeLog.info("Entered Tier 1 background grace (" + backgroundStateMachine.getGraceTimeoutMs() + " ms)");
+            super.onStop();
+        } else if (action == StreamBackgroundStateMachine.Action.STOP_CONNECTION) {
+            restoreInputGrabOnGraceResume = false;
+            mainHandler.removeCallbacks(graceTimeoutRunnable);
+            endOverlayBackgroundGrace(true);
+            super.onStop();
+            stopConnectionForBackgroundSuspend();
+        } else {
+            if (backgroundStateMachine.getState() != StreamBackgroundStateMachine.State.BACKGROUND_GRACE) {
+                restoreInputGrabOnGraceResume = false;
+            }
+            super.onStop();
+        }
     }
 
     private void setInputGrabState(boolean grab) {
@@ -1548,7 +1670,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // Send the right mouse button event if mouse back and forward
             // are disabled. If they are enabled, handleMotionEvent() will take
             // care of this.
-            if (!prefConfig.mouseNavButtons) {
+            if (!prefConfig.mouseNavButtons && conn != null) {
                 conn.sendMouseButtonDown(MouseButtonPacket.BUTTON_RIGHT);
             }
 
@@ -1588,7 +1710,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 // UTF-8 events don't auto-repeat on the host side.
                 int unicodeChar = event.getUnicodeChar();
                 if ((unicodeChar & KeyCharacterMap.COMBINING_ACCENT) == 0 && (unicodeChar & KeyCharacterMap.COMBINING_ACCENT_MASK) != 0) {
-                    conn.sendUtf8Text(""+(char)unicodeChar);
+                    if (conn != null) {
+                        conn.sendUtf8Text(""+(char)unicodeChar);
+                    }
                     return true;
                 }
 
@@ -1600,8 +1724,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 return true;
             }
 
-            conn.sendKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
-                    keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+            if (conn != null) {
+                conn.sendKeyboardInput(translated, KeyboardPacket.KEY_DOWN, getModifierState(event),
+                        keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+            }
         }
 
         return true;
@@ -1629,7 +1755,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // Send the right mouse button event if mouse back and forward
             // are disabled. If they are enabled, handleMotionEvent() will take
             // care of this.
-            if (!prefConfig.mouseNavButtons) {
+            if (!prefConfig.mouseNavButtons && conn != null) {
                 conn.sendMouseButtonUp(MouseButtonPacket.BUTTON_RIGHT);
             }
 
@@ -1664,8 +1790,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 return (unicodeChar & KeyCharacterMap.COMBINING_ACCENT) == 0 && (unicodeChar & KeyCharacterMap.COMBINING_ACCENT_MASK) != 0;
             }
 
-            conn.sendKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
-                    keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+            if (conn != null) {
+                conn.sendKeyboardInput(translated, KeyboardPacket.KEY_UP, getModifierState(event),
+                        keyboardTranslator.hasNormalizedMapping(event.getKeyCode(), event.getDeviceId()) ? 0 : MoonBridge.SS_KBE_FLAG_NON_NORMALIZED);
+            }
         }
 
         return true;
@@ -1685,7 +1813,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         //
         // For other cases of ACTION_MULTIPLE, we will not report those as handled so hopefully
         // they will be passed to us again as regular singular key events.
-        if (event.getKeyCode() != KeyEvent.KEYCODE_UNKNOWN || event.getCharacters() == null) {
+        if (event.getKeyCode() != KeyEvent.KEYCODE_UNKNOWN || event.getCharacters() == null || conn == null) {
             return false;
         }
 
@@ -1920,6 +2048,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private boolean trySendPenEvent(View view, MotionEvent event) {
+        if (conn == null) {
+            return false;
+        }
         byte eventType = getLiTouchTypeFromEvent(event);
         if (eventType < 0) {
             return false;
@@ -2042,8 +2173,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // Returns true if the event was consumed
     // NB: View is only present if called from a view callback
     private boolean handleMotionEvent(View view, MotionEvent event) {
-        // Pass through mouse/touch/joystick input if we're not grabbing
-        if (!grabbedInput) {
+        // Pass through mouse/touch/joystick input if we're not grabbing or connection is suspended
+        if (!grabbedInput || conn == null) {
             return false;
         }
 
@@ -2555,7 +2686,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         eventX = Math.min(Math.max(eventX, 0), streamView.getWidth());
         eventY = Math.min(Math.max(eventY, 0), streamView.getHeight());
 
-        conn.sendMousePosition((short)eventX, (short)eventY, (short)streamView.getWidth(), (short)streamView.getHeight());
+        if (conn != null) {
+            conn.sendMousePosition((short)eventX, (short)eventY, (short)streamView.getWidth(), (short)streamView.getHeight());
+        }
     }
 
     @Override
@@ -2593,6 +2726,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void stopConnection() {
+        connectionGeneration++;
         connectionLaunchCancelled.set(true);
         stopDirectUpgradeObservation(true);
         cancelAllTouches();
@@ -2606,7 +2740,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             connecting = connected = false;
             updatePipAutoEnter();
 
-            controllerHandler.stop();
+            if (controllerHandler != null) {
+                controllerHandler.stop();
+            }
 
             // Update GameManager state to indicate we're no longer in game
             UiHelper.notifyStreamEnded(this);
@@ -2616,16 +2752,38 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             // thread to keep things smooth for the UI. Inside moonlight-common,
             // we prevent another thread from starting a connection before and
             // during the process of stopping this one.
-            new Thread() {
-                public void run() {
-                    conn.stop();
-                }
-            }.start();
+            final NvConnection connToStop = conn;
+            conn = null;
+            if (connToStop != null) {
+                new Thread() {
+                    public void run() {
+                        connToStop.stop();
+                    }
+                }.start();
+            }
+        } else {
+            conn = null;
         }
     }
 
     @Override
     public void stageFailed(final String stage, final int portFlags, final int errorCode) {
+        handleStageFailedForGen(connectionGeneration, stage, portFlags, errorCode);
+    }
+
+    private void handleStageFailedForGen(final int gen, final String stage, final int portFlags, final int errorCode) {
+        if (gen != connectionGeneration) {
+            return;
+        }
+        if (backgroundStateMachine.shouldSuppressDisconnectError()) {
+            runOnUiThread(() -> {
+                if (gen == connectionGeneration) {
+                    handleBackgroundStageFailure(stage, errorCode);
+                }
+            });
+            return;
+        }
+
         // Perform a connection test if the failure could be due to a blocked port
         // This does network I/O, so don't do it on the main thread.
         final int portTestResult = MoonBridge.testClientConnectivity(ServerHelper.CONNECTION_TEST_SERVER, 443, portFlags);
@@ -2633,13 +2791,29 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (gen != connectionGeneration) {
+                    return;
+                }
                 if (spinner != null) {
                     spinner.dismiss();
                     spinner = null;
                 }
 
+                if (backgroundStateMachine.shouldSuppressDisconnectError()) {
+                    handleBackgroundStageFailure(stage, errorCode);
+                    return;
+                }
+
+                if (backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.RESUMING) {
+                    LimeLog.severe("Auto-resume stage " + stage + " failed: " + errorCode);
+                    String errText = getResources().getString(R.string.conn_error_msg) + " " + stage + " (error " + errorCode + ")";
+                    handleTier2ResumeError(errText, true);
+                    return;
+                }
+
                 if (!displayedFailureDialog) {
                     displayedFailureDialog = true;
+                    backgroundStateMachine.onUserExit();
                     LimeLog.severe(stage + " failed: " + errorCode);
 
                     // If video initialization failed and the surface is still valid, display extra information for the user
@@ -2666,6 +2840,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionTerminated(final int errorCode) {
+        handleConnectionTerminatedForGen(connectionGeneration, errorCode);
+    }
+
+    private void handleConnectionTerminatedForGen(final int gen, final int errorCode) {
+        if (gen != connectionGeneration) {
+            return;
+        }
+        if (backgroundStateMachine.shouldSuppressDisconnectError()) {
+            runOnUiThread(() -> {
+                if (gen == connectionGeneration) {
+                    handleBackgroundConnectionTerminated(errorCode);
+                }
+            });
+            return;
+        }
+
         // Perform a connection test if the failure could be due to a blocked port
         // This does network I/O, so don't do it on the main thread.
         final int portFlags = MoonBridge.getPortFlagsFromTerminationErrorCode(errorCode);
@@ -2674,6 +2864,20 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (gen != connectionGeneration) {
+                    return;
+                }
+                if (backgroundStateMachine.shouldSuppressDisconnectError()) {
+                    handleBackgroundConnectionTerminated(errorCode);
+                    return;
+                }
+
+                if (backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.RESUMING) {
+                    LimeLog.severe("Auto-resume connection terminated: " + errorCode);
+                    handleTier2ResumeError(getResources().getString(R.string.sl_bg_reconnect_failed), true);
+                    return;
+                }
+
                 // Let the display go to sleep now
                 getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -2685,6 +2889,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                 if (!displayedFailureDialog) {
                     displayedFailureDialog = true;
+                    backgroundStateMachine.onConnectionTerminated(errorCode == MoonBridge.ML_ERROR_GRACEFUL_TERMINATION);
                     LimeLog.severe("Connection terminated: " + errorCode);
                     stopConnection();
 
@@ -2779,28 +2984,54 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void connectionStarted() {
+        handleConnectionStartedForGen(connectionGeneration);
+    }
+
+    private void handleConnectionStartedForGen(final int gen) {
+        if (gen != connectionGeneration) {
+            return;
+        }
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (gen != connectionGeneration) {
+                    return;
+                }
                 if (spinner != null) {
                     spinner.dismiss();
                     spinner = null;
                 }
 
+                if (backgroundStateMachine.shouldSuppressDisconnectError()) {
+                    // Activity moved to background right as connection established; stop cleanly.
+                    return;
+                }
+
+                hideResumeOverlay();
+                backgroundStateMachine.onConnectionStarted();
+
                 connected = true;
                 connecting = false;
                 updatePipAutoEnter();
+
+                if (virtualController != null && prefConfig.onscreenController
+                        && prefConfig.touchscreenTrackpad && !isHidingOverlays) {
+                    virtualController.show();
+                    bringSideLanternOverlaysToFront();
+                }
 
                 // Hide the mouse cursor now after a short delay.
                 // Doing it before dismissing the spinner seems to be undone
                 // when the spinner gets displayed. On Android Q, even now
                 // is too early to capture. We will delay a second to allow
                 // the spinner to dismiss before capturing.
-                Handler h = new Handler();
-                h.postDelayed(new Runnable() {
+                mainHandler.postDelayed(new Runnable() {
                     @Override
                     public void run() {
-                        setInputGrabState(true);
+                        if (backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.ACTIVE
+                                && !isFinishing() && !isDestroyed()) {
+                            setInputGrabState(true);
+                        }
                     }
                 }, 500);
 
@@ -2836,6 +3067,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
+                if (backgroundStateMachine.shouldSuppressDisconnectError()) {
+                    return;
+                }
                 Toast.makeText(Game.this, message, Toast.LENGTH_LONG).show();
             }
         });
@@ -2847,6 +3081,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
+                    if (backgroundStateMachine.shouldSuppressDisconnectError()) {
+                        return;
+                    }
                     Toast.makeText(Game.this, message, Toast.LENGTH_LONG).show();
                 }
             });
@@ -2870,7 +3107,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     public void setHdrMode(boolean enabled, byte[] hdrMetadata) {
         LimeLog.info("Display HDR mode: " + (enabled ? "enabled" : "disabled"));
-        decoderRenderer.setHdrMode(enabled, hdrMetadata);
+        if (decoderRenderer != null) {
+            decoderRenderer.setHdrMode(enabled, hdrMetadata);
+        }
     }
 
     @Override
@@ -2888,43 +3127,58 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (!surfaceCreated) {
             throw new IllegalStateException("Surface changed before creation!");
         }
+        activeSurfaceHolder = holder;
 
-        if (!attemptedConnection) {
+        if (!attemptedConnection
+                && backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.CONNECTING
+                && conn != null
+                && !pendingGraceMediaResume
+                && !pendingAutoResumeLaunch
+                && !isFinishing()
+                && !isDestroyed()) {
             attemptedConnection = true;
+            connecting = true;
 
             // Update GameManager state to indicate we're "loading" while connecting
             UiHelper.notifyStreamConnecting(Game.this);
 
             decoderRenderer.setRenderTarget(holder);
-            startConnectionWithOverlayPreLaunchCheck();
+            startConnectionWithOverlayPreLaunchCheck(++connectionGeneration);
+        } else if (pendingGraceMediaResume) {
+            completeGraceMediaResume(holder);
+        } else if (pendingAutoResumeLaunch) {
+            launchTier2AutoResume(holder);
         }
     }
 
-    private void startConnectionWithOverlayPreLaunchCheck() {
+    private void startConnectionWithOverlayPreLaunchCheck(final int gen) {
+        final NvConnection targetConn = conn;
+        if (targetConn == null) {
+            return;
+        }
         connectionLaunchCancelled.set(false);
         final NetworkRouter router = NetworkRouter.getInstance(this);
         final String targetIp = remoteTargetIp;
         final MeshRoute route = router.getHostRoute(hostPcUuid);
         final MeshProvider provider = router.resolveProviderForHostTarget(hostPcUuid, targetIp);
-        final boolean isOverlayRoute = isRemoteRoute
-                && provider != null
-                && provider.isEnabled()
-                && targetIp != null && !targetIp.isEmpty()
-                && route != MeshRoute.LAN && route != MeshRoute.WAN
-                && (route.isMesh()
-                    || provider.isOverlayAddress(targetIp)
-                    || router.isOverlayAddressForHost(hostPcUuid, targetIp));
+        final boolean isOverlayRoute = isOverlayRouteForResume(
+                isRemoteRoute,
+                route,
+                provider != null && provider.isEnabled(),
+                targetIp != null && !targetIp.isEmpty() && provider != null
+                        && (provider.isOverlayAddress(targetIp)
+                            || router.isOverlayAddressForHost(hostPcUuid, targetIp)));
 
         if (!isOverlayRoute || provider == null || provider.getPhase() != MeshRoute.Phase.RUNNING) {
-            conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
-                    decoderRenderer, Game.this);
+            audioRenderer = new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx);
+            targetConn.start(audioRenderer, decoderRenderer, new GenerationConnectionListener(gen));
             return;
         }
 
         String currentMode = router.getConnectionModeForHost(hostPcUuid, targetIp);
         if (MeshRoute.MODE_DIRECT.equals(currentMode)) {
-            conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
-                    decoderRenderer, Game.this);
+            audioRenderer = new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx);
+            targetConn.start(audioRenderer, decoderRenderer, new GenerationConnectionListener(gen));
             return;
         }
 
@@ -2935,7 +3189,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             final String finalMode = router.waitForDirect(
                     hostPcUuid, targetIp, TailscaleFastP2pHelper.PRE_LAUNCH_WAIT_DIRECT_MS);
             runOnUiThread(() -> {
-                if (connectionLaunchCancelled.get() || isFinishing() || isDestroyed() || !surfaceCreated) {
+                if (gen != connectionGeneration || connectionLaunchCancelled.get()
+                        || isFinishing() || isDestroyed() || !surfaceCreated || conn != targetConn) {
                     return;
                 }
                 TailscaleFastP2pHelper.PreLaunchResult decision = relayBitrateSession.evaluatePreLaunch(
@@ -2944,11 +3199,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     LimeLog.info("Overlay peer " + targetIp + " stayed on relay after pre-launch wait; "
                             + "capping session bitrate to " + decision.launchBitrateKbps
                             + " kbps (persisted target=" + decision.savedTargetRemoteBitrateKbps + " kbps)");
-                    conn.setSessionBitrateKbps(decision.launchBitrateKbps);
+                    targetConn.setSessionBitrateKbps(decision.launchBitrateKbps);
                     Toast.makeText(Game.this, R.string.sl_ts_relay_bitrate_capped, Toast.LENGTH_SHORT).show();
                 }
-                conn.start(new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx),
-                        decoderRenderer, Game.this);
+                audioRenderer = new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx);
+                targetConn.start(audioRenderer, decoderRenderer, new GenerationConnectionListener(gen));
             });
         }, "SideLantern-DirectWait").start();
     }
@@ -2958,6 +3213,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         float desiredFrameRate;
 
         surfaceCreated = true;
+        activeSurfaceHolder = holder;
 
         // Android will pick the lowest matching refresh rate for a given frame rate value, so we want
         // to report the true FPS value if refresh rate reduction is enabled. We also report the true
@@ -2992,6 +3248,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
             holder.getSurface().setProducerThrottlingEnabled(false);
         }
+
+        if (pendingGraceMediaResume
+                || (backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.ACTIVE
+                    && decoderRenderer != null && decoderRenderer.isSurfacePaused())) {
+            completeGraceMediaResume(holder);
+        } else if (pendingAutoResumeLaunch) {
+            launchTier2AutoResume(holder);
+        }
     }
 
     @Override
@@ -3000,25 +3264,72 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             throw new IllegalStateException("Surface destroyed before creation!");
         }
         surfaceCreated = false;
+        activeSurfaceHolder = null;
 
-        if (attemptedConnection) {
+        if (!attemptedConnection) {
+            return;
+        }
+
+        StreamBackgroundStateMachine.State bgState = backgroundStateMachine.getState();
+        boolean realExit = isFinishing()
+                || isChangingConfigurations()
+                || isInPictureInPictureModeCompat()
+                || bgState == StreamBackgroundStateMachine.State.EXITING;
+
+        if (realExit) {
             connectionLaunchCancelled.set(true);
             // Let the decoder know immediately that the surface is gone
-            decoderRenderer.prepareForStop();
-
-            if (connected) {
+            if (decoderRenderer != null) {
+                decoderRenderer.prepareForStop();
+            }
+            if (connected || connecting) {
                 stopConnection();
+            }
+            return;
+        }
+
+        if (bgState == StreamBackgroundStateMachine.State.BACKGROUND_GRACE
+                || bgState == StreamBackgroundStateMachine.State.ACTIVE) {
+            // Tier 1 background grace (or pre-onStop surface loss): pause MediaCodec cleanly
+            // WITHOUT tearing down NvConnection so returning within 20s resumes instantly!
+            if (decoderRenderer != null) {
+                decoderRenderer.pauseForSurfaceLoss();
+            }
+        } else if (bgState == StreamBackgroundStateMachine.State.CONNECTING
+                || bgState == StreamBackgroundStateMachine.State.RESUMING) {
+            // Surface was destroyed before onStop() while launching/resuming. Do NOT leave
+            // connectionLaunchCancelled=true without transitioning the state machine; instead
+            // serialize teardown via BACKGROUND_STOPPING with pendingForegroundResume=true so
+            // either a new foreground Surface resumes cleanly or a subsequent onStop() suspends.
+            if (decoderRenderer != null) {
+                decoderRenderer.pauseForSurfaceLoss();
+            }
+            StreamBackgroundStateMachine.Action action = backgroundStateMachine.onSurfaceLostWhileConnecting();
+            if (action == StreamBackgroundStateMachine.Action.STOP_CONNECTION) {
+                if (bgState == StreamBackgroundStateMachine.State.RESUMING) {
+                    showResumeOverlayReconnecting();
+                }
+                stopConnectionForBackgroundSuspend();
+            }
+        } else {
+            if (decoderRenderer != null) {
+                decoderRenderer.pauseForSurfaceLoss();
             }
         }
     }
 
     @Override
     public void mouseMove(int deltaX, int deltaY) {
-        conn.sendMouseMove((short) deltaX, (short) deltaY);
+        if (conn != null) {
+            conn.sendMouseMove((short) deltaX, (short) deltaY);
+        }
     }
 
     @Override
     public void mouseButtonEvent(int buttonId, boolean down) {
+        if (conn == null) {
+            return;
+        }
         byte buttonIndex;
 
         switch (buttonId)
@@ -3053,16 +3364,23 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public void mouseVScroll(byte amount) {
-        conn.sendMouseScroll(amount);
+        if (conn != null) {
+            conn.sendMouseScroll(amount);
+        }
     }
 
     @Override
     public void mouseHScroll(byte amount) {
-        conn.sendMouseHScroll(amount);
+        if (conn != null) {
+            conn.sendMouseHScroll(amount);
+        }
     }
 
     @Override
     public void keyboardEvent(boolean buttonDown, short keyCode) {
+        if (conn == null) {
+            return;
+        }
         short keyMap = keyboardTranslator.translate(keyCode, -1);
         if (keyMap != 0) {
             // handleSpecialKeys() takes the Android keycode
@@ -3355,6 +3673,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         rootOverlayContainer.addView(gamepadLayoutEditorOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        setupResumeOverlay();
+
         // Touchscreen 2-finger pinch-zoom detector (only active in Touchscreen mode)
         pinchTouchSlopPx = ViewConfiguration.get(this).getScaledTouchSlop();
         scaleGestureDetector = new ScaleGestureDetector(this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -3471,6 +3791,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void rebuildTouchContexts() {
+        if (conn == null) {
+            for (int i = 0; i < touchContextMap.length; i++) {
+                touchContextMap[i] = null;
+            }
+            return;
+        }
         for (int i = 0; i < touchContextMap.length; i++) {
             if (!prefConfig.touchscreenTrackpad) {
                 touchContextMap[i] = new AbsoluteTouchContext(conn, i, streamView);
@@ -3600,6 +3926,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (keyboardShortcutBar != null) keyboardShortcutBar.bringToFront();
         if (settingsButton != null) settingsButton.bringToFront();
         if (sidebarOverlay != null) sidebarOverlay.bringToFront();
+        if (resumeOverlayContainer != null) resumeOverlayContainer.bringToFront();
     }
 
     private float getOscDeadzonePaddingPx() {
@@ -3963,7 +4290,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         if (hasWindowFocus()) {
             clipboardSyncPendingStart = false;
-            clipboardSyncManager.start();
+            startClipboardSyncManagerWithBaseline();
         } else {
             // SpinnerDialog may still be detaching on this frame; start once focus lands
             // (with a short fallback for multi-window mode).
@@ -4169,6 +4496,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void handleBarModifierToggle(int vkCode, int modifierFlag) {
+        if (conn == null) {
+            return;
+        }
         boolean nowActive = (lockedBarModifiers & modifierFlag) == 0;
         if (nowActive) {
             lockedBarModifiers |= modifierFlag;
@@ -4284,6 +4614,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void exitStreamSession() {
+        mainHandler.removeCallbacks(graceTimeoutRunnable);
+        endOverlayBackgroundGrace(false);
+        backgroundStateMachine.onUserExit();
+        pendingGraceMediaResume = false;
+        pendingAutoResumeLaunch = false;
+        restoreInputGrabOnGraceResume = false;
+        pendingResumeErrorMessage = null;
+        hideResumeOverlay();
         cancelAllTouches();
         resetLocalGestureState();
         releaseLockedModifiers();
@@ -4295,5 +4633,795 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         stopConnection();
         restoreOrientationForExit();
         finish();
+    }
+
+    // =========================================================================
+    // Two-tier background continuity & serialized auto-resume helpers
+    // =========================================================================
+
+    static boolean isSameStreamTarget(String currentPcUuid, String currentHost, int currentPort,
+                                      int currentAppId, String currentMode,
+                                      String newPcUuid, String newHost, int newPort,
+                                      int newAppId, String newMode) {
+        String normCurrentMode = (currentMode == null || currentMode.isEmpty())
+                ? StreamModesResponse.MODE_PRIMARY : currentMode;
+        String normNewMode = (newMode == null || newMode.isEmpty())
+                ? StreamModesResponse.MODE_PRIMARY : newMode;
+        return Objects.equals(currentPcUuid, newPcUuid)
+                && Objects.equals(currentHost, newHost)
+                && currentPort == newPort
+                && currentAppId == newAppId
+                && Objects.equals(normCurrentMode, normNewMode);
+    }
+
+    static boolean isOverlayRouteForResume(boolean isRemoteRoute, MeshRoute route,
+                                           boolean providerEnabled, boolean isOverlayTarget) {
+        return isRemoteRoute
+                && providerEnabled
+                && route != MeshRoute.LAN
+                && route != MeshRoute.WAN
+                && ((route != null && route.isMesh()) || isOverlayTarget);
+    }
+
+    private boolean applyIntentTargetMetadata(Intent intent) {
+        if (intent == null) {
+            return false;
+        }
+        appName = intent.getStringExtra(EXTRA_APP_NAME);
+        pcName = intent.getStringExtra(EXTRA_PC_NAME);
+
+        String host = intent.getStringExtra(EXTRA_HOST);
+        int port = intent.getIntExtra(EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
+        int httpsPort = intent.getIntExtra(EXTRA_HTTPS_PORT, 0); // 0 is treated as unknown
+        int appId = intent.getIntExtra(EXTRA_APP_ID, StreamConfiguration.INVALID_APP_ID);
+        String uniqueId = intent.getStringExtra(EXTRA_UNIQUEID);
+        String pcUuid = intent.getStringExtra(EXTRA_PC_UUID);
+        boolean appSupportsHdr = intent.getBooleanExtra(EXTRA_APP_HDR, false);
+        byte[] derCertData = intent.getByteArrayExtra(EXTRA_SERVER_CERT);
+        String sideLanternMode = intent.getStringExtra(EXTRA_SIDELANTERN_MODE);
+        if (sideLanternMode == null || sideLanternMode.isEmpty()) {
+            sideLanternMode = StreamModesResponse.MODE_PRIMARY;
+        }
+        boolean resumeAnySession = intent.getBooleanExtra(EXTRA_RESUME_ANY_SESSION, false);
+        hostPlatform = intent.getStringExtra(EXTRA_HOST_PLATFORM);
+        boolean explicitRemoteRoute = intent.getBooleanExtra(EXTRA_IS_REMOTE_ROUTE, false);
+        NetworkRouter networkRouter = NetworkRouter.getInstance(this);
+        isRemoteRoute = NetHelper.isRemoteRoute(this, host, pcUuid, explicitRemoteRoute);
+
+        hostAddress = host;
+        hostPort = port;
+        hostHttpsPort = httpsPort;
+        hostUniqueId = uniqueId;
+        hostPcUuid = pcUuid;
+        hostSideLanternMode = sideLanternMode;
+        hostResumeAnySession = resumeAnySession;
+        remoteTargetIp = isRemoteRoute ? networkRouter.resolveTargetIpForHost(pcUuid, host) : "";
+
+        app = new NvApp(appName != null ? appName : "app", appId, appSupportsHdr);
+
+        X509Certificate serverCert = null;
+        try {
+            if (derCertData != null) {
+                serverCert = (X509Certificate) CertificateFactory.getInstance("X.509")
+                        .generateCertificate(new ByteArrayInputStream(derCertData));
+            }
+        } catch (CertificateException e) {
+            e.printStackTrace();
+        }
+        hostServerCert = serverCert;
+
+        return appId != StreamConfiguration.INVALID_APP_ID;
+    }
+
+    private MediaCodecDecoderRenderer createDecoderRenderer(boolean requestedHdr) {
+        ConnectivityManager connMgr = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+        boolean metered = connMgr != null && connMgr.isActiveNetworkMetered();
+        MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(
+                this,
+                prefConfig,
+                new CrashListener() {
+                    @Override
+                    public void notifyCrash(Exception e) {
+                        // We must use commit because the app will crash when we return from this function
+                        tombstonePrefs.edit().putInt("CrashCount", tombstonePrefs.getInt("CrashCount", 0) + 1).commit();
+                        reportedCrash = true;
+                    }
+                },
+                tombstonePrefs.getInt("CrashCount", 0),
+                metered,
+                requestedHdr,
+                glRendererName,
+                this);
+        renderer.setVideoSizeListener((newWidth, newHeight) ->
+                runOnUiThread(() -> onDecoderVideoSizeChanged(newWidth, newHeight)));
+        return renderer;
+    }
+
+    private StreamConfiguration buildStreamConfiguration(int activeBitrateKbps) {
+        return new StreamConfiguration.Builder()
+                .setResolution(prefConfig.width, prefConfig.height)
+                .setLaunchRefreshRate(prefConfig.fps)
+                .setRefreshRate(cachedChosenFrameRate)
+                .setApp(app)
+                .setBitrate(activeBitrateKbps)
+                .setEnableSops(prefConfig.enableSops)
+                .enableLocalAudioPlayback(prefConfig.playHostAudio)
+                .setMaxPacketSize(NetHelper.maxPacketSizeForRoute(isRemoteRoute))
+                .setRemoteConfiguration(isRemoteRoute
+                        ? StreamConfiguration.STREAM_CFG_REMOTE
+                        : StreamConfiguration.STREAM_CFG_AUTO)
+                .setSupportedVideoFormats(cachedSupportedVideoFormats)
+                .setAttachedGamepadMask(cachedGamepadMask)
+                .setClientRefreshRateX100((int) (cachedDisplayRefreshRate * 100))
+                .setAudioConfiguration(prefConfig.audioConfiguration)
+                .setColorSpace(decoderRenderer.getPreferredColorSpace())
+                .setColorRange(decoderRenderer.getPreferredColorRange())
+                .setPersistGamepadsAfterDisconnect(!prefConfig.multiController)
+                .setSideLanternMode(hostSideLanternMode)
+                .setResumeAnyRunningSession(hostResumeAnySession)
+                .build();
+    }
+
+    private NvConnection createNvConnection(StreamConfiguration config) {
+        return new NvConnection(getApplicationContext(),
+                new ComputerDetails.AddressTuple(hostAddress, hostPort),
+                hostHttpsPort, hostUniqueId, config,
+                PlatformBinding.getCryptoProvider(this), hostServerCert);
+    }
+
+    private void captureLocalClipboardBaselineHash() {
+        if (clipboardSyncManager != null && clipboardSyncManager.isLocalBaselinePrimed()) {
+            savedLocalClipboardHash = clipboardSyncManager.getLastLocalHash();
+        }
+    }
+
+    private void startClipboardSyncManagerWithBaseline() {
+        if (clipboardSyncManager == null) {
+            return;
+        }
+        String preserved = savedLocalClipboardHash;
+        savedLocalClipboardHash = null;
+        clipboardSyncManager.startWithPreservedBaseline(preserved);
+    }
+
+    private void beginOverlayBackgroundGrace() {
+        TailscaleManager ts = TailscaleManager.getInstanceIfInitialized();
+        if (ts != null) {
+            ts.beginStreamBackgroundGrace();
+        }
+        EasyTierManager et = EasyTierManager.getInstanceIfInitialized();
+        if (et != null) {
+            et.beginStreamBackgroundGrace();
+        }
+    }
+
+    private void endOverlayBackgroundGrace(boolean stillInBackground) {
+        TailscaleManager ts = TailscaleManager.getInstanceIfInitialized();
+        if (ts != null) {
+            ts.endStreamBackgroundGrace(stillInBackground);
+        }
+        EasyTierManager et = EasyTierManager.getInstanceIfInitialized();
+        if (et != null) {
+            et.endStreamBackgroundGrace(stillInBackground);
+        }
+    }
+
+    private void handleForegroundReturnAction(StreamBackgroundStateMachine.Action action) {
+        switch (action) {
+            case RESUME_FROM_GRACE:
+                endOverlayBackgroundGrace(false);
+                if (surfaceCreated && activeSurfaceHolder != null
+                        && activeSurfaceHolder.getSurface() != null
+                        && activeSurfaceHolder.getSurface().isValid()) {
+                    completeGraceMediaResume(activeSurfaceHolder);
+                } else {
+                    pendingGraceMediaResume = true;
+                }
+                break;
+
+            case STOP_CONNECTION:
+                // Grace window expired while process was frozen; mark deferred background suspend
+                // so Tailscale/EasyTier execute tunnel recovery before Tier 2 reconnects.
+                endOverlayBackgroundGrace(true);
+                showResumeOverlayReconnecting();
+                stopConnectionForBackgroundSuspend();
+                break;
+
+            case WAIT_FOR_STOP_THEN_RESUME:
+                // Prior NvConnection.stop() is still joining C threads; wait for onBackgroundStopComplete()
+                showResumeOverlayReconnecting();
+                break;
+
+            case START_AUTO_RESUME:
+                showResumeOverlayReconnecting();
+                if (surfaceCreated && activeSurfaceHolder != null
+                        && activeSurfaceHolder.getSurface() != null
+                        && activeSurfaceHolder.getSurface().isValid()) {
+                    launchTier2AutoResume(activeSurfaceHolder);
+                } else {
+                    pendingAutoResumeLaunch = true;
+                }
+                break;
+
+            case SHOW_RESUME_ERROR_OVERLAY: {
+                String msg = pendingResumeErrorMessage;
+                pendingResumeErrorMessage = null;
+                if (msg == null || msg.isEmpty()) {
+                    msg = getResources().getString(R.string.sl_bg_reconnect_failed);
+                }
+                showResumeOverlayError(msg);
+                break;
+            }
+
+            case EXIT:
+                endOverlayBackgroundGrace(false);
+                LimeLog.info("Background auto-resume TTL expired (> 5 min); exiting quietly");
+                finish();
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    private void completeGraceMediaResume(SurfaceHolder holder) {
+        pendingGraceMediaResume = false;
+        if (isFinishing() || isDestroyed()
+                || backgroundStateMachine.getState() != StreamBackgroundStateMachine.State.ACTIVE) {
+            return;
+        }
+
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (controllerHandler != null) {
+            controllerHandler.enableSensors();
+        }
+        if (virtualController != null && prefConfig.onscreenController
+                && prefConfig.touchscreenTrackpad && !isHidingOverlays) {
+            virtualController.show();
+            bringSideLanternOverlaysToFront();
+        }
+
+        boolean resumed = decoderRenderer != null && decoderRenderer.resumeWithRenderTarget(holder);
+        if (!resumed) {
+            restoreInputGrabOnGraceResume = false;
+            LimeLog.warning("Tier 1 decoder resume failed; falling back to serialized Tier 2 reconnect");
+            StreamBackgroundStateMachine.Action fallback = backgroundStateMachine.onGraceResumeDecoderFailed();
+            if (fallback == StreamBackgroundStateMachine.Action.STOP_CONNECTION) {
+                showResumeOverlayReconnecting();
+                stopConnectionForBackgroundSuspend();
+            }
+            return;
+        }
+
+        // Actively request an IDR frame on a background thread so a static host desktop
+        // (which is not emitting P-frames) renders immediately instead of staying black.
+        final NvConnection activeConn = conn;
+        if (activeConn != null) {
+            new Thread(activeConn::requestIdrFrame, "SideLantern-RequestIdr").start();
+        }
+
+        if (audioRenderer != null) {
+            audioRenderer.resumePlayback();
+        }
+        final boolean shouldRestoreGrab = restoreInputGrabOnGraceResume;
+        restoreInputGrabOnGraceResume = false;
+        if (shouldRestoreGrab) {
+            setInputGrabState(true);
+            mainHandler.postDelayed(() -> {
+                if (backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.ACTIVE
+                        && grabbedInput
+                        && !isFinishing() && !isDestroyed()) {
+                    setInputGrabState(true);
+                }
+            }, 200);
+        }
+        if (clipboardSyncManager != null) {
+            clipboardSyncManager.resume();
+            if (hasWindowFocus()) {
+                clipboardSyncManager.onWindowFocusGained();
+            }
+        }
+        startDirectUpgradeObservationIfNeeded();
+        hideSystemUi(300);
+        LimeLog.info("Resumed live stream from Tier 1 background grace with zero reload");
+    }
+
+    private void onBackgroundGraceTimeout() {
+        StreamBackgroundStateMachine.Action action = backgroundStateMachine.onGraceTimeout();
+        if (action != StreamBackgroundStateMachine.Action.STOP_CONNECTION) {
+            return;
+        }
+        LimeLog.info("Tier 1 background grace expired; tearing down connection for Tier 2 suspension");
+        endOverlayBackgroundGrace(true);
+        stopConnectionForBackgroundSuspend();
+    }
+
+    private void handleBackgroundStageFailure(String stage, int errorCode) {
+        LimeLog.info("Suppressing stageFailed(" + stage + ", " + errorCode + ") while backgrounded");
+        StreamBackgroundStateMachine.Action action = backgroundStateMachine.onResumeFatalError();
+        if (action == StreamBackgroundStateMachine.Action.STOP_CONNECTION) {
+            mainHandler.removeCallbacks(graceTimeoutRunnable);
+            endOverlayBackgroundGrace(true);
+            stopConnectionForBackgroundSuspend();
+        }
+    }
+
+    private void handleBackgroundConnectionTerminated(int errorCode) {
+        LimeLog.info("Suppressing connectionTerminated(" + errorCode + ") while backgrounded");
+        StreamBackgroundStateMachine.Action action = backgroundStateMachine.onConnectionTerminated(
+                errorCode == MoonBridge.ML_ERROR_GRACEFUL_TERMINATION);
+        if (action == StreamBackgroundStateMachine.Action.STOP_CONNECTION) {
+            mainHandler.removeCallbacks(graceTimeoutRunnable);
+            endOverlayBackgroundGrace(true);
+            stopConnectionForBackgroundSuspend();
+        }
+    }
+
+    private void handleTier2ResumeError(String errorMessage, boolean stopActiveConn) {
+        final String displayMsg = (errorMessage != null && !errorMessage.isEmpty())
+                ? errorMessage
+                : getResources().getString(R.string.sl_bg_reconnect_failed);
+        final boolean needStop = stopActiveConn && conn != null;
+        StreamBackgroundStateMachine.Action action = backgroundStateMachine.onResumeFatalError(needStop);
+        if (action == StreamBackgroundStateMachine.Action.STOP_CONNECTION) {
+            // Keep ERROR_OVERLAY / Retry locked until stopConnectionForBackgroundSuspend() has
+            // 100% finished joining native threads and triggers onBackgroundStopComplete().
+            pendingResumeErrorMessage = displayMsg;
+            showResumeOverlayReconnecting();
+            stopConnectionForBackgroundSuspend();
+            return;
+        }
+        if (action != StreamBackgroundStateMachine.Action.SHOW_RESUME_ERROR_OVERLAY) {
+            return;
+        }
+        connectionGeneration++;
+        connectionLaunchCancelled.set(true);
+        connecting = false;
+        connected = false;
+        updatePipAutoEnter();
+        showResumeOverlayError(displayMsg);
+    }
+
+    private void stopConnectionForBackgroundSuspend() {
+        captureLocalClipboardBaselineHash();
+        connectionGeneration++;
+        connectionLaunchCancelled.set(true);
+        stopDirectUpgradeObservation(true);
+        cancelAllTouches();
+        releaseLockedModifiers();
+        if (manualVideoController != null) {
+            manualVideoController.cancel();
+            manualVideoController = null;
+        }
+        stopClipboardSync();
+        connecting = false;
+        connected = false;
+        updatePipAutoEnter();
+        UiHelper.notifyStreamEnded(this);
+
+        final NvConnection connToStop = conn;
+        conn = null;
+        if (connToStop != null) {
+            new Thread(() -> {
+                try {
+                    connToStop.stop();
+                } catch (Exception e) {
+                    LimeLog.warning("Background stopConnection error: " + e.getMessage());
+                }
+                mainHandler.post(this::onBackgroundStopComplete);
+            }, "SideLantern-BgStop").start();
+        } else {
+            mainHandler.post(this::onBackgroundStopComplete);
+        }
+    }
+
+    private void onBackgroundStopComplete() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        StreamBackgroundStateMachine.Action action = backgroundStateMachine.onStopComplete();
+        handleForegroundReturnAction(action);
+    }
+
+    private static boolean isLoopbackHost(String address) {
+        if (address == null) {
+            return false;
+        }
+        String host = NetworkRouter.hostOnly(address).toLowerCase(Locale.ROOT);
+        return "localhost".equals(host) || "::1".equals(host) || host.startsWith("127.");
+    }
+
+    private boolean isCurrentTargetOverlayRoute(NetworkRouter router) {
+        String targetIp = remoteTargetIp;
+        MeshRoute route = router.getHostRoute(hostPcUuid);
+        MeshProvider provider = router.resolveProviderForHostTarget(hostPcUuid, targetIp);
+        boolean isOverlayTarget = provider != null && targetIp != null && !targetIp.isEmpty()
+                && (provider.isOverlayAddress(targetIp)
+                    || router.isOverlayAddressForHost(hostPcUuid, targetIp)
+                    || isLoopbackHost(hostAddress));
+        return isOverlayRouteForResume(
+                isRemoteRoute,
+                route,
+                provider != null && provider.isEnabled(),
+                isOverlayTarget);
+    }
+
+    private boolean recoverOverlayRouteForResumeBlocking() {
+        if (!isRemoteRoute) {
+            return true;
+        }
+        NetworkRouter router = NetworkRouter.getInstance(this);
+        if (!isCurrentTargetOverlayRoute(router)) {
+            // Plain WAN / LAN remote route: never gate or fail resume on overlay tunnel state.
+            return true;
+        }
+        MeshProvider provider = router.resolveProviderForHostTarget(hostPcUuid, remoteTargetIp);
+        if (provider == null || !provider.isEnabled()) {
+            return true;
+        }
+
+        String providerId = provider.getId();
+        if ("tailscale".equals(providerId)) {
+            TailscaleManager ts = TailscaleManager.getInstance(this);
+            if (ts.isNeedsRecovery() || !ts.getState().isRunning()) {
+                ts.recoverIfNeededBlocking(false);
+            }
+        } else if ("easytier".equals(providerId)) {
+            EasyTierManager et = EasyTierManager.getInstance(this);
+            if (et.isNeedsRecovery() || !et.getState().isConnected()) {
+                et.recoverIfNeededBlocking(false);
+            }
+        }
+
+        if (provider.getPhase() != MeshRoute.Phase.RUNNING) {
+            LimeLog.warning("Overlay provider " + providerId + " not ready for auto-resume");
+            return false;
+        }
+
+        MeshRoute.HostBinding binding = router.getBinding(hostPcUuid, providerId);
+        String targetIp = (remoteTargetIp != null && !remoteTargetIp.isEmpty())
+                ? remoteTargetIp
+                : (binding != null ? binding.peerIp : "");
+        int basePort = (binding != null && binding.basePort > 0) ? binding.basePort : hostPort;
+
+        if (!targetIp.isEmpty() && isLoopbackHost(hostAddress)
+                && (!router.isLoopbackTargetForHost(hostPcUuid) || !provider.isProxyingLoopback())) {
+            if (!router.selectTarget(hostPcUuid, providerId, targetIp, basePort)) {
+                LimeLog.warning("Failed to re-select overlay loopback target for auto-resume");
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void launchTier2AutoResume(SurfaceHolder holder) {
+        pendingAutoResumeLaunch = false;
+        if (isFinishing() || isDestroyed()
+                || backgroundStateMachine.getState() != StreamBackgroundStateMachine.State.RESUMING) {
+            return;
+        }
+
+        attemptedConnection = true;
+        pendingResumeErrorMessage = null;
+        showResumeOverlayReconnecting();
+        SpinnerDialog.closeDialogs(this);
+        Dialog.closeDialogs();
+        displayedFailureDialog = false;
+
+        final int gen = ++connectionGeneration;
+        connectionLaunchCancelled.set(false);
+        final NetworkRouter preCheckRouter = NetworkRouter.getInstance(this);
+        final boolean needOverlayRecovery = isCurrentTargetOverlayRoute(preCheckRouter);
+
+        if (!needOverlayRecovery) {
+            startFreshConnectionForTier2Resume(holder, gen, 0);
+            return;
+        }
+
+        new Thread(() -> {
+            boolean routeReady = recoverOverlayRouteForResumeBlocking();
+            if (!routeReady) {
+                runOnUiThread(() -> {
+                    if (gen != connectionGeneration || connectionLaunchCancelled.get()
+                            || isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    handleTier2ResumeError(getResources().getString(R.string.sl_bg_reconnect_failed), false);
+                });
+                return;
+            }
+
+            int cappedBitrate = 0;
+            NetworkRouter router = NetworkRouter.getInstance(Game.this);
+            String targetIp = remoteTargetIp;
+            if (isCurrentTargetOverlayRoute(router) && targetIp != null && !targetIp.isEmpty()) {
+                String finalMode = router.waitForDirect(
+                        hostPcUuid, targetIp, TailscaleFastP2pHelper.PRE_LAUNCH_WAIT_DIRECT_MS);
+                TailscaleFastP2pHelper.PreLaunchResult decision = relayBitrateSession.evaluatePreLaunch(
+                        true, finalMode, prefConfig.remoteBitrate);
+                if (decision.capped) {
+                    cappedBitrate = decision.launchBitrateKbps;
+                }
+            }
+            final int effectiveCap = cappedBitrate;
+            runOnUiThread(() -> {
+                if (gen != connectionGeneration || connectionLaunchCancelled.get()
+                        || isFinishing() || isDestroyed()
+                        || backgroundStateMachine.getState() != StreamBackgroundStateMachine.State.RESUMING) {
+                    return;
+                }
+                if (!surfaceCreated || activeSurfaceHolder == null
+                        || activeSurfaceHolder.getSurface() == null
+                        || !activeSurfaceHolder.getSurface().isValid()) {
+                    pendingAutoResumeLaunch = true;
+                    return;
+                }
+                startFreshConnectionForTier2Resume(activeSurfaceHolder, gen, effectiveCap);
+            });
+        }, "SideLantern-AutoResume").start();
+    }
+
+    private void startFreshConnectionForTier2Resume(SurfaceHolder holder, int gen, int cappedBitrateKbps) {
+        if (gen != connectionGeneration || isFinishing() || isDestroyed()
+                || backgroundStateMachine.getState() != StreamBackgroundStateMachine.State.RESUMING) {
+            return;
+        }
+
+        decoderRenderer = createDecoderRenderer(willStreamHdr);
+        decoderRenderer.setRenderTarget(holder);
+        audioRenderer = new AndroidAudioRenderer(Game.this, prefConfig.enableAudioFx);
+
+        int activeBitrateKbps = getActiveBitrateKbps();
+        StreamConfiguration config = buildStreamConfiguration(activeBitrateKbps);
+        conn = createNvConnection(config);
+        if (cappedBitrateKbps > 0) {
+            conn.setSessionBitrateKbps(cappedBitrateKbps);
+        }
+        rebuildTouchContexts();
+        if (controllerHandler != null) {
+            controllerHandler.enableSensors();
+        }
+
+        connecting = true;
+        connected = false;
+        UiHelper.notifyStreamConnecting(Game.this);
+        LimeLog.info("Launching Tier 2 in-place auto-resume connection (gen=" + gen + ")");
+        conn.start(audioRenderer, decoderRenderer, new GenerationConnectionListener(gen));
+    }
+
+    private void setupResumeOverlay() {
+        if (rootOverlayContainer == null) {
+            return;
+        }
+        resumeOverlayContainer = new FrameLayout(this);
+        resumeOverlayContainer.setBackgroundColor(Color.argb(185, 10, 14, 12));
+        resumeOverlayContainer.setClickable(true);
+        resumeOverlayContainer.setFocusable(true);
+        resumeOverlayContainer.setVisibility(View.GONE);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        int padH = SideLanternTheme.dp(this, 24);
+        int padV = SideLanternTheme.dp(this, 20);
+        card.setPadding(padH, padV, padH, padV);
+        card.setBackground(SideLanternTheme.roundedRectBordered(
+                Color.argb(235, 24, 32, 28),
+                Color.argb(90, 155, 213, 173),
+                SideLanternTheme.dp(this, 1),
+                SideLanternTheme.dp(this, 16)));
+
+        resumeOverlayProgress = new ProgressBar(this);
+        resumeOverlayProgress.setIndeterminate(true);
+        LinearLayout.LayoutParams progressLp = new LinearLayout.LayoutParams(
+                SideLanternTheme.dp(this, 36), SideLanternTheme.dp(this, 36));
+        progressLp.bottomMargin = SideLanternTheme.dp(this, 14);
+        card.addView(resumeOverlayProgress, progressLp);
+
+        resumeOverlayStatusText = new TextView(this);
+        resumeOverlayStatusText.setText(R.string.sl_bg_reconnecting);
+        resumeOverlayStatusText.setTextColor(0xFFEBF2EC);
+        resumeOverlayStatusText.setTextSize(15f);
+        resumeOverlayStatusText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        textLp.bottomMargin = SideLanternTheme.dp(this, 16);
+        card.addView(resumeOverlayStatusText, textLp);
+
+        LinearLayout buttonRow = new LinearLayout(this);
+        buttonRow.setOrientation(LinearLayout.HORIZONTAL);
+        buttonRow.setGravity(Gravity.CENTER);
+
+        resumeOverlayRetryButton = new Button(this);
+        resumeOverlayRetryButton.setText(R.string.sl_bg_retry);
+        resumeOverlayRetryButton.setAllCaps(false);
+        resumeOverlayRetryButton.setTextColor(0xFF0E1210);
+        resumeOverlayRetryButton.setBackground(SideLanternTheme.roundedRect(
+                SideLanternTheme.ACCENT_PINE_DARK, SideLanternTheme.dp(this, 10)));
+        resumeOverlayRetryButton.setPadding(
+                SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8),
+                SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8));
+        resumeOverlayRetryButton.setVisibility(View.GONE);
+        resumeOverlayRetryButton.setOnClickListener(v -> {
+            StreamBackgroundStateMachine.Action action = backgroundStateMachine.onUserRetry();
+            if (action == StreamBackgroundStateMachine.Action.START_AUTO_RESUME) {
+                if (surfaceCreated && activeSurfaceHolder != null
+                        && activeSurfaceHolder.getSurface() != null
+                        && activeSurfaceHolder.getSurface().isValid()) {
+                    launchTier2AutoResume(activeSurfaceHolder);
+                } else {
+                    showResumeOverlayReconnecting();
+                    pendingAutoResumeLaunch = true;
+                }
+            }
+        });
+        LinearLayout.LayoutParams retryLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        retryLp.rightMargin = SideLanternTheme.dp(this, 12);
+        buttonRow.addView(resumeOverlayRetryButton, retryLp);
+
+        resumeOverlayExitButton = new Button(this);
+        resumeOverlayExitButton.setText(R.string.sl_bg_exit_stream);
+        resumeOverlayExitButton.setAllCaps(false);
+        resumeOverlayExitButton.setTextColor(0xFFEBF2EC);
+        resumeOverlayExitButton.setBackground(SideLanternTheme.roundedRectBordered(
+                Color.argb(60, 255, 255, 255),
+                Color.argb(110, 255, 255, 255),
+                SideLanternTheme.dp(this, 1),
+                SideLanternTheme.dp(this, 10)));
+        resumeOverlayExitButton.setPadding(
+                SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8),
+                SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8));
+        resumeOverlayExitButton.setOnClickListener(v -> exitStreamSession());
+        buttonRow.addView(resumeOverlayExitButton, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        card.addView(buttonRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        int margin = SideLanternTheme.dp(this, 24);
+        cardLp.setMargins(margin, margin, margin, margin);
+        resumeOverlayContainer.addView(card, cardLp);
+
+        rootOverlayContainer.addView(resumeOverlayContainer, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void showResumeOverlayReconnecting() {
+        if (resumeOverlayContainer == null) {
+            return;
+        }
+        resumeOverlayProgress.setVisibility(View.VISIBLE);
+        resumeOverlayStatusText.setText(R.string.sl_bg_reconnecting);
+        resumeOverlayRetryButton.setVisibility(View.GONE);
+        resumeOverlayContainer.setVisibility(View.VISIBLE);
+        resumeOverlayContainer.bringToFront();
+    }
+
+    private void showResumeOverlayError(String message) {
+        if (resumeOverlayContainer == null) {
+            return;
+        }
+        resumeOverlayProgress.setVisibility(View.GONE);
+        resumeOverlayStatusText.setText(message);
+        resumeOverlayRetryButton.setVisibility(View.VISIBLE);
+        resumeOverlayContainer.setVisibility(View.VISIBLE);
+        resumeOverlayContainer.bringToFront();
+    }
+
+    private void hideResumeOverlay() {
+        if (resumeOverlayContainer != null) {
+            resumeOverlayContainer.setVisibility(View.GONE);
+        }
+    }
+
+    /**
+     * Guards {@link NvConnectionListener} callbacks with the connection's generation token so
+     * stale events from a torn-down {@link NvConnection} can never affect a freshly resumed one.
+     */
+    private final class GenerationConnectionListener implements NvConnectionListener {
+        private final int gen;
+
+        GenerationConnectionListener(int gen) {
+            this.gen = gen;
+        }
+
+        private boolean isCurrent() {
+            return gen == connectionGeneration;
+        }
+
+        @Override
+        public void stageStarting(String stage) {
+            if (isCurrent()) {
+                Game.this.stageStarting(stage);
+            }
+        }
+
+        @Override
+        public void stageComplete(String stage) {
+            if (isCurrent()) {
+                Game.this.stageComplete(stage);
+            }
+        }
+
+        @Override
+        public void stageFailed(String stage, int portFlags, int errorCode) {
+            if (isCurrent()) {
+                Game.this.handleStageFailedForGen(gen, stage, portFlags, errorCode);
+            }
+        }
+
+        @Override
+        public void connectionStarted() {
+            if (isCurrent()) {
+                Game.this.handleConnectionStartedForGen(gen);
+            }
+        }
+
+        @Override
+        public void connectionTerminated(int errorCode) {
+            if (isCurrent()) {
+                Game.this.handleConnectionTerminatedForGen(gen, errorCode);
+            }
+        }
+
+        @Override
+        public void connectionStatusUpdate(int connectionStatus) {
+            if (isCurrent()) {
+                Game.this.connectionStatusUpdate(connectionStatus);
+            }
+        }
+
+        @Override
+        public void displayMessage(String message) {
+            if (isCurrent()) {
+                Game.this.displayMessage(message);
+            }
+        }
+
+        @Override
+        public void displayTransientMessage(String message) {
+            if (isCurrent()) {
+                Game.this.displayTransientMessage(message);
+            }
+        }
+
+        @Override
+        public void rumble(short controllerNumber, short lowFreqMotor, short highFreqMotor) {
+            if (isCurrent()) {
+                Game.this.rumble(controllerNumber, lowFreqMotor, highFreqMotor);
+            }
+        }
+
+        @Override
+        public void rumbleTriggers(short controllerNumber, short leftTrigger, short rightTrigger) {
+            if (isCurrent()) {
+                Game.this.rumbleTriggers(controllerNumber, leftTrigger, rightTrigger);
+            }
+        }
+
+        @Override
+        public void setHdrMode(boolean enabled, byte[] hdrMetadata) {
+            if (isCurrent()) {
+                Game.this.setHdrMode(enabled, hdrMetadata);
+            }
+        }
+
+        @Override
+        public void setMotionEventState(short controllerNumber, byte motionType, short reportRateHz) {
+            if (isCurrent()) {
+                Game.this.setMotionEventState(controllerNumber, motionType, reportRateHz);
+            }
+        }
+
+        @Override
+        public void setControllerLED(short controllerNumber, byte r, byte g, byte b) {
+            if (isCurrent()) {
+                Game.this.setControllerLED(controllerNumber, r, g, b);
+            }
+        }
     }
 }

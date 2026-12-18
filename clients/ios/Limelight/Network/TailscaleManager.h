@@ -15,6 +15,7 @@ FOUNDATION_EXPORT NSInteger const TailscaleDefaultBasePort;
 @property (nonatomic, readonly) BOOL isAvailable;
 @property (nonatomic, readonly) BOOL isRecovering;
 @property (nonatomic, readonly) BOOL needsRecovery;
+@property (nonatomic, readonly, getter=isStreamBackgroundGraceActive) BOOL streamBackgroundGraceActive;
 @property (nonatomic, copy, readonly, nullable) NSString *activeTargetIP;
 @property (nonatomic, copy, readonly, nullable) NSString *activeTargetName;
 @property (nonatomic, copy, readonly, nullable) NSString *activeTargetUuid;
@@ -44,6 +45,8 @@ FOUNDATION_EXPORT NSInteger const TailscaleDefaultBasePort;
 - (void)selectPeer:(TailscalePeer *)peer completion:(void (^)(NSString * _Nullable loopbackAddress, NSError * _Nullable error))completion;
 - (void)recoverIfNeededWithCompletion:(nullable void (^)(NSError * _Nullable error))completion;
 - (void)markNeedsRecovery;
+- (void)beginStreamBackgroundGrace;
+- (void)endStreamBackgroundGraceWithStillInBackground:(BOOL)stillInBackground;
 - (BOOL)probeHostIP:(NSString *)targetIP basePort:(NSInteger)basePort timeoutMs:(NSInteger)timeoutMs error:(NSError * _Nullable * _Nullable)error;
 - (void)ensureRouteForHost:(TemporaryHost *)host completion:(void (^)(NSString * _Nullable loopbackAddress, TailscalePeer * _Nullable peer, NSError * _Nullable error))completion;
 

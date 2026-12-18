@@ -171,6 +171,8 @@ public final class EasyTierManager {
     private volatile boolean appInForeground = false;
     private volatile boolean needsRecovery = false;
     private volatile long backgroundedAtMs = 0L;
+    private volatile boolean streamBackgroundGraceActive = false;
+    private volatile boolean deferredBackgroundSuspend = false;
     private CountDownLatch inFlightRecovery = null;
 
     private volatile boolean seenInitialNetwork = false;
@@ -604,11 +606,45 @@ public final class EasyTierManager {
         }
     }
 
+    /**
+     * Defers background recovery/restart while an active stream is inside its 20-second Tier 1
+     * background grace window so live EasyTier sockets stay intact.
+     */
+    public void beginStreamBackgroundGrace() {
+        streamBackgroundGraceActive = true;
+        deferredBackgroundSuspend = false;
+    }
+
+    /**
+     * Ends Tier 1 stream background grace deferral. When {@code stillInBackground} is {@code true}
+     * (grace expired without returning), marks recovery needed so Tier 2 foreground return heals
+     * the EasyTier tunnel cleanly.
+     */
+    public void endStreamBackgroundGrace(boolean stillInBackground) {
+        boolean hadDeferred = deferredBackgroundSuspend;
+        streamBackgroundGraceActive = false;
+        deferredBackgroundSuspend = false;
+        if (stillInBackground && (hadDeferred || !appInForeground) && isEnabled()) {
+            needsRecovery = true;
+            if (backgroundedAtMs == 0L) {
+                backgroundedAtMs = monotonicMillis();
+            }
+        }
+    }
+
+    public boolean isStreamBackgroundGraceActive() {
+        return streamBackgroundGraceActive;
+    }
+
     public void onAppBackgrounded() {
-        backgroundedAtMs = monotonicMillis();
         if (mainHandler != null) {
             mainHandler.removeCallbacks(debouncedNetworkRecoverRunnable);
         }
+        if (streamBackgroundGraceActive) {
+            deferredBackgroundSuspend = true;
+            return;
+        }
+        backgroundedAtMs = monotonicMillis();
     }
 
     public void onAppForegrounded() {

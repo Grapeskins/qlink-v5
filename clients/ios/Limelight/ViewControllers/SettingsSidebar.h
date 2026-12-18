@@ -24,6 +24,7 @@
 @property (nonatomic, copy) void (^customizeGamepadLayoutHandler)(void);
 @property (nonatomic, copy) void (^clipboardSyncChangedHandler)(BOOL enabled);
 @property (nonatomic, copy) void (^sendClipboardHandler)(void (^completion)(NSString *statusMessage, BOOL isError));
+@property (nonatomic, copy) void (^sendClipboardTextHandler)(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError));
 - (instancetype)initWithParent:(UIViewController *)parent;
 - (instancetype)initWithParent:(UIViewController *)parent overlayParent:(UIViewController *)overlayParent;
 - (void)showForHost:(TemporaryHost *)host frame:(CGRect)frame streaming:(BOOL)streaming;

@@ -40,6 +40,8 @@
     
     TemporaryHost *_host; // May be nil
     NSString* _baseHTTPSURL;
+    NSURLSessionDataTask *_activeTask;
+    BOOL _cancelled;
 }
 
 + (NSData*) fixXmlVersion:(NSData*) xmlData {
@@ -115,6 +117,15 @@
     return YES;
 }
 
+- (void) cancelActiveRequests {
+    NSURLSessionDataTask *taskToCancel = nil;
+    @synchronized(self) {
+        _cancelled = YES;
+        taskToCancel = _activeTask;
+    }
+    [taskToCancel cancel];
+}
+
 - (void) executeRequestSynchronously:(HttpRequest*)request {
     // This is a special case to handle failure of HTTPS port fetching
     if (!request.request) {
@@ -122,7 +133,7 @@
             request.response.statusCode = EHOSTDOWN;
             request.response.statusMessage = @"Host is unreachable";
         }
-        
+
         return;
     }
 
@@ -130,11 +141,11 @@
     __block NSError* respError = nil;
     __block NSInteger httpStatusCode = 0;
     __block dispatch_semaphore_t requestLock = dispatch_semaphore_create(0);
-    
+
     Log(LOG_D, @"Making Request: %@", request);
     NSURLSession* urlSession = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration] delegate:self delegateQueue:nil];
-    [[urlSession dataTaskWithRequest:request.request completionHandler:^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable error) {
-        
+    NSURLSessionDataTask *task = [urlSession dataTaskWithRequest:request.request completionHandler:^(NSData * __nullable data, NSURLResponse * __nullable response, NSError * __nullable error) {
+
         if (error != NULL) {
             Log(LOG_D, @"Connection error: %@", error);
             respError = error;
@@ -154,12 +165,46 @@
                 }
             }
         }
-        
+
         dispatch_semaphore_signal(requestLock);
-    }] resume];
-    
+    }];
+
+    BOOL alreadyCancelled = NO;
+    @synchronized(self) {
+        if (_cancelled) {
+            alreadyCancelled = YES;
+        } else {
+            _activeTask = task;
+        }
+    }
+    if (alreadyCancelled) {
+        [urlSession invalidateAndCancel];
+        if (request.response) {
+            request.response.statusCode = NSURLErrorCancelled;
+            request.response.statusMessage = @"Cancelled";
+        }
+        return;
+    }
+
+    [task resume];
     dispatch_semaphore_wait(requestLock, DISPATCH_TIME_FOREVER);
+
+    BOOL wasCancelled = NO;
+    @synchronized(self) {
+        if (_activeTask == task) {
+            _activeTask = nil;
+        }
+        wasCancelled = _cancelled;
+    }
     [urlSession invalidateAndCancel];
+
+    if (wasCancelled) {
+        if (request.response) {
+            request.response.statusCode = NSURLErrorCancelled;
+            request.response.statusMessage = @"Cancelled";
+        }
+        return;
+    }
     
     if (!respError && request.response) {
         [request.response populateWithData:requestResp];

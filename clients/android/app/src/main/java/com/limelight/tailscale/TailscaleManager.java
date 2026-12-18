@@ -132,6 +132,8 @@ public final class TailscaleManager {
     private volatile boolean needsRecovery = false;
     private volatile long backgroundedAtElapsedMs = 0L;
     private volatile long lastSelfHealAttemptMs = 0L;
+    private volatile boolean streamBackgroundGraceActive = false;
+    private volatile boolean deferredBackgroundSuspend = false;
     private CountDownLatch inFlightRecovery = null;
 
     private volatile boolean seenInitialNetwork = false;
@@ -333,12 +335,35 @@ public final class TailscaleManager {
         }
     }
 
-    public void onAppBackgrounded() {
-        backgroundedAtElapsedMs = SystemClock.elapsedRealtime();
-        mainHandler.removeCallbacks(debouncedNetworkRecoverRunnable);
-        if (!isEnabled()) {
-            return;
+    /**
+     * Defers background {@code markStale} / forced tunnel recovery while an active stream is
+     * inside its 20-second Tier 1 background grace window so live overlay sockets stay intact.
+     */
+    public void beginStreamBackgroundGrace() {
+        streamBackgroundGraceActive = true;
+        deferredBackgroundSuspend = false;
+    }
+
+    /**
+     * Ends Tier 1 stream background grace deferral. If {@code stillInBackground} is {@code true}
+     * (grace expired without returning to foreground), executes the deferred background suspend
+     * immediately so the tunnel recovers cleanly on future Tier 2 foreground return.
+     */
+    public void endStreamBackgroundGrace(boolean stillInBackground) {
+        boolean hadDeferred = deferredBackgroundSuspend;
+        streamBackgroundGraceActive = false;
+        deferredBackgroundSuspend = false;
+        if (stillInBackground && (hadDeferred || !appInForeground) && isEnabled()) {
+            LimeLog.info("Tailscale executing deferred background suspend after stream grace expiry");
+            performBackgroundSuspend();
         }
+    }
+
+    public boolean isStreamBackgroundGraceActive() {
+        return streamBackgroundGraceActive;
+    }
+
+    private void performBackgroundSuspend() {
         needsRecovery = true;
         executor.execute(() -> {
             synchronized (clientLock) {
@@ -347,6 +372,20 @@ public final class TailscaleManager {
                 }
             }
         });
+    }
+
+    public void onAppBackgrounded() {
+        backgroundedAtElapsedMs = SystemClock.elapsedRealtime();
+        mainHandler.removeCallbacks(debouncedNetworkRecoverRunnable);
+        if (!isEnabled()) {
+            return;
+        }
+        if (streamBackgroundGraceActive) {
+            deferredBackgroundSuspend = true;
+            LimeLog.info("Tailscale deferring background markStale during stream grace window");
+            return;
+        }
+        performBackgroundSuspend();
     }
 
     public void startIfEnabled() {

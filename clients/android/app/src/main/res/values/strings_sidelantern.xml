@@ -336,4 +336,10 @@
     <!-- Clipboard Sync -->
     <string name="sl_settings_clipboard_sync_title">Clipboard Sync</string>
     <string name="sl_settings_clipboard_sync_summary">Automatically sync copied text between this device and the host while streaming</string>
+
+    <!-- Background Continuity & Auto-Resume -->
+    <string name="sl_bg_reconnecting">Reconnecting…</string>
+    <string name="sl_bg_reconnect_failed">Could not reconnect to the stream.</string>
+    <string name="sl_bg_retry">Retry</string>
+    <string name="sl_bg_exit_stream">Exit Stream</string>
 </resources>
