@@ -31,6 +31,7 @@ import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.StreamBackgroundStateMachine;
 import com.limelight.nvstream.StreamConfiguration;
+import com.limelight.nvstream.Utf8TextSender;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.ManualVideoSettings;
 import com.limelight.nvstream.http.NvApp;
@@ -45,8 +46,10 @@ import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.tailscale.TailscaleFastP2pHelper;
 import com.limelight.tailscale.TailscaleManager;
+import com.limelight.ui.ComposeInputBar;
 import com.limelight.ui.GameGestures;
 import com.limelight.ui.ImeProxyView;
+import com.limelight.ui.KeyboardInputModePrefs;
 import com.limelight.ui.KeyboardShortcutBar;
 import com.limelight.ui.SideLanternTheme;
 import com.limelight.ui.StreamSettingsButton;
@@ -109,6 +112,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -158,7 +162,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private PreferenceConfiguration prefConfig;
     private SharedPreferences tombstonePrefs;
 
-    private NvConnection conn;
+    private volatile NvConnection conn;
     private SpinnerDialog spinner;
     private boolean displayedFailureDialog = false;
     private boolean connecting = false;
@@ -290,8 +294,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private StreamSidebarOverlay sidebarOverlay;
     private VirtualControllerEditorOverlay gamepadLayoutEditorOverlay;
     private KeyboardShortcutStore shortcutStore;
+    private LinearLayout keyboardDockContainer;
+    private ComposeInputBar composeInputBar;
     private KeyboardShortcutBar keyboardShortcutBar;
     private ImeProxyView imeProxyView;
+    private Utf8TextSender utf8TextSender;
+    private boolean composeModeEnabled = KeyboardInputModePrefs.DEFAULT_COMPOSE_MODE;
     private boolean softKeyboardVisible = false;
     private int currentImeHeight = 0;
     private int lockedBarModifiers = 0;
@@ -685,8 +693,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 if (sidebarOverlay != null) {
                     sidebarOverlay.dismiss();
                 }
-                if (keyboardShortcutBar != null) {
-                    keyboardShortcutBar.setVisibility(View.GONE);
+                if (keyboardDockContainer != null) {
+                    keyboardDockContainer.setVisibility(View.GONE);
                 }
 
                 performanceOverlayView.setVisibility(View.GONE);
@@ -1299,6 +1307,13 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             manualVideoExecutor.shutdownNow();
             manualVideoExecutor = null;
         }
+        if (utf8TextSender != null) {
+            utf8TextSender.shutdown();
+            utf8TextSender = null;
+        }
+        if (composeInputBar != null) {
+            composeInputBar.clearDraft();
+        }
         stopClipboardSync();
     }
 
@@ -1647,8 +1662,62 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         return (byte) (modifierFlags | lockedBarModifiers);
     }
 
+    private boolean isComposeEditorActive() {
+        return softKeyboardVisible
+                && composeModeEnabled
+                && composeInputBar != null
+                && composeInputBar.isEditorFocused();
+    }
+
+    /**
+     * Pure JVM-testable Compose key guard decision.
+     *
+     * <p>When the Compose editor is active, virtual/IME/null-device {@link KeyEvent}s must always
+     * bypass stream key capture before consulting {@link ControllerHandler#isGameControllerDevice}
+     * (which returns {@code true} for {@code null} and Android 11 virtual devices).
+     */
+    public static boolean shouldBypassStreamForCompose(boolean composeEditorActive,
+                                                       boolean hasDevice,
+                                                       int deviceId,
+                                                       int eventFlags,
+                                                       boolean isRealGameController) {
+        if (!composeEditorActive) {
+            return false;
+        }
+        if (!hasDevice
+                || deviceId == KeyCharacterMap.VIRTUAL_KEYBOARD
+                || (eventFlags & KeyEvent.FLAG_SOFT_KEYBOARD) != 0) {
+            return true;
+        }
+        return !isRealGameController;
+    }
+
+    private boolean shouldBypassStreamForCompose(KeyEvent event) {
+        if (!isComposeEditorActive()) {
+            return false;
+        }
+        if (event == null) {
+            return true;
+        }
+        InputDevice device = event.getDevice();
+        if (device == null
+                || event.getDeviceId() == KeyCharacterMap.VIRTUAL_KEYBOARD
+                || (event.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) != 0) {
+            return true;
+        }
+        return shouldBypassStreamForCompose(
+                true,
+                true,
+                event.getDeviceId(),
+                event.getFlags(),
+                ControllerHandler.isGameControllerDevice(device));
+    }
+
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (shouldBypassStreamForCompose(event)) {
+            return super.onKeyDown(keyCode, event);
+        }
         return handleKeyDown(event) || super.onKeyDown(keyCode, event);
     }
 
@@ -1735,6 +1804,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (shouldBypassStreamForCompose(event)) {
+            return super.onKeyUp(keyCode, event);
+        }
         return handleKeyUp(event) || super.onKeyUp(keyCode, event);
     }
 
@@ -1801,6 +1873,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean onKeyMultiple(int keyCode, int repeatCount, KeyEvent event) {
+        if (isComposeEditorActive()) {
+            return super.onKeyMultiple(keyCode, repeatCount, event);
+        }
         return handleKeyMultiple(event) || super.onKeyMultiple(keyCode, repeatCount, event);
     }
 
@@ -1817,7 +1892,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             return false;
         }
 
-        conn.sendUtf8Text(event.getCharacters());
+        if (utf8TextSender != null) {
+            utf8TextSender.send(event.getCharacters(), false);
+        } else {
+            conn.sendUtf8Text(event.getCharacters());
+        }
         return true;
     }
 
@@ -2731,6 +2810,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         stopDirectUpgradeObservation(true);
         cancelAllTouches();
         releaseLockedModifiers();
+        if (utf8TextSender != null) {
+            utf8TextSender.cancelPending();
+        }
         if (manualVideoController != null) {
             manualVideoController.cancel();
             manualVideoController = null;
@@ -3458,27 +3540,73 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private void setupSideLanternOverlays() {
         rootOverlayContainer = (FrameLayout) streamView.getParent();
 
-        // 1x1 IME proxy view for reliable soft keyboard text + backspace forwarding
+        utf8TextSender = new Utf8TextSender(new Utf8TextSender.Transport() {
+            @Override
+            public void sendUtf8Text(String chunk) {
+                NvConnection c = conn;
+                if (c != null) {
+                    c.sendUtf8Text(chunk);
+                }
+            }
+
+            @Override
+            public void sendKeyboardInput(short keyCode, byte keyDirection, byte modifiers, byte flags) {
+                NvConnection c = conn;
+                if (c != null) {
+                    c.sendKeyboardInput(keyCode, keyDirection, modifiers, flags);
+                }
+            }
+        });
+
+        composeModeEnabled = KeyboardInputModePrefs.isComposeModeEnabled(this);
+
+        // 1x1 IME proxy view for reliable direct-mode soft keyboard + native voice dictation
         imeProxyView = new ImeProxyView(this);
         imeProxyView.setListener(new ImeProxyView.Listener() {
             @Override
             public void onCommitText(String text) {
                 if (conn == null || text == null || text.isEmpty()) return;
+                if ("\n".equals(text) || "\r".equals(text) || "\r\n".equals(text)) {
+                    if (utf8TextSender != null) {
+                        utf8TextSender.sendVirtualKeyTap(Utf8TextSender.VK_RETURN, lockedBarModifiers);
+                    } else {
+                        KeyboardShortcut.sendVirtualKeyTap(conn, Utf8TextSender.VK_RETURN, lockedBarModifiers);
+                    }
+                    if (imeProxyView != null) {
+                        imeProxyView.resetBuffer();
+                    }
+                    return;
+                }
                 if (lockedBarModifiers != 0 && text.length() == 1) {
                     int vk = asciiToWinVk(text.charAt(0));
                     if (vk != 0) {
-                        KeyboardShortcut.sendVirtualKeyTap(conn, vk, lockedBarModifiers);
+                        if (utf8TextSender != null) {
+                            utf8TextSender.sendVirtualKeyTap(vk, lockedBarModifiers);
+                        } else {
+                            KeyboardShortcut.sendVirtualKeyTap(conn, vk, lockedBarModifiers);
+                        }
+                        if (imeProxyView != null) {
+                            imeProxyView.resetBuffer();
+                        }
                         return;
                     }
                 }
-                conn.sendUtf8Text(text);
+                if (utf8TextSender != null) {
+                    utf8TextSender.send(text, false);
+                } else {
+                    conn.sendUtf8Text(text);
+                }
             }
 
             @Override
             public void onBackspace(int count) {
-                if (conn == null) return;
-                for (int i = 0; i < count; i++) {
-                    KeyboardShortcut.sendVirtualKeyTap(conn, 0x08, lockedBarModifiers);
+                if (conn == null || count <= 0) return;
+                if (utf8TextSender != null) {
+                    utf8TextSender.sendBackspaces(count, lockedBarModifiers);
+                } else {
+                    for (int i = 0; i < count; i++) {
+                        KeyboardShortcut.sendVirtualKeyTap(conn, Utf8TextSender.VK_BACK, lockedBarModifiers);
+                    }
                 }
             }
 
@@ -3496,9 +3624,33 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
         shortcutStore = new KeyboardShortcutStore(this);
 
-        // Keyboard shortcut bar docked above IME
+        // Bottom IME-anchored dock stacking ComposeInputBar directly above KeyboardShortcutBar
+        keyboardDockContainer = new LinearLayout(this);
+        keyboardDockContainer.setOrientation(LinearLayout.VERTICAL);
+        keyboardDockContainer.setClickable(true);
+        keyboardDockContainer.setFocusable(false);
+        keyboardDockContainer.setFocusableInTouchMode(false);
+        keyboardDockContainer.setVisibility(View.GONE);
+
+        composeInputBar = new ComposeInputBar(this);
+        composeInputBar.setVisibility(composeModeEnabled ? View.VISIBLE : View.GONE);
+        composeInputBar.setCallbacks((text, submitEnter) -> {
+            NvConnection c = conn;
+            if (c == null || text == null || text.isEmpty()) {
+                return false;
+            }
+            if (utf8TextSender != null) {
+                return utf8TextSender.send(text, submitEnter);
+            }
+            c.sendUtf8Text(text);
+            return true;
+        });
+        keyboardDockContainer.addView(composeInputBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Keyboard shortcut bar docked directly below ComposeInputBar and above IME
         keyboardShortcutBar = new KeyboardShortcutBar(this, shortcutStore);
-        keyboardShortcutBar.setVisibility(View.GONE);
+        keyboardShortcutBar.setComposeMode(composeModeEnabled);
         keyboardShortcutBar.setCallbacks(new KeyboardShortcutBar.Callbacks() {
             @Override
             public void onKeyPressed(int vkCode, int modifierFlag) {
@@ -3507,6 +3659,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     handleBarModifierToggle(vkCode, modifierFlag);
                 } else {
                     KeyboardShortcut.sendVirtualKeyTap(conn, vkCode, lockedBarModifiers);
+                    if (imeProxyView != null) {
+                        imeProxyView.resetBuffer();
+                    }
                 }
             }
 
@@ -3515,6 +3670,14 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 if (conn == null || shortcut == null) return;
                 releaseLockedModifiers();
                 KeyboardShortcut.sendShortcut(conn, shortcut);
+                if (imeProxyView != null) {
+                    imeProxyView.resetBuffer();
+                }
+            }
+
+            @Override
+            public void onToggleInputMode() {
+                toggleKeyboardInputMode();
             }
 
             @Override
@@ -3522,9 +3685,18 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 hideSoftKeyboard();
             }
         });
-        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, SideLanternTheme.dp(this, 48), Gravity.BOTTOM);
-        rootOverlayContainer.addView(keyboardShortcutBar, barLp);
+        keyboardDockContainer.addView(keyboardShortcutBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, SideLanternTheme.dp(this, 48)));
+
+        keyboardDockContainer.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if ((b - t) != (ob - ot)) {
+                updateSettingsButtonBounds();
+            }
+        });
+
+        FrameLayout.LayoutParams dockLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        rootOverlayContainer.addView(keyboardDockContainer, dockLp);
 
         // Floating draggable gear settings button
         settingsButton = new StreamSettingsButton(this);
@@ -3923,7 +4095,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private void bringSideLanternOverlaysToFront() {
         // Keep SideLantern overlays above virtual controller
         if (gamepadLayoutEditorOverlay != null) gamepadLayoutEditorOverlay.bringToFront();
-        if (keyboardShortcutBar != null) keyboardShortcutBar.bringToFront();
+        if (keyboardDockContainer != null) keyboardDockContainer.bringToFront();
         if (settingsButton != null) settingsButton.bringToFront();
         if (sidebarOverlay != null) sidebarOverlay.bringToFront();
         if (resumeOverlayContainer != null) resumeOverlayContainer.bringToFront();
@@ -4418,39 +4590,119 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
+    private View getActiveImeTargetView() {
+        if (composeModeEnabled && composeInputBar != null) {
+            return composeInputBar.getEditText();
+        }
+        return imeProxyView;
+    }
+
+    private void focusAndShowSoftInput(final View target) {
+        if (target == null) return;
+        target.requestFocus();
+        final InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            if (!imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)) {
+                if (!imm.showSoftInput(target, InputMethodManager.SHOW_FORCED)) {
+                    target.post(() -> {
+                        if (softKeyboardVisible && target == getActiveImeTargetView()) {
+                            target.requestFocus();
+                            if (!imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT)) {
+                                imm.showSoftInput(target, InputMethodManager.SHOW_FORCED);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
     private void showSoftKeyboard() {
-        if (imeProxyView == null) return;
+        View target = getActiveImeTargetView();
+        if (target == null) return;
         if (sidebarOverlay != null && sidebarOverlay.isOpen()) {
             sidebarOverlay.dismiss();
         }
-        imeProxyView.requestFocus();
-        InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (imm != null) {
-            imm.showSoftInput(imeProxyView, InputMethodManager.SHOW_FORCED);
+        if (composeInputBar != null) {
+            composeInputBar.setVisibility(composeModeEnabled ? View.VISIBLE : View.GONE);
+        }
+        if (keyboardShortcutBar != null) {
+            keyboardShortcutBar.setComposeMode(composeModeEnabled);
         }
         softKeyboardVisible = true;
-        if (keyboardShortcutBar != null && !isHidingOverlays) {
-            keyboardShortcutBar.setVisibility(View.VISIBLE);
-            keyboardShortcutBar.bringToFront();
+        if (keyboardDockContainer != null && !isHidingOverlays) {
+            keyboardDockContainer.setVisibility(View.VISIBLE);
+            keyboardDockContainer.bringToFront();
         }
+        focusAndShowSoftInput(target);
         if (sidebarOverlay != null) {
             sidebarOverlay.setKeyboardVisible(true);
         }
+        updateSettingsButtonBounds();
+    }
+
+    private void toggleKeyboardInputMode() {
+        boolean nextComposeMode = !composeModeEnabled;
+        composeModeEnabled = nextComposeMode;
+        KeyboardInputModePrefs.setComposeModeEnabled(this, composeModeEnabled);
+        if (keyboardShortcutBar != null) {
+            keyboardShortcutBar.setComposeMode(composeModeEnabled);
+        }
+        if (imeProxyView != null) {
+            imeProxyView.resetBuffer();
+        }
+
+        if (composeModeEnabled) {
+            releaseLockedModifiers();
+            if (composeInputBar != null) {
+                // Make Compose editor visible BEFORE transferring focus so the IME never dismisses.
+                composeInputBar.setVisibility(View.VISIBLE);
+                EditText editor = composeInputBar.getEditText();
+                focusAndShowSoftInput(editor);
+            }
+        } else {
+            // Focus direct proxy BEFORE hiding ComposeInputBar so window focus never drops and
+            // the soft keyboard stays open without bouncing.
+            if (imeProxyView != null) {
+                focusAndShowSoftInput(imeProxyView);
+            }
+            if (composeInputBar != null) {
+                composeInputBar.setVisibility(View.GONE);
+            }
+        }
+
+        if (keyboardDockContainer != null && softKeyboardVisible && !isHidingOverlays) {
+            keyboardDockContainer.setVisibility(View.VISIBLE);
+            keyboardDockContainer.bringToFront();
+        }
+        updateSettingsButtonBounds();
     }
 
     private void hideSoftKeyboard() {
         releaseLockedModifiers();
+        if (imeProxyView != null) {
+            imeProxyView.resetBuffer();
+        }
         InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm != null) {
-            View tokenView = imeProxyView != null ? imeProxyView : streamView;
+            View tokenView = getCurrentFocus();
+            if (tokenView == null) {
+                tokenView = getActiveImeTargetView();
+            }
+            if (tokenView == null) {
+                tokenView = streamView;
+            }
             if (tokenView != null) {
                 imm.hideSoftInputFromWindow(tokenView.getWindowToken(), 0);
             }
         }
         softKeyboardVisible = false;
         currentImeHeight = 0;
-        if (keyboardShortcutBar != null) {
-            keyboardShortcutBar.setVisibility(View.GONE);
+        if (keyboardDockContainer != null) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) keyboardDockContainer.getLayoutParams();
+            lp.bottomMargin = 0;
+            keyboardDockContainer.setLayoutParams(lp);
+            keyboardDockContainer.setVisibility(View.GONE);
         }
         if (sidebarOverlay != null) {
             sidebarOverlay.setKeyboardVisible(false);
@@ -4471,21 +4723,30 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             if (sidebarOverlay != null && sidebarOverlay.isOpen()) {
                 sidebarOverlay.dismiss();
             }
-            if (keyboardShortcutBar != null && !isHidingOverlays) {
-                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) keyboardShortcutBar.getLayoutParams();
+            if (composeInputBar != null) {
+                composeInputBar.setVisibility(composeModeEnabled ? View.VISIBLE : View.GONE);
+            }
+            if (keyboardDockContainer != null && !isHidingOverlays) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) keyboardDockContainer.getLayoutParams();
                 lp.bottomMargin = imeHeightPx;
-                keyboardShortcutBar.setLayoutParams(lp);
-                keyboardShortcutBar.setVisibility(View.VISIBLE);
-                keyboardShortcutBar.bringToFront();
+                keyboardDockContainer.setLayoutParams(lp);
+                keyboardDockContainer.setVisibility(View.VISIBLE);
+                keyboardDockContainer.bringToFront();
             }
         } else if (softKeyboardVisible) {
             softKeyboardVisible = false;
             releaseLockedModifiers();
-            if (keyboardShortcutBar != null) {
-                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) keyboardShortcutBar.getLayoutParams();
+            if (imeProxyView != null) {
+                imeProxyView.resetBuffer();
+            }
+            if (keyboardDockContainer != null) {
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) keyboardDockContainer.getLayoutParams();
                 lp.bottomMargin = 0;
-                keyboardShortcutBar.setLayoutParams(lp);
-                keyboardShortcutBar.setVisibility(View.GONE);
+                keyboardDockContainer.setLayoutParams(lp);
+                keyboardDockContainer.setVisibility(View.GONE);
+            }
+            if (streamView != null) {
+                streamView.requestFocus();
             }
             hideSystemUi(300);
         }
@@ -4608,7 +4869,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         int h = rootOverlayContainer.getHeight();
         if (w <= 0 || h <= 0) return;
         int margin = SideLanternTheme.dp(this, 8);
-        int bottomReserve = currentImeHeight + (softKeyboardVisible ? SideLanternTheme.dp(this, 56) : 0);
+        int dockHeight = 0;
+        if (softKeyboardVisible) {
+            int measured = keyboardDockContainer != null ? keyboardDockContainer.getHeight() : 0;
+            dockHeight = measured > 0 ? measured : SideLanternTheme.dp(this, composeModeEnabled ? 108 : 56);
+        }
+        int bottomReserve = currentImeHeight + dockHeight;
         int bottom = Math.max(margin + settingsButton.getButtonSizePx(), h - margin - bottomReserve);
         settingsButton.updateMovementBounds(new Rect(margin, margin, Math.max(margin + settingsButton.getButtonSizePx(), w - margin), bottom));
     }
@@ -4626,6 +4892,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         resetLocalGestureState();
         releaseLockedModifiers();
         hideSoftKeyboard();
+        if (composeInputBar != null) {
+            composeInputBar.clearDraft();
+        }
         if (sidebarOverlay != null) {
             sidebarOverlay.dismiss();
         }
@@ -4989,6 +5258,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         stopDirectUpgradeObservation(true);
         cancelAllTouches();
         releaseLockedModifiers();
+        if (utf8TextSender != null) {
+            utf8TextSender.cancelPending();
+        }
         if (manualVideoController != null) {
             manualVideoController.cancel();
             manualVideoController = null;

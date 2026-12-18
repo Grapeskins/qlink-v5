@@ -15,7 +15,9 @@
 #import "SLStreamBackgroundStateMachine.h"
 #if !TARGET_OS_TV
 #import "SettingsSidebar.h"
+#import "SLComposeInputBar.h"
 #import "SLKeyboardFrameTracker.h"
+#import "SLTextInputSender.h"
 #import "SideLanternNavigationController.h"
 #import "StreamSettingsButton.h"
 #import "StreamWorkspaceViewController.h"
@@ -111,6 +113,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
     StreamSettingsButton *_settingsFloatButton;
+    SLComposeInputBar *_composeInputBar;
     UIView *_controlsSurface;
     SettingsSidebar *_settingsSidebar;
     StreamWorkspaceViewController *_workspace;
@@ -477,11 +480,31 @@ static BOOL StreamHasTextResponder(UIView *view) {
     };
     _settingsSidebar.customizeGamepadLayoutHandler = ^{ [weakSelf beginEditingGamepadLayout]; };
     [SLKeyboardFrameTracker sharedTracker];
+    _composeInputBar = [[SLComposeInputBar alloc] initWithFrame:CGRectZero];
+    _composeInputBar.hidden = YES;
+    _composeInputBar.preferredHeightDidChange = ^{
+        StreamFrameViewController *controller = weakSelf;
+        if (!controller) return;
+        [controller layoutComposeInputBarAnimated:NO duration:0 options:0];
+        [controller updateKeyboardPanAnimated:NO duration:0];
+        [controller.view setNeedsLayout];
+    };
+    [self.view addSubview:_composeInputBar];
+    _streamView.composeInputBar = _composeInputBar;
+    _streamView.composeModeChanged = ^(BOOL composeModeEnabled) {
+        StreamFrameViewController *controller = weakSelf;
+        if (!controller) return;
+        (void)composeModeEnabled;
+        [controller layoutComposeInputBarAnimated:NO duration:0 options:0];
+        [controller updateKeyboardPanAnimated:NO duration:0];
+        [controller.view setNeedsLayout];
+    };
     _streamView.keyboardVisibilityChanged = ^(BOOL visible) {
         StreamFrameViewController *controller = weakSelf;
         if (!controller) return;
         if (visible) [controller->_settingsSidebar close];
         [controller refreshKeyboardState];
+        [controller layoutComposeInputBarAnimated:NO duration:0 options:0];
         [controller.view setNeedsLayout];
     };
     [NSNotificationCenter.defaultCenter addObserver:self
@@ -628,6 +651,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     CGRect workspaceFrame = self.view.bounds;
     _workspace.view.frame = workspaceFrame;
     [_workspace updateLayoutForFoldRegion:fold settingsVisible:_settingsSidebar.visible];
+    [self layoutComposeInputBarAnimated:NO duration:0 options:0];
     [self updateKeyboardPanAnimated:NO duration:0];
     CGRect videoFrame = _workspace.videoFrame;
     if (separate != _separateControls) {
@@ -643,17 +667,23 @@ static BOOL StreamHasTextResponder(UIView *view) {
     }
     buttonArea = CGRectIntersection(buttonArea, self.view.safeAreaLayoutGuide.layoutFrame);
     CGRect keyboard = [SLKeyboardFrameTracker.sharedTracker effectiveKeyboardLayoutFrameInView:self.view];
-    if (_streamView.keyboardVisible && keyboard.size.height > self.view.safeAreaInsets.bottom + 1 &&
-        CGRectIntersectsRect(buttonArea, keyboard)) {
-        buttonArea.size.height = MAX(0, CGRectGetMinY(keyboard) - CGRectGetMinY(buttonArea));
-        if (buttonArea.size.height < 76) {
-            buttonArea = self.view.safeAreaLayoutGuide.layoutFrame;
-            buttonArea.size.height = MAX(0, CGRectGetMinY(keyboard) - CGRectGetMinY(buttonArea));
+    CGFloat composeHeight = [self visibleComposeInputBarHeight];
+    if (_streamView.keyboardVisible && (keyboard.size.height + composeHeight) > self.view.safeAreaInsets.bottom + 1) {
+        CGFloat keyboardTop = CGRectGetMinY(keyboard) - composeHeight;
+        if (CGRectGetMaxY(buttonArea) > keyboardTop) {
+            buttonArea.size.height = MAX(0, keyboardTop - CGRectGetMinY(buttonArea));
+            if (buttonArea.size.height < 76) {
+                buttonArea = self.view.safeAreaLayoutGuide.layoutFrame;
+                buttonArea.size.height = MAX(0, keyboardTop - CGRectGetMinY(buttonArea));
+            }
         }
     }
     BOOL resumeOverlayVisible = (_resumeOverlayView != nil && !_resumeOverlayView.hidden);
     _settingsFloatButton.hidden = resumeOverlayVisible || _isEditingGamepadLayout || (_settingsSidebar.visible && (separate || bottomSheet || buttonArea.size.width < 76));
     if (!CGRectIsEmpty(buttonArea)) _settingsFloatButton.movementBounds = buttonArea;
+    if (_composeInputBar != nil && !_composeInputBar.hidden) {
+        [self.view bringSubviewToFront:_composeInputBar];
+    }
     if (_settingsSidebar.view && !bottomSheet) [self.view bringSubviewToFront:_settingsSidebar.view];
     [self layoutStreamNoticeBannerInVideoFrame:videoFrame];
     [self.view bringSubviewToFront:_settingsFloatButton];
@@ -784,11 +814,57 @@ static BOOL StreamHasTextResponder(UIView *view) {
     [self.view setNeedsLayout];
 }
 
+- (CGFloat)visibleComposeInputBarHeight {
+    if (_composeInputBar == nil || _composeInputBar.hidden) {
+        return 0;
+    }
+    CGFloat height = CGRectGetHeight(_composeInputBar.bounds);
+    if (height <= 0) {
+        height = [_composeInputBar preferredHeightForWidth:CGRectGetWidth(self.view.bounds)];
+    }
+    return height;
+}
+
+- (void)layoutComposeInputBarAnimated:(BOOL)animated duration:(NSTimeInterval)duration options:(UIViewAnimationOptions)options {
+    if (_composeInputBar == nil) {
+        return;
+    }
+    BOOL shouldShow = _streamView.composeModeEnabled && (!_composeInputBar.hidden || _composeInputBar.textView.isFirstResponder);
+    if (!shouldShow) {
+        _composeInputBar.hidden = YES;
+        return;
+    }
+    CGRect bounds = self.view.bounds;
+    CGFloat width = CGRectGetWidth(bounds);
+    CGFloat preferredHeight = [_composeInputBar preferredHeightForWidth:width];
+    CGFloat keyboardOverlap = [SLKeyboardFrameTracker.sharedTracker keyboardOverlapInView:self.view];
+    SLComposeBarVerticalLayout layout = [SLComposeBarLayoutHelper verticalLayoutForBoundsMaxY:CGRectGetMaxY(bounds)
+                                                                                  safeAreaTop:self.view.safeAreaInsets.top
+                                                                               safeAreaBottom:self.view.safeAreaInsets.bottom
+                                                                              keyboardOverlap:keyboardOverlap
+                                                                              preferredHeight:preferredHeight];
+    CGRect targetFrame = CGRectMake(CGRectGetMinX(bounds), (CGFloat)layout.originY, width, (CGFloat)layout.height);
+    if (animated && duration > 0) {
+        [UIView animateWithDuration:duration
+                              delay:0
+                            options:(options | UIViewAnimationOptionBeginFromCurrentState)
+                         animations:^{
+            self->_composeInputBar.frame = targetFrame;
+            [self->_composeInputBar layoutIfNeeded];
+        } completion:nil];
+    } else {
+        _composeInputBar.frame = targetFrame;
+    }
+}
+
 - (void)refreshKeyboardState { _settingsSidebar.keyboardVisible = StreamHasTextResponder(self.view); }
 - (void)keyboardFrameDidChange:(NSNotification *)notification {
     _keyboardOverlap = [SLKeyboardFrameTracker.sharedTracker keyboardOverlapInView:self.view];
     NSTimeInterval duration = [notification.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    NSInteger curve = [notification.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
+    UIViewAnimationOptions curveOptions = (UIViewAnimationOptions)(curve << 16);
     [self refreshKeyboardState];
+    [self layoutComposeInputBarAnimated:(duration > 0) duration:duration options:curveOptions];
     [self updateKeyboardPanAnimated:YES duration:duration];
     [self.view setNeedsLayout];
 }
@@ -819,6 +895,10 @@ static BOOL StreamHasTextResponder(UIView *view) {
         if (overlap <= 0) {
             overlap = [SLKeyboardFrameTracker.sharedTracker keyboardOverlapInView:self.view];
         }
+        CGFloat composeHeight = [self visibleComposeInputBarHeight];
+        overlap = (CGFloat)[SLComposeBarLayoutHelper keyboardPanOverlapForKeyboardOverlap:overlap
+                                                                           safeAreaBottom:self.view.safeAreaInsets.bottom
+                                                                            composeHeight:composeHeight];
     }
     BOOL active = _streamView.keyboardVisible && !separate && overlap > self.view.safeAreaInsets.bottom + 1;
     if (active) {
@@ -906,14 +986,20 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_controlsSurface]) {
         return NO;
     }
+    if (_composeInputBar != nil && !_composeInputBar.hidden &&
+        [touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_composeInputBar]) {
+        return NO;
+    }
     return YES;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     if (_isEditingGamepadLayout || (_resumeOverlayView != nil && !_resumeOverlayView.hidden)) return NO;
-    // A drag starting on the docked button or an interactive virtual gamepad control must not trigger exit.
+    // A drag starting on the docked button, compose bar, or an interactive virtual gamepad control must not trigger exit.
     if (gestureRecognizer == _exitSwipeRecognizer) {
         if ([touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_settingsFloatButton]) return NO;
+        if (_composeInputBar != nil && !_composeInputBar.hidden &&
+            [touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_composeInputBar]) return NO;
         if (_settingsSidebar.visible) return NO;
         if ([_streamView hasActiveInteractiveOnScreenControlTouches] || [_streamView isTouchOnInteractiveOnScreenControl:touch]) return NO;
     }
@@ -1709,6 +1795,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 
 - (void)teardownLiveStreamHelpers {
     _connectionStarted = NO;
+    [_streamView cancelPendingTextInput];
     [_manualVideoController cancel];
     _manualVideoController = nil;
     [self stopClipboardSync];
@@ -2127,6 +2214,8 @@ static BOOL StreamHasTextResponder(UIView *view) {
     [self restoreOrientationOnExit];
     [self cancelEditingGamepadLayout];
     [_streamView cancelTouchInput];
+    [_streamView cancelPendingTextInput];
+    [_composeInputBar clearDraft];
     [_manualVideoController cancel];
     [self stopClipboardSync];
     [self teardownRelayUpgradeObserver];
@@ -2224,6 +2313,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
 #else
     Log(LOG_I, @"Entering two-tier background handling (state=%ld)", (long)_backgroundStateMachine.state);
     [_streamView cancelTouchInput];
+    [_streamView cancelPendingTextInput];
     [self.view endEditing:YES];
     [_streamView hideKeyboard];
 

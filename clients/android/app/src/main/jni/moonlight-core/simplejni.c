@@ -112,11 +112,78 @@ Java_com_limelight_nvstream_jni_MoonBridge_sendMouseHighResHScroll(JNIEnv *env, 
     LiSendHighResHScrollEvent(scrollAmount);
 }
 
+#define SL_UTF8_TEXT_MAX_BYTES 32
+
 JNIEXPORT void JNICALL
 Java_com_limelight_nvstream_jni_MoonBridge_sendUtf8Text(JNIEnv *env, jclass clazz, jstring text) {
-    const char* utf8Text = (*env)->GetStringUTFChars(env, text, NULL);
-    LiSendUtf8TextEvent(utf8Text, strlen(utf8Text));
-    (*env)->ReleaseStringUTFChars(env, text, utf8Text);
+    if (text == NULL) {
+        return;
+    }
+
+    jsize utf16Len = (*env)->GetStringLength(env, text);
+    if (utf16Len <= 0) {
+        return;
+    }
+
+    const jchar* utf16 = (*env)->GetStringChars(env, text, NULL);
+    if (utf16 == NULL) {
+        return;
+    }
+
+    // Encode UTF-16 directly to standard RFC 3629 UTF-8 (fixing JNI Modified UTF-8
+    // 6-byte surrogate pairs for 4-byte emoji) and strictly chunk <= 32 bytes on
+    // Unicode codepoint boundaries so NV_UNICODE_PACKET.text[32] can never overflow.
+    char chunk[SL_UTF8_TEXT_MAX_BYTES];
+    unsigned int chunkLen = 0;
+
+    for (jsize i = 0; i < utf16Len; i++) {
+        uint32_t cp = (uint32_t) utf16[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            if (i + 1 < utf16Len && utf16[i + 1] >= 0xDC00u && utf16[i + 1] <= 0xDFFFu) {
+                uint32_t low = (uint32_t) utf16[++i];
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+            } else {
+                cp = 0xFFFDu;
+            }
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        }
+
+        char encoded[4];
+        unsigned int encLen = 0;
+        if (cp <= 0x7Fu) {
+            encoded[0] = (char) cp;
+            encLen = 1;
+        } else if (cp <= 0x7FFu) {
+            encoded[0] = (char) (0xC0u | (cp >> 6));
+            encoded[1] = (char) (0x80u | (cp & 0x3Fu));
+            encLen = 2;
+        } else if (cp <= 0xFFFFu) {
+            encoded[0] = (char) (0xE0u | (cp >> 12));
+            encoded[1] = (char) (0x80u | ((cp >> 6) & 0x3Fu));
+            encoded[2] = (char) (0x80u | (cp & 0x3Fu));
+            encLen = 3;
+        } else {
+            encoded[0] = (char) (0xF0u | (cp >> 18));
+            encoded[1] = (char) (0x80u | ((cp >> 12) & 0x3Fu));
+            encoded[2] = (char) (0x80u | ((cp >> 6) & 0x3Fu));
+            encoded[3] = (char) (0x80u | (cp & 0x3Fu));
+            encLen = 4;
+        }
+
+        if (chunkLen + encLen > SL_UTF8_TEXT_MAX_BYTES) {
+            LiSendUtf8TextEvent(chunk, chunkLen);
+            chunkLen = 0;
+        }
+        memcpy(chunk + chunkLen, encoded, encLen);
+        chunkLen += encLen;
+    }
+
+    if (chunkLen > 0) {
+        LiSendUtf8TextEvent(chunk, chunkLen);
+    }
+
+    (*env)->ReleaseStringChars(env, text, utf16);
 }
 
 JNIEXPORT void JNICALL

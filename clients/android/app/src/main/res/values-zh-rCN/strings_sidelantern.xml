@@ -181,6 +181,14 @@
 
     <!-- Keyboard & shortcuts -->
     <string name="sl_kb_hide">收起键盘</string>
+    <string name="sl_kb_mode_compose">草稿</string>
+    <string name="sl_kb_mode_direct">直输</string>
+    <string name="sl_kb_mode_switch_to_direct">切换到直输模式</string>
+    <string name="sl_kb_mode_switch_to_compose">切换到草稿输入框</string>
+    <string name="sl_compose_hint">输入或语音听写…</string>
+    <string name="sl_compose_send">发送</string>
+    <string name="sl_compose_auto_submit">提交</string>
+    <string name="sl_compose_clear">清空草稿</string>
     <string name="sl_shortcut_copy">复制</string>
     <string name="sl_shortcut_paste">粘贴</string>
     <string name="sl_shortcut_cut">剪切</string>

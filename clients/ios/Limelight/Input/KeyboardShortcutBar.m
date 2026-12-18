@@ -11,6 +11,8 @@
 
 @implementation KeyboardShortcutBar {
     KeyboardShortcutStore *_store;
+    UIButton *_modeToggleButton;
+    UIView *_modeDivider;
     UIStackView *_keys;
     NSMutableDictionary<NSNumber *, UIButton *> *_modifierButtons;
 }
@@ -21,10 +23,33 @@
 
 - (instancetype)initWithShortcutStore:(KeyboardShortcutStore *)store hostPlatform:(NSString *)hostPlatform {
     if ((self = [super initWithFrame:CGRectMake(0, 0, 0, 52)])) {
-        _store = store; _hostPlatform = [hostPlatform copy]; self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        _store = store; _hostPlatform = [hostPlatform copy]; _composeModeEnabled = YES; self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
         self.accessibilityIdentifier = @"keyboard-shortcut-toolbar";
         self.backgroundColor = UIColor.secondarySystemBackgroundColor;
+        __weak typeof(self) weakSelf = self;
+
+        _modeToggleButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        _modeToggleButton.translatesAutoresizingMaskIntoConstraints = NO;
+        _modeToggleButton.accessibilityIdentifier = @"keyboard-mode-toggle";
+        [_modeToggleButton setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [_modeToggleButton setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [_modeToggleButton addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            (void)action;
+            KeyboardShortcutBar *bar = weakSelf;
+            if (!bar) return;
+            bar.composeModeEnabled = !bar.composeModeEnabled;
+            if (bar.composeModeToggleHandler) {
+                bar.composeModeToggleHandler(bar.composeModeEnabled);
+            }
+        }] forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_modeToggleButton];
+
+        _modeDivider = [[UIView alloc] init];
+        _modeDivider.translatesAutoresizingMaskIntoConstraints = NO;
+        _modeDivider.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+        [self addSubview:_modeDivider];
+
         UIScrollView *scroll = [[KeyboardShortcutScrollView alloc] init];
         scroll.translatesAutoresizingMaskIntoConstraints = NO;
         scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
@@ -42,26 +67,65 @@
         dismiss.tintColor = UIColor.labelColor;
         dismiss.accessibilityIdentifier = @"keyboard-dismiss";
         dismiss.accessibilityLabel = NSLocalizedStringFromTable(@"keyboard.hide", @"KeyboardShortcuts", nil);
-        __weak typeof(self) weakSelf = self;
         [dismiss addAction:[UIAction actionWithHandler:^(UIAction *action) { if (weakSelf.dismissHandler) weakSelf.dismissHandler(); }] forControlEvents:UIControlEventTouchUpInside];
         [self addSubview:dismiss];
         [NSLayoutConstraint activateConstraints:@[
+            [_modeToggleButton.leadingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.leadingAnchor constant:8],
+            [_modeToggleButton.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [_modeToggleButton.heightAnchor constraintEqualToConstant:36],
+            [_modeToggleButton.widthAnchor constraintGreaterThanOrEqualToConstant:52],
+            [_modeDivider.leadingAnchor constraintEqualToAnchor:_modeToggleButton.trailingAnchor constant:6],
+            [_modeDivider.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [_modeDivider.widthAnchor constraintEqualToConstant:1],
+            [_modeDivider.heightAnchor constraintEqualToConstant:24],
             [dismiss.widthAnchor constraintEqualToConstant:44], [dismiss.heightAnchor constraintEqualToConstant:44],
             [dismiss.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
             [dismiss.trailingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.trailingAnchor constant:-4],
             [scroll.topAnchor constraintEqualToAnchor:self.topAnchor constant:4],
             [scroll.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-4],
-            [scroll.leadingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.leadingAnchor constant:8],
+            [scroll.leadingAnchor constraintEqualToAnchor:_modeDivider.trailingAnchor constant:6],
             [scroll.trailingAnchor constraintEqualToAnchor:dismiss.leadingAnchor constant:-6],
             [_keys.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
             [_keys.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
             [_keys.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
             [_keys.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
             [_keys.heightAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.heightAnchor]]];
+        [self updateModeToggleAppearance];
         [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(reloadShortcuts) name:KeyboardShortcutsDidChangeNotification object:nil];
         [self reloadShortcuts];
     }
     return self;
+}
+
+- (void)setComposeModeEnabled:(BOOL)composeModeEnabled {
+    _composeModeEnabled = composeModeEnabled;
+    [self updateModeToggleAppearance];
+}
+
+- (void)updateModeToggleAppearance {
+    UIButtonConfiguration *config = _composeModeEnabled
+        ? [UIButtonConfiguration filledButtonConfiguration]
+        : [UIButtonConfiguration tintedButtonConfiguration];
+    NSString *title = _composeModeEnabled
+        ? NSLocalizedStringFromTable(@"keyboard.mode.compose", @"KeyboardShortcuts", nil)
+        : NSLocalizedStringFromTable(@"keyboard.mode.direct", @"KeyboardShortcuts", nil);
+    UIImageSymbolConfiguration *symbolConfig = [UIImageSymbolConfiguration configurationWithPointSize:11.0 weight:UIImageSymbolWeightSemibold];
+    config.image = [UIImage systemImageNamed:(_composeModeEnabled ? @"text.bubble.fill" : @"keyboard") withConfiguration:symbolConfig];
+    config.imagePadding = 4.0;
+    config.title = title;
+    config.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(5.0, 9.0, 5.0, 10.0);
+    config.baseBackgroundColor = _composeModeEnabled ? UIColor.systemBlueColor : UIColor.tertiarySystemFillColor;
+    config.baseForegroundColor = _composeModeEnabled ? UIColor.whiteColor : UIColor.labelColor;
+    config.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
+        NSMutableDictionary *updated = [attrs mutableCopy];
+        updated[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        return updated;
+    };
+    _modeToggleButton.configuration = config;
+    _modeToggleButton.selected = _composeModeEnabled;
+    _modeToggleButton.accessibilityLabel = title;
+    _modeToggleButton.accessibilityTraits = UIAccessibilityTraitButton | (_composeModeEnabled ? UIAccessibilityTraitSelected : 0);
 }
 - (CGSize)intrinsicContentSize { return CGSizeMake(UIViewNoIntrinsicMetric, 52); }
 - (CGSize)sizeThatFits:(CGSize)size { return CGSizeMake(size.width, 52); }

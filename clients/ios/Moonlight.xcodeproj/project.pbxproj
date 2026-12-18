@@ -67,6 +67,9 @@
 		AABB00112026112100000003 /* SideLanternNavigationController.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00112026112100000002 /* SideLanternNavigationController.m */; };
 		AABB00122026112100000003 /* KeyboardShortcut.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00122026112100000002 /* KeyboardShortcut.m */; };
 		AABB00132026112100000003 /* KeyboardShortcutBar.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00132026112100000002 /* KeyboardShortcutBar.m */; };
+		AABB00252026121800000003 /* SLTextInputSender.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00252026121800000002 /* SLTextInputSender.m */; };
+		AABB00252026121800000004 /* SLTextInputSender.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00252026121800000002 /* SLTextInputSender.m */; };
+		AABB00252026121800000007 /* SLComposeInputBar.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00252026121800000006 /* SLComposeInputBar.m */; };
 		AABB00142026112100000003 /* KeyboardShortcutsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00142026112100000002 /* KeyboardShortcutsViewController.m */; };
 		AABB0015202611210000000A /* KeyboardShortcuts.strings in Resources */ = {isa = PBXBuildFile; fileRef = AABB00152026112100000009 /* KeyboardShortcuts.strings */; };
 		AABB00172026120800000003 /* TailscaleState.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00172026120800000002 /* TailscaleState.m */; };
@@ -322,6 +325,10 @@
 		AABB00122026112100000002 /* KeyboardShortcut.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KeyboardShortcut.m; sourceTree = "<group>"; };
 		AABB00132026112100000001 /* KeyboardShortcutBar.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KeyboardShortcutBar.h; sourceTree = "<group>"; };
 		AABB00132026112100000002 /* KeyboardShortcutBar.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KeyboardShortcutBar.m; sourceTree = "<group>"; };
+		AABB00252026121800000001 /* SLTextInputSender.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLTextInputSender.h; sourceTree = "<group>"; };
+		AABB00252026121800000002 /* SLTextInputSender.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLTextInputSender.m; sourceTree = "<group>"; };
+		AABB00252026121800000005 /* SLComposeInputBar.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLComposeInputBar.h; sourceTree = "<group>"; };
+		AABB00252026121800000006 /* SLComposeInputBar.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLComposeInputBar.m; sourceTree = "<group>"; };
 		AABB00142026112100000001 /* KeyboardShortcutsViewController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = KeyboardShortcutsViewController.h; sourceTree = "<group>"; };
 		AABB00142026112100000002 /* KeyboardShortcutsViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = KeyboardShortcutsViewController.m; sourceTree = "<group>"; };
 		AABB00152026112100000007 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/KeyboardShortcuts.strings; sourceTree = "<group>"; };
@@ -689,6 +696,10 @@
 				AABB00122026112100000002 /* KeyboardShortcut.m */,
 				AABB00132026112100000001 /* KeyboardShortcutBar.h */,
 				AABB00132026112100000002 /* KeyboardShortcutBar.m */,
+				AABB00252026121800000001 /* SLTextInputSender.h */,
+				AABB00252026121800000002 /* SLTextInputSender.m */,
+				AABB00252026121800000005 /* SLComposeInputBar.h */,
+				AABB00252026121800000006 /* SLComposeInputBar.m */,
 				FB89460A19F646E200339C8A /* ControllerSupport.h */,
 				FB89460B19F646E200339C8A /* ControllerSupport.m */,
 				FB89460C19F646E200339C8A /* StreamView.h */,
@@ -1160,6 +1171,7 @@
 				AABB00232026121800000006 /* SLClipboardProtocol.m in Sources */,
 				AABB00232026121800000008 /* SLClipboardSyncManager.m in Sources */,
 				AABB00242026121800000004 /* SLStreamBackgroundStateMachine.m in Sources */,
+				AABB00252026121800000004 /* SLTextInputSender.m in Sources */,
 				AABB0001202611200000000F /* StreamTargetPreferences.m in Sources */,
 				9827E7A42514366900F25707 /* HapticContext.m in Sources */,
 				9897B6A62212732C00966419 /* Controller.m in Sources */,
@@ -1219,6 +1231,8 @@
 				AABB00182026121100000007 /* OnScreenControlsEditorView.m in Sources */,
 				AABB00122026112100000003 /* KeyboardShortcut.m in Sources */,
 				AABB00132026112100000003 /* KeyboardShortcutBar.m in Sources */,
+				AABB00252026121800000003 /* SLTextInputSender.m in Sources */,
+				AABB00252026121800000007 /* SLComposeInputBar.m in Sources */,
 				AABB00142026112100000003 /* KeyboardShortcutsViewController.m in Sources */,
 				AABB00112026112100000003 /* SideLanternNavigationController.m in Sources */,
 				DF738CE1A94B68D90FDE4563 /* DeviceBrowserViewController.m in Sources */,
