@@ -265,6 +265,32 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Compile and Test Windows SetupSupport Firewall Rules
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = Join-Path $env:SystemRoot 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $stageResources = Join-Path $env:RUNNER_TEMP 'setup-firewall-test\stage\resources'
+          New-Item -ItemType Directory -Path $stageResources -Force | Out-Null
+          $setupExe = Join-Path $stageResources 'SetupSupport.exe'
+          $testExe = Join-Path $env:RUNNER_TEMP 'setup-firewall-test\SetupFirewallTest.exe'
+
+          & $compiler /nologo /platform:x64 /target:exe /main:SetupSupport /r:System.ServiceProcess.dll /r:Microsoft.CSharp.dll `
+            "/out:$setupExe" `
+            desktop\installer\SetupSupport.cs `
+            desktop\installer\InstallVirtualDisplay.cs `
+            desktop\native\ProtectedInstallPath.cs `
+            desktop\native\ProbeVirtualDisplay.cs
+          if ($LASTEXITCODE -ne 0) { throw "SetupSupport.exe compilation failed ($LASTEXITCODE)." }
+
+          & $compiler /nologo /platform:x64 /target:exe /r:Microsoft.CSharp.dll `
+            "/out:$testExe" `
+            desktop\test\SetupFirewallTest.cs
+          if ($LASTEXITCODE -ne 0) { throw "SetupFirewallTest.exe compilation failed ($LASTEXITCODE)." }
+
+          & $testExe $setupExe
+          if ($LASTEXITCODE -ne 0) { throw "SetupFirewallTest.exe failed ($LASTEXITCODE)." }
+
       - name: Setup MSYS2 (UCRT64)
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e  # v2.33.0
         with:

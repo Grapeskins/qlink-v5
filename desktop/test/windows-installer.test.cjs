@@ -171,19 +171,46 @@ test('SetupSupport provisions narrow desktop LAN discovery firewall rules and re
 
   const installFn = setupSupport.match(/private static void Install\(\)[\s\S]*?\n    \}/);
   assert.ok(installFn, 'Install method must exist in SetupSupport.cs');
-  assert.match(installFn[0], /bool hasDesktopMdnsRule = VerifyAppRule\(rules, DesktopMdnsRule, AppPath, isUpgrade\);/);
-  assert.match(installFn[0], /bool hasDesktopMdnsBlockRule = VerifyAppRule\(rules, DesktopMdnsBlockRule, AppPath, isUpgrade\);/);
-  assert.match(installFn[0], /if \(!hasDesktopMdnsRule\)\s*\{\s*AddDesktopMdnsRule\(rules, AppPath\);\s*createdDesktopMdns = true;\s*\}/);
-  assert.match(installFn[0], /if \(!hasDesktopMdnsBlockRule\)\s*\{\s*AddDesktopMdnsBlockRule\(rules, AppPath\);\s*createdDesktopMdnsBlock = true;\s*\}/);
-  assert.match(installFn[0], /if \(createdDesktopMdnsBlock\) rolledBack &= TryCleanup\(\(\) => rules\.Remove\(DesktopMdnsBlockRule\)\);/);
-  assert.match(installFn[0], /if \(createdDesktopMdns\) rolledBack &= TryCleanup\(\(\) => rules\.Remove\(DesktopMdnsRule\)\);/);
+  const installTryIdx = installFn[0].search(/\btry\r?\n/);
+  assert.ok(installTryIdx > 0, 'Install must wrap mutations in a try block');
+  const installPreMutation = installFn[0].slice(0, installTryIdx);
+  const installTryBody = installFn[0].slice(installTryIdx);
+
+  // Phase 1 validates all 7 firewall rules before mutating registry/service/firewall state.
+  assert.match(installPreMutation, /RuleOwnership tcpRuleState = InspectRule\(rules, TcpRule, isUpgrade\);/);
+  assert.match(installPreMutation, /RuleOwnership udpRuleState = InspectRule\(rules, UdpRule, isUpgrade\);/);
+  assert.match(installPreMutation, /RuleOwnership tsnetRuleState = InspectAppRule\(rules, TsnetUdpRule, TsnetPath, isUpgrade\);/);
+  assert.match(installPreMutation, /RuleOwnership easytierUdpRuleState = InspectAppRule\(rules, EasytierUdpRule, EasytierPath, isUpgrade\);/);
+  assert.match(installPreMutation, /RuleOwnership easytierTcpRuleState = InspectAppRule\(rules, EasytierTcpRule, EasytierPath, isUpgrade\);/);
+  assert.match(installPreMutation, /RuleOwnership desktopMdnsRuleState = InspectAppRule\(rules, DesktopMdnsRule, AppPath, isUpgrade\);/);
+  assert.match(installPreMutation, /RuleOwnership desktopMdnsBlockRuleState = InspectAppRule\(rules, DesktopMdnsBlockRule, AppPath, isUpgrade\);/);
+
+  // Phase 2 reclaims stale SideLantern-owned rules via RemoveAllRulesByName before recreating them.
+  assert.match(installTryBody, /if \(easytierUdpRuleState != RuleOwnership\.OwnedExact\)\s*\{\s*if \(easytierUdpRuleState == RuleOwnership\.OwnedStale\)\s*RemoveAllRulesByName\(rules, EasytierUdpRule\);\s*if \(File\.Exists\(EasytierPath\)\)\s*\{\s*AddAppRule\(rules, EasytierUdpRule, EasytierPath, 17, "\*"\);\s*createdEasytierUdp = true;\s*\}\s*\}/);
+  assert.match(installTryBody, /if \(easytierTcpRuleState != RuleOwnership\.OwnedExact\)\s*\{\s*if \(easytierTcpRuleState == RuleOwnership\.OwnedStale\)\s*RemoveAllRulesByName\(rules, EasytierTcpRule\);\s*if \(File\.Exists\(EasytierPath\)\)\s*\{\s*AddAppRule\(rules, EasytierTcpRule, EasytierPath, 6, "\*"\);\s*createdEasytierTcp = true;\s*\}\s*\}/);
+  assert.match(installTryBody, /if \(desktopMdnsRuleState != RuleOwnership\.OwnedExact\)\s*\{\s*if \(desktopMdnsRuleState == RuleOwnership\.OwnedStale\)\s*RemoveAllRulesByName\(rules, DesktopMdnsRule\);\s*AddDesktopMdnsRule\(rules, AppPath\);\s*createdDesktopMdns = true;\s*\}/);
+  assert.match(installTryBody, /if \(desktopMdnsBlockRuleState != RuleOwnership\.OwnedExact\)\s*\{\s*if \(desktopMdnsBlockRuleState == RuleOwnership\.OwnedStale\)\s*RemoveAllRulesByName\(rules, DesktopMdnsBlockRule\);\s*AddDesktopMdnsBlockRule\(rules, AppPath\);\s*createdDesktopMdnsBlock = true;\s*\}/);
+  assert.match(installTryBody, /if \(createdDesktopMdnsBlock\) rolledBack &= TryCleanup\(\(\) => RemoveAllRulesByName\(rules, DesktopMdnsBlockRule\)\);/);
+  assert.match(installTryBody, /if \(createdDesktopMdns\) rolledBack &= TryCleanup\(\(\) => RemoveAllRulesByName\(rules, DesktopMdnsRule\)\);/);
+  assert.match(installTryBody, /if \(createdEasytierTcp\) rolledBack &= TryCleanup\(\(\) => RemoveAllRulesByName\(rules, EasytierTcpRule\)\);/);
+  assert.match(installTryBody, /if \(createdEasytierUdp\) rolledBack &= TryCleanup\(\(\) => RemoveAllRulesByName\(rules, EasytierUdpRule\)\);/);
 
   const uninstallFn = setupSupport.match(/private static void Uninstall\(\)[\s\S]*?\n    \}/);
   assert.ok(uninstallFn, 'Uninstall method must exist in SetupSupport.cs');
-  assert.match(uninstallFn[0], /bool hasDesktopMdnsRule = VerifyAppRule\(rules, DesktopMdnsRule, AppPath, true\);/);
-  assert.match(uninstallFn[0], /bool hasDesktopMdnsBlockRule = VerifyAppRule\(rules, DesktopMdnsBlockRule, AppPath, true\);/);
-  assert.match(uninstallFn[0], /if \(hasDesktopMdnsRule\) rules\.Remove\(DesktopMdnsRule\);/);
-  assert.match(uninstallFn[0], /if \(hasDesktopMdnsBlockRule\) rules\.Remove\(DesktopMdnsBlockRule\);/);
+  const uninstallDeleteIdx = uninstallFn[0].indexOf('Sc("delete", ServiceName);');
+  assert.ok(uninstallDeleteIdx > 0, 'Uninstall must delete the service');
+  const uninstallPreMutation = uninstallFn[0].slice(0, uninstallDeleteIdx);
+  assert.match(uninstallPreMutation, /RuleOwnership tcpRuleState = InspectRule\(rules, TcpRule, true\);/);
+  assert.match(uninstallPreMutation, /RuleOwnership udpRuleState = InspectRule\(rules, UdpRule, true\);/);
+  assert.match(uninstallPreMutation, /RuleOwnership tsnetRuleState = InspectAppRule\(rules, TsnetUdpRule, TsnetPath, true\);/);
+  assert.match(uninstallPreMutation, /RuleOwnership easytierUdpRuleState = InspectAppRule\(rules, EasytierUdpRule, EasytierPath, true\);/);
+  assert.match(uninstallPreMutation, /RuleOwnership easytierTcpRuleState = InspectAppRule\(rules, EasytierTcpRule, EasytierPath, true\);/);
+  assert.match(uninstallPreMutation, /RuleOwnership desktopMdnsRuleState = InspectAppRule\(rules, DesktopMdnsRule, AppPath, true\);/);
+  assert.match(uninstallPreMutation, /RuleOwnership desktopMdnsBlockRuleState = InspectAppRule\(rules, DesktopMdnsBlockRule, AppPath, true\);/);
+  assert.match(uninstallFn[0], /if \(easytierUdpRuleState != RuleOwnership\.Absent\) RemoveAllRulesByName\(rules, EasytierUdpRule\);/);
+  assert.match(uninstallFn[0], /if \(easytierTcpRuleState != RuleOwnership\.Absent\) RemoveAllRulesByName\(rules, EasytierTcpRule\);/);
+  assert.match(uninstallFn[0], /if \(desktopMdnsRuleState != RuleOwnership\.Absent\) RemoveAllRulesByName\(rules, DesktopMdnsRule\);/);
+  assert.match(uninstallFn[0], /if \(desktopMdnsBlockRuleState != RuleOwnership\.Absent\) RemoveAllRulesByName\(rules, DesktopMdnsBlockRule\);/);
 
   // Existing streaming and tsnet rules keep their all-profile allow behavior.
   assert.match(setupSupport, /AddScopedAppRule\(rules, name, appPath, protocol, ports, AllNetworkProfiles, ActionAllow, "\*",/);
@@ -194,6 +221,37 @@ test('SetupSupport provisions narrow desktop LAN discovery firewall rules and re
   assert.match(setupSupport, /StopProcessesUnder\(full, "side-lantern-easytier"\);/);
   assert.match(buildScript, /\[string\] \$EasytierExecutable,/);
   assert.match(buildScript, /side-lantern-easytier\.exe/);
+});
+
+test('SetupSupport reclaims stale SideLantern firewall rules while rejecting foreign-owned rules with diagnostics', () => {
+  assert.doesNotMatch(setupSupport, /private static bool Verify(App)?Rule\(/);
+  assert.match(setupSupport, /private enum RuleOwnership\s*\{\s*Absent,\s*OwnedExact,\s*OwnedStale\s*\}/);
+
+  const normalizeFn = setupSupport.match(/private static string NormalizeRulePath\(string path\)[\s\S]*?\n    \}/);
+  assert.ok(normalizeFn, 'NormalizeRulePath helper must exist in SetupSupport.cs');
+  assert.match(normalizeFn[0], /Environment\.ExpandEnvironmentVariables\(path\.Trim\(\)\)/);
+  assert.match(normalizeFn[0], /Path\.GetFullPath\(expanded\)/);
+
+  const isOwnedFn = setupSupport.match(/private static bool IsOwnedBySideLantern\(dynamic rule, string expectedAppPath\)[\s\S]*?\n    \}/);
+  assert.ok(isOwnedFn, 'IsOwnedBySideLantern helper must exist in SetupSupport.cs');
+  assert.match(isOwnedFn[0], /String\.Equals\(\(string\)rule\.Grouping, FirewallGroup, StringComparison\.Ordinal\)/);
+  assert.match(isOwnedFn[0], /NormalizeRulePath\(\(string\)rule\.ApplicationName\)/);
+
+  const inspectFn = setupSupport.match(/private static RuleOwnership InspectAppRule\(dynamic rules, string name, string appPath, bool allowExactReuse\)[\s\S]*?\n    \}/);
+  assert.ok(inspectFn, 'InspectAppRule helper must exist in SetupSupport.cs');
+  assert.match(inspectFn[0], /"A different application owns the firewall rule " \+ name/);
+  assert.match(inspectFn[0], /" \(application: "/);
+  assert.match(inspectFn[0], /", grouping: "/);
+  assert.match(inspectFn[0], /return RuleOwnership\.Absent;/);
+  assert.match(inspectFn[0], /return RuleOwnership\.OwnedExact;/);
+  assert.match(inspectFn[0], /return RuleOwnership\.OwnedStale;/);
+
+  const removeAllFn = setupSupport.match(/private static void RemoveAllRulesByName\(dynamic rules, string name\)[\s\S]*?\n    \}/);
+  assert.ok(removeAllFn, 'RemoveAllRulesByName helper must exist in SetupSupport.cs');
+  assert.match(removeAllFn[0], /for \(int i = 0; i < 64; i\+\+\)/);
+  assert.match(removeAllFn[0], /string matchedName = FindRuleName\(rules, name\);\s*if \(matchedName == null\) return;\s*rules\.Remove\(matchedName\);/);
+  assert.match(removeAllFn[0], /if \(FindRuleName\(rules, name\) != null\)/);
+  assert.match(removeAllFn[0], /"Unable to remove existing firewall rule " \+ name \+ "\."/);
 });
 
 test('Windows desktop executable branding replaces Electron version metadata before packaging', () => {
