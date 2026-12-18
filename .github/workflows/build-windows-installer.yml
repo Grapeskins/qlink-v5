@@ -11,6 +11,11 @@ jobs:
     runs-on: windows-2022
     permissions:
       contents: read
+    env:
+      CCACHE_WIN_DIR: ${{ runner.temp }}/ccache
+      CCACHE_MAXSIZE: '2G'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_SLOPPINESS: 'time_macros'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -22,9 +27,11 @@ jobs:
         with:
           msystem: ucrt64
           update: true
+          cache: true
           install: >-
             git
             mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-ccache
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-cppwinrt
             mingw-w64-ucrt-x86_64-curl-winssl
@@ -39,15 +46,20 @@ jobs:
             mingw-w64-ucrt-x86_64-sdl3
             mingw-w64-ucrt-x86_64-toolchain
 
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v1-build-windows-installer-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-build-windows-installer-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
         with:
           node-version: '24'
-
-      - name: Setup Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: desktop/native/tsnet/go.mod
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
 
       - name: Export Node.js PATH
         shell: pwsh
@@ -60,7 +72,22 @@ jobs:
         working-directory: desktop
         run: npm test
 
+      - name: Cache Embedded Tailscale Binary
+        id: tsnet_bin_cache
+        uses: actions/cache@v4
+        with:
+          path: desktop/native/tsnet/bin/side-lantern-tsnet.exe
+          key: tsnet-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/native/tsnet/go.mod', 'desktop/native/tsnet/go.sum', 'desktop/native/tsnet/**/*.go') }}
+
+      - name: Setup Go
+        if: steps.tsnet_bin_cache.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: desktop/native/tsnet/go.mod
+          cache-dependency-path: desktop/native/tsnet/go.sum
+
       - name: Test and Build Embedded Tailscale (side-lantern-tsnet.exe)
+        if: steps.tsnet_bin_cache.outputs.cache-hit != 'true'
         shell: pwsh
         working-directory: desktop/native/tsnet
         run: |
@@ -72,21 +99,70 @@ jobs:
           $env:GOARCH = 'amd64'
           go build -mod=readonly -trimpath -ldflags='-s -w' -o 'bin/side-lantern-tsnet.exe' .
 
+      - name: Verify Embedded Tailscale Binary
+        shell: pwsh
+        env:
+          TSNET_CACHE_HIT: ${{ steps.tsnet_bin_cache.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'desktop\native\tsnet\bin\side-lantern-tsnet.exe'
+          if (-not (Test-Path -LiteralPath $bin -PathType Leaf) -or (Get-Item -LiteralPath $bin).Length -eq 0) {
+            throw "Expected side-lantern-tsnet.exe binary missing or empty: $bin"
+          }
+          Write-Host "Verified $bin (cache-hit=$env:TSNET_CACHE_HIT, size=$((Get-Item -LiteralPath $bin).Length) bytes)"
+
+      - name: Cache Embedded EasyTier Binary
+        id: easytier_bin_cache
+        uses: actions/cache@v4
+        with:
+          path: desktop/native/easytier/bin/side-lantern-easytier.exe
+          key: easytier-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/native/easytier/Cargo.toml', 'desktop/native/easytier/Cargo.lock', 'desktop/native/easytier/src/**', 'desktop/native/easytier/build.rs') }}
+
+      - name: Install protoc and Setup Rust for EasyTier
+        if: steps.easytier_bin_cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          choco install -y protoc --no-progress
+          "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+          protoc --version
+          rustup toolchain install stable-x86_64-pc-windows-msvc
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Cache EasyTier Cargo Dependencies
+        if: steps.easytier_bin_cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/native/easytier
+          cache-on-failure: false
+
       - name: Test and Build Embedded EasyTier (side-lantern-easytier.exe)
+        if: steps.easytier_bin_cache.outputs.cache-hit != 'true'
         shell: pwsh
         working-directory: desktop/native/easytier
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          choco install -y protoc --no-progress
-          $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
-          protoc --version
-          rustup toolchain install stable-x86_64-pc-windows-msvc
-          rustup default stable-x86_64-pc-windows-msvc
           cargo test --locked
           cargo build --locked --release --target x86_64-pc-windows-msvc
           New-Item -ItemType Directory -Path 'bin' -Force | Out-Null
           Copy-Item -LiteralPath 'target\x86_64-pc-windows-msvc\release\side-lantern-easytier.exe' -Destination 'bin\side-lantern-easytier.exe' -Force
+
+      - name: Verify Embedded EasyTier Binary
+        shell: pwsh
+        env:
+          EASYTIER_CACHE_HIT: ${{ steps.easytier_bin_cache.outputs.cache-hit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = 'desktop\native\easytier\bin\side-lantern-easytier.exe'
+          if (-not (Test-Path -LiteralPath $bin -PathType Leaf) -or (Get-Item -LiteralPath $bin).Length -eq 0) {
+            throw "Expected side-lantern-easytier.exe binary missing or empty: $bin"
+          }
+          Write-Host "Verified $bin (cache-hit=$env:EASYTIER_CACHE_HIT, size=$((Get-Item -LiteralPath $bin).Length) bytes)"
 
       - name: Build and Stage Sunshine Engine (x64)
         shell: msys2 {0}
@@ -94,6 +170,9 @@ jobs:
           set -euo pipefail
           NODEJS_PATH=$(cygpath "$NODEJS_PATH")
           export PATH="$PATH:$NODEJS_PATH"
+          export CCACHE_DIR="$(cygpath -m "${CCACHE_WIN_DIR}")"
+          mkdir -p "${CCACHE_DIR}"
+          ccache --zero-stats
           export BUILD_VERSION="$(node -p "require('./desktop/package.json').version")"
           export BRANCH="${GITHUB_REF_NAME}"
           export COMMIT="${GITHUB_SHA}"
@@ -103,6 +182,8 @@ jobs:
             -G Ninja \
             -S . \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DBUILD_DOCS=OFF \
             -DBUILD_TESTS=OFF \
             -DSUNSHINE_ENABLE_TRAY=OFF \
@@ -113,6 +194,7 @@ jobs:
             -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Xu-Perry/SideLantern/issues"
 
           ninja -C build
+          ccache --show-stats
           cmake --install build --prefix build/sunshine-stage
 
       - name: Check Sunshine Engine Linkage
@@ -140,13 +222,19 @@ jobs:
         shell: msys2 {0}
         run: |
           set -euo pipefail
+          export CCACHE_DIR="$(cygpath -m "${CCACHE_WIN_DIR}")"
+          mkdir -p "${CCACHE_DIR}"
+          ccache --zero-stats
           cmake \
             -S player \
             -B cmake-build-player \
             -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
           ninja -C cmake-build-player
+          ccache --show-stats
           ctest --test-dir cmake-build-player --output-on-failure
 
           STAGE_DIR="cmake-build-player/stage"
@@ -189,24 +277,83 @@ jobs:
             exit 1
           fi
 
-      - name: Download Electron and Installer Payloads
+      - name: Resolve Windows Payload Versions
+        id: payload_versions
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $package = Get-Content -LiteralPath 'desktop/package.json' -Raw | ConvertFrom-Json
           $electronVersion = $package.devDependencies.electron
+          if ([string]::IsNullOrWhiteSpace($electronVersion)) {
+            throw 'Could not resolve devDependencies.electron from desktop/package.json.'
+          }
+          "electron=$electronVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Cache Windows Electron and Installer Payloads
+        id: win_payloads_cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sidelantern-payload-cache
+          key: win-payloads-v1-${{ runner.os }}-${{ runner.arch }}-electron-${{ steps.payload_versions.outputs.electron }}-rcedit-2.0.0-vigem-1.22.0-vdd-25.7.23
+
+      - name: Download Electron and Installer Payloads
+        shell: pwsh
+        env:
+          ELECTRON_VERSION: ${{ steps.payload_versions.outputs.electron }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $electronVersion = $env:ELECTRON_VERSION
+          $cacheDir = Join-Path $env:RUNNER_TEMP 'sidelantern-payload-cache'
           $toolsDir = Join-Path $env:RUNNER_TEMP 'sidelantern-tools'
           $electronDir = Join-Path $toolsDir 'electron-win32-x64'
-          New-Item -ItemType Directory -Path $toolsDir, $electronDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $cacheDir, $toolsDir, $electronDir -Force | Out-Null
 
-          $electronZip = Join-Path $toolsDir "electron-v$electronVersion-win32-x64.zip"
-          Invoke-WebRequest -Uri "https://github.com/electron/electron/releases/download/v$electronVersion/electron-v$electronVersion-win32-x64.zip" -OutFile $electronZip
+          $downloads = @(
+            @{
+              Name = "electron-v$electronVersion-win32-x64.zip"
+              Uri  = "https://github.com/electron/electron/releases/download/v$electronVersion/electron-v$electronVersion-win32-x64.zip"
+            },
+            @{
+              Name = 'rcedit-x64.exe'
+              Uri  = 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe'
+            },
+            @{
+              Name = 'ViGEmBus_1.22.0_x64_x86_arm64.exe'
+              Uri  = 'https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe'
+            },
+            @{
+              Name = 'VirtualDisplayDriver-x86.Driver.Only.zip'
+              Uri  = 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip'
+            },
+            @{
+              Name = 'MttVDD-25.7.23-LICENSE'
+              Uri  = 'https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/25.7.23/LICENSE'
+            }
+          )
+
+          foreach ($item in $downloads) {
+            $cachedPath = Join-Path $cacheDir $item.Name
+            if ((Test-Path -LiteralPath $cachedPath -PathType Leaf) -and (Get-Item -LiteralPath $cachedPath).Length -gt 0) {
+              Write-Host "Using cached payload: $($item.Name)"
+            } else {
+              Write-Host "Downloading payload: $($item.Name)"
+              $tmpPath = "$cachedPath.tmp"
+              Invoke-WebRequest -Uri $item.Uri -OutFile $tmpPath
+              Move-Item -LiteralPath $tmpPath -Destination $cachedPath -Force
+            }
+          }
+
+          $electronZip = Join-Path $cacheDir "electron-v$electronVersion-win32-x64.zip"
           Expand-Archive -LiteralPath $electronZip -DestinationPath $electronDir -Force
 
-          Invoke-WebRequest -Uri 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe' -OutFile (Join-Path $toolsDir 'rcedit-x64.exe')
-          Invoke-WebRequest -Uri 'https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe' -OutFile (Join-Path $toolsDir 'ViGEmBus_1.22.0_x64_x86_arm64.exe')
-          Invoke-WebRequest -Uri 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip' -OutFile (Join-Path $toolsDir 'VirtualDisplayDriver-x86.Driver.Only.zip')
-          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/VirtualDrivers/Virtual-Display-Driver/25.7.23/LICENSE' -OutFile (Join-Path $toolsDir 'MttVDD-25.7.23-LICENSE')
+          foreach ($name in @(
+            'rcedit-x64.exe',
+            'ViGEmBus_1.22.0_x64_x86_arm64.exe',
+            'VirtualDisplayDriver-x86.Driver.Only.zip',
+            'MttVDD-25.7.23-LICENSE'
+          )) {
+            Copy-Item -LiteralPath (Join-Path $cacheDir $name) -Destination (Join-Path $toolsDir $name) -Force
+          }
 
       - name: Build SideLantern Windows Setup Installer
         shell: pwsh

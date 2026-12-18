@@ -16,8 +16,135 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
+  changes:
+    name: Detect Changed Areas
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      desktop: ${{ steps.filter.outputs.desktop }}
+      go: ${{ steps.filter.outputs.go }}
+      rust: ${{ steps.filter.outputs.rust }}
+      android: ${{ steps.filter.outputs.android }}
+      macos_cpp: ${{ steps.filter.outputs.macos_cpp }}
+      windows_cpp: ${{ steps.filter.outputs.windows_cpp }}
+    steps:
+      - name: Checkout (PR Diff)
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Filter Changed Paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          emit_all_true() {
+            for area in desktop go rust android macos_cpp windows_cpp; do
+              echo "${area}=true" >> "${GITHUB_OUTPUT}"
+            done
+            echo "Running all CI jobs (desktop=true go=true rust=true android=true macos_cpp=true windows_cpp=true)"
+          }
+
+          if [[ "${EVENT_NAME}" != "pull_request" ]]; then
+            echo "Event '${EVENT_NAME}' runs all CI areas."
+            emit_all_true
+            exit 0
+          fi
+
+          if [[ -z "${BASE_SHA}" || -z "${HEAD_SHA}" ]]; then
+            echo "Missing PR base/head SHA; falling back to running all CI areas."
+            emit_all_true
+            exit 0
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${BASE_SHA}" || true
+          fi
+          if ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${HEAD_SHA}" || true
+          fi
+
+          if ! changed_files="$(git -c core.quotepath=false diff --name-only "${BASE_SHA}...${HEAD_SHA}")"; then
+            echo "git diff failed for ${BASE_SHA}...${HEAD_SHA}; falling back to running all CI areas."
+            emit_all_true
+            exit 0
+          fi
+
+          desktop=false
+          go=false
+          rust=false
+          android=false
+          macos_cpp=false
+          windows_cpp=false
+
+          while IFS= read -r file; do
+            [[ -z "${file}" ]] && continue
+
+            if [[ "${file}" == ".github/workflows/ci.yml" ]]; then
+              echo "Workflow file .github/workflows/ci.yml changed; running all CI areas."
+              emit_all_true
+              exit 0
+            fi
+
+            case "${file}" in
+              desktop/*)
+                desktop=true
+                ;;
+            esac
+
+            case "${file}" in
+              desktop/native/tsnet/*|desktop/native/tsnet-mobile/*)
+                go=true
+                ;;
+            esac
+
+            case "${file}" in
+              desktop/native/easytier/*|desktop/native/easytier-mobile/*)
+                rust=true
+                ;;
+            esac
+
+            case "${file}" in
+              clients/android/*)
+                android=true
+                ;;
+            esac
+
+            case "${file}" in
+              src/*|src_assets/*|player/*|tests/*|cmake/*|CMakeLists.txt|third-party/*|desktop/package.json|.gitmodules)
+                macos_cpp=true
+                windows_cpp=true
+                ;;
+            esac
+
+            case "${file}" in
+              desktop/installer/*|desktop/native/ProtectedInstallPath.cs|desktop/native/ProbeVirtualDisplay.cs|desktop/test/SetupFirewallTest.cs)
+                windows_cpp=true
+                ;;
+            esac
+          done <<< "${changed_files}"
+
+          {
+            echo "desktop=${desktop}"
+            echo "go=${go}"
+            echo "rust=${rust}"
+            echo "android=${android}"
+            echo "macos_cpp=${macos_cpp}"
+            echo "windows_cpp=${windows_cpp}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Detected changed CI areas: desktop=${desktop} go=${go} rust=${rust} android=${android} macos_cpp=${macos_cpp} windows_cpp=${windows_cpp}"
+
   desktop-tests:
     name: Desktop (Electron) Tests
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -41,6 +168,8 @@ jobs:
 
   go-tests:
     name: Go (tsnet & tsnet-mobile) Tests
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -66,6 +195,8 @@ jobs:
 
   easytier-tests:
     name: Rust (side-lantern-easytier) Tests (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -94,6 +225,29 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Install protoc and Setup Rust (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          choco install -y protoc --no-progress
+          "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+          protoc --version
+          rustup toolchain install stable-x86_64-pc-windows-msvc --component clippy
+          rustup default stable-x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust Dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            desktop/native/easytier
+            desktop/native/easytier-mobile
+          cache-on-failure: false
+
       - name: Clippy and Test side-lantern-easytier (Linux)
         if: runner.os == 'Linux'
         working-directory: desktop/native/easytier
@@ -109,21 +263,6 @@ jobs:
           set -euo pipefail
           cargo clippy --all-targets -- -D warnings
           cargo test --locked
-
-      - name: Install protoc and Setup Rust (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          choco install -y protoc --no-progress
-          "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
-          protoc --version
-          rustup toolchain install stable-x86_64-pc-windows-msvc --component clippy
-          rustup default stable-x86_64-pc-windows-msvc
-          rustc --version
-          cargo --version
 
       - name: Clippy and Test side-lantern-easytier (Windows)
         if: runner.os == 'Windows'
@@ -147,6 +286,8 @@ jobs:
 
   android-unit-tests:
     name: Android Unit Tests
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -169,11 +310,16 @@ jobs:
 
   macos-build-and-test:
     name: macOS Host & Player Build / Tests
+    needs: changes
+    if: needs.changes.outputs.macos_cpp == 'true'
     runs-on: macos-15
     permissions:
       contents: read
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
+      CCACHE_MAXSIZE: '2G'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_SLOPPINESS: 'time_macros'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -185,24 +331,62 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Cache Homebrew Downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew/downloads
+          key: brew-downloads-v1-ci-macos-15-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml') }}
+          restore-keys: |
+            brew-downloads-v1-ci-macos-15-${{ runner.arch }}-
+
       - name: Install Homebrew Dependencies
         timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
           set -euo pipefail
-          brew install --force \
-            boost \
-            cmake \
-            miniupnpc \
-            ninja \
-            nlohmann-json \
-            openssl@4 \
-            opus \
-            pkgconf \
+          formulae=(
+            boost
+            ccache
+            cmake
+            miniupnpc
+            ninja
+            nlohmann-json
+            openssl@4
+            opus
+            pkgconf
             sdl3
+          )
+          missing=()
+          for pkg in "${formulae[@]}"; do
+            if ! brew list --formula --versions "${pkg}" >/dev/null 2>&1; then
+              missing+=("${pkg}")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "Installing missing Homebrew formulae: ${missing[*]}"
+            brew install "${missing[@]}"
+          else
+            echo "All required Homebrew formulae are already installed."
+          fi
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-v1-ci-macos-build-and-test-macos-15-${{ runner.os }}-${{ runner.arch }}-minos-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-ci-macos-build-and-test-macos-15-${{ runner.os }}-${{ runner.arch }}-minos-${{ env.MACOSX_DEPLOYMENT_TARGET }}-
 
       - name: Build and Test Host Engine (arm64, -Werror)
         run: |
           set -euo pipefail
+          export CCACHE_DIR="${HOME}/.ccache"
+          mkdir -p "${CCACHE_DIR}"
+          ccache --zero-stats
+
           icu4c_formula="$(brew deps boost | awk '!found && /^icu4c/ { f = $0; found = 1 } END { print (found ? f : "icu4c") }')"
           icu4c_root="$(brew --prefix "${icu4c_formula}")"
           openssl_root="$(brew --prefix openssl@4)"
@@ -220,6 +404,10 @@ jobs:
             -G Ninja \
             -S . \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DBUILD_DOCS=OFF \
@@ -236,29 +424,46 @@ jobs:
           echo "::add-matcher::.github/matchers/gcc.json"
           cmake --build cmake-build-ci --target sunshine test_sunshine -j "$(sysctl -n hw.ncpu)"
           echo "::remove-matcher owner=gcc::"
+          ccache --show-stats
 
           (cd cmake-build-ci/tests && ./test_sunshine --gtest_color=yes)
 
       - name: Build and Test Native Player (arm64)
         run: |
           set -euo pipefail
+          export CCACHE_DIR="${HOME}/.ccache"
+          mkdir -p "${CCACHE_DIR}"
+          ccache --zero-stats
+
           cmake \
             -S player \
             -B cmake-build-player \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@4)"
 
           cmake --build cmake-build-player -j "$(sysctl -n hw.ncpu)"
+          ccache --show-stats
           ctest --test-dir cmake-build-player --output-on-failure
 
   windows-build:
     name: Windows x64 Host & Player Build
+    needs: changes
+    if: needs.changes.outputs.windows_cpp == 'true'
     runs-on: windows-latest
     permissions:
       contents: read
+    env:
+      CCACHE_WIN_DIR: ${{ runner.temp }}/ccache
+      CCACHE_MAXSIZE: '2G'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_SLOPPINESS: 'time_macros'
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -296,9 +501,11 @@ jobs:
         with:
           msystem: ucrt64
           update: true
+          cache: true
           install: >-
             git
             mingw-w64-ucrt-x86_64-boost
+            mingw-w64-ucrt-x86_64-ccache
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-cppwinrt
             mingw-w64-ucrt-x86_64-curl-winssl
@@ -311,6 +518,14 @@ jobs:
             mingw-w64-ucrt-x86_64-opus
             mingw-w64-ucrt-x86_64-sdl3
             mingw-w64-ucrt-x86_64-toolchain
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-v1-ci-windows-build-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          restore-keys: |
+            ccache-v1-ci-windows-build-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
@@ -329,6 +544,9 @@ jobs:
           set -euo pipefail
           NODEJS_PATH=$(cygpath "$NODEJS_PATH")
           export PATH="$PATH:$NODEJS_PATH"
+          export CCACHE_DIR="$(cygpath -m "${CCACHE_WIN_DIR}")"
+          mkdir -p "${CCACHE_DIR}"
+          ccache --zero-stats
           export BUILD_VERSION="$(node -p "require('./desktop/package.json').version")"
           export BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
           export COMMIT="${GITHUB_SHA}"
@@ -338,6 +556,8 @@ jobs:
             -G Ninja \
             -S . \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DBUILD_DOCS=OFF \
             -DBUILD_TESTS=OFF \
             -DBUILD_WERROR=ON \
@@ -351,16 +571,23 @@ jobs:
           echo "::add-matcher::.github/matchers/gcc.json"
           ninja -C cmake-build-ci sunshine
           echo "::remove-matcher owner=gcc::"
+          ccache --show-stats
 
       - name: Build and Test Native Player (x64)
         shell: msys2 {0}
         run: |
           set -euo pipefail
+          export CCACHE_DIR="$(cygpath -m "${CCACHE_WIN_DIR}")"
+          mkdir -p "${CCACHE_DIR}"
+          ccache --zero-stats
           cmake \
             -S player \
             -B cmake-build-player \
             -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
           ninja -C cmake-build-player
+          ccache --show-stats
           ctest --test-dir cmake-build-player --output-on-failure
