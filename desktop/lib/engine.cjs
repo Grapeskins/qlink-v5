@@ -5,27 +5,65 @@ const net = require('node:net');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 
+const LOOPBACK_HOST = '127.0.0.1';
+const TCP_PROBE_TIMEOUT_MS = 300;
+
+function createPortConflictError(port, udp, base, systemCode) {
+  const protocol = udp ? 'UDP' : 'TCP';
+  const wrapped = new Error(`端口 ${port}/${protocol} 已被占用或无法使用（${systemCode}）。`);
+  wrapped.code = 'PORT_CONFLICT';
+  wrapped.conflictPort = port;
+  wrapped.conflictProtocol = protocol;
+  wrapped.conflictBasePort = base;
+  wrapped.systemCode = systemCode || '';
+  return wrapped;
+}
+
+function probeTcpLoopback(port, timeoutMs = TCP_PROBE_TIMEOUT_MS) {
+  return new Promise(resolve => {
+    let settled = false;
+    const client = net.createConnection({host: LOOPBACK_HOST, port});
+    const finish = occupied => {
+      if (settled) return;
+      settled = true;
+      client.destroy();
+      resolve(occupied);
+    };
+    client.setTimeout(timeoutMs, () => finish(false));
+    client.once('connect', () => finish(true));
+    client.once('error', () => finish(false));
+    client.once('close', () => finish(false));
+  });
+}
+
+async function closeSocket(socket, udp) {
+  if (udp) {
+    try {
+      await new Promise(resolve => socket.close(resolve));
+    } catch (error) {
+      if (error.code !== 'ERR_SOCKET_DGRAM_NOT_RUNNING') throw error;
+    }
+    return;
+  }
+  if (!socket.listening) return;
+  await new Promise(resolve => socket.close(() => resolve()));
+}
+
 async function checkPort(port, udp, base) {
+  if (!udp && await probeTcpLoopback(port)) {
+    throw createPortConflictError(port, false, base, 'EADDRINUSE');
+  }
   const socket = udp ? dgram.createSocket('udp4') : net.createServer();
   try {
     await new Promise((resolve, reject) => {
       socket.once('error', reject);
-      if (udp) socket.bind({port, address: '0.0.0.0', exclusive: true}, resolve);
-      else socket.listen({port, host: '0.0.0.0', exclusive: true}, resolve);
+      if (udp) socket.bind({port, address: LOOPBACK_HOST, exclusive: true}, resolve);
+      else socket.listen({port, host: LOOPBACK_HOST, exclusive: true}, resolve);
     });
   } catch (error) {
-    const protocol = udp ? 'UDP' : 'TCP';
-    const wrapped = new Error(`端口 ${port}/${protocol} 已被占用或无法使用（${error.code}）。`);
-    wrapped.code = 'PORT_CONFLICT';
-    wrapped.conflictPort = port;
-    wrapped.conflictProtocol = protocol;
-    wrapped.conflictBasePort = base;
-    wrapped.systemCode = error.code || '';
-    throw wrapped;
+    throw createPortConflictError(port, udp, base, error.code);
   } finally {
-    try { socket.close(); } catch (error) {
-      if (error.code !== 'ERR_SOCKET_DGRAM_NOT_RUNNING') throw error;
-    }
+    await closeSocket(socket, udp);
   }
 }
 

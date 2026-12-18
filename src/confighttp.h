@@ -17,6 +17,7 @@
 #include <Simple-Web-Server/server_https.hpp>
 
 // local includes
+#include "network.h"
 #include "thread_safe.h"
 
 /**
@@ -35,6 +36,20 @@ namespace confighttp {
 
   // Main server start function
   void start();
+
+  /**
+   * @brief Resolve the listening address for the configuration HTTPS server.
+   *
+   * Returns an explicit bind address when configured. Otherwise binds to IPv4
+   * loopback when Web UI access is restricted to the local PC, or falls back to
+   * the wildcard address for the configured address family.
+   *
+   * @param address_family Configured listening address family.
+   * @param origin_allowed Allowed origin scope for Web UI requests.
+   * @param configured_bind_address Explicit bind address override, or empty for automatic selection.
+   * @return Address string passed to the HTTPS server configuration.
+   */
+  std::string resolve_bind_address(net::af_e address_family, net::net_e origin_allowed, std::string_view configured_bind_address);
 
   void print_req(const req_https_t &request);
   void send_response(const resp_https_t &response, const nlohmann::json &output_tree);

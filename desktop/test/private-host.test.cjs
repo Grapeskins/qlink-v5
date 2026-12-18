@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { fork } = require('node:child_process');
 const { createHash } = require('node:crypto');
+const dgram = require('node:dgram');
 const { once } = require('node:events');
 const fs = require('node:fs/promises');
 const { createServer } = require('node:net');
@@ -196,9 +197,92 @@ test('port preflight rejects an existing local management listener without closi
       error.conflictPort === occupied &&
       error.conflictProtocol === 'TCP' &&
       error.conflictBasePort === occupied - 1 &&
+      error.systemCode === 'EADDRINUSE' &&
       new RegExp(`${occupied}/TCP`).test(error.message)
   );
   assert.equal(listener.listening, true);
+});
+
+test('port preflight detects 127.0.0.1 TCP, :: TCP, and 0.0.0.0 UDP conflicts without binding 0.0.0.0', async t => {
+  const engineSource = await fs.readFile(path.join(__dirname, '..', 'lib', 'engine.cjs'), 'utf8');
+  assert.doesNotMatch(engineSource, /0\.0\.0\.0/);
+
+  const loopbackListener = createServer();
+  t.after(() => new Promise(resolve => loopbackListener.close(resolve)));
+  loopbackListener.listen(0, '127.0.0.1');
+  await once(loopbackListener, 'listening');
+  const loopbackPort = loopbackListener.address().port;
+  await assert.rejects(
+    ensurePortsAvailable(loopbackPort - 1),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === loopbackPort &&
+      error.conflictProtocol === 'TCP' &&
+      error.conflictBasePort === loopbackPort - 1 &&
+      error.systemCode === 'EADDRINUSE'
+  );
+  assert.equal(loopbackListener.listening, true);
+
+  const ipv6Listener = createServer();
+  let ipv6Available = false;
+  try {
+    await new Promise((resolve, reject) => {
+      ipv6Listener.once('error', reject);
+      ipv6Listener.listen({port: 0, host: '::', ipv6Only: false}, resolve);
+    });
+    ipv6Available = true;
+  } catch (error) {
+    if (error.code !== 'EAFNOSUPPORT' && error.code !== 'EADDRNOTAVAIL') throw error;
+  }
+  if (ipv6Available) {
+    t.after(() => new Promise(resolve => ipv6Listener.close(resolve)));
+    const ipv6Port = ipv6Listener.address().port;
+    await assert.rejects(
+      ensurePortsAvailable(ipv6Port - 1),
+      error => error.code === 'PORT_CONFLICT' &&
+        error.conflictPort === ipv6Port &&
+        error.conflictProtocol === 'TCP' &&
+        error.conflictBasePort === ipv6Port - 1 &&
+        error.systemCode === 'EADDRINUSE'
+    );
+    assert.equal(ipv6Listener.listening, true);
+  }
+
+  let freeBase = null;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const probe = dgram.createSocket('udp4');
+    await new Promise((resolve, reject) => {
+      probe.once('error', reject);
+      probe.bind(0, '127.0.0.1', resolve);
+    });
+    const candidatePort = probe.address().port;
+    await new Promise(resolve => probe.close(resolve));
+    const candidateBase = candidatePort - 9;
+    if (candidateBase < 1029 || candidateBase > 65514) continue;
+    try {
+      await ensurePortsAvailable(candidateBase);
+      freeBase = candidateBase;
+      break;
+    } catch (error) {
+      if (error.code !== 'PORT_CONFLICT') throw error;
+    }
+  }
+  assert.notEqual(freeBase, null, 'failed to find an available port block for UDP conflict test');
+
+  const udpListener = dgram.createSocket('udp4');
+  t.after(() => new Promise(resolve => udpListener.close(resolve)));
+  await new Promise((resolve, reject) => {
+    udpListener.once('error', reject);
+    udpListener.bind({port: freeBase + 9, address: '0.0.0.0', exclusive: true}, resolve);
+  });
+  await assert.rejects(
+    ensurePortsAvailable(freeBase),
+    error => error.code === 'PORT_CONFLICT' &&
+      error.conflictPort === freeBase + 9 &&
+      error.conflictProtocol === 'UDP' &&
+      error.conflictBasePort === freeBase &&
+      (error.systemCode === 'EADDRINUSE' || error.systemCode === 'EACCES') &&
+      new RegExp(`${freeBase + 9}/UDP`).test(error.message)
+  );
 });
 
 test('prepareProfile accepts custom installed host ports and syncProfilePort updates sunshine.conf cleanly', async t => {

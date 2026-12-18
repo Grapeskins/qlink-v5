@@ -3003,6 +3003,18 @@ namespace confighttp {
     }
   }
 
+  std::string resolve_bind_address(const net::af_e address_family, const net::net_e origin_allowed, const std::string_view configured_bind_address) {
+    if (!configured_bind_address.empty()) {
+      return std::string(configured_bind_address);
+    }
+
+    if (origin_allowed == net::PC) {
+      return "127.0.0.1";
+    }
+
+    return std::string(net::af_to_any_address_string(address_family));
+  }
+
   /**
    * @brief Start the HTTPS configuration server.
    */
@@ -3079,7 +3091,7 @@ namespace confighttp {
     server.resource["^/assets\\/.+$"]["GET"] = getAsset;
 
     server.config.reuse_address = true;
-    server.config.address = net::get_bind_address(address_family);
+    server.config.address = resolve_bind_address(address_family, http::origin_web_ui_allowed, config::sunshine.bind_address);
     server.config.port = port_https;
 
     const auto display_addr = net::get_bind_address_url_host();
