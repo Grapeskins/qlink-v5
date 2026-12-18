@@ -307,10 +307,22 @@ jobs:
           shopt -u nullglob
 
           extract_minos_slices() {
-            otool -arch all -l "$1" | awk '
+            local orig="$1"
+            local inspect_path="$1"
+            local tmp_link=""
+            if [[ "$orig" == *"("* || "$orig" == *")"* ]]; then
+              tmp_link="$(mktemp -u "${TMPDIR:-/tmp}/otool-minos.XXXXXX")"
+              ln -s "$(cd "$(dirname "$orig")" && pwd)/$(basename "$orig")" "$tmp_link"
+              inspect_path="$tmp_link"
+            fi
+            local output=""
+            output="$(otool -arch all -l "$inspect_path" | awk -v orig="$orig" -v link="$inspect_path" '
               /^[^[:space:]]/ && $0 ~ /:$/ {
                 slice = $0
                 sub(/:$/, "", slice)
+                if (link != orig && index(slice, link) == 1) {
+                  slice = orig substr(slice, length(link) + 1)
+                }
                 next
               }
               $1 == "cmd" && $2 == "LC_BUILD_VERSION" { mode = "build"; next }
@@ -318,7 +330,11 @@ jobs:
               $1 == "cmd" { mode = ""; next }
               mode == "build" && $1 == "minos" { print slice "\t" $2; mode = ""; next }
               mode == "legacy" && $1 == "version" { print slice "\t" $2; mode = ""; next }
-            '
+            ')"
+            local rc=$?
+            [[ -n "$tmp_link" ]] && rm -f "$tmp_link"
+            printf '%s\n' "$output"
+            return "$rc"
           }
 
           failures=0
