@@ -117,14 +117,20 @@ jobs:
             esac
 
             case "${file}" in
-              src/*|src_assets/*|player/*|tests/*|cmake/*|CMakeLists.txt|third-party/*|desktop/package.json|.gitmodules)
+              src/*|src_assets/*|player/*|tests/*|cmake/*|CMakeLists.txt|package-lock.cmake|third-party/*|desktop/package.json|.gitmodules|sunshine.*|LICENSE)
                 macos_cpp=true
                 windows_cpp=true
                 ;;
             esac
 
             case "${file}" in
-              desktop/installer/*|desktop/native/ProtectedInstallPath.cs|desktop/native/ProbeVirtualDisplay.cs|desktop/test/SetupFirewallTest.cs)
+              packaging/linux/Arch/PKGBUILD|packaging/linux/flatpak/modules/boost.json|packaging/linux/flatpak/scripts/additional-install.sh|packaging/linux/copr/Sunshine.spec|scripts/linux_build.sh|scripts/macos_build.sh|docs/building.md|docs/configuration.md|docs/getting_started.md|docs/troubleshooting.md)
+                macos_cpp=true
+                ;;
+            esac
+
+            case "${file}" in
+              tools/*|desktop/installer/*|desktop/native/ProtectedInstallPath.cs|desktop/native/ProbeVirtualDisplay.cs|desktop/test/SetupFirewallTest.cs)
                 windows_cpp=true
                 ;;
             esac
@@ -344,33 +350,21 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
           set -euo pipefail
-          formulae=(
-            boost
-            ccache
-            cmake
-            miniupnpc
-            ninja
-            nlohmann-json
-            openssl@4
-            opus
-            pkgconf
+          brew install \
+            boost \
+            ccache \
+            cmake \
+            miniupnpc \
+            ninja \
+            nlohmann-json \
+            openssl@4 \
+            opus \
+            pkgconf \
             sdl3
-          )
-          missing=()
-          for pkg in "${formulae[@]}"; do
-            if ! brew list --formula --versions "${pkg}" >/dev/null 2>&1; then
-              missing+=("${pkg}")
-            fi
-          done
-          if (( ${#missing[@]} > 0 )); then
-            echo "Installing missing Homebrew formulae: ${missing[*]}"
-            brew install "${missing[@]}"
-          else
-            echo "All required Homebrew formulae are already installed."
-          fi
 
       - name: Cache ccache
         uses: actions/cache@v4
@@ -460,7 +454,6 @@ jobs:
     permissions:
       contents: read
     env:
-      CCACHE_WIN_DIR: ${{ runner.temp }}/ccache
       CCACHE_MAXSIZE: '2G'
       CCACHE_COMPRESS: 'true'
       CCACHE_SLOPPINESS: 'time_macros'
@@ -540,6 +533,8 @@ jobs:
 
       - name: Build Host Engine (x64, -Werror)
         shell: msys2 {0}
+        env:
+          CCACHE_WIN_DIR: ${{ runner.temp }}/ccache
         run: |
           set -euo pipefail
           NODEJS_PATH=$(cygpath "$NODEJS_PATH")
@@ -575,6 +570,8 @@ jobs:
 
       - name: Build and Test Native Player (x64)
         shell: msys2 {0}
+        env:
+          CCACHE_WIN_DIR: ${{ runner.temp }}/ccache
         run: |
           set -euo pipefail
           export CCACHE_DIR="$(cygpath -m "${CCACHE_WIN_DIR}")"

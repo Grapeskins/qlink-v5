@@ -12,7 +12,6 @@ jobs:
     permissions:
       contents: read
     env:
-      CCACHE_WIN_DIR: ${{ runner.temp }}/ccache
       CCACHE_MAXSIZE: '2G'
       CCACHE_COMPRESS: 'true'
       CCACHE_SLOPPINESS: 'time_macros'
@@ -166,6 +165,8 @@ jobs:
 
       - name: Build and Stage Sunshine Engine (x64)
         shell: msys2 {0}
+        env:
+          CCACHE_WIN_DIR: ${{ runner.temp }}/ccache
         run: |
           set -euo pipefail
           NODEJS_PATH=$(cygpath "$NODEJS_PATH")
@@ -220,6 +221,8 @@ jobs:
 
       - name: Build, Test, and Stage Native Player (x64)
         shell: msys2 {0}
+        env:
+          CCACHE_WIN_DIR: ${{ runner.temp }}/ccache
         run: |
           set -euo pipefail
           export CCACHE_DIR="$(cygpath -m "${CCACHE_WIN_DIR}")"

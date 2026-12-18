@@ -71,36 +71,24 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
           EASYTIER_CACHE_HIT: ${{ steps.easytier_bin_cache.outputs.cache-hit }}
         run: |
           set -euo pipefail
-          formulae=(
-            boost
-            ccache
-            cmake
-            miniupnpc
-            ninja
-            nlohmann-json
-            openssl@4
-            opus
-            pkgconf
+          brew install \
+            boost \
+            ccache \
+            cmake \
+            miniupnpc \
+            ninja \
+            nlohmann-json \
+            openssl@4 \
+            opus \
+            pkgconf \
             sdl3
-          )
           if [[ "${EASYTIER_CACHE_HIT}" != "true" ]]; then
-            formulae+=(protobuf)
-          fi
-          missing=()
-          for pkg in "${formulae[@]}"; do
-            if ! brew list --formula --versions "${pkg}" >/dev/null 2>&1; then
-              missing+=("${pkg}")
-            fi
-          done
-          if (( ${#missing[@]} > 0 )); then
-            echo "Installing missing Homebrew formulae: ${missing[*]}"
-            brew install "${missing[@]}"
-          else
-            echo "All required Homebrew formulae are already installed."
+            brew install protobuf
           fi
 
       - name: Cache Electron Download
