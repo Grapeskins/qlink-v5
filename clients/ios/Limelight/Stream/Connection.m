@@ -19,6 +19,7 @@
 #import <SDL.h>
 
 #include <math.h>
+#include <stdatomic.h>
 #include "Limelight.h"
 #include "opus_multistream.h"
 
@@ -32,6 +33,8 @@
     char _appVersionString[32];
     char _gfeVersionString[32];
     char _rtspSessionUrl[128];
+    NSInteger _terminateState; // 0 = active, 1 = stopping, 2 = stopped
+    NSMutableArray<dispatch_block_t> *_terminateCompletions;
 }
 
 static NSLock* initLock;
@@ -50,6 +53,8 @@ static OPUS_MULTISTREAM_CONFIGURATION audioConfig;
 static void* audioBuffer;
 static int audioFrameSize;
 static const int kMaxPendingAudioDurationMs = 80;
+static os_unfair_lock audioStateLock = OS_UNFAIR_LOCK_INIT;
+static _Atomic BOOL audioBackgroundPaused = NO;
 
 static VideoDecoderRenderer* renderer;
 
@@ -328,13 +333,17 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
     want.channels = opusConfig->channelCount;
     want.samples = opusConfig->samplesPerFrame;
 
-    audioDevice = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
-    if (audioDevice == 0) {
+    SDL_AudioDeviceID openedDevice = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (openedDevice == 0) {
         Log(LOG_E, @"Failed to open audio device: %s\n", SDL_GetError());
         ArCleanup();
         return -1;
     }
-    
+
+    os_unfair_lock_lock(&audioStateLock);
+    audioDevice = openedDevice;
+    os_unfair_lock_unlock(&audioStateLock);
+
     audioConfig = *opusConfig;
     audioFrameSize = opusConfig->samplesPerFrame * sizeof(short) * opusConfig->channelCount;
     audioBuffer = SDL_malloc(audioFrameSize);
@@ -343,7 +352,7 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
         ArCleanup();
         return -1;
     }
-    
+
     opusDecoder = opus_multistream_decoder_create(opusConfig->sampleRate,
                                                   opusConfig->channelCount,
                                                   opusConfig->streams,
@@ -355,13 +364,17 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
         ArCleanup();
         return -1;
     }
-    
-    // Start playback
-    SDL_PauseAudioDevice(audioDevice, 0);
-    
+
+    // Start playback unless already paused for background grace
+    os_unfair_lock_lock(&audioStateLock);
+    if (audioDevice != 0) {
+        SDL_PauseAudioDevice(audioDevice, atomic_load(&audioBackgroundPaused) ? 1 : 0);
+    }
+    os_unfair_lock_unlock(&audioStateLock);
+
     // Disable lowering volume of other audio streams (SDL sets AVAudioSessionCategoryOptionDuckOthers by default)
     [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
-    
+
     return 0;
 }
 
@@ -371,44 +384,67 @@ void ArCleanup(void)
         opus_multistream_decoder_destroy(opusDecoder);
         opusDecoder = NULL;
     }
-    
-    if (audioDevice != 0) {
-        SDL_CloseAudioDevice(audioDevice);
-        audioDevice = 0;
+
+    os_unfair_lock_lock(&audioStateLock);
+    SDL_AudioDeviceID deviceToClose = audioDevice;
+    audioDevice = 0;
+    os_unfair_lock_unlock(&audioStateLock);
+
+    if (deviceToClose != 0) {
+        SDL_CloseAudioDevice(deviceToClose);
     }
-    
+
     if (audioBuffer != NULL) {
         SDL_free(audioBuffer);
         audioBuffer = NULL;
     }
-    
+
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
 
 void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
 {
     int decodeLen;
-    
+
+    if (atomic_load(&audioBackgroundPaused)) {
+        return;
+    }
+
     // Don't queue if there's already more than 80 ms of audio data waiting
     // in Moonlight's audio queue.
     if (LiGetPendingAudioDuration() > kMaxPendingAudioDurationMs) {
         return;
     }
-    
+
     decodeLen = opus_multistream_decode(opusDecoder, (unsigned char *)sampleData, sampleLength,
                                         (short*)audioBuffer, audioConfig.samplesPerFrame, 0);
     if (decodeLen > 0) {
+        if (atomic_load(&audioBackgroundPaused)) {
+            return;
+        }
         // Provide backpressure on the queue to ensure too many frames don't build up
         // in SDL's audio queue.
-        while (SDL_GetQueuedAudioSize(audioDevice) / audioFrameSize > 10) {
+        while (!atomic_load(&audioBackgroundPaused) &&
+               audioDevice != 0 &&
+               audioFrameSize > 0 &&
+               SDL_GetQueuedAudioSize(audioDevice) / audioFrameSize > 10) {
             SDL_Delay(1);
         }
-        
-        if (SDL_QueueAudio(audioDevice,
-                           audioBuffer,
-                           sizeof(short) * decodeLen * audioConfig.channelCount) < 0) {
-            Log(LOG_E, @"Failed to queue audio sample: %s\n", SDL_GetError());
+
+        if (atomic_load(&audioBackgroundPaused)) {
+            return;
         }
+
+        os_unfair_lock_lock(&audioStateLock);
+        SDL_AudioDeviceID activeDevice = audioDevice;
+        if (activeDevice != 0 && !atomic_load(&audioBackgroundPaused)) {
+            if (SDL_QueueAudio(activeDevice,
+                               audioBuffer,
+                               sizeof(short) * decodeLen * audioConfig.channelCount) < 0) {
+                Log(LOG_E, @"Failed to queue audio sample: %s\n", SDL_GetError());
+            }
+        }
+        os_unfair_lock_unlock(&audioStateLock);
     }
 }
 
@@ -476,14 +512,74 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     [_callbacks setControllerLed:controllerNumber r:r g:g b:b];
 }
 
+-(void) pauseAudioForBackground
+{
+    atomic_store(&audioBackgroundPaused, YES);
+    os_unfair_lock_lock(&audioStateLock);
+    if (audioDevice != 0) {
+        SDL_PauseAudioDevice(audioDevice, 1);
+        SDL_ClearQueuedAudio(audioDevice);
+    }
+    os_unfair_lock_unlock(&audioStateLock);
+}
+
+-(void) resumeAudioFromBackground
+{
+    atomic_store(&audioBackgroundPaused, NO);
+    os_unfair_lock_lock(&audioStateLock);
+    if (audioDevice != 0) {
+        SDL_ClearQueuedAudio(audioDevice);
+        SDL_PauseAudioDevice(audioDevice, 0);
+    }
+    os_unfair_lock_unlock(&audioStateLock);
+}
+
 -(void) terminate
 {
+    [self terminateWithCompletion:nil];
+}
+
+-(void) terminateWithCompletion:(dispatch_block_t)completion
+{
+    BOOL shouldStartStop = NO;
+    BOOL alreadyStopped = NO;
+
+    @synchronized(self) {
+        if (_terminateState == 2) {
+            alreadyStopped = YES;
+        } else {
+            if (completion != nil) {
+                if (_terminateCompletions == nil) {
+                    _terminateCompletions = [NSMutableArray array];
+                }
+                [_terminateCompletions addObject:[completion copy]];
+            }
+            if (_terminateState == 0) {
+                _terminateState = 1;
+                shouldStartStop = YES;
+            }
+        }
+    }
+
+    if (alreadyStopped) {
+        if (completion != nil) {
+            dispatch_async(dispatch_get_main_queue(), completion);
+        }
+        return;
+    }
+
+    if (!shouldStartStop) {
+        return;
+    }
+
+    atomic_store(&audioBackgroundPaused, YES);
+
     // Interrupt any action blocking LiStartConnection(). This is
     // thread-safe and done outside initLock on purpose, since we
     // won't be able to acquire it if LiStartConnection is in
     // progress.
     LiInterruptConnection();
-    
+
     // We dispatch this async to get out because this can be invoked
     // on a thread inside common and we don't want to deadlock. It also avoids
     // blocking on the caller's thread waiting to acquire initLock.
@@ -491,12 +587,29 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         [initLock lock];
         LiStopConnection();
         [initLock unlock];
+
+        NSArray<dispatch_block_t> *completions = nil;
+        @synchronized(self) {
+            self->_terminateState = 2;
+            completions = [self->_terminateCompletions copy];
+            [self->_terminateCompletions removeAllObjects];
+        }
+        if (completions.count > 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                for (dispatch_block_t block in completions) {
+                    block();
+                }
+            });
+        }
     });
 }
 
 -(id) initWithConfig:(StreamConfiguration*)config renderer:(VideoDecoderRenderer*)myRenderer connectionCallbacks:(id<ConnectionCallbacks>)callbacks
 {
     self = [super init];
+
+    atomic_store(&audioBackgroundPaused, NO);
+    _terminateState = 0;
 
     // Use a lock to ensure that only one thread is initializing
     // or deinitializing a connection at a time.

@@ -14,6 +14,9 @@
 - (id) initWithConfig:(StreamConfiguration*)config renderView:(UIView*)view connectionCallbacks:(id<ConnectionCallbacks>)callback;
 
 - (void) stopStream;
+- (void) stopStreamWithCompletion:(dispatch_block_t)completion;
+- (void) pauseMediaForBackground;
+- (void) resumeMediaFromBackground;
 
 - (NSString*) getStatsOverlayText;
 + (NSString*) formatStatsOverlayTextWithStats:(const video_stats_t*)stats

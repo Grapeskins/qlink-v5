@@ -26,6 +26,7 @@ FOUNDATION_EXPORT NSString *const SLEasyTierProviderId;
 @property (nonatomic, readonly) BOOL isAvailable;
 @property (nonatomic, readonly) BOOL isRecovering;
 @property (nonatomic, readonly) BOOL needsRecovery;
+@property (nonatomic, readonly, getter=isStreamBackgroundGraceActive) BOOL streamBackgroundGraceActive;
 @property (nonatomic, copy, readonly) NSString *networkName;
 @property (nonatomic, copy, readonly) NSString *networkSecret;
 @property (nonatomic, copy, readonly) NSArray<NSString *> *customPeers;
@@ -46,6 +47,8 @@ FOUNDATION_EXPORT NSString *const SLEasyTierProviderId;
 - (void)setEnabled:(BOOL)enabled completion:(nullable void (^)(NSError * _Nullable error))completion;
 - (void)recoverIfNeededWithCompletion:(nullable void (^)(NSError * _Nullable error))completion;
 - (void)markNeedsRecovery;
+- (void)beginStreamBackgroundGrace;
+- (void)endStreamBackgroundGraceWithStillInBackground:(BOOL)stillInBackground;
 - (void)shutdown;
 
 - (BOOL)setCustomPeers:(NSArray<NSString *> *)peers error:(NSError * _Nullable * _Nullable)error;

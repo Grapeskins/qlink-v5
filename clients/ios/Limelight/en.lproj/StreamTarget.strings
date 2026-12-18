@@ -134,3 +134,8 @@
 "clipboard.status.unsupported" = "This host does not support clipboard sync.";
 "clipboard.status.no_active_stream" = "No active stream for clipboard sync.";
 "clipboard.status.failed" = "Failed to send clipboard to host.";
+"stream.resume.reconnecting" = "Reconnecting…";
+"stream.resume.failed_title" = "Connection Interrupted";
+"stream.resume.failed_detail" = "Could not reconnect to the host.";
+"stream.resume.retry" = "Retry";
+"stream.resume.exit" = "Exit Stream";

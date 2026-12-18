@@ -30,8 +30,17 @@
 
     UIView* _renderView;
     id<ConnectionCallbacks> _callbacks;
+    VideoDecoderRenderer* _renderer;
     Connection* _connection;
+    BOOL _mediaPausedForBackground;
     _Atomic BOOL _stopped;
+}
+
+- (void)notifyLaunchFailed:(NSString *)message {
+    if (self.cancelled || atomic_load(&_stopped)) {
+        return;
+    }
+    [_callbacks launchFailed:message];
 }
 
 - (id) initWithConfig:(StreamConfiguration*)config renderView:(UIView*)view connectionCallbacks:(id<ConnectionCallbacks>)callbacks {
@@ -70,36 +79,39 @@
     ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
     [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[hMan newServerInfoRequest:false]
                                        fallbackError:401 fallbackRequest:[hMan newHttpServerInfoRequest]]];
+    if (self.cancelled || atomic_load(&_stopped)) {
+        return;
+    }
     NSString* pairStatus = [serverInfoResp getStringTag:@"PairStatus"];
     NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
     NSString* gfeVersion = [serverInfoResp getStringTag:@"GfeVersion"];
     NSString* serverState = [serverInfoResp getStringTag:@"state"];
     if (![serverInfoResp isStatusOk]) {
-        [_callbacks launchFailed:serverInfoResp.statusMessage];
+        [self notifyLaunchFailed:serverInfoResp.statusMessage];
         return;
     }
     else if (pairStatus == NULL || appversion == NULL || serverState == NULL) {
-        [_callbacks launchFailed:@"Failed to connect to PC"];
+        [self notifyLaunchFailed:@"Failed to connect to PC"];
         return;
     }
-    
+
     if (![pairStatus isEqualToString:@"1"]) {
         // Not paired
-        [_callbacks launchFailed:@"Device not paired to PC"];
+        [self notifyLaunchFailed:@"Device not paired to PC"];
         return;
     }
-    
+
     // Only perform this check on GFE (as indicated by MJOLNIR in state value)
     if ((_config.width > 4096 || _config.height > 4096) && [serverState containsString:@"MJOLNIR"]) {
         // Pascal added support for 8K HEVC encoding support. Maxwell 2 could encode HEVC but only up to 4K.
         // We can't directly identify Pascal, but we can look for HEVC Main10 which was added in the same generation.
         NSString* codecSupport = [serverInfoResp getStringTag:@"ServerCodecModeSupport"];
         if (codecSupport == nil || !([codecSupport intValue] & 0x200)) {
-            [_callbacks launchFailed:@"Your host PC's GPU doesn't support streaming video resolutions over 4K."];
+            [self notifyLaunchFailed:@"Your host PC's GPU doesn't support streaming video resolutions over 4K."];
             return;
         }
     }
-    
+
     // Populate the config's version fields from serverinfo
     _config.appVersion = appversion;
     _config.gfeVersion = gfeVersion;
@@ -107,23 +119,26 @@
     if (_config.sideLanternMode != nil) {
         StreamModesResponse *modes = [[StreamModesResponse alloc] init];
         [hMan executeRequestSynchronously:[HttpRequest requestForResponse:modes withUrlRequest:[hMan newStreamModesRequest]]];
+        if (self.cancelled || atomic_load(&_stopped)) {
+            return;
+        }
         if (!modes.supportsDisplayModes) {
             if (modes.isLegacyHost && [_config.sideLanternMode isEqualToString:@"primary"]) {
                 // Preserve normal GameStream on hosts without explicit display selection.
                 _config.sideLanternMode = nil;
             }
             else {
-                [_callbacks launchFailed:NSLocalizedStringFromTable(modes.isLegacyHost ? @"target.legacy" : @"target.error.discovery", @"StreamTarget", nil)];
+                [self notifyLaunchFailed:NSLocalizedStringFromTable(modes.isLegacyHost ? @"target.legacy" : @"target.error.discovery", @"StreamTarget", nil)];
                 return;
             }
         }
         else if (![modes isModeAvailable:_config.sideLanternMode]) {
-            [_callbacks launchFailed:StreamModeFailureMessage([modes reasonForMode:_config.sideLanternMode])];
+            [self notifyLaunchFailed:StreamModeFailureMessage([modes reasonForMode:_config.sideLanternMode])];
             return;
         }
         _config.manualVideoEnabled = _config.sideLanternMode != nil && modes.supportsManualVideo;
     }
-    
+
     // resumeApp and launchApp handle calling launchFailed
     NSString* sessionUrl;
     if ([serverState hasSuffix:@"_SERVER_BUSY"]) {
@@ -136,6 +151,9 @@
         if (![self launchApp:hMan receiveSessionUrl:&sessionUrl]) {
             return;
         }
+    }
+    if (self.cancelled || atomic_load(&_stopped)) {
+        return;
     }
     
     // Populate RTSP session URL from launch/resume response
@@ -186,17 +204,69 @@
             return;
         }
         VideoDecoderRenderer* renderer = [[VideoDecoderRenderer alloc] initWithView:self->_renderView callbacks:self->_callbacks streamAspectRatio:(float)self->_config.width / (float)self->_config.height useFramePacing:self->_config.useFramePacing];
-        self->_connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
+        Connection* connection = [[Connection alloc] initWithConfig:self->_config renderer:renderer connectionCallbacks:self->_callbacks];
+        BOOL pausedForBackground = NO;
+        @synchronized(self) {
+            if (self.cancelled || atomic_load(&self->_stopped)) {
+                return;
+            }
+            self->_renderer = renderer;
+            self->_connection = connection;
+            pausedForBackground = self->_mediaPausedForBackground;
+        }
+        if (pausedForBackground) {
+            [renderer pauseForBackground];
+            [connection pauseAudioForBackground];
+        }
         NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-        [opQueue addOperation:self->_connection];
+        [opQueue addOperation:connection];
     });
 }
 
 - (void) stopStream
 {
-    atomic_store(&_stopped, YES);
+    [self stopStreamWithCompletion:nil];
+}
+
+- (void) stopStreamWithCompletion:(dispatch_block_t)completion
+{
+    Connection *connection = nil;
+    @synchronized(self) {
+        atomic_store(&_stopped, YES);
+        connection = _connection;
+    }
     [self cancel];
-    [_connection terminate];
+    if (connection != nil) {
+        [connection terminateWithCompletion:completion];
+    } else if (completion != nil) {
+        dispatch_async(dispatch_get_main_queue(), completion);
+    }
+}
+
+- (void) pauseMediaForBackground
+{
+    VideoDecoderRenderer *renderer = nil;
+    Connection *connection = nil;
+    @synchronized(self) {
+        _mediaPausedForBackground = YES;
+        renderer = _renderer;
+        connection = _connection;
+    }
+    [renderer pauseForBackground];
+    [connection pauseAudioForBackground];
+}
+
+- (void) resumeMediaFromBackground
+{
+    VideoDecoderRenderer *renderer = nil;
+    Connection *connection = nil;
+    @synchronized(self) {
+        _mediaPausedForBackground = NO;
+        renderer = _renderer;
+        connection = _connection;
+    }
+    [renderer resumeFromBackground];
+    [connection resumeAudioFromBackground];
 }
 
 - (void)updateVideoFrameRate:(int)frameRate bitrate:(int)bitrate {
@@ -208,18 +278,21 @@
 - (BOOL) launchApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
     HttpResponse* launchResp = [[HttpResponse alloc] init];
     [hMan executeRequestSynchronously:[HttpRequest requestForResponse:launchResp withUrlRequest:[hMan newLaunchOrResumeRequest:@"launch" config:_config]]];
+    if (self.cancelled || atomic_load(&_stopped)) {
+        return FALSE;
+    }
     NSString *gameSession = [launchResp getStringTag:@"gamesession"];
     if (![launchResp isStatusOk]) {
         NSString *reason = [launchResp getStringTag:@"sidelantern_reason"];
-        [_callbacks launchFailed:reason.length > 0 ? StreamModeFailureMessage(reason) : launchResp.statusMessage];
+        [self notifyLaunchFailed:reason.length > 0 ? StreamModeFailureMessage(reason) : launchResp.statusMessage];
         Log(LOG_E, @"Failed Launch Response: %@", launchResp.statusMessage);
         return FALSE;
     } else if (gameSession == NULL || [gameSession isEqualToString:@"0"]) {
-        [_callbacks launchFailed:@"Failed to launch app"];
+        [self notifyLaunchFailed:@"Failed to launch app"];
         Log(LOG_E, @"Failed to parse game session");
         return FALSE;
     }
-    
+
     *sessionUrl = [launchResp getStringTag:@"sessionUrl0"];
     return TRUE;
 }
@@ -227,18 +300,21 @@
 - (BOOL) resumeApp:(HttpManager*)hMan receiveSessionUrl:(NSString**)sessionUrl {
     HttpResponse* resumeResp = [[HttpResponse alloc] init];
     [hMan executeRequestSynchronously:[HttpRequest requestForResponse:resumeResp withUrlRequest:[hMan newLaunchOrResumeRequest:@"resume" config:_config]]];
+    if (self.cancelled || atomic_load(&_stopped)) {
+        return FALSE;
+    }
     NSString* resume = [resumeResp getStringTag:@"resume"];
     if (![resumeResp isStatusOk]) {
         NSString *reason = [resumeResp getStringTag:@"sidelantern_reason"];
-        [_callbacks launchFailed:reason.length > 0 ? StreamModeFailureMessage(reason) : resumeResp.statusMessage];
+        [self notifyLaunchFailed:reason.length > 0 ? StreamModeFailureMessage(reason) : resumeResp.statusMessage];
         Log(LOG_E, @"Failed Resume Response: %@", resumeResp.statusMessage);
         return FALSE;
     } else if (resume == NULL || [resume isEqualToString:@"0"]) {
-        [_callbacks launchFailed:@"Failed to resume app"];
+        [self notifyLaunchFailed:@"Failed to resume app"];
         Log(LOG_E, @"Failed to parse resume response");
         return FALSE;
     }
-    
+
     *sessionUrl = [resumeResp getStringTag:@"sessionUrl0"];
     return TRUE;
 }

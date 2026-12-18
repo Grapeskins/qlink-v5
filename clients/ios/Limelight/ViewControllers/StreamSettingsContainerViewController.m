@@ -543,6 +543,9 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
     _settings.sendClipboardHandler = ^(void (^completion)(NSString *statusMessage, BOOL isError)) {
         if (weakSelf.sendClipboardHandler) weakSelf.sendClipboardHandler(completion);
     };
+    _settings.sendClipboardTextHandler = ^(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError)) {
+        if (weakSelf.sendClipboardTextHandler) weakSelf.sendClipboardTextHandler(text, completion);
+    };
     KeyboardShortcutsViewController *shortcuts = [[KeyboardShortcutsViewController alloc] initWithHostPlatform:_host.hostPlatform];
     shortcuts.title = SidebarText(@"sidebar.shortcuts");
     shortcuts.shortcutHandler = ^(KeyboardShortcut *shortcut) { if (weakSelf.keyboardShortcutHandler) weakSelf.keyboardShortcutHandler(shortcut); };

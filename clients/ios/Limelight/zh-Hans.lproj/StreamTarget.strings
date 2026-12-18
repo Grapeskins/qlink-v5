@@ -134,3 +134,8 @@
 "clipboard.status.unsupported" = "当前主机不支持剪贴板同步。";
 "clipboard.status.no_active_stream" = "当前没有活动串流会话。";
 "clipboard.status.failed" = "发送到主机失败，请重试。";
+"stream.resume.reconnecting" = "正在恢复连接…";
+"stream.resume.failed_title" = "恢复连接失败";
+"stream.resume.failed_detail" = "无法重新连接到主机。";
+"stream.resume.retry" = "重试";
+"stream.resume.exit" = "退出串流";

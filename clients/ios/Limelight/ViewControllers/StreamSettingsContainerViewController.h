@@ -24,6 +24,7 @@
 @property (nonatomic, copy) void (^customizeGamepadLayoutHandler)(void);
 @property (nonatomic, copy) void (^clipboardSyncChangedHandler)(BOOL enabled);
 @property (nonatomic, copy) void (^sendClipboardHandler)(void (^completion)(NSString *statusMessage, BOOL isError));
+@property (nonatomic, copy) void (^sendClipboardTextHandler)(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError));
 - (instancetype)initWithStoryboard:(UIStoryboard *)storyboard host:(TemporaryHost *)host;
 - (void)layoutSidebarInFrame:(CGRect)frame;
 - (void)placeDismissMaskInView:(UIView *)view excludingFrame:(CGRect)frame;
