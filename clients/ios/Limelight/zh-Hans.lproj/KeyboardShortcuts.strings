@@ -4,7 +4,7 @@
 "compose.placeholder" = "输入或语音听写…";
 "compose.clear" = "清空草稿";
 "compose.send" = "发送";
-"compose.send_enter" = "发送↵";
+"compose.auto_submit" = "提交";
 "shortcut.copy" = "复制";
 "shortcut.paste" = "粘贴";
 "shortcut.cut" = "剪切";

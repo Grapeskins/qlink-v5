@@ -47,8 +47,9 @@ public class ComposeInputBar extends LinearLayout {
 
     private final EditText editText;
     private final TextView clearButton;
+    private final TextView autoSubmitToggle;
     private final TextView sendButton;
-    private final TextView sendEnterButton;
+    private boolean autoSubmitEnabled;
     private Callbacks callbacks;
 
     public ComposeInputBar(Context context) {
@@ -137,26 +138,30 @@ public class ComposeInputBar extends LinearLayout {
         row.addView(inputBox, inputBoxLp);
 
         int onAccent = SideLanternTheme.isDarkMode(context) ? 0xFF0E1210 : Color.WHITE;
+        autoSubmitEnabled = KeyboardInputModePrefs.isComposeAutoSubmitEnabled(context);
+
+        autoSubmitToggle = makeActionButton(
+                "",
+                SideLanternTheme.textSecondary(context),
+                SideLanternTheme.secondarySurface(context));
+        autoSubmitToggle.setPadding(dp(9), dp(6), dp(9), dp(6));
+        autoSubmitToggle.setOnClickListener(v -> setAutoSubmitEnabled(!autoSubmitEnabled));
+        LinearLayout.LayoutParams autoSubmitLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        autoSubmitLp.leftMargin = dp(6);
+        row.addView(autoSubmitToggle, autoSubmitLp);
 
         sendButton = makeActionButton(
                 context.getString(R.string.sl_compose_send),
-                SideLanternTheme.textPrimary(context),
-                SideLanternTheme.secondarySurface(context));
-        sendButton.setOnClickListener(v -> triggerSend(false));
+                onAccent,
+                SideLanternTheme.accent(context));
+        sendButton.setOnClickListener(v -> triggerSend(autoSubmitEnabled));
         LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
         sendLp.leftMargin = dp(6);
         row.addView(sendButton, sendLp);
 
-        sendEnterButton = makeActionButton(
-                context.getString(R.string.sl_compose_send_enter),
-                onAccent,
-                SideLanternTheme.accent(context));
-        sendEnterButton.setOnClickListener(v -> triggerSend(true));
-        LinearLayout.LayoutParams sendEnterLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
-        sendEnterLp.leftMargin = dp(6);
-        row.addView(sendEnterButton, sendEnterLp);
+        updateAutoSubmitAppearance();
 
         addView(row, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -232,13 +237,46 @@ public class ComposeInputBar extends LinearLayout {
         }
     }
 
+    public boolean isAutoSubmitEnabled() {
+        return autoSubmitEnabled;
+    }
+
+    public void setAutoSubmitEnabled(boolean enabled) {
+        if (this.autoSubmitEnabled == enabled) {
+            return;
+        }
+        this.autoSubmitEnabled = enabled;
+        KeyboardInputModePrefs.setComposeAutoSubmitEnabled(getContext(), enabled);
+        updateAutoSubmitAppearance();
+    }
+
+    private void updateAutoSubmitAppearance() {
+        Context ctx = getContext();
+        String label = ctx.getString(R.string.sl_compose_auto_submit);
+        autoSubmitToggle.setText((autoSubmitEnabled ? "☑ " : "☐ ") + label);
+        autoSubmitToggle.setSelected(autoSubmitEnabled);
+        if (autoSubmitEnabled) {
+            autoSubmitToggle.setTextColor(SideLanternTheme.accent(ctx));
+            autoSubmitToggle.setBackground(SideLanternTheme.roundedRectBordered(
+                    SideLanternTheme.withAlpha(SideLanternTheme.accent(ctx), 0x28),
+                    SideLanternTheme.accent(ctx),
+                    Math.max(1, dp(1)),
+                    dp(10)));
+        } else {
+            autoSubmitToggle.setTextColor(SideLanternTheme.textSecondary(ctx));
+            autoSubmitToggle.setBackground(SideLanternTheme.roundedRectBordered(
+                    SideLanternTheme.secondarySurface(ctx),
+                    SideLanternTheme.divider(ctx),
+                    Math.max(1, dp(1)),
+                    dp(10)));
+        }
+    }
+
     private void updateActionButtonStates() {
         boolean hasText = hasDraft();
         clearButton.setVisibility(hasText ? View.VISIBLE : View.GONE);
         sendButton.setEnabled(hasText);
         sendButton.setAlpha(hasText ? 1.0f : 0.4f);
-        sendEnterButton.setEnabled(hasText);
-        sendEnterButton.setAlpha(hasText ? 1.0f : 0.4f);
     }
 
     private TextView makeActionButton(String label, int textColor, int fillColor) {

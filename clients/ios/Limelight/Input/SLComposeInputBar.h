@@ -17,8 +17,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, readonly) UITextView *textView;
 @property (nonatomic, copy) NSString *draftText;
 @property (nonatomic, readonly) BOOL hasDraftText;
+@property (nonatomic) BOOL autoSubmitEnabled;
 
-/// Invoked when the user taps Send (submitEnter=NO) or Send ↵ / Cmd+Return (submitEnter=YES).
+/// Invoked when the user taps Send (submitEnter follows autoSubmitEnabled) or Cmd+Return (submitEnter=YES).
 @property (nonatomic, copy, nullable) void (^sendHandler)(NSString *text, BOOL submitEnter);
 
 /// Invoked whenever the preferred height changes (e.g. text grows from 1 to 4 lines).

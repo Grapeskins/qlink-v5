@@ -334,15 +334,25 @@ static void CheckIOS16LiveDictationLifecycle(void) {
     Require(p2.backspaceCount == 0 && [p2.textToSend isEqualToString:@"天气不错"] && !p2.shouldResetFieldToSentinel,
             @"iOS 16+ Live Dictation phrase 2 must emit incremental delta without resetting sentinel");
 
-    // User stops dictation: dictationRecordingDidEnd clears dictationActive -> flush resets sentinel cleanly
+    // User stops dictation: dictationRecordingDidEnd clears dictationActive -> flush does NOT duplicate text or mutate non-empty textField
     [tracker didEndDictationRecording];
     Require(!tracker.isDictationActive, @"dictationRecordingDidEnd must clear dictationActive");
     isDictation = [SLDictationStateTracker isDictationModeActiveWithFieldDictationActive:tracker.isDictationActive
                                                                          primaryLanguage:@"zh-Hans"];
     Require(!isDictation, @"Dictation mode must be NO after dictationRecordingDidEnd");
     SLDirectKeyboardInputAction *flush = [buf flushPendingWithText:@"0今天天气不错" hasMarkedText:NO isDictationMode:isDictation];
-    Require(flush.backspaceCount == 0 && flush.textToSend == nil && flush.shouldResetFieldToSentinel,
-            @"Flush after dictationRecordingDidEnd must reset sentinel without duplicating text");
+    Require(flush.backspaceCount == 0 && flush.textToSend == nil && !flush.shouldResetFieldToSentinel,
+            @"Flush after dictationRecordingDidEnd must not duplicate text or mutate non-empty UITextField");
+
+    // Even when iOS 16+ UIFieldEditor swallows placeholder callbacks (isDictationMode == NO),
+    // consecutive spoken phrases MUST NEVER reset sentinel while textField is non-empty!
+    SLDirectKeyboardInputBuffer *liveBuf = [[SLDirectKeyboardInputBuffer alloc] init];
+    SLDirectKeyboardInputAction *l1 = [liveBuf processEditingChangedWithText:@"0第一句" hasMarkedText:NO isDictationMode:NO];
+    Require(l1.backspaceCount == 0 && [l1.textToSend isEqualToString:@"第一句"] && !l1.shouldResetFieldToSentinel,
+            @"iOS 16+ Live Dictation without placeholder callback must never reset sentinel on phrase 1");
+    SLDirectKeyboardInputAction *l2 = [liveBuf processEditingChangedWithText:@"0第一句第二句" hasMarkedText:NO isDictationMode:NO];
+    Require(l2.backspaceCount == 0 && [l2.textToSend isEqualToString:@"第二句"] && !l2.shouldResetFieldToSentinel,
+            @"iOS 16+ Live Dictation without placeholder callback must emit incremental phrase 2 without resetting sentinel");
 
     // Recognition cancelled (willInsertResult:NO) ends dictation when last placeholder closes
     [tracker didInsertDictationResultPlaceholder];
@@ -439,15 +449,18 @@ static void CheckDirectModeDictationBuffer(void) {
     SLDirectKeyboardInputBuffer *buf = [[SLDirectKeyboardInputBuffer alloc] init];
     Require([buf.committedText isEqualToString:@"0"], @"Buffer should initialize to sentinel '0'");
 
-    // 1. Normal single ASCII char
+    // 1. Normal single ASCII char (never mutates non-empty UITextField so iOS 16+ Live Dictation never breaks)
     SLDirectKeyboardInputAction *a1 = [buf processEditingChangedWithText:@"0a" hasMarkedText:NO isDictationMode:NO];
-    Require(a1.backspaceCount == 0 && [a1.textToSend isEqualToString:@"a"] && a1.shouldResetFieldToSentinel,
+    Require(a1.backspaceCount == 0 && [a1.textToSend isEqualToString:@"a"] && !a1.shouldResetFieldToSentinel,
             @"Normal ASCII char failed");
 
-    // 2. Normal backspace
+    // 2. Backspacing down to sentinel '0', then past '0' to '' replenishes sentinel
+    SLDirectKeyboardInputAction *a1b = [buf processEditingChangedWithText:@"0" hasMarkedText:NO isDictationMode:NO];
+    Require(a1b.backspaceCount == 1 && a1b.textToSend == nil && !a1b.shouldResetFieldToSentinel,
+            @"Backspace back to sentinel failed");
     SLDirectKeyboardInputAction *a2 = [buf processEditingChangedWithText:@"" hasMarkedText:NO isDictationMode:NO];
     Require(a2.backspaceCount == 1 && a2.textToSend == nil && a2.shouldResetFieldToSentinel,
-            @"Normal backspace failed");
+            @"Backspace past sentinel must replenish sentinel");
 
     // 3. IME markedText composition must NEVER reset sentinel or emit provisional text
     SLDirectKeyboardInputAction *a3 = [buf processEditingChangedWithText:@"0ni" hasMarkedText:YES isDictationMode:NO];
@@ -456,10 +469,11 @@ static void CheckDirectModeDictationBuffer(void) {
     SLDirectKeyboardInputAction *a4 = [buf processEditingChangedWithText:@"0nihao" hasMarkedText:YES isDictationMode:NO];
     Require(a4.backspaceCount == 0 && a4.textToSend == nil && !a4.shouldResetFieldToSentinel,
             @"Ongoing marked text must not reset sentinel");
-    // Candidate committed (markedTextRange == nil)
+    // Candidate committed (markedTextRange == nil) without mutating non-empty textField
     SLDirectKeyboardInputAction *a5 = [buf processEditingChangedWithText:@"0你好" hasMarkedText:NO isDictationMode:NO];
-    Require(a5.backspaceCount == 0 && [a5.textToSend isEqualToString:@"你好"] && a5.shouldResetFieldToSentinel,
-            @"Committed IME candidate should emit delta and reset sentinel");
+    Require(a5.backspaceCount == 0 && [a5.textToSend isEqualToString:@"你好"] && !a5.shouldResetFieldToSentinel,
+            @"Committed IME candidate should emit delta without resetting non-empty field");
+    [buf reset];
 
     // 4. Voice Dictation: NEVER reset sentinel mid-dictation!
     // Provisional marked dictation
@@ -483,18 +497,20 @@ static void CheckDirectModeDictationBuffer(void) {
     Require(d4.backspaceCount == 2 && [d4.textToSend isEqualToString:@"很好"] && !d4.shouldResetFieldToSentinel,
             @"Dictation revision should emit exact backspaces and replacement delta without resetting sentinel");
 
-    // Dictation ends: flushPending sends no duplicate text and resets sentinel cleanly
+    // Dictation ends: flushPending sends no duplicate text and leaves non-empty field untouched
     SLDirectKeyboardInputAction *d5 = [buf flushPendingWithText:@"0今天天气很好" hasMarkedText:NO isDictationMode:NO];
-    Require(d5.backspaceCount == 0 && d5.textToSend == nil && d5.shouldResetFieldToSentinel,
-            @"Post-dictation flush should reset sentinel without duplicating text");
-    Require([buf.committedText isEqualToString:@"0"], @"Buffer should reset committedText to sentinel after flush");
+    Require(d5.backspaceCount == 0 && d5.textToSend == nil && !d5.shouldResetFieldToSentinel,
+            @"Post-dictation flush should not duplicate text or mutate non-empty field");
+    Require([buf.committedText isEqualToString:@"0今天天气很好"], @"Buffer should preserve committedText until field empties or resets");
+    [buf reset];
 
     // 5. Dictation ends right after markedText clears: flush sends trailing text
     SLDirectKeyboardInputAction *d6 = [buf processEditingChangedWithText:@"0hello" hasMarkedText:YES isDictationMode:YES];
     Require(!d6.shouldResetFieldToSentinel && d6.textToSend == nil, @"Marked dictation step failed");
     SLDirectKeyboardInputAction *d7 = [buf flushPendingWithText:@"0hello world" hasMarkedText:NO isDictationMode:NO];
-    Require(d7.backspaceCount == 0 && [d7.textToSend isEqualToString:@"hello world"] && d7.shouldResetFieldToSentinel,
-            @"Flush after dictation end should emit finalized text and reset sentinel");
+    Require(d7.backspaceCount == 0 && [d7.textToSend isEqualToString:@"hello world"] && !d7.shouldResetFieldToSentinel,
+            @"Flush after dictation end should emit finalized text without mutating non-empty field");
+    [buf reset];
 
     // 6. Emoji surrogate pair revision must never split UTF-16 surrogates
     SLDirectKeyboardInputAction *e1 = [buf processEditingChangedWithText:@"0😀" hasMarkedText:NO isDictationMode:YES];
@@ -522,6 +538,18 @@ static void CheckComposeModePersistence(void) {
         NSUserDefaults *reopened2 = [[NSUserDefaults alloc] initWithSuiteName:suite];
         Require([SLTextInputSender isComposeModeEnabledInDefaults:reopened2] == YES,
                 @"Persisted Compose mode (YES) did not reload");
+
+        // Auto-submit toggle defaults to NO and persists across sessions
+        Require([SLTextInputSender isComposeAutoSubmitEnabledInDefaults:defaults] == NO,
+                @"Default SLKeyboardComposeAutoSubmitEnabled must be NO");
+        [SLTextInputSender setComposeAutoSubmitEnabled:YES inDefaults:defaults];
+        NSUserDefaults *reopened3 = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        Require([SLTextInputSender isComposeAutoSubmitEnabledInDefaults:reopened3] == YES,
+                @"Persisted auto-submit (YES) did not reload");
+        [SLTextInputSender setComposeAutoSubmitEnabled:NO inDefaults:defaults];
+        NSUserDefaults *reopened4 = [[NSUserDefaults alloc] initWithSuiteName:suite];
+        Require([SLTextInputSender isComposeAutoSubmitEnabledInDefaults:reopened4] == NO,
+                @"Persisted auto-submit (NO) did not reload");
     } @finally {
         [defaults removePersistentDomainForName:suite];
     }
@@ -597,7 +625,7 @@ static void CheckSourceInvariants(NSString *iosRoot) {
         @"\"compose.placeholder\"",
         @"\"compose.clear\"",
         @"\"compose.send\"",
-        @"\"compose.send_enter\"",
+        @"\"compose.auto_submit\"",
     ];
     for (NSString *lang in @[@"en.lproj", @"zh-Hans.lproj"]) {
         NSString *stringsPath = [iosRoot stringByAppendingPathComponent:

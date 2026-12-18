@@ -187,7 +187,7 @@
     <string name="sl_kb_mode_switch_to_compose">Switch to compose input bar</string>
     <string name="sl_compose_hint">Type or dictate…</string>
     <string name="sl_compose_send">Send</string>
-    <string name="sl_compose_send_enter">Send ↵</string>
+    <string name="sl_compose_auto_submit">Submit</string>
     <string name="sl_compose_clear">Clear draft</string>
     <string name="sl_shortcut_copy">Copy</string>
     <string name="sl_shortcut_paste">Paste</string>

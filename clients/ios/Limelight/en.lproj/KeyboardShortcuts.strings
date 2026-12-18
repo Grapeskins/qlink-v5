@@ -4,7 +4,7 @@
 "compose.placeholder" = "Type or dictate…";
 "compose.clear" = "Clear draft";
 "compose.send" = "Send";
-"compose.send_enter" = "Send ↵";
+"compose.auto_submit" = "Submit";
 "shortcut.copy" = "Copy";
 "shortcut.paste" = "Paste";
 "shortcut.cut" = "Cut";

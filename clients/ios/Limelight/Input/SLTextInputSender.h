@@ -18,6 +18,10 @@ extern const NSUInteger SLTextInputMaxUtf8ChunkBytes;
 /// preference (default = YES, Compose mode).
 extern NSString * const SLKeyboardComposeModeDefaultsKey;
 
+/// NSUserDefaults key storing whether tapping Send in Compose Bar automatically
+/// appends a Return key press to submit (default = NO, insert text only).
+extern NSString * const SLKeyboardComposeAutoSubmitDefaultsKey;
+
 /// Sentinel character kept in the hidden direct-mode UITextField so backspace
 /// presses can be detected without clearing user text mid-dictation.
 extern NSString * const SLDirectKeyboardSentinel;
@@ -59,6 +63,11 @@ typedef void (^SLTextInputSendKeyBlock)(void);
 + (void)setComposeModeEnabled:(BOOL)enabled;
 + (BOOL)isComposeModeEnabledInDefaults:(nullable NSUserDefaults *)defaults;
 + (void)setComposeModeEnabled:(BOOL)enabled inDefaults:(nullable NSUserDefaults *)defaults;
+
++ (BOOL)isComposeAutoSubmitEnabled;
++ (void)setComposeAutoSubmitEnabled:(BOOL)enabled;
++ (BOOL)isComposeAutoSubmitEnabledInDefaults:(nullable NSUserDefaults *)defaults;
++ (void)setComposeAutoSubmitEnabled:(BOOL)enabled inDefaults:(nullable NSUserDefaults *)defaults;
 
 + (NSString *)normalizeLineEndings:(NSString *)text;
 + (NSArray<NSString *> *)splitLineIntoUtf8Chunks:(NSString *)line;

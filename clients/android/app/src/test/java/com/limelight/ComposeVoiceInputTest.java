@@ -423,6 +423,18 @@ public class ComposeVoiceInputTest {
         KeyboardInputModePrefs.setComposeModeEnabled(storage, true);
         assertTrue(KeyboardInputModePrefs.isComposeModeEnabled(storage));
         assertEquals(Boolean.TRUE, map.get("keyboard_compose_mode"));
+
+        assertEquals("keyboard_compose_auto_submit", KeyboardInputModePrefs.PREF_KEY_COMPOSE_AUTO_SUBMIT);
+        assertFalse("Fresh install must default auto-submit to false",
+                KeyboardInputModePrefs.isComposeAutoSubmitEnabled(storage));
+
+        KeyboardInputModePrefs.setComposeAutoSubmitEnabled(storage, true);
+        assertTrue(KeyboardInputModePrefs.isComposeAutoSubmitEnabled(storage));
+        assertEquals(Boolean.TRUE, map.get("keyboard_compose_auto_submit"));
+
+        KeyboardInputModePrefs.setComposeAutoSubmitEnabled(storage, false);
+        assertFalse(KeyboardInputModePrefs.isComposeAutoSubmitEnabled(storage));
+        assertEquals(Boolean.FALSE, map.get("keyboard_compose_auto_submit"));
     }
 
     @Test

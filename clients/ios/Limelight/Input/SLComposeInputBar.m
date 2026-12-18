@@ -53,8 +53,9 @@ static const NSInteger kMaxVisibleLines = 4;
     SLComposeTextView *_textView;
     UILabel *_placeholderLabel;
     UIButton *_clearButton;
+    UIButton *_autoSubmitButton;
     UIButton *_sendButton;
-    UIButton *_sendEnterButton;
+    BOOL _autoSubmitEnabled;
     CGFloat _lastReportedHeight;
 }
 
@@ -128,22 +129,27 @@ static const NSInteger kMaxVisibleLines = 4;
         }] forControlEvents:UIControlEventTouchUpInside];
         [_fieldContainerView addSubview:_clearButton];
 
+        _autoSubmitEnabled = [SLTextInputSender isComposeAutoSubmitEnabled];
+
+        _autoSubmitButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        _autoSubmitButton.accessibilityIdentifier = @"compose-auto-submit-toggle";
+        [_autoSubmitButton addAction:[UIAction actionWithHandler:^(UIAction *action) {
+            (void)action;
+            [weakSelf toggleAutoSubmit];
+        }] forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_autoSubmitButton];
+
         _sendButton = [self makeActionButtonWithTitle:NSLocalizedStringFromTable(@"compose.send", @"KeyboardShortcuts", nil)
-                                              primary:NO
+                                              primary:YES
                               accessibilityIdentifier:@"compose-send-button"
                                               handler:^{
-            [weakSelf triggerSendWithEnter:NO];
+            SLComposeInputBar *strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            [strongSelf triggerSendWithEnter:strongSelf->_autoSubmitEnabled];
         }];
         [self addSubview:_sendButton];
 
-        _sendEnterButton = [self makeActionButtonWithTitle:NSLocalizedStringFromTable(@"compose.send_enter", @"KeyboardShortcuts", nil)
-                                                   primary:YES
-                                   accessibilityIdentifier:@"compose-send-enter-button"
-                                                   handler:^{
-            [weakSelf triggerSendWithEnter:YES];
-        }];
-        [self addSubview:_sendEnterButton];
-
+        [self updateAutoSubmitAppearance];
         [self updateControlsForDraftState];
     }
     return self;
@@ -245,14 +251,52 @@ static const NSInteger kMaxVisibleLines = 4;
     }
 }
 
+- (BOOL)autoSubmitEnabled {
+    return _autoSubmitEnabled;
+}
+
+- (void)setAutoSubmitEnabled:(BOOL)autoSubmitEnabled {
+    if (_autoSubmitEnabled == autoSubmitEnabled) {
+        return;
+    }
+    _autoSubmitEnabled = autoSubmitEnabled;
+    [SLTextInputSender setComposeAutoSubmitEnabled:autoSubmitEnabled];
+    [self updateAutoSubmitAppearance];
+    [self setNeedsLayout];
+}
+
+- (void)toggleAutoSubmit {
+    self.autoSubmitEnabled = !_autoSubmitEnabled;
+}
+
+- (void)updateAutoSubmitAppearance {
+    UIButtonConfiguration *config = [UIButtonConfiguration tintedButtonConfiguration];
+    NSString *title = NSLocalizedStringFromTable(@"compose.auto_submit", @"KeyboardShortcuts", nil);
+    NSString *symbolName = _autoSubmitEnabled ? @"checkmark.square.fill" : @"square";
+    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightSemibold];
+    config.image = [UIImage systemImageNamed:symbolName withConfiguration:symCfg];
+    config.imagePadding = 4.0;
+    config.title = title;
+    config.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+    config.contentInsets = NSDirectionalEdgeInsetsMake(6.0, 8.0, 6.0, 8.0);
+    config.baseBackgroundColor = _autoSubmitEnabled ? UIColor.systemBlueColor : UIColor.tertiarySystemFillColor;
+    config.baseForegroundColor = _autoSubmitEnabled ? UIColor.systemBlueColor : UIColor.secondaryLabelColor;
+    config.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attrs) {
+        NSMutableDictionary *updated = [attrs mutableCopy];
+        updated[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+        return updated;
+    };
+    _autoSubmitButton.configuration = config;
+    _autoSubmitButton.titleLabel.numberOfLines = 1;
+    _autoSubmitButton.accessibilityValue = _autoSubmitEnabled ? @"1" : @"0";
+}
+
 - (void)updateControlsForDraftState {
     BOOL hasText = (_textView.text.length > 0);
     _placeholderLabel.hidden = hasText;
     _clearButton.hidden = !hasText;
     _sendButton.enabled = hasText;
-    _sendEnterButton.enabled = hasText;
     _sendButton.alpha = hasText ? 1.0 : 0.45;
-    _sendEnterButton.alpha = hasText ? 1.0 : 0.45;
 }
 
 - (CGFloat)minimumTextHeight {
@@ -275,9 +319,9 @@ static const NSInteger kMaxVisibleLines = 4;
 - (CGFloat)availableTextWidthForBarWidth:(CGFloat)width {
     CGFloat safeLeft = self.safeAreaInsets.left;
     CGFloat safeRight = self.safeAreaInsets.right;
+    CGFloat autoSubmitWidth = [self buttonSizeForButton:_autoSubmitButton].width;
     CGFloat sendWidth = [self buttonSizeForButton:_sendButton].width;
-    CGFloat sendEnterWidth = [self buttonSizeForButton:_sendEnterButton].width;
-    CGFloat rightControls = sendWidth + kControlSpacing + sendEnterWidth;
+    CGFloat rightControls = autoSubmitWidth + kControlSpacing + sendWidth;
     CGFloat fieldWidth = width - safeLeft - safeRight - (kBarHorizontalPadding * 2.0) - kControlSpacing - rightControls;
     CGFloat clearReserve = (_textView.text.length > 0) ? (kClearButtonWidth + 4.0) : 0.0;
     return MAX(80.0, fieldWidth - clearReserve);
@@ -326,16 +370,16 @@ static const NSInteger kMaxVisibleLines = 4;
                                                                          verticalPadding:kBarVerticalPadding];
     CGFloat actionHeight = MIN(kActionButtonHeight, contentHeight);
 
-    CGSize sendEnterSize = [self buttonSizeForButton:_sendEnterButton];
     CGSize sendSize = [self buttonSizeForButton:_sendButton];
+    CGSize autoSubmitSize = [self buttonSizeForButton:_autoSubmitButton];
 
-    CGFloat sendEnterX = right - sendEnterSize.width;
-    CGFloat sendX = sendEnterX - kControlSpacing - sendSize.width;
+    CGFloat sendX = right - sendSize.width;
+    CGFloat autoSubmitX = sendX - kControlSpacing - autoSubmitSize.width;
     CGFloat buttonY = contentBottom - actionHeight;
-    _sendEnterButton.frame = CGRectMake(sendEnterX, buttonY, sendEnterSize.width, actionHeight);
     _sendButton.frame = CGRectMake(sendX, buttonY, sendSize.width, actionHeight);
+    _autoSubmitButton.frame = CGRectMake(autoSubmitX, buttonY, autoSubmitSize.width, actionHeight);
 
-    CGFloat fieldWidth = MAX(80.0, sendX - kControlSpacing - left);
+    CGFloat fieldWidth = MAX(80.0, autoSubmitX - kControlSpacing - left);
     _fieldContainerView.frame = CGRectMake(left, contentTop, fieldWidth, contentHeight);
 
     BOOL hasText = (_textView.text.length > 0);

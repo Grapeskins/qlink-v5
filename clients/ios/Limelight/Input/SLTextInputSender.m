@@ -15,6 +15,7 @@
 
 const NSUInteger SLTextInputMaxUtf8ChunkBytes = 28;
 NSString * const SLKeyboardComposeModeDefaultsKey = @"SLKeyboardComposeModeEnabled";
+NSString * const SLKeyboardComposeAutoSubmitDefaultsKey = @"SLKeyboardComposeAutoSubmitEnabled";
 NSString * const SLDirectKeyboardSentinel = @"0";
 
 static const NSTimeInterval kDefaultPacingIntervalMs = 8.0;
@@ -87,6 +88,27 @@ static const useconds_t kKeyHoldDurationUsec = 15 * 1000;
 + (void)setComposeModeEnabled:(BOOL)enabled inDefaults:(NSUserDefaults *)defaults {
     NSUserDefaults *targetDefaults = defaults ?: NSUserDefaults.standardUserDefaults;
     [targetDefaults setBool:enabled forKey:SLKeyboardComposeModeDefaultsKey];
+}
+
++ (BOOL)isComposeAutoSubmitEnabled {
+    return [self isComposeAutoSubmitEnabledInDefaults:NSUserDefaults.standardUserDefaults];
+}
+
++ (void)setComposeAutoSubmitEnabled:(BOOL)enabled {
+    [self setComposeAutoSubmitEnabled:enabled inDefaults:NSUserDefaults.standardUserDefaults];
+}
+
++ (BOOL)isComposeAutoSubmitEnabledInDefaults:(NSUserDefaults *)defaults {
+    NSUserDefaults *targetDefaults = defaults ?: NSUserDefaults.standardUserDefaults;
+    if ([targetDefaults objectForKey:SLKeyboardComposeAutoSubmitDefaultsKey] == nil) {
+        return NO;
+    }
+    return [targetDefaults boolForKey:SLKeyboardComposeAutoSubmitDefaultsKey];
+}
+
++ (void)setComposeAutoSubmitEnabled:(BOOL)enabled inDefaults:(NSUserDefaults *)defaults {
+    NSUserDefaults *targetDefaults = defaults ?: NSUserDefaults.standardUserDefaults;
+    [targetDefaults setBool:enabled forKey:SLKeyboardComposeAutoSubmitDefaultsKey];
 }
 
 + (NSString *)normalizeLineEndings:(NSString *)text {
@@ -670,19 +692,23 @@ static const useconds_t kKeyHoldDurationUsec = 15 * 1000;
         ? [effectiveText substringFromIndex:commonPrefix]
         : nil;
 
-    if (isDictationMode) {
-        // Never overwrite textField.text or selection mid-dictation.
-        _committedText = [effectiveText copy];
+    // NEVER overwrite UITextField.text or selectedTextRange while non-empty!
+    // On iOS 16+ Live Dictation, UIKit routes dictation callbacks to the private UIFieldEditor
+    // and keeps textInputMode.primaryLanguage as the active keyboard locale, so programmatically
+    // resetting textField.text to the sentinel kills ongoing dictation after the first word.
+    // Only replenish the "0" sentinel when the field has been backspaced completely empty
+    // (length == 0) so subsequent backspaces continue firing UIControlEventEditingChanged.
+    if (effectiveText.length == 0 && !isDictationMode) {
+        _committedText = SLDirectKeyboardSentinel;
         return [[SLDirectKeyboardInputAction alloc] initWithBackspaceCount:backspaces
                                                                 textToSend:deltaText
-                                                shouldResetFieldToSentinel:NO];
+                                                shouldResetFieldToSentinel:YES];
     }
 
-    BOOL shouldReset = ![effectiveText isEqualToString:SLDirectKeyboardSentinel];
-    _committedText = SLDirectKeyboardSentinel;
+    _committedText = [effectiveText copy];
     return [[SLDirectKeyboardInputAction alloc] initWithBackspaceCount:backspaces
                                                             textToSend:deltaText
-                                            shouldResetFieldToSentinel:shouldReset];
+                                            shouldResetFieldToSentinel:NO];
 }
 
 - (SLDirectKeyboardInputAction *)processEditingChangedWithText:(NSString *)currentText
