@@ -28,24 +28,72 @@ function sha256Hex(text) {
   return crypto.createHash('sha256').update(Buffer.from(String(text), 'utf8')).digest('hex');
 }
 
-function hasConcealedClipboardFormat(clipboard) {
-  if (!clipboard || typeof clipboard.has !== 'function') return false;
-  for (const format of PRESENCE_CONCEALED_FORMATS) {
+function osClipboardFormat(format) {
+  return `electron application/osclipboard;format="${format}"`;
+}
+
+async function clipboardHasFormat(clipboard, format) {
+  if (!clipboard || typeof clipboard.has !== 'function') return null;
+  for (const candidate of [osClipboardFormat(format), format]) {
     try {
-      if (clipboard.has(format)) return true;
+      if (await clipboard.has(candidate)) {
+        return candidate;
+      }
     } catch {
       // Ignore platform format lookup errors for non-native formats.
     }
   }
-  for (const format of ZERO_DWORD_CONCEALED_FORMATS) {
-    try {
-      if (!clipboard.has(format)) continue;
-      if (typeof clipboard.readBuffer === 'function') {
-        const buf = clipboard.readBuffer(format);
-        if (Buffer.isBuffer(buf) && buf.length >= 4) {
-          if (buf.readUInt32LE(0) === 0) return true;
-          continue;
+  return null;
+}
+
+async function readClipboardFormatBuffer(clipboard, format, matchedCandidate) {
+  if (typeof clipboard.readBuffer === 'function') {
+    for (const candidate of [matchedCandidate, format]) {
+      if (!candidate) continue;
+      const buf = await clipboard.readBuffer(candidate);
+      if (Buffer.isBuffer(buf) && buf.length > 0) return buf;
+    }
+  }
+  if (typeof clipboard.read === 'function') {
+    const items = await clipboard.read();
+    if (Array.isArray(items)) {
+      const want = new Set([matchedCandidate, osClipboardFormat(format), format].filter(Boolean));
+      for (const item of items) {
+        if (!item || !Array.isArray(item.types) || typeof item.getType !== 'function') continue;
+        const foundType = item.types.find(type => want.has(type));
+        if (!foundType) continue;
+        const payload = await item.getType(foundType);
+        if (Buffer.isBuffer(payload)) return payload;
+        if (payload instanceof Uint8Array) return Buffer.from(payload);
+        if (payload && typeof payload.arrayBuffer === 'function') {
+          return Buffer.from(await payload.arrayBuffer());
         }
+      }
+    }
+  }
+  return null;
+}
+
+async function hasConcealedClipboardFormat(clipboard) {
+  if (!clipboard || typeof clipboard.has !== 'function') return false;
+  const presenceMatches = await Promise.all(
+    PRESENCE_CONCEALED_FORMATS.map(format => clipboardHasFormat(clipboard, format))
+  );
+  if (presenceMatches.some(Boolean)) return true;
+
+  const dwordMatches = await Promise.all(
+    ZERO_DWORD_CONCEALED_FORMATS.map(async format => ({
+      format,
+      matched: await clipboardHasFormat(clipboard, format)
+    }))
+  );
+  for (const { format, matched } of dwordMatches) {
+    if (!matched) continue;
+    try {
+      const buf = await readClipboardFormatBuffer(clipboard, format, matched);
+      if (Buffer.isBuffer(buf) && buf.length >= 4) {
+        if (buf.readUInt32LE(0) === 0) return true;
+        continue;
       }
       // Fail closed if the marker format is present without a readable non-zero DWORD.
       return true;
@@ -56,18 +104,23 @@ function hasConcealedClipboardFormat(clipboard) {
   return false;
 }
 
-function readLocalTextSnapshot(clipboard) {
+async function readLocalTextSnapshot(clipboard) {
   if (!clipboard || typeof clipboard.readText !== 'function') {
     return { status: 'empty', text: '', hash: '' };
   }
-  if (hasConcealedClipboardFormat(clipboard)) {
+  if (await hasConcealedClipboardFormat(clipboard)) {
     return { status: 'concealed', text: '', hash: '' };
   }
   let text = '';
   try {
-    text = clipboard.readText();
+    text = await clipboard.readText();
   } catch {
     return { status: 'unavailable', text: '', hash: '' };
+  }
+  // Re-verify concealed markers after async readText() to eliminate TOCTOU leaks if a
+  // password manager wrote to the clipboard while the pre-read check was in flight.
+  if (await hasConcealedClipboardFormat(clipboard)) {
+    return { status: 'concealed', text: '', hash: '' };
   }
   if (typeof text !== 'string' || text.length === 0) {
     return { status: 'empty', text: '', hash: '' };
@@ -95,6 +148,7 @@ function createClipboardSyncController({
   let active = false;
   let session = null;
   let primed = false;
+  let localBaselinePrimed = false;
   let hostDisabled = false;
   let lastHostRevision = 0;
   let lastLocalHash = '';
@@ -104,6 +158,7 @@ function createClipboardSyncController({
   let hostPollTimer = null;
   let localPollTimer = null;
   let hostInFlight = false;
+  let localCheckInFlight = false;
   let pushInFlight = false;
   let abortController = null;
 
@@ -131,6 +186,7 @@ function createClipboardSyncController({
     active = false;
     session = null;
     primed = false;
+    localBaselinePrimed = false;
     hostDisabled = false;
     lastHostRevision = 0;
     lastLocalHash = '';
@@ -138,6 +194,7 @@ function createClipboardSyncController({
     lastSentToHostHash = '';
     localChangeSeq = 0;
     hostInFlight = false;
+    localCheckInFlight = false;
     pushInFlight = false;
     clearTimers();
     if (abortController) {
@@ -215,11 +272,13 @@ function createClipboardSyncController({
 
     hostInFlight = true;
     let nextDelay = hostIntervalMs;
-    const preFetchLocalSeq = localChangeSeq;
-    const preFetchSnap = readLocalTextSnapshot(clipboard);
-    const preFetchStatus = preFetchSnap.status;
-    const preFetchHash = preFetchStatus === 'ok' ? preFetchSnap.hash : '';
     try {
+      const preFetchLocalSeq = localChangeSeq;
+      const preFetchSnap = await readLocalTextSnapshot(clipboard);
+      if (!active || runGen !== generation) return;
+      const preFetchStatus = preFetchSnap.status;
+      const preFetchHash = preFetchStatus === 'ok' ? preFetchSnap.hash : '';
+
       const res = await fetchClipboard(session.endpoint, session.identity, {
         since: lastHostRevision,
         signal: abortController?.signal
@@ -248,7 +307,8 @@ function createClipboardSyncController({
           if (bytes <= MAX_TEXT_BYTES) {
             const hash = sha256Hex(data.text);
             if (hash !== lastSentToHostHash && hash !== lastLocalHash) {
-              const freshSnap = readLocalTextSnapshot(clipboard);
+              const freshSnap = await readLocalTextSnapshot(clipboard);
+              if (!active || runGen !== generation) return;
               const freshHash = freshSnap.status === 'ok' ? freshSnap.hash : '';
               const localChangedDuringFetch =
                 pushInFlight ||
@@ -256,10 +316,12 @@ function createClipboardSyncController({
                 freshSnap.status !== preFetchStatus ||
                 freshHash !== preFetchHash;
               if (!localChangedDuringFetch) {
-                clipboard.writeText(data.text);
+                await clipboard.writeText(data.text);
+                if (!active || runGen !== generation) return;
                 lastAppliedFromHostHash = hash;
                 lastLocalHash = hash;
                 lastSentToHostHash = '';
+                localBaselinePrimed = true;
                 advanceHostRevision(rawRev);
                 onLog(`clipboard host->local applied (rev=${lastHostRevision}, bytes=${bytes})`);
                 return;
@@ -294,9 +356,41 @@ function createClipboardSyncController({
     }
   }
 
+  async function primeLocalBaseline(runGen) {
+    if (!active || runGen !== generation) return;
+    localCheckInFlight = true;
+    try {
+      const initialSnap = await readLocalTextSnapshot(clipboard);
+      if (!active || runGen !== generation) return;
+      if (!localBaselinePrimed) {
+        lastLocalHash = initialSnap.status === 'ok' ? initialSnap.hash : '';
+        localBaselinePrimed = true;
+      }
+    } catch {
+      if (active && runGen === generation && !localBaselinePrimed) {
+        lastLocalHash = '';
+        localBaselinePrimed = true;
+      }
+    } finally {
+      if (runGen === generation) {
+        localCheckInFlight = false;
+      }
+    }
+  }
+
   async function pollLocal(runGen) {
+    if (!active || runGen !== generation || !localBaselinePrimed || localCheckInFlight || pushInFlight || hostDisabled || !session) return;
+    localCheckInFlight = true;
+    let snap;
+    try {
+      snap = await readLocalTextSnapshot(clipboard);
+    } finally {
+      if (runGen === generation) {
+        localCheckInFlight = false;
+      }
+    }
     if (!active || runGen !== generation || pushInFlight || hostDisabled || !session) return;
-    const snap = readLocalTextSnapshot(clipboard);
+
     if (snap.status === 'concealed') {
       // Never read or push concealed items.
       return;
@@ -351,9 +445,12 @@ function createClipboardSyncController({
         // Stream not ready yet; restore hashes so next tick retries once stream is active.
         lastLocalHash = previousLocalHash;
         lastAppliedFromHostHash = previousAppliedHash;
+      } else {
+        onLog(`clipboard local->host push rejected (status=${res.httpStatus}, error=${res.data?.error || 'unknown'})`);
       }
-    } catch {
+    } catch (error) {
       // Transient transport error; keep lastLocalHash so we don't spin aggressively.
+      onLog(`clipboard local->host push error (${error?.code || error?.name || 'error'})`);
     } finally {
       if (runGen === generation) {
         pushInFlight = false;
@@ -372,10 +469,10 @@ function createClipboardSyncController({
     session = { endpoint: { ...endpoint }, identity };
     abortController = new AbortController();
 
-    // Baseline local snapshot so pre-existing clipboard contents are never pushed on connect.
-    const initialSnap = readLocalTextSnapshot(clipboard);
-    lastLocalHash = initialSnap.status === 'ok' ? initialSnap.hash : '';
     onLog('clipboard sync started');
+
+    // Baseline local snapshot so pre-existing clipboard contents are never pushed on connect.
+    void primeLocalBaseline(runGen);
 
     localPollTimer = setInterval(() => {
       void pollLocal(runGen);
@@ -481,5 +578,7 @@ module.exports = {
   createClipboardSyncController,
   createClipboardSyncLifecycle,
   hasConcealedClipboardFormat,
+  osClipboardFormat,
+  readLocalTextSnapshot,
   sha256Hex
 };

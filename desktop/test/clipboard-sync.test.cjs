@@ -9,6 +9,8 @@ const {
   createClipboardSyncController,
   createClipboardSyncLifecycle,
   hasConcealedClipboardFormat,
+  osClipboardFormat,
+  readLocalTextSnapshot,
   sha256Hex
 } = require('../lib/clipboard-sync.cjs');
 const {
@@ -174,9 +176,9 @@ function createMockHostClipboardServer(initialText = '') {
   };
 }
 
-test('hasConcealedClipboardFormat recognizes macOS and Windows markers accurately', () => {
+test('hasConcealedClipboardFormat recognizes macOS and Windows markers accurately', async () => {
   const cb = createFakeClipboard('secret');
-  assert.equal(hasConcealedClipboardFormat(cb), false);
+  assert.equal(await hasConcealedClipboardFormat(cb), false);
 
   for (const fmt of [
     'org.nspasteboard.ConcealedType',
@@ -187,7 +189,7 @@ test('hasConcealedClipboardFormat recognizes macOS and Windows markers accuratel
     'Clipboard Viewer Ignore'
   ]) {
     cb.setText('secret', { [fmt]: Buffer.alloc(0) });
-    assert.equal(hasConcealedClipboardFormat(cb), true, `expected concealed for ${fmt}`);
+    assert.equal(await hasConcealedClipboardFormat(cb), true, `expected concealed for ${fmt}`);
   }
 
   // Windows DWORD 0 = concealed, DWORD 1 = allowed
@@ -197,16 +199,124 @@ test('hasConcealedClipboardFormat recognizes macOS and Windows markers accuratel
   dwordOne.writeUInt32LE(1, 0);
 
   cb.setText('secret', { CanIncludeInClipboardHistory: dwordZero });
-  assert.equal(hasConcealedClipboardFormat(cb), true);
+  assert.equal(await hasConcealedClipboardFormat(cb), true);
 
   cb.setText('normal', { CanIncludeInClipboardHistory: dwordOne });
-  assert.equal(hasConcealedClipboardFormat(cb), false);
+  assert.equal(await hasConcealedClipboardFormat(cb), false);
 
   cb.setText('secret', { CanUploadToCloudClipboard: dwordZero });
-  assert.equal(hasConcealedClipboardFormat(cb), true);
+  assert.equal(await hasConcealedClipboardFormat(cb), true);
 
   cb.setText('normal', { CanUploadToCloudClipboard: dwordOne });
-  assert.equal(hasConcealedClipboardFormat(cb), false);
+  assert.equal(await hasConcealedClipboardFormat(cb), false);
+});
+
+test('Electron 45 async Promise clipboard API syncs bidirectionally and honors osclipboard concealed formats', async (t) => {
+  let text = 'pre-existing-local';
+  const osFormats = new Map();
+  let writeFailuresRemaining = 0;
+
+  // Mirrors Electron 45's W3C-style async clipboard (no readBuffer, all methods return Promises).
+  const electron45Clipboard = {
+    async has(mime) {
+      await sleep(1);
+      return osFormats.has(mime);
+    },
+    async read() {
+      await sleep(1);
+      const types = ['text/plain', ...osFormats.keys()];
+      return [{
+        types,
+        async getType(type) {
+          const val = osFormats.get(type);
+          if (!val) throw new Error(`missing type ${type}`);
+          return {
+            async arrayBuffer() {
+              return val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength);
+            }
+          };
+        }
+      }];
+    },
+    async readText() {
+      await sleep(1);
+      return text;
+    },
+    async writeText(next) {
+      await sleep(1);
+      if (writeFailuresRemaining > 0) {
+        writeFailuresRemaining -= 1;
+        throw new Error('transient async clipboard lock');
+      }
+      osFormats.clear();
+      text = String(next);
+    }
+  };
+
+  // Verify Promise<false> from has() is NOT falsely treated as concealed, and osclipboard markers work.
+  assert.equal(await hasConcealedClipboardFormat(electron45Clipboard), false);
+  const initialSnap = await readLocalTextSnapshot(electron45Clipboard);
+  assert.equal(initialSnap.status, 'ok');
+  assert.equal(initialSnap.text, 'pre-existing-local');
+
+  osFormats.set(osClipboardFormat('org.nspasteboard.ConcealedType'), Buffer.alloc(0));
+  assert.equal(await hasConcealedClipboardFormat(electron45Clipboard), true);
+  osFormats.clear();
+
+  const dwordZero = Buffer.alloc(4);
+  dwordZero.writeUInt32LE(0, 0);
+  const dwordOne = Buffer.alloc(4);
+  dwordOne.writeUInt32LE(1, 0);
+
+  osFormats.set(osClipboardFormat('CanIncludeInClipboardHistory'), dwordZero);
+  assert.equal(await hasConcealedClipboardFormat(electron45Clipboard), true);
+  osFormats.set(osClipboardFormat('CanIncludeInClipboardHistory'), dwordOne);
+  assert.equal(await hasConcealedClipboardFormat(electron45Clipboard), false);
+  osFormats.clear();
+
+  const mock = createMockHostClipboardServer('pre-existing-host');
+  mock.server.listen(0, '127.0.0.1');
+  await once(mock.server, 'listening');
+  t.after(() => mock.server.close());
+
+  const { port } = mock.server.address();
+  const endpoint = { host: '127.0.0.1', httpPort: port + 5, httpsPort: port, serverCertPem: issued.cert };
+  const identity = { uniqueId: '0123456789abcdef', certPem: other.cert, keyPem: other.key };
+
+  const sync = createClipboardSyncController({
+    clipboard: electron45Clipboard,
+    fetchClipboard,
+    pushClipboard,
+    localIntervalMs: 25,
+    hostIntervalMs: 30
+  });
+  t.after(() => sync.stop());
+
+  sync.start({ endpoint, identity });
+  await sleep(100);
+
+  // Baseline anti-clobber with async readText()
+  assert.equal(text, 'pre-existing-local');
+  assert.equal(mock.getHostText(), 'pre-existing-host');
+
+  // Local -> Host push works with Electron 45 async clipboard
+  text = 'copied-on-mac-electron45';
+  await sleep(120);
+  assert.equal(mock.getHostText(), 'copied-on-mac-electron45');
+
+  // Concealed copy via osclipboard format is skipped
+  osFormats.set(osClipboardFormat('org.nspasteboard.ConcealedType'), Buffer.alloc(0));
+  text = '1password-secret-token';
+  await sleep(90);
+  assert.equal(mock.getHostText(), 'copied-on-mac-electron45');
+  text = 'copied-on-mac-electron45';
+  osFormats.clear();
+
+  // Host -> Local pull retries cleanly when async writeText() rejects once
+  writeFailuresRemaining = 1;
+  mock.setHostText('copied-on-windows-host');
+  await sleep(160);
+  assert.equal(text, 'copied-on-windows-host');
 });
 
 test('bidirectional clipboard sync over pinned mTLS HTTPS prevents connect clobber, echo loops, concealed leaks, and handles 403/404/409', async (t) => {
