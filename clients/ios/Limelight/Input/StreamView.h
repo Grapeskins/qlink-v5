@@ -13,6 +13,7 @@
 #import "TemporarySettings.h"
 #if !TARGET_OS_TV
 @class KeyboardShortcut;
+@class SLComposeInputBar;
 #endif
 
 @protocol UserInteractionDelegate <NSObject>
@@ -60,11 +61,18 @@
 @property (nonatomic, copy) void (^videoLayoutChanged)(void);
 #endif
 
+- (void)cancelPendingTextInput;
+
 #if !TARGET_OS_TV
 - (void)showKeyboard;
 - (void)hideKeyboard;
 @property (nonatomic, readonly, getter=isKeyboardVisible) BOOL keyboardVisible;
 @property (nonatomic, copy) void (^keyboardVisibilityChanged)(BOOL visible);
+@property (nonatomic, weak) SLComposeInputBar *composeInputBar;
+@property (nonatomic, readonly, getter=isComposeModeEnabled) BOOL composeModeEnabled;
+@property (nonatomic, copy) void (^composeModeChanged)(BOOL composeModeEnabled);
+- (void)setComposeModeEnabled:(BOOL)composeModeEnabled;
+- (void)sendComposedText:(NSString *)text submitEnter:(BOOL)submitEnter;
 - (void)sendKeyboardShortcut:(KeyboardShortcut *)shortcut;
 - (void) updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse;
 @property (nonatomic, readonly) BOOL hasLastInteractionPoint;

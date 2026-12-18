@@ -14,9 +14,11 @@
 #import "RelativeTouchHandler.h"
 #import "AbsoluteTouchHandler.h"
 #import "KeyboardInputField.h"
+#import "SLTextInputSender.h"
 #if !TARGET_OS_TV
 #import "KeyboardShortcutBar.h"
 #import "NativeTouchHandler.h"
+#import "SLComposeInputBar.h"
 #endif
 
 static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
@@ -33,37 +35,46 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     KeyboardInputField* keyInputField;
     BOOL isInputingText;
     NSMutableSet* keysDown;
-    
+    SLTextInputSender *_textInputSender;
+    SLDirectKeyboardInputBuffer *_directInputBuffer;
+
     float streamAspectRatio;
-    
+
     // iOS 13.4 mouse support
     NSInteger lastMouseButtonMask;
     float lastMouseX;
     float lastMouseY;
     CGPoint lastScrollTranslation;
-    
+
     // Citrix X1 mouse support
     X1Mouse* x1mouse;
     double accumulatedMouseDeltaX;
     double accumulatedMouseDeltaY;
-    
+
     UIResponder* touchHandler;
-    
+
     id<UserInteractionDelegate> interactionDelegate;
     NSTimer* interactionTimer;
     BOOL hasUserInteracted;
-    
+
     NSDictionary<NSString *, NSNumber *> *dictCodes;
 #if !TARGET_OS_TV
     __weak OnScreenControlsOverlayView *_controlsOverlayView;
     __weak UIView *_separateControlsView;
     ControllerSupport *_controlsSupport;
     KeyboardShortcutBar *_keyboardToolbar;
+    BOOL _composeModeEnabled;
+    BOOL _isSwitchingKeyboardMode;
     NSString *_hostPlatform;
     NSMutableSet *_activeTouchInput;
     NSMutableSet *_cancelledTouchInput;
     CGRect _lastTouchBounds;
 #endif
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    [_textInputSender cancelPending];
 }
 
 - (void) setupStreamView:(ControllerSupport*)controllerSupport
@@ -78,6 +89,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     TemporarySettings* settings = [[[DataManager alloc] init] getSettings];
     
     keysDown = [[NSMutableSet alloc] init];
+    _textInputSender = [[SLTextInputSender alloc] init];
+    _directInputBuffer = [[SLDirectKeyboardInputBuffer alloc] init];
     keyInputField = [[KeyboardInputField alloc] initWithFrame:CGRectZero];
     [keyInputField setKeyboardType:UIKeyboardTypeDefault];
     [keyInputField setAutocorrectionType:UITextAutocorrectionTypeNo];
@@ -86,9 +99,20 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     keyInputField.delegate = self;
     [keyInputField addTarget:self action:@selector(onKeyboardPressed:) forControlEvents:UIControlEventEditingChanged];
 #if !TARGET_OS_TV
+    _composeModeEnabled = [SLTextInputSender isComposeModeEnabled];
     keyInputField.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     keyInputField.inputAssistantItem.leadingBarButtonGroups = @[];
     keyInputField.inputAssistantItem.trailingBarButtonGroups = @[];
+    __weak typeof(self) weakSelf = self;
+    keyInputField.onDictationRecordingDidEnd = ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf flushPendingDirectKeyboardInput];
+        });
+    };
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(textInputModeDidChange:)
+                                               name:UITextInputCurrentInputModeDidChangeNotification
+                                             object:nil];
 #endif
     [self addSubview:keyInputField];
     
@@ -599,8 +623,18 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 #endif
 }
 
+- (void)cancelPendingTextInput {
+    [_textInputSender cancelPending];
+}
+
 #if !TARGET_OS_TV
-- (BOOL)isKeyboardVisible { return keyInputField.isFirstResponder; }
+- (BOOL)isKeyboardVisible {
+    return keyInputField.isFirstResponder || _composeInputBar.textView.isFirstResponder;
+}
+
+- (BOOL)isComposeModeEnabled {
+    return _composeModeEnabled;
+}
 
 - (KeyboardShortcutModifiers)heldKeyboardModifiers {
     KeyboardShortcutModifiers modifiers = 0;
@@ -611,13 +645,15 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     return modifiers;
 }
 
-- (void)showKeyboard {
-    if (self.keyboardVisible || !keyInputField) return;
+- (void)ensureKeyboardToolbar {
     if (!_keyboardToolbar) {
         _keyboardToolbar = [[KeyboardShortcutBar alloc] initWithShortcutStore:[[KeyboardShortcutStore alloc] init] hostPlatform:_hostPlatform];
         __weak typeof(self) weakSelf = self;
         _keyboardToolbar.dismissHandler = ^{ [weakSelf hideKeyboard]; };
         _keyboardToolbar.shortcutHandler = ^(KeyboardShortcut *shortcut) { [weakSelf sendKeyboardShortcut:shortcut]; };
+        _keyboardToolbar.composeModeToggleHandler = ^(BOOL composeModeEnabled) {
+            [weakSelf setComposeModeEnabled:composeModeEnabled];
+        };
         _keyboardToolbar.keyHandler = ^(unsigned short code, BOOL toggleable) {
             StreamView *stream = weakSelf; if (!stream) return;
             if (toggleable) {
@@ -629,15 +665,132 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
                 [KeyboardSupport sendVirtualKey:code modifiers:[stream heldKeyboardModifiers]];
             }
         };
-        keyInputField.inputAccessoryView = _keyboardToolbar;
     }
-    keyInputField.text = @"0";
+    _keyboardToolbar.composeModeEnabled = _composeModeEnabled;
+    keyInputField.inputAccessoryView = _keyboardToolbar;
+    if (_composeInputBar != nil) {
+        [_composeInputBar attachInputAccessoryView:_keyboardToolbar];
+    }
+}
+
+- (void)setComposeInputBar:(SLComposeInputBar *)composeInputBar {
+    _composeInputBar = composeInputBar;
+    if (composeInputBar == nil) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    composeInputBar.sendHandler = ^(NSString *text, BOOL submitEnter) {
+        [weakSelf sendComposedText:text submitEnter:submitEnter];
+    };
+    composeInputBar.editingDidBeginHandler = ^{
+        StreamView *stream = weakSelf;
+        if (!stream) return;
+        stream->isInputingText = YES;
+        if (!stream->_isSwitchingKeyboardMode && stream.keyboardVisibilityChanged) {
+            stream.keyboardVisibilityChanged(YES);
+        }
+    };
+    composeInputBar.editingDidEndHandler = ^{
+        StreamView *stream = weakSelf;
+        if (!stream) return;
+        if (stream->_isSwitchingKeyboardMode) {
+            return;
+        }
+        for (NSNumber *keyCode in stream->keysDown) {
+            [KeyboardSupport sendVirtualKey:keyCode.unsignedShortValue down:NO modifiers:0];
+        }
+        [stream->keysDown removeAllObjects];
+        stream->isInputingText = NO;
+        stream->_keyboardToolbar.activeModifiers = 0;
+        stream->_composeInputBar.hidden = YES;
+        if (stream.keyboardVisibilityChanged) {
+            stream.keyboardVisibilityChanged(NO);
+        }
+    };
+    if (_keyboardToolbar != nil) {
+        [composeInputBar attachInputAccessoryView:_keyboardToolbar];
+    }
+}
+
+- (void)setComposeModeEnabled:(BOOL)composeModeEnabled {
+    BOOL changed = (_composeModeEnabled != composeModeEnabled);
+    _composeModeEnabled = composeModeEnabled;
+    [SLTextInputSender setComposeModeEnabled:composeModeEnabled];
+    _keyboardToolbar.composeModeEnabled = composeModeEnabled;
+
+    if (!self.keyboardVisible) {
+        if (!composeModeEnabled) {
+            _composeInputBar.hidden = YES;
+        }
+        if (changed && self.composeModeChanged) {
+            self.composeModeChanged(composeModeEnabled);
+        }
+        return;
+    }
+
+    [self ensureKeyboardToolbar];
+    _isSwitchingKeyboardMode = YES;
+    if (composeModeEnabled && _composeInputBar != nil) {
+        if (keyInputField.isFirstResponder) {
+            [self flushPendingDirectKeyboardInput];
+        }
+        _composeInputBar.hidden = NO;
+        if (self.composeModeChanged) {
+            self.composeModeChanged(YES);
+        }
+        [_composeInputBar beginComposing];
+    } else {
+        [_directInputBuffer reset];
+        keyInputField.text = SLDirectKeyboardSentinel;
+        [keyInputField becomeFirstResponder];
+        if (keyInputField.undoManager.isUndoRegistrationEnabled) {
+            [keyInputField.undoManager disableUndoRegistration];
+        }
+        _composeInputBar.hidden = YES;
+        if (self.composeModeChanged) {
+            self.composeModeChanged(NO);
+        }
+    }
+    _isSwitchingKeyboardMode = NO;
+    if (self.keyboardVisibilityChanged) {
+        self.keyboardVisibilityChanged(self.keyboardVisible);
+    }
+}
+
+- (void)sendComposedText:(NSString *)text submitEnter:(BOOL)submitEnter {
+    if (text.length == 0) {
+        return;
+    }
+    [_textInputSender sendText:text submitEnter:submitEnter completion:nil];
+}
+
+- (void)showKeyboard {
+    if (self.keyboardVisible || !keyInputField) return;
+    [self ensureKeyboardToolbar];
+    if (_composeModeEnabled && _composeInputBar != nil) {
+        _composeInputBar.hidden = NO;
+        if (self.composeModeChanged) {
+            self.composeModeChanged(YES);
+        }
+        if ([_composeInputBar beginComposing]) {
+            return;
+        }
+        _composeInputBar.hidden = YES;
+    }
+    [_directInputBuffer reset];
+    keyInputField.text = SLDirectKeyboardSentinel;
     [keyInputField becomeFirstResponder];
     if (keyInputField.undoManager.isUndoRegistrationEnabled) [keyInputField.undoManager disableUndoRegistration];
 }
 
 - (void)hideKeyboard {
-    [keyInputField resignFirstResponder];
+    if (keyInputField.isFirstResponder) {
+        [keyInputField resignFirstResponder];
+    }
+    if (_composeInputBar.textView.isFirstResponder) {
+        [_composeInputBar endComposing];
+    }
+    _composeInputBar.hidden = YES;
     [self becomeFirstResponder];
 }
 
@@ -1024,6 +1177,23 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)textFieldDidEndEditing:(UITextField *)textField {
+#if !TARGET_OS_TV
+    if (_isSwitchingKeyboardMode) {
+        return;
+    }
+#endif
+    if (textField.markedTextRange == nil) {
+        SLDirectKeyboardInputAction *flushAction = [_directInputBuffer flushPendingWithText:textField.text
+                                                                              hasMarkedText:NO
+                                                                            isDictationMode:NO];
+        if (flushAction.backspaceCount > 0 || flushAction.textToSend.length > 0) {
+            [_textInputSender sendBackspaces:flushAction.backspaceCount
+                                    thenText:flushAction.textToSend
+                                 submitEnter:NO
+                                  completion:nil];
+        }
+    }
+    [_directInputBuffer reset];
     for (NSNumber* keyCode in keysDown) {
 #if !TARGET_OS_TV
         [KeyboardSupport sendVirtualKey:keyCode.unsignedShortValue down:NO modifiers:0];
@@ -1040,51 +1210,88 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)textFieldDidBeginEditing:(UITextField *)textField {
+    (void)textField;
     isInputingText = YES;
 #if !TARGET_OS_TV
-    if (self.keyboardVisibilityChanged) self.keyboardVisibilityChanged(YES);
+    if (!_isSwitchingKeyboardMode && self.keyboardVisibilityChanged) self.keyboardVisibilityChanged(YES);
 #endif
 }
 
-- (void)onKeyboardPressed:(UITextField *)textField {
-    NSString* inputText = textField.text;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-        // If the text became empty, we know the user pressed the backspace key.
-        if ([inputText isEqual:@""]) {
-            LiSendKeyboardEvent(0x08, KEY_ACTION_DOWN, 0);
-            usleep(50 * 1000);
-            LiSendKeyboardEvent(0x08, KEY_ACTION_UP, 0);
-        } else {
-            // Character 0 will be our known sentinel value
-            
-            // Check if any characters exist which can't be represented in a basic key event
-            for (int i = 1; i < [inputText length]; i++) {
-                struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
-                if (event.keycode == 0) {
-                    // We found an unknown key, so send the entire string as UTF-8
-                    const char* utf8String = [inputText UTF8String];
-                    
-                    // Skip the first character which is our sentinel
-                    LiSendUtf8TextEvent(utf8String + 1, (int)strlen(utf8String) - 1);
-                    return;
-                }
-            }
-            
-            // We didn't find any unknown characters, so send them all as basic key events
-            for (int i = 1; i < [inputText length]; i++) {
-                struct KeyEvent event = [KeyboardSupport translateKeyEvent:[inputText characterAtIndex:i] withModifierFlags:0];
-                assert(event.keycode != 0);
+- (BOOL)isDirectFieldInDictationMode {
+#if !TARGET_OS_TV
+    NSString *primaryLanguage = keyInputField.textInputMode.primaryLanguage;
+    return [primaryLanguage isEqualToString:@"dictation"];
+#else
+    return NO;
+#endif
+}
+
+- (void)applyDirectKeyboardInputAction:(SLDirectKeyboardInputAction *)action
+                           toTextField:(UITextField *)textField
+                       isDictationMode:(BOOL)isDictationMode {
+    if (action == nil) {
+        return;
+    }
+
+    if (action.backspaceCount == 0 && action.textToSend.length == 1 && !isDictationMode) {
+        unichar ch = [action.textToSend characterAtIndex:0];
+        if (ch != '\n' && ch != '\r') {
+            struct KeyEvent event = [KeyboardSupport translateKeyEvent:ch withModifierFlags:0];
+            if (event.keycode != 0) {
                 [self sendLowLevelEvent:event];
+            } else {
+                [_textInputSender sendText:action.textToSend submitEnter:NO completion:nil];
             }
+        } else {
+            [_textInputSender sendText:action.textToSend submitEnter:NO completion:nil];
         }
-    });
-    
-    // Reset text field back to known state
-    textField.text = @"0";
-    
-    // Move the insertion point back to the end of the text box
-    UITextRange *textRange = [textField textRangeFromPosition:textField.endOfDocument toPosition:textField.endOfDocument];
-    [textField setSelectedTextRange:textRange];
+    } else if (action.backspaceCount > 0 || action.textToSend.length > 0) {
+        [_textInputSender sendBackspaces:action.backspaceCount
+                                thenText:action.textToSend
+                             submitEnter:NO
+                              completion:nil];
+    }
+
+    if (action.shouldResetFieldToSentinel) {
+        // Reset text field back to known state only when not composing or dictating.
+        textField.text = SLDirectKeyboardSentinel;
+        UITextRange *textRange = [textField textRangeFromPosition:textField.endOfDocument
+                                                       toPosition:textField.endOfDocument];
+        [textField setSelectedTextRange:textRange];
+    }
+}
+
+#if !TARGET_OS_TV
+- (void)textInputModeDidChange:(NSNotification *)notification {
+    (void)notification;
+    if (!keyInputField.isFirstResponder) {
+        return;
+    }
+    if (![self isDirectFieldInDictationMode]) {
+        [self flushPendingDirectKeyboardInput];
+    }
+}
+
+- (void)flushPendingDirectKeyboardInput {
+    if (!keyInputField.isFirstResponder) {
+        return;
+    }
+    BOOL hasMarkedText = (keyInputField.markedTextRange != nil);
+    BOOL isDictation = [self isDirectFieldInDictationMode];
+    SLDirectKeyboardInputAction *action = [_directInputBuffer flushPendingWithText:keyInputField.text
+                                                                     hasMarkedText:hasMarkedText
+                                                                   isDictationMode:isDictation];
+    [self applyDirectKeyboardInputAction:action toTextField:keyInputField isDictationMode:isDictation];
+}
+#endif
+
+- (void)onKeyboardPressed:(UITextField *)textField {
+    BOOL hasMarkedText = (textField.markedTextRange != nil);
+    BOOL isDictation = [self isDirectFieldInDictationMode];
+    SLDirectKeyboardInputAction *action = [_directInputBuffer processEditingChangedWithText:textField.text
+                                                                              hasMarkedText:hasMarkedText
+                                                                            isDictationMode:isDictation];
+    [self applyDirectKeyboardInputAction:action toTextField:textField isDictationMode:isDictation];
 }
 
 - (void)specialCharPressed:(UIKeyCommand *)cmd {

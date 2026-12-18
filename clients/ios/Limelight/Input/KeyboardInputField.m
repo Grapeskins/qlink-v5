@@ -15,4 +15,13 @@
     return UIEditingInteractionConfigurationNone;
 }
 
+- (void)dictationRecordingDidEnd {
+    if ([UITextField instancesRespondToSelector:@selector(dictationRecordingDidEnd)]) {
+        [super dictationRecordingDidEnd];
+    }
+    if (self.onDictationRecordingDidEnd != nil) {
+        self.onDictationRecordingDidEnd();
+    }
+}
+
 @end

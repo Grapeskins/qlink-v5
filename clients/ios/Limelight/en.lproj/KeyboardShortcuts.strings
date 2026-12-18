@@ -1,4 +1,10 @@
 "keyboard.hide" = "Hide keyboard";
+"keyboard.mode.compose" = "Compose";
+"keyboard.mode.direct" = "Direct";
+"compose.placeholder" = "Type or dictate…";
+"compose.clear" = "Clear draft";
+"compose.send" = "Send";
+"compose.send_enter" = "Send ↵";
 "shortcut.copy" = "Copy";
 "shortcut.paste" = "Paste";
 "shortcut.cut" = "Cut";
