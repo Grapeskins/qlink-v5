@@ -1,12 +1,20 @@
 package com.limelight;
 
+import com.limelight.binding.video.MediaCodecDecoderRenderer;
 import com.limelight.easytier.EasyTierManager;
 import com.limelight.easytier.EasyTierNative;
+import com.limelight.network.MeshRoute;
 import com.limelight.nvstream.ClipboardSyncManager;
+import com.limelight.nvstream.NvConnection;
+import com.limelight.nvstream.NvConnectionListener;
 import com.limelight.nvstream.StreamBackgroundStateMachine;
 import com.limelight.nvstream.StreamBackgroundStateMachine.Action;
 import com.limelight.nvstream.StreamBackgroundStateMachine.State;
+import com.limelight.nvstream.av.audio.AudioRenderer;
+import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.http.ClipboardProtocol;
+import com.limelight.nvstream.http.StreamModesResponse;
+import com.limelight.nvstream.jni.MoonBridge;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -488,6 +496,284 @@ public class BackgroundResumeTest {
         assertTrue("Grace expiry while in background must mark EasyTier needsRecovery", mgr.isNeedsRecovery());
     }
 
+    @Test
+    public void easyTierFrozenGraceStillMarksRecoveryWhenOnAppForegroundedRanFirst() {
+        InMemoryConfigStore store = new InMemoryConfigStore();
+        StubEasyTierBackend backend = new StubEasyTierBackend();
+        EasyTierManager mgr = new EasyTierManager(
+                store, backend, null, "/tmp/test-et-frozen", "android-test", Runnable::run);
+        mgr.setCustomPeers(Collections.singletonList("tcp://example.com:11010"));
+        assertTrue(mgr.setEnabled(true));
+        assertFalse(mgr.isNeedsRecovery());
+
+        // App backgrounds during Tier 1 grace -> suspend deferred
+        mgr.beginStreamBackgroundGrace();
+        mgr.onAppBackgrounded();
+
+        // Process wakes after being frozen > 20s: ActivityLifecycleCallbacks runs onAppForegrounded()
+        // BEFORE Game.onStart() detects frozen grace expiry and calls endStreamBackgroundGrace(true).
+        mgr.onAppForegrounded();
+        mgr.endStreamBackgroundGrace(true);
+        assertFalse(mgr.isStreamBackgroundGraceActive());
+        assertTrue("Frozen grace expiry must still mark EasyTier needsRecovery", mgr.isNeedsRecovery());
+    }
+
+    // --- P0-3: NvConnection MoonBridge ownership & stop-before-error-overlay tests ---
+
+    @Test
+    public void staleNvConnectionStopNeverKillsFreshBridgeOwnerAndRequestIdrIsOwnershipGuarded() throws Exception {
+        RecordingBridgeOps bridge = new RecordingBridgeOps();
+        NvConnection conn1 = new NvConnection(bridge);
+        NvConnection connNeverStarted = new NvConnection(bridge);
+        NvConnection conn2 = new NvConnection(bridge);
+
+        try {
+            assertTrue(conn1.startBridgeOnlyForTesting(null, null, null));
+            assertTrue(conn1.ownsActiveBridge());
+            assertEquals(1, bridge.startCount);
+
+            // Requesting IDR on active owner succeeds; non-owner is ignored
+            assertTrue(conn1.requestIdrFrame());
+            assertFalse(connNeverStarted.requestIdrFrame());
+            assertEquals(1, bridge.requestIdrCount);
+
+            // Stopping an unstarted connection must NEVER interrupt/stop/cleanup conn1's bridge
+            connNeverStarted.stop();
+            assertEquals(0, bridge.interruptCount);
+            assertEquals(0, bridge.stopCount);
+            assertEquals(0, bridge.cleanupCount);
+            assertTrue(conn1.ownsActiveBridge());
+
+            // Stopping conn1 tears down bridge exactly once and releases permit
+            conn1.stop();
+            assertFalse(conn1.ownsActiveBridge());
+            assertEquals(1, bridge.interruptCount);
+            assertEquals(1, bridge.stopCount);
+            assertEquals(1, bridge.cleanupCount);
+
+            // Fresh conn2 acquires permit and owns MoonBridge
+            assertTrue(conn2.startBridgeOnlyForTesting(null, null, null));
+            assertTrue(conn2.ownsActiveBridge());
+            assertEquals(2, bridge.startCount);
+
+            // Late / duplicate stop() or requestIdrFrame() on stale conn1 MUST NOT touch conn2!
+            conn1.stop();
+            assertFalse(conn1.requestIdrFrame());
+            assertEquals(1, bridge.interruptCount);
+            assertEquals(1, bridge.stopCount);
+            assertEquals(1, bridge.cleanupCount);
+            assertEquals(1, bridge.requestIdrCount);
+            assertTrue(conn2.ownsActiveBridge());
+
+            // Active conn2 can request IDR and stop cleanly
+            assertTrue(conn2.requestIdrFrame());
+            assertEquals(2, bridge.requestIdrCount);
+        } finally {
+            conn2.stop();
+            conn1.stop();
+            connNeverStarted.stop();
+        }
+        assertEquals(2, bridge.stopCount);
+        assertEquals(2, bridge.cleanupCount);
+    }
+
+    @Test
+    public void failedNvConnectionStartReleasesPermitAndDoesNotAffectNextConnection() throws Exception {
+        RecordingBridgeOps bridge = new RecordingBridgeOps();
+        bridge.nextStartResult = -1;
+        NvConnection failedConn = new NvConnection(bridge);
+        NvConnection goodConn = new NvConnection(bridge);
+
+        try {
+            assertFalse(failedConn.startBridgeOnlyForTesting(null, null, null));
+            assertFalse(failedConn.ownsActiveBridge());
+            assertFalse(failedConn.requestIdrFrame());
+            assertEquals(1, bridge.cleanupCount);
+
+            bridge.nextStartResult = 0;
+            assertTrue(goodConn.startBridgeOnlyForTesting(null, null, null));
+            assertTrue(goodConn.ownsActiveBridge());
+
+            // Late stop on failedConn must not affect goodConn
+            failedConn.stop();
+            assertEquals(0, bridge.interruptCount);
+            assertEquals(0, bridge.stopCount);
+            assertEquals(1, bridge.cleanupCount);
+            assertTrue(goodConn.ownsActiveBridge());
+        } finally {
+            goodConn.stop();
+            failedConn.stop();
+        }
+    }
+
+    @Test
+    public void resumeFatalErrorWithStopRequiredBlocksErrorOverlayAndRetryUntilStopComplete() {
+        FakeClock clock = new FakeClock(1_000L);
+        StreamBackgroundStateMachine sm = new StreamBackgroundStateMachine(
+                clock, StreamBackgroundStateMachine.GRACE_TIMEOUT_MS, StreamBackgroundStateMachine.AUTO_RESUME_TTL_MS);
+
+        reachState(sm, clock, State.RESUMING);
+        assertEquals(Action.STOP_CONNECTION, sm.onResumeFatalError(true));
+        assertEquals(State.BACKGROUND_STOPPING, sm.getState());
+        assertTrue(sm.isPendingErrorOverlay());
+
+        // Retry MUST be rejected while teardown is still in flight
+        assertEquals(Action.NONE, sm.onUserRetry());
+        assertEquals(State.BACKGROUND_STOPPING, sm.getState());
+
+        // Only after onStopComplete() fires may we enter ERROR_OVERLAY and allow Retry
+        assertEquals(Action.SHOW_RESUME_ERROR_OVERLAY, sm.onStopComplete());
+        assertEquals(State.ERROR_OVERLAY, sm.getState());
+        assertFalse(sm.isPendingErrorOverlay());
+
+        assertEquals(Action.START_AUTO_RESUME, sm.onUserRetry());
+        assertEquals(State.RESUMING, sm.getState());
+
+        // If user backgrounds while stopping for resume error, must settle in BACKGROUND_SUSPENDED
+        assertEquals(Action.STOP_CONNECTION, sm.onResumeFatalError(true));
+        assertEquals(State.BACKGROUND_STOPPING, sm.getState());
+        assertEquals(Action.NONE, sm.onEnterBackground());
+        assertFalse(sm.isPendingErrorOverlay());
+        assertEquals(Action.NONE, sm.onStopComplete());
+        assertEquals(State.BACKGROUND_SUSPENDED, sm.getState());
+    }
+
+    // --- P1-1: Complete CSD requirement for IDR after surface resume ---
+
+    @Test
+    public void completeCsdRequiredForH264AndH265AndSelfContainedForAv1() {
+        // H.264 requires SPS + PPS
+        assertFalse(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H264, 0, 0, 0));
+        assertFalse(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H264, 0, 1, 0));
+        assertFalse(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H264, 0, 0, 1));
+        assertTrue(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H264, 0, 1, 1));
+
+        // HEVC/H.265 requires VPS + SPS + PPS
+        assertFalse(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H265, 0, 0, 0));
+        assertFalse(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H265, 0, 1, 1));
+        assertFalse(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H265, 1, 0, 1));
+        assertFalse(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H265, 1, 1, 0));
+        assertTrue(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H265, 1, 1, 1));
+        assertTrue(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_H265_MAIN10, 1, 1, 1));
+
+        // AV1 carries sequence header in PICDATA
+        assertTrue(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_AV1_MAIN8, 0, 0, 0));
+        assertTrue(MediaCodecDecoderRenderer.hasCompleteCsdForFormat(MoonBridge.VIDEO_FORMAT_AV1_MAIN10, 0, 0, 0));
+    }
+
+    // --- P1-2: singleTask Game.onNewIntent target comparison & state transitions ---
+
+    @Test
+    public void streamTargetComparisonDistinguishesHostPortUuidAppAndMode() {
+        assertTrue(Game.isSameStreamTarget(
+                "uuid-1", "192.168.1.10", 47989, 100, null,
+                "uuid-1", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_PRIMARY));
+        assertTrue(Game.isSameStreamTarget(
+                "uuid-1", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_EXTEND,
+                "uuid-1", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_EXTEND));
+        assertFalse(Game.isSameStreamTarget(
+                "uuid-1", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_PRIMARY,
+                "uuid-2", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_PRIMARY));
+        assertFalse(Game.isSameStreamTarget(
+                "uuid-1", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_PRIMARY,
+                "uuid-1", "192.168.1.11", 47989, 100, StreamModesResponse.MODE_PRIMARY));
+        assertFalse(Game.isSameStreamTarget(
+                "uuid-1", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_PRIMARY,
+                "uuid-1", "192.168.1.10", 48989, 100, StreamModesResponse.MODE_PRIMARY));
+        assertFalse(Game.isSameStreamTarget(
+                "uuid-1", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_PRIMARY,
+                "uuid-1", "192.168.1.10", 47989, 200, StreamModesResponse.MODE_PRIMARY));
+        assertFalse(Game.isSameStreamTarget(
+                "uuid-1", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_PRIMARY,
+                "uuid-1", "192.168.1.10", 47989, 100, StreamModesResponse.MODE_EXTEND));
+    }
+
+    @Test
+    public void switchTargetAndExplicitRelaunchSerializeStopAndBypassStaleTtl() {
+        // Switching target from BACKGROUND_GRACE serializes teardown before launching new target
+        FakeClock clock = new FakeClock(1_000L);
+        StreamBackgroundStateMachine sm = new StreamBackgroundStateMachine(
+                clock, StreamBackgroundStateMachine.GRACE_TIMEOUT_MS, StreamBackgroundStateMachine.AUTO_RESUME_TTL_MS);
+        reachState(sm, clock, State.BACKGROUND_GRACE);
+
+        assertEquals(Action.STOP_CONNECTION, sm.onSwitchTarget());
+        assertEquals(State.BACKGROUND_STOPPING, sm.getState());
+        assertTrue(sm.isPendingForegroundResume());
+        assertEquals(Action.START_AUTO_RESUME, sm.onStopComplete());
+        assertEquals(State.RESUMING, sm.getState());
+
+        // Switching target while BACKGROUND_SUSPENDED even > 5 min past TTL launches immediately
+        reachState(sm, clock, State.BACKGROUND_SUSPENDED);
+        clock.advance(600_000L);
+        assertEquals(Action.START_AUTO_RESUME, sm.onSwitchTarget());
+        assertEquals(State.RESUMING, sm.getState());
+
+        // Explicit relaunch of SAME target when suspended > 5 min past TTL resumes instead of exiting
+        FakeClock clock2 = new FakeClock(1_000L);
+        StreamBackgroundStateMachine sm2 = new StreamBackgroundStateMachine(
+                clock2, StreamBackgroundStateMachine.GRACE_TIMEOUT_MS, StreamBackgroundStateMachine.AUTO_RESUME_TTL_MS);
+        reachState(sm2, clock2, State.BACKGROUND_SUSPENDED);
+        clock2.advance(600_000L);
+        assertEquals(Action.START_AUTO_RESUME, sm2.onExplicitRelaunchSameTarget());
+        assertEquals(State.RESUMING, sm2.getState());
+
+        // Explicit relaunch of SAME target from ERROR_OVERLAY triggers auto-resume
+        assertEquals(Action.SHOW_RESUME_ERROR_OVERLAY, sm2.onResumeFatalError(false));
+        assertEquals(State.ERROR_OVERLAY, sm2.getState());
+        assertEquals(Action.START_AUTO_RESUME, sm2.onExplicitRelaunchSameTarget());
+        assertEquals(State.RESUMING, sm2.getState());
+    }
+
+    // --- P1-4: surfaceDestroyed during CONNECTING/RESUMING without onStop ---
+
+    @Test
+    public void surfaceLossWhileConnectingRecoversWithoutHangingAndSuspendsIfOnStopFollows() {
+        // Case 1: Transient surface loss during CONNECTING without onStop -> stop -> auto-resume
+        FakeClock clock1 = new FakeClock(1_000L);
+        StreamBackgroundStateMachine sm1 = new StreamBackgroundStateMachine(
+                clock1, StreamBackgroundStateMachine.GRACE_TIMEOUT_MS, StreamBackgroundStateMachine.AUTO_RESUME_TTL_MS);
+        assertEquals(State.CONNECTING, sm1.getState());
+        assertEquals(Action.STOP_CONNECTION, sm1.onSurfaceLostWhileConnecting());
+        assertEquals(State.BACKGROUND_STOPPING, sm1.getState());
+        assertTrue(sm1.isPendingForegroundResume());
+
+        assertEquals(Action.START_AUTO_RESUME, sm1.onStopComplete());
+        assertEquals(State.RESUMING, sm1.getState());
+
+        // Same during RESUMING without onStop
+        assertEquals(Action.STOP_CONNECTION, sm1.onSurfaceLostWhileConnecting());
+        assertEquals(State.BACKGROUND_STOPPING, sm1.getState());
+        assertEquals(Action.START_AUTO_RESUME, sm1.onStopComplete());
+        assertEquals(State.RESUMING, sm1.getState());
+        sm1.onConnectionStarted();
+        assertEquals(State.ACTIVE, sm1.getState());
+
+        // Case 2: surfaceDestroyed during CONNECTING immediately followed by onStop -> BACKGROUND_SUSPENDED
+        FakeClock clock2 = new FakeClock(1_000L);
+        StreamBackgroundStateMachine sm2 = new StreamBackgroundStateMachine(
+                clock2, StreamBackgroundStateMachine.GRACE_TIMEOUT_MS, StreamBackgroundStateMachine.AUTO_RESUME_TTL_MS);
+        assertEquals(Action.STOP_CONNECTION, sm2.onSurfaceLostWhileConnecting());
+        assertEquals(State.BACKGROUND_STOPPING, sm2.getState());
+        assertEquals(Action.NONE, sm2.onEnterBackground());
+        assertFalse(sm2.isPendingForegroundResume());
+        assertEquals(Action.NONE, sm2.onStopComplete());
+        assertEquals(State.BACKGROUND_SUSPENDED, sm2.getState());
+    }
+
+    // --- P2-1: WAN route must never be treated as overlay on Tier 2 resume ---
+
+    @Test
+    public void wanAndLanRoutesAreNeverTreatedAsOverlayForTier2Resume() {
+        assertFalse(Game.isOverlayRouteForResume(true, MeshRoute.WAN, true, true));
+        assertFalse(Game.isOverlayRouteForResume(true, MeshRoute.LAN, true, true));
+        assertFalse(Game.isOverlayRouteForResume(false, MeshRoute.MESH_DIRECT, true, true));
+        assertFalse(Game.isOverlayRouteForResume(true, MeshRoute.MESH_DIRECT, false, true));
+        assertTrue(Game.isOverlayRouteForResume(true, MeshRoute.MESH_DIRECT, true, false));
+        assertTrue(Game.isOverlayRouteForResume(true, MeshRoute.MESH_RELAY, true, false));
+        assertTrue(Game.isOverlayRouteForResume(true, MeshRoute.NONE, true, true));
+        assertFalse(Game.isOverlayRouteForResume(true, MeshRoute.NONE, true, false));
+    }
+
     // --- Helpers & fakes ---
 
     private static void reachState(StreamBackgroundStateMachine sm, FakeClock clock, State target) {
@@ -645,6 +931,56 @@ public class BackgroundResumeTest {
         @Override
         public void putString(String key, String value) {
             strings.put(key, value);
+        }
+    }
+
+    private static final class RecordingBridgeOps implements NvConnection.BridgeOps {
+        int setupCount = 0;
+        int startCount = 0;
+        int interruptCount = 0;
+        int stopCount = 0;
+        int cleanupCount = 0;
+        int requestIdrCount = 0;
+        int nextStartResult = 0;
+
+        @Override
+        public void setupBridge(VideoDecoderRenderer videoRenderer, AudioRenderer audioRenderer,
+                                NvConnectionListener listener) {
+            setupCount++;
+        }
+
+        @Override
+        public int startConnection(String address, String appVersion, String gfeVersion,
+                                   String rtspSessionUrl, int serverCodecModeSupport,
+                                   int width, int height, int fps,
+                                   int bitrate, int packetSize, int streamingRemotely,
+                                   int audioConfiguration, int supportedVideoFormats,
+                                   int clientRefreshRateX100,
+                                   byte[] riAesKey, byte[] riAesIv,
+                                   int videoCapabilities,
+                                   int colorSpace, int colorRange) {
+            startCount++;
+            return nextStartResult;
+        }
+
+        @Override
+        public void interruptConnection() {
+            interruptCount++;
+        }
+
+        @Override
+        public void stopConnection() {
+            stopCount++;
+        }
+
+        @Override
+        public void cleanupBridge() {
+            cleanupCount++;
+        }
+
+        @Override
+        public void requestIdrFrame() {
+            requestIdrCount++;
         }
     }
 

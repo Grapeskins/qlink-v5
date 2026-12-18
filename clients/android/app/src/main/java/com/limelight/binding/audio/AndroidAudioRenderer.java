@@ -164,6 +164,9 @@ public class AndroidAudioRenderer implements AudioRenderer {
                 AudioTrack created = createAudioTrack(channelConfig, sampleRate, bufferSize, lowLatency);
                 synchronized (trackLock) {
                     track = created;
+                    if (track.getState() != AudioTrack.STATE_INITIALIZED) {
+                        throw new IllegalStateException("AudioTrack failed to initialize (state=" + track.getState() + ")");
+                    }
                     if (!paused) {
                         track.play();
                     }
@@ -207,7 +210,7 @@ public class AndroidAudioRenderer implements AudioRenderer {
     public void pausePlayback() {
         paused = true;
         synchronized (trackLock) {
-            if (track != null) {
+            if (track != null && track.getState() == AudioTrack.STATE_INITIALIZED) {
                 try {
                     if (track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
                         track.pause();

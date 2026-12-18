@@ -46,16 +46,86 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.utils.NetHelper;
 
 public class NvConnection {
+    /**
+     * Abstraction over static {@link MoonBridge} native lifecycle calls so ownership and
+     * single-instance serialization invariants can be verified deterministically in JVM tests.
+     */
+    public interface BridgeOps {
+        void setupBridge(VideoDecoderRenderer videoRenderer, AudioRenderer audioRenderer, NvConnectionListener listener);
+        int startConnection(String address, String appVersion, String gfeVersion,
+                            String rtspSessionUrl, int serverCodecModeSupport,
+                            int width, int height, int fps,
+                            int bitrate, int packetSize, int streamingRemotely,
+                            int audioConfiguration, int supportedVideoFormats,
+                            int clientRefreshRateX100,
+                            byte[] riAesKey, byte[] riAesIv,
+                            int videoCapabilities,
+                            int colorSpace, int colorRange);
+        void interruptConnection();
+        void stopConnection();
+        void cleanupBridge();
+        void requestIdrFrame();
+    }
+
+    private static final BridgeOps DEFAULT_BRIDGE_OPS = new BridgeOps() {
+        @Override
+        public void setupBridge(VideoDecoderRenderer videoRenderer, AudioRenderer audioRenderer, NvConnectionListener listener) {
+            MoonBridge.setupBridge(videoRenderer, audioRenderer, listener);
+        }
+
+        @Override
+        public int startConnection(String address, String appVersion, String gfeVersion,
+                                   String rtspSessionUrl, int serverCodecModeSupport,
+                                   int width, int height, int fps,
+                                   int bitrate, int packetSize, int streamingRemotely,
+                                   int audioConfiguration, int supportedVideoFormats,
+                                   int clientRefreshRateX100,
+                                   byte[] riAesKey, byte[] riAesIv,
+                                   int videoCapabilities,
+                                   int colorSpace, int colorRange) {
+            return MoonBridge.startConnection(address, appVersion, gfeVersion,
+                    rtspSessionUrl, serverCodecModeSupport,
+                    width, height, fps, bitrate, packetSize, streamingRemotely,
+                    audioConfiguration, supportedVideoFormats, clientRefreshRateX100,
+                    riAesKey, riAesIv, videoCapabilities, colorSpace, colorRange);
+        }
+
+        @Override
+        public void interruptConnection() {
+            MoonBridge.interruptConnection();
+        }
+
+        @Override
+        public void stopConnection() {
+            MoonBridge.stopConnection();
+        }
+
+        @Override
+        public void cleanupBridge() {
+            MoonBridge.cleanupBridge();
+        }
+
+        @Override
+        public void requestIdrFrame() {
+            MoonBridge.requestIdrFrame();
+        }
+    };
+
     // Context parameters
     private LimelightCryptoProvider cryptoProvider;
     private String uniqueId;
     private ConnectionContext context;
-    private static Semaphore connectionAllowed = new Semaphore(1);
+    private static final Semaphore connectionAllowed = new Semaphore(1);
+    private static final Object bridgeStateLock = new Object();
+    private static NvConnection activeBridgeOwner = null;
+    private static boolean activeBridgeStarted = false;
+    private final BridgeOps bridgeOps;
     private final boolean isMonkey;
     private final Context appContext;
     private volatile int sessionBitrateOverrideKbps = 0;
     private final AtomicBoolean stopped = new AtomicBoolean(false);
     private final AtomicBoolean permitAcquired = new AtomicBoolean(false);
+    private final AtomicBoolean ownsBridge = new AtomicBoolean(false);
     private volatile Thread startThread = null;
 
     public NvConnection(Context appContext, ComputerDetails.AddressTuple host, int httpsPort, String uniqueId, StreamConfiguration config, LimelightCryptoProvider cryptoProvider, X509Certificate serverCert)
@@ -63,6 +133,7 @@ public class NvConnection {
         this.appContext = appContext;
         this.cryptoProvider = cryptoProvider;
         this.uniqueId = uniqueId;
+        this.bridgeOps = DEFAULT_BRIDGE_OPS;
 
         this.context = new ConnectionContext();
         this.context.serverAddress = host;
@@ -75,6 +146,34 @@ public class NvConnection {
         this.context.riKeyId = generateRiKeyId();
 
         this.isMonkey = ActivityManager.isUserAMonkey();
+    }
+
+    /**
+     * Test-only constructor injecting a stub {@link BridgeOps} without touching Android framework APIs.
+     */
+    public NvConnection(BridgeOps bridgeOps) {
+        this.appContext = null;
+        this.cryptoProvider = null;
+        this.uniqueId = "test";
+        this.bridgeOps = bridgeOps != null ? bridgeOps : DEFAULT_BRIDGE_OPS;
+        this.context = new ConnectionContext();
+        this.isMonkey = false;
+    }
+
+    /**
+     * Test helper exercising the exact single-instance permit + {@code MoonBridge} ownership
+     * acquisition path without running HTTP app launch.
+     */
+    public boolean startBridgeOnlyForTesting(AudioRenderer audioRenderer,
+                                             VideoDecoderRenderer videoDecoderRenderer,
+                                             NvConnectionListener connectionListener) throws InterruptedException {
+        return acquirePermitAndStartBridge(audioRenderer, videoDecoderRenderer, connectionListener,
+                "", "", "", "", 0, 1920, 1080, 60, 10000, 1024, 0, 0, 0, 6000,
+                new byte[16], new byte[16], 0, 0, 0);
+    }
+
+    public boolean ownsActiveBridge() {
+        return ownsBridge.get();
     }
 
     public boolean isManualVideoEnabled() {
@@ -111,23 +210,70 @@ public class NvConnection {
         return new SecureRandom().nextInt();
     }
 
+    /**
+     * Actively requests an IDR keyframe from the host via {@code LiRequestIdrFrame()} ONLY if
+     * this exact {@link NvConnection} instance owns the live, started {@code MoonBridge} session.
+     *
+     * @return {@code true} if the IDR request was dispatched; {@code false} if this connection
+     *         is stopped or does not own an active started bridge session.
+     */
+    public boolean requestIdrFrame() {
+        if (stopped.get() || !ownsBridge.get()) {
+            return false;
+        }
+        synchronized (MoonBridge.class) {
+            synchronized (bridgeStateLock) {
+                if (stopped.get() || activeBridgeOwner != this || !ownsBridge.get() || !activeBridgeStarted) {
+                    return false;
+                }
+            }
+            bridgeOps.requestIdrFrame();
+            return true;
+        }
+    }
+
     public void stop() {
         stopped.set(true);
 
-        // Interrupt any pending connection. This is thread-safe.
-        MoonBridge.interruptConnection();
-
-        // Interrupt start thread if waiting on connectionAllowed.acquire()
+        // Interrupt start thread if waiting on HTTP I/O or connectionAllowed.acquire()
         Thread t = startThread;
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
         }
 
+        // Interrupt any pending native LiStartConnection() ONLY if THIS exact NvConnection
+        // instance owns the active MoonBridge session. Holding bridgeStateLock across the
+        // non-blocking interrupt flag write prevents racing with permit handoff to a newer instance.
+        synchronized (bridgeStateLock) {
+            if (activeBridgeOwner == this && ownsBridge.get()) {
+                bridgeOps.interruptConnection();
+            }
+        }
+
         // Moonlight-core is not thread-safe with respect to connection start and stop, so
-        // we must not invoke that functionality in parallel.
+        // we must not invoke that functionality in parallel. Only tear down MoonBridge if
+        // THIS exact instance owns it so a stale/duplicate stop() can never kill a newer session.
         synchronized (MoonBridge.class) {
-            MoonBridge.stopConnection();
-            MoonBridge.cleanupBridge();
+            boolean mustStopBridge;
+            synchronized (bridgeStateLock) {
+                mustStopBridge = (activeBridgeOwner == this && ownsBridge.compareAndSet(true, false));
+                if (mustStopBridge) {
+                    activeBridgeStarted = false;
+                }
+            }
+            if (mustStopBridge) {
+                try {
+                    bridgeOps.stopConnection();
+                } finally {
+                    bridgeOps.cleanupBridge();
+                    synchronized (bridgeStateLock) {
+                        if (activeBridgeOwner == this) {
+                            activeBridgeOwner = null;
+                            activeBridgeStarted = false;
+                        }
+                    }
+                }
+            }
         }
 
         // Release the permit strictly once and only if this connection actually acquired it.
@@ -531,38 +677,13 @@ public class NvConnection {
 
                 // Acquire the connection semaphore to ensure we only have one
                 // connection going at once.
-                try {
-                    connectionAllowed.acquire();
-                } catch (InterruptedException e) {
-                    if (!stopped.get()) {
-                        context.connListener.displayMessage(e.getMessage());
-                        context.connListener.stageFailed(appName, 0, 0);
-                    }
-                    return;
-                }
-                permitAcquired.set(true);
-
-                if (stopped.get()) {
-                    if (permitAcquired.compareAndSet(true, false)) {
-                        connectionAllowed.release();
-                    }
-                    return;
-                }
-
-                // Moonlight-core is not thread-safe with respect to connection start and stop, so
-                // we must not invoke that functionality in parallel.
                 int effectiveBitrate = sessionBitrateOverrideKbps > 0
                         ? sessionBitrateOverrideKbps
                         : context.streamConfig.getBitrate();
-                synchronized (MoonBridge.class) {
-                    if (stopped.get()) {
-                        if (permitAcquired.compareAndSet(true, false)) {
-                            connectionAllowed.release();
-                        }
-                        return;
-                    }
-                    MoonBridge.setupBridge(videoDecoderRenderer, audioRenderer, connectionListener);
-                    int ret = MoonBridge.startConnection(context.serverAddress.address,
+                try {
+                    acquirePermitAndStartBridge(
+                            audioRenderer, videoDecoderRenderer, connectionListener,
+                            context.serverAddress.address,
                             context.serverAppVersion, context.serverGfeVersion, context.rtspSessionUrl,
                             context.serverCodecModeSupport,
                             context.negotiatedWidth, context.negotiatedHeight,
@@ -575,20 +696,82 @@ public class NvConnection {
                             context.videoCapabilities,
                             context.streamConfig.getColorSpace(),
                             context.streamConfig.getColorRange());
-                    if (ret != 0) {
-                        // LiStartConnection() failed, so the caller is not expected
-                        // to stop the connection themselves. We need to release their
-                        // semaphore count for them.
-                        if (permitAcquired.compareAndSet(true, false)) {
-                            connectionAllowed.release();
-                        }
-                        return;
+                } catch (InterruptedException e) {
+                    if (!stopped.get()) {
+                        context.connListener.displayMessage(e.getMessage());
+                        context.connListener.stageFailed(appName, 0, 0);
                     }
+                    return;
                 }
             }
         });
         startThread = t;
         t.start();
+    }
+
+    private boolean acquirePermitAndStartBridge(
+            AudioRenderer audioRenderer, VideoDecoderRenderer videoDecoderRenderer,
+            NvConnectionListener connectionListener,
+            String address, String appVersion, String gfeVersion, String rtspSessionUrl,
+            int serverCodecModeSupport, int width, int height, int fps, int bitrate,
+            int packetSize, int streamingRemotely, int audioConfig, int supportedVideoFormats,
+            int clientRefreshRateX100, byte[] riAesKey, byte[] riAesIv,
+            int videoCapabilities, int colorSpace, int colorRange) throws InterruptedException {
+        if (stopped.get()) {
+            return false;
+        }
+        connectionAllowed.acquire();
+        permitAcquired.set(true);
+
+        if (stopped.get()) {
+            if (permitAcquired.compareAndSet(true, false)) {
+                connectionAllowed.release();
+            }
+            return false;
+        }
+
+        // Moonlight-core is not thread-safe with respect to connection start and stop, so
+        // we must not invoke that functionality in parallel.
+        synchronized (MoonBridge.class) {
+            if (stopped.get()) {
+                if (permitAcquired.compareAndSet(true, false)) {
+                    connectionAllowed.release();
+                }
+                return false;
+            }
+            synchronized (bridgeStateLock) {
+                activeBridgeOwner = this;
+                activeBridgeStarted = false;
+                ownsBridge.set(true);
+            }
+            bridgeOps.setupBridge(videoDecoderRenderer, audioRenderer, connectionListener);
+            int ret = bridgeOps.startConnection(address, appVersion, gfeVersion, rtspSessionUrl,
+                    serverCodecModeSupport, width, height, fps, bitrate, packetSize,
+                    streamingRemotely, audioConfig, supportedVideoFormats, clientRefreshRateX100,
+                    riAesKey, riAesIv, videoCapabilities, colorSpace, colorRange);
+            if (ret != 0) {
+                // LiStartConnection() failed, so the caller is not expected to stop the
+                // connection themselves. Release bridge ownership and semaphore permit here.
+                bridgeOps.cleanupBridge();
+                synchronized (bridgeStateLock) {
+                    if (activeBridgeOwner == this) {
+                        activeBridgeOwner = null;
+                        activeBridgeStarted = false;
+                    }
+                    ownsBridge.set(false);
+                }
+                if (permitAcquired.compareAndSet(true, false)) {
+                    connectionAllowed.release();
+                }
+                return false;
+            }
+            synchronized (bridgeStateLock) {
+                if (activeBridgeOwner == this) {
+                    activeBridgeStarted = true;
+                }
+            }
+            return true;
+        }
     }
     
     public void sendMouseMove(final short deltaX, final short deltaY)
