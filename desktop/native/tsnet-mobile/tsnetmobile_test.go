@@ -18,6 +18,8 @@ import (
 
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 )
@@ -2144,4 +2146,24 @@ func TestClientDiscoversPeerCustomBasePort(t *testing.T) {
 		}
 		return false
 	}, "stale peer BasePort cleared to 0 after active refusal on forced RefreshPeers")
+}
+
+func TestNetnsDisabledForUserspaceClient(t *testing.T) {
+	nm := netmon.NewStatic()
+	if lc := netns.Listener(t.Logf, nm); lc.Control != nil {
+		t.Fatalf("expected netns to be disabled at package init (Listener.Control == nil), got non-nil Control")
+	}
+	d := &net.Dialer{}
+	netns.FromDialer(t.Logf, nm, d)
+	if d.ControlContext != nil {
+		t.Fatalf("expected netns to be disabled at package init (Dialer.ControlContext == nil), got non-nil ControlContext")
+	}
+
+	// Verify newRealTsnetBackend also enforces netns disabled even if re-enabled externally.
+	netns.SetEnabled(true)
+	t.Cleanup(func() { netns.SetEnabled(false) })
+	_ = newRealTsnetBackend(t.TempDir(), "test-mobile")
+	if lc := netns.Listener(t.Logf, nm); lc.Control != nil {
+		t.Fatalf("expected newRealTsnetBackend to disable netns (Listener.Control == nil), got non-nil Control")
+	}
 }

@@ -17,6 +17,17 @@
 
 @property (nonatomic) BOOL remoteRoute;
 
+/**
+ * @brief Returns an ephemeral NSURLSessionConfiguration with system proxy inheritance disabled.
+ *
+ * Sets connectionProxyDictionary to an empty dictionary so requests to loopback proxies
+ * (e.g. embedded Tailscale/EasyTier 127.0.0.1 forwarders) and LAN hosts bypass VPN
+ * HTTP/HTTPS/SOCKS/PAC proxy settings.
+ *
+ * @return A fresh ephemeral NSURLSessionConfiguration configured for direct connections.
+ */
++ (NSURLSessionConfiguration *)ephemeralDirectSessionConfiguration;
+
 - (id) initWithHost:(TemporaryHost*) host;
 - (id) initWithAddress:(NSString*) hostAddressPortString httpsPort:(unsigned short) httpsPort serverCert:(NSData*) serverCert;
 - (void) setServerCert:(NSData*) serverCert;
