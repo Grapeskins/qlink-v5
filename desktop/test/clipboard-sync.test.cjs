@@ -676,3 +676,78 @@ test('createClipboardSyncLifecycle does not restart after 404 on stats updates a
   assert.ok(mainSource.includes("run: () => stopClipboardSync('app_quit')"));
   assert.equal(mainSource.includes("syncClipboardLifecycle('app_quit')"), false);
 });
+
+test('fetchClipboard and pushClipboard normalize Sunshine unpaired HTTP 200 XML 401 and stop polling', async (t) => {
+  let requests = 0;
+  const server = https.createServer({
+    cert: issued.cert,
+    key: issued.key,
+    requestCert: true,
+    rejectUnauthorized: false
+  }, (_req, res) => {
+    requests += 1;
+    res.writeHead(200, { 'Content-Type': 'application/xml' });
+    res.end('<?xml version="1.0" encoding="utf-8"?><root status_code="401" query=""/>');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+
+  const { port } = server.address();
+  const endpoint = { host: '127.0.0.1', httpPort: port + 5, httpsPort: port, serverCertPem: issued.cert };
+  const identity = { uniqueId: '0123456789abcdef', certPem: other.cert, keyPem: other.key };
+
+  const getRes = await fetchClipboard(endpoint, identity, { metaOnly: true });
+  assert.equal(getRes.httpStatus, 401);
+  assert.equal(getRes.data?.error, 'device_not_paired');
+
+  const putRes = await pushClipboard(endpoint, identity, 'secret');
+  assert.equal(putRes.httpStatus, 401);
+  assert.equal(putRes.data?.error, 'device_not_paired');
+
+  requests = 0;
+  const logs = [];
+  const localCb = createFakeClipboard('local');
+  const sync = createClipboardSyncController({
+    clipboard: localCb,
+    fetchClipboard,
+    pushClipboard,
+    localIntervalMs: 25,
+    hostIntervalMs: 25,
+    onLog: (m) => logs.push(m)
+  });
+  t.after(() => sync.stop());
+
+  sync.start({ endpoint, identity });
+  await sleep(120);
+  assert.equal(sync.isActive(), false, 'controller must stop immediately on unpaired 401');
+  assert.equal(sync.getState().primed, false);
+  assert.equal(requests, 1, 'controller must not keep polling after unpaired 401');
+  assert.ok(logs.some(l => l.includes('host_unpaired_401')));
+});
+
+test('non-JSON HTTP 200 responses never prime baseline or reset lastHostRevision', async (t) => {
+  const localCb = createFakeClipboard('local-text');
+  let call = 0;
+  const sync = createClipboardSyncController({
+    clipboard: localCb,
+    fetchClipboard: async (_ep, _id, opts = {}) => {
+      call += 1;
+      if (opts.metaOnly) {
+        if (call === 1) return { httpStatus: 200, headers: {}, data: null };
+        return { httpStatus: 200, headers: {}, data: { revision: 9, has_text: false, hash: '' } };
+      }
+      return { httpStatus: 200, headers: {}, data: null };
+    },
+    pushClipboard: async () => ({ httpStatus: 200, headers: {}, data: null }),
+    localIntervalMs: 200,
+    hostIntervalMs: 25
+  });
+  t.after(() => sync.stop());
+
+  sync.start({ endpoint: { host: '127.0.0.1', httpsPort: 47984 }, identity: { uniqueId: 'u' } });
+  await sleep(120);
+  assert.equal(sync.getState().primed, true);
+  assert.equal(sync.getState().lastHostRevision, 9);
+  assert.equal(localCb.getText(), 'local-text');
+});

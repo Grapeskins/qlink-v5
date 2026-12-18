@@ -175,10 +175,16 @@ function createClipboardSyncController({
       if (!active || runGen !== generation) return;
 
       if (res.httpStatus === 200) {
-        primed = true;
-        hostDisabled = false;
-        advanceHostRevision(res.data?.revision);
-        onLog(`clipboard baseline primed (rev=${lastHostRevision})`);
+        if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+          && Number.isFinite(Number(res.data.revision)) && Number(res.data.revision) >= 0) {
+          primed = true;
+          hostDisabled = false;
+          advanceHostRevision(res.data.revision);
+          onLog(`clipboard baseline primed (rev=${lastHostRevision})`);
+        }
+      } else if (res.httpStatus === 401) {
+        stop('host_unpaired_401');
+        return;
       } else if (res.httpStatus === 403) {
         hostDisabled = true;
         nextDelay = disabledBackoffMs;
@@ -223,11 +229,17 @@ function createClipboardSyncController({
       if (res.httpStatus === 304) {
         hostDisabled = false;
       } else if (res.httpStatus === 200) {
+        if (!res.data || typeof res.data !== 'object' || Array.isArray(res.data)) {
+          return;
+        }
         hostDisabled = false;
-        const data = res.data || {};
+        const data = res.data;
         const rawRev = Number(data.revision);
         const hasValidRev = Number.isFinite(rawRev) && rawRev >= 0;
-        if (hasValidRev && rawRev < lastHostRevision) {
+        if (!hasValidRev) {
+          return;
+        }
+        if (rawRev < lastHostRevision) {
           return;
         }
 
@@ -248,7 +260,7 @@ function createClipboardSyncController({
                 lastAppliedFromHostHash = hash;
                 lastLocalHash = hash;
                 lastSentToHostHash = '';
-                if (hasValidRev) advanceHostRevision(rawRev);
+                advanceHostRevision(rawRev);
                 onLog(`clipboard host->local applied (rev=${lastHostRevision}, bytes=${bytes})`);
                 return;
               }
@@ -258,7 +270,10 @@ function createClipboardSyncController({
           lastSentToHostHash = '';
         }
 
-        if (hasValidRev) advanceHostRevision(rawRev);
+        advanceHostRevision(rawRev);
+      } else if (res.httpStatus === 401) {
+        stop('host_unpaired_401');
+        return;
       } else if (res.httpStatus === 403) {
         hostDisabled = true;
         nextDelay = disabledBackoffMs;
@@ -315,10 +330,15 @@ function createClipboardSyncController({
       if (!active || runGen !== generation) return;
 
       if (res.httpStatus === 200) {
-        hostDisabled = false;
-        lastSentToHostHash = snap.hash;
-        advanceHostRevision(res.data?.revision);
-        onLog(`clipboard local->host pushed (rev=${lastHostRevision}, bytes=${snap.bytes}, applied=${Boolean(res.data?.applied)})`);
+        if (res.data && typeof res.data === 'object' && !Array.isArray(res.data)
+          && Number.isFinite(Number(res.data.revision)) && Number(res.data.revision) >= 0) {
+          hostDisabled = false;
+          lastSentToHostHash = snap.hash;
+          advanceHostRevision(res.data.revision);
+          onLog(`clipboard local->host pushed (rev=${lastHostRevision}, bytes=${snap.bytes}, applied=${Boolean(res.data.applied)})`);
+        }
+      } else if (res.httpStatus === 401) {
+        stop('host_unpaired_401');
       } else if (res.httpStatus === 403) {
         const wasDisabled = hostDisabled;
         hostDisabled = true;

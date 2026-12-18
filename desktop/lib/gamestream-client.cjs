@@ -645,6 +645,39 @@ function parseJsonOrNull(body) {
   }
 }
 
+/**
+ * Normalizes /sidelantern/v1/clipboard HTTP responses.
+ * Fresh unpaired HTTPS connections on SunshineHTTPSServer return the GameStream
+ * pairing-challenge XML (`HTTP 200 <root status_code="401"/>`) right after TLS
+ * handshake before reading the HTTP path; normalize that to HTTP 401 JSON so
+ * clipboard sync stops polling immediately instead of treating it as a 200 OK.
+ */
+function normalizeClipboardHttpResponse(res) {
+  if (res.httpStatus === 304) {
+    return { httpStatus: 304, headers: res.headers, data: null };
+  }
+  const data = parseJsonOrNull(res.body);
+  if (res.httpStatus === 200 && !data && typeof res.body === 'string' && res.body.includes('<root')) {
+    try {
+      const root = parseRootXml(res.body);
+      if (root.statusCode === 401) {
+        return {
+          httpStatus: 401,
+          headers: res.headers,
+          data: { error: 'device_not_paired' }
+        };
+      }
+    } catch {
+      // Ignore malformed XML; caller treats null data on HTTP 200 as invalid.
+    }
+  }
+  return {
+    httpStatus: res.httpStatus,
+    headers: res.headers,
+    data
+  };
+}
+
 async function fetchClipboard(endpoint, identity, options = {}) {
   const ep = normalizeEndpoint(endpoint);
   const query = buildQuery({
@@ -665,11 +698,7 @@ async function fetchClipboard(endpoint, identity, options = {}) {
     maxResponseBytes: MAX_CLIPBOARD_RESPONSE_BYTES,
     signal: options.signal
   });
-  return {
-    httpStatus: res.httpStatus,
-    headers: res.headers,
-    data: res.httpStatus === 304 ? null : parseJsonOrNull(res.body)
-  };
+  return normalizeClipboardHttpResponse(res);
 }
 
 async function pushClipboard(endpoint, identity, text, options = {}) {
@@ -690,11 +719,7 @@ async function pushClipboard(endpoint, identity, text, options = {}) {
     timeoutMs: options.timeoutMs ?? 5000,
     signal: options.signal
   });
-  return {
-    httpStatus: res.httpStatus,
-    headers: res.headers,
-    data: parseJsonOrNull(res.body)
-  };
+  return normalizeClipboardHttpResponse(res);
 }
 
 async function startOrResumeApp(verb, endpoint, identity, options = {}) {
