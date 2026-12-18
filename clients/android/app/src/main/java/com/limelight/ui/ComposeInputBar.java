@@ -36,7 +36,13 @@ public class ComposeInputBar extends LinearLayout {
             EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
 
     public interface Callbacks {
-        void onSendText(String text, boolean submitEnter);
+        /**
+         * Dispatches the composed draft to the active remote session.
+         *
+         * @return {@code true} if delivery was accepted/queued and the draft should be cleared;
+         *         {@code false} if disconnected or rejected so the draft must be preserved.
+         */
+        boolean onSendText(String text, boolean submitEnter);
     }
 
     private final EditText editText;
@@ -48,6 +54,9 @@ public class ComposeInputBar extends LinearLayout {
     public ComposeInputBar(Context context) {
         super(context);
         setOrientation(VERTICAL);
+        setClickable(true);
+        setFocusable(false);
+        setFocusableInTouchMode(false);
         setBackgroundColor(SideLanternTheme.withAlpha(SideLanternTheme.surface(context), 0xF2));
 
         // Top subtle hairline separating Compose bar from stream canvas
@@ -200,16 +209,26 @@ public class ComposeInputBar extends LinearLayout {
         updateActionButtonStates();
     }
 
+    /**
+     * Pure JVM-testable send dispatch helper that only returns {@code true} (clear draft)
+     * when {@link Callbacks#onSendText(String, boolean)} actually accepted the send.
+     */
+    public static boolean dispatchDraft(String draft, boolean submitEnter, Callbacks callbacks) {
+        if (draft == null || draft.isEmpty() || callbacks == null) {
+            return false;
+        }
+        return callbacks.onSendText(draft, submitEnter);
+    }
+
     private void triggerSend(boolean submitEnter) {
         Editable editable = editText.getText();
         if (editable == null || editable.length() == 0) {
             return;
         }
         String draft = editable.toString();
-        editText.setText("");
-        updateActionButtonStates();
-        if (callbacks != null) {
-            callbacks.onSendText(draft, submitEnter);
+        if (dispatchDraft(draft, submitEnter, callbacks)) {
+            editText.setText("");
+            updateActionButtonStates();
         }
     }
 

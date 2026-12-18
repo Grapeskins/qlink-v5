@@ -29,6 +29,7 @@ public class DirectImeBuffer {
     private int compEnd = -1;
     private int batchDepth = 0;
     private int pendingUnderflowBackspaces = 0;
+    private boolean consumedComposingDelDown = false;
     private String remoteShadow = "";
 
     public DirectImeBuffer() {
@@ -70,6 +71,10 @@ public class DirectImeBuffer {
         return selEnd;
     }
 
+    public int getBatchDepth() {
+        return batchDepth;
+    }
+
     public void reset() {
         buffer.setLength(0);
         selStart = 0;
@@ -78,7 +83,102 @@ public class DirectImeBuffer {
         compEnd = -1;
         batchDepth = 0;
         pendingUnderflowBackspaces = 0;
+        consumedComposingDelDown = false;
         remoteShadow = "";
+    }
+
+    /**
+     * Resets transient per-{@code InputConnection} state ({@code batchDepth}, stale composing
+     * spans, pending underflow backspaces, and composing delete tracking) when Android creates
+     * a fresh {@code InputConnection}, keeping local text reconciled with {@code remoteShadow}.
+     */
+    public void resetTransientConnectionState() {
+        batchDepth = 0;
+        compStart = -1;
+        compEnd = -1;
+        pendingUnderflowBackspaces = 0;
+        consumedComposingDelDown = false;
+        if (!buffer.toString().equals(remoteShadow)) {
+            buffer.setLength(0);
+            buffer.append(remoteShadow);
+        }
+        selStart = clamp(selStart, 0, buffer.length());
+        selEnd = clamp(selEnd, 0, buffer.length());
+    }
+
+    /**
+     * Returns the UTF-16 index of the Unicode code point immediately before {@code cursor},
+     * never splitting a valid UTF-16 surrogate pair.
+     */
+    public static int previousCodePointIndex(CharSequence text, int cursor) {
+        if (text == null || cursor <= 0) {
+            return 0;
+        }
+        int clamped = Math.min(cursor, text.length());
+        if (clamped >= 2
+                && Character.isLowSurrogate(text.charAt(clamped - 1))
+                && Character.isHighSurrogate(text.charAt(clamped - 2))) {
+            return clamped - 2;
+        }
+        return clamped - 1;
+    }
+
+    /**
+     * Decides whether a {@code KEYCODE_DEL} event must be consumed locally because composing
+     * is active (or because it is the paired {@code ACTION_UP} of a consumed composing
+     * {@code KEYCODE_DEL} {@code ACTION_DOWN}).
+     */
+    public boolean shouldConsumeKeyDel(boolean isActionDown, boolean isActionUp, boolean composing) {
+        if (isActionDown) {
+            if (composing) {
+                consumedComposingDelDown = true;
+                return true;
+            }
+            consumedComposingDelDown = false;
+            return false;
+        }
+        if (isActionUp) {
+            if (composing || consumedComposingDelDown) {
+                consumedComposingDelDown = false;
+                return true;
+            }
+            return false;
+        }
+        return composing;
+    }
+
+    /**
+     * Standalone IME {@code KEYCODE_DEL} handler mirroring {@code ImeProxyView}'s composing
+     * delete behavior: when composing, deletes inside the local buffer without leaking a
+     * remote {@code VK_BACK} key event (and consumes the paired {@code ACTION_UP} even if
+     * the last composing character was deleted on {@code ACTION_DOWN}).
+     *
+     * @return {@code true} if the event was consumed locally; {@code false} if it should be
+     *         forwarded to the remote host as a normal key event.
+     */
+    public boolean handleKeyDel(boolean isActionDown, boolean isActionUp) {
+        boolean composing = isComposing();
+        if (!shouldConsumeKeyDel(isActionDown, isActionUp, composing)) {
+            return false;
+        }
+        if (isActionDown && composing) {
+            int minSel = Math.min(selStart, selEnd);
+            int maxSel = Math.max(selStart, selEnd);
+            if (maxSel > minSel) {
+                buffer.delete(minSel, maxSel);
+                selStart = minSel;
+                selEnd = minSel;
+                adjustComposingForDelete(minSel, maxSel);
+            } else if (minSel > 0) {
+                int delStart = previousCodePointIndex(buffer, minSel);
+                buffer.delete(delStart, minSel);
+                selStart = delStart;
+                selEnd = delStart;
+                adjustComposingForDelete(delStart, minSel);
+            }
+            flushIfReady(buffer.toString(), getComposingStart(), getComposingEnd());
+        }
+        return true;
     }
 
     /**

@@ -1,6 +1,8 @@
 package com.limelight;
 
 import android.text.InputType;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
 import android.view.inputmethod.EditorInfo;
 
 import com.limelight.nvstream.Utf8TextSender;
@@ -421,6 +423,189 @@ public class ComposeVoiceInputTest {
         KeyboardInputModePrefs.setComposeModeEnabled(storage, true);
         assertTrue(KeyboardInputModePrefs.isComposeModeEnabled(storage));
         assertEquals(Boolean.TRUE, map.get("keyboard_compose_mode"));
+    }
+
+    @Test
+    public void senderSerializesBackspacesAndTextInStrictFifoOrder() throws Exception {
+        final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        Utf8TextSender sender = new Utf8TextSender(new Utf8TextSender.Transport() {
+            @Override
+            public void sendUtf8Text(String chunk) {
+                events.add("TEXT:" + chunk);
+            }
+
+            @Override
+            public void sendKeyboardInput(short keyCode, byte keyDirection, byte modifiers, byte flags) {
+                events.add("KEY:" + (keyCode & 0xFFFF) + ":" + keyDirection + ":" + modifiers);
+            }
+        }, 10L);
+
+        try {
+            // Simulate voice/IME revision: commit -> 2 backspaces -> replacement text -> Return
+            assertTrue(sender.send("明天上午九点开会", false));
+            assertTrue(sender.sendBackspaces(2));
+            assertTrue(sender.send("评审", false));
+            assertTrue(sender.sendVirtualKeyTap(Utf8TextSender.VK_RETURN, 0));
+            assertTrue(sender.awaitIdle(3000));
+
+            int bs = Utf8TextSender.KEY_BACK & 0xFFFF;
+            int ret = Utf8TextSender.KEY_RETURN & 0xFFFF;
+            assertEquals(8, events.size());
+            assertEquals("TEXT:明天上午九点开会", events.get(0));
+            assertEquals("KEY:" + bs + ":" + KeyboardPacket.KEY_DOWN + ":0", events.get(1));
+            assertEquals("KEY:" + bs + ":" + KeyboardPacket.KEY_UP + ":0", events.get(2));
+            assertEquals("KEY:" + bs + ":" + KeyboardPacket.KEY_DOWN + ":0", events.get(3));
+            assertEquals("KEY:" + bs + ":" + KeyboardPacket.KEY_UP + ":0", events.get(4));
+            assertEquals("TEXT:评审", events.get(5));
+            assertEquals("KEY:" + ret + ":" + KeyboardPacket.KEY_DOWN + ":0", events.get(6));
+            assertEquals("KEY:" + ret + ":" + KeyboardPacket.KEY_UP + ":0", events.get(7));
+        } finally {
+            sender.shutdown();
+        }
+    }
+
+    @Test
+    public void senderRejectsBackspacesAndTextAfterShutdown() {
+        final List<String> events = Collections.synchronizedList(new ArrayList<>());
+        Utf8TextSender sender = new Utf8TextSender(new Utf8TextSender.Transport() {
+            @Override
+            public void sendUtf8Text(String chunk) {
+                events.add("TEXT:" + chunk);
+            }
+
+            @Override
+            public void sendKeyboardInput(short keyCode, byte keyDirection, byte modifiers, byte flags) {
+                events.add("KEY:" + (keyCode & 0xFFFF));
+            }
+        }, 0L);
+
+        assertFalse(sender.sendBackspaces(0));
+        assertFalse(sender.sendVirtualKeyTap(0, 0));
+
+        sender.shutdown();
+        assertFalse(sender.send("draft", false));
+        assertFalse(sender.sendBackspaces(2));
+        assertFalse(sender.sendVirtualKeyTap(Utf8TextSender.VK_RETURN, 0));
+        assertTrue(events.isEmpty());
+    }
+
+    @Test
+    public void directImeBufferConsumesComposingKeyDelWithoutLeakingRemoteBackspace() {
+        List<String> events = new ArrayList<>();
+        DirectImeBuffer ime = new DirectImeBuffer(recordingListener(events));
+
+        ime.commitText("hi ", 1);
+        assertEquals(Collections.singletonList("COMMIT:hi "), events);
+        events.clear();
+
+        // Start composing with ASCII + 4-byte emoji surrogate pair
+        ime.setComposingText("a😀", 1);
+        assertTrue(ime.isComposing());
+
+        // First KEYCODE_DEL removes whole emoji (2 UTF-16 chars) inside composing, emits nothing
+        assertTrue(ime.handleKeyDel(true, false));
+        assertTrue(ime.handleKeyDel(false, true));
+        assertEquals("hi a", ime.getText());
+        assertTrue(ime.isComposing());
+        assertTrue("Composing DEL must not emit remote backspace", events.isEmpty());
+
+        // Second KEYCODE_DEL removes the last composing char 'a'; composing ends
+        assertTrue(ime.handleKeyDel(true, false));
+        assertEquals("hi ", ime.getText());
+        assertFalse(ime.isComposing());
+        assertTrue("Clearing composing via DEL must not emit remote backspace", events.isEmpty());
+
+        // Paired ACTION_UP immediately after clearing composing must STILL be consumed locally
+        assertTrue("Paired ACTION_UP after composing DEL must not leak VK_BACK UP",
+                ime.handleKeyDel(false, true));
+        assertTrue(events.isEmpty());
+
+        // Subsequent non-composing KEYCODE_DEL is NOT consumed locally (forwarded normally)
+        assertFalse(ime.handleKeyDel(true, false));
+        assertFalse(ime.handleKeyDel(false, true));
+    }
+
+    @Test
+    public void composeKeyGuardBypassesStreamForNullAndVirtualImeDevices() {
+        // Inactive Compose editor never bypasses stream handling
+        assertFalse(Game.shouldBypassStreamForCompose(false, false, -1, 0, true));
+        assertFalse(Game.shouldBypassStreamForCompose(false, true, 4, 0, false));
+
+        // Active Compose editor with device == null (virtual IME KeyEvent): MUST bypass stream
+        // even though ControllerHandler.isGameControllerDevice(null) returns true!
+        assertTrue(Game.shouldBypassStreamForCompose(true, false, 0, 0, true));
+
+        // Active Compose editor with KeyCharacterMap.VIRTUAL_KEYBOARD (-1): MUST bypass stream
+        assertTrue(Game.shouldBypassStreamForCompose(
+                true, true, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, true));
+
+        // Active Compose editor with FLAG_SOFT_KEYBOARD: MUST bypass stream
+        assertTrue(Game.shouldBypassStreamForCompose(
+                true, true, 7, KeyEvent.FLAG_SOFT_KEYBOARD, true));
+
+        // Active Compose editor with physical keyboard: MUST bypass stream
+        assertTrue(Game.shouldBypassStreamForCompose(true, true, 4, 0, false));
+
+        // Active Compose editor with real physical gamepad: still routes to controller handler
+        assertFalse(Game.shouldBypassStreamForCompose(true, true, 5, 0, true));
+    }
+
+    @Test
+    public void directImeBufferResetTransientConnectionStateClearsStuckBatchDepthAndStaleComposing() {
+        List<String> events = new ArrayList<>();
+        DirectImeBuffer ime = new DirectImeBuffer(recordingListener(events));
+
+        ime.commitText("hello ", 1);
+        assertEquals(Collections.singletonList("COMMIT:hello "), events);
+        events.clear();
+
+        // Simulate an abandoned InputConnection that began nested batch edits and started composing
+        // without calling endBatchEdit() or finishComposingText().
+        ime.beginBatchEdit();
+        ime.beginBatchEdit();
+        ime.setComposingText("nihao", 1);
+        assertEquals(2, ime.getBatchDepth());
+        assertTrue(ime.isComposing());
+        assertTrue(events.isEmpty());
+
+        // New InputConnection created -> transient state reset; committed remote shadow preserved
+        ime.resetTransientConnectionState();
+        assertEquals(0, ime.getBatchDepth());
+        assertFalse(ime.isComposing());
+        assertEquals("hello ", ime.getText());
+        assertEquals("hello ", ime.getRemoteShadow());
+
+        // Subsequent commit flushes immediately and does NOT leak abandoned "nihao"
+        ime.commitText("world", 1);
+        assertEquals(Collections.singletonList("COMMIT:world"), events);
+        assertEquals("hello world", ime.getRemoteShadow());
+    }
+
+    @Test
+    public void composeDispatchDraftPreservesDraftWhenDisconnectedAndClearsOnSuccess() {
+        final List<String> sent = new ArrayList<>();
+        final boolean[] connected = new boolean[]{false};
+
+        ComposeInputBar.Callbacks callbacks = (text, submitEnter) -> {
+            if (!connected[0] || text == null || text.isEmpty()) {
+                return false;
+            }
+            sent.add(text + ":" + submitEnter);
+            return true;
+        };
+
+        // When conn == null (disconnected), callback returns false -> draft must be preserved
+        assertFalse(ComposeInputBar.dispatchDraft("important dictation", true, callbacks));
+        assertTrue(sent.isEmpty());
+
+        // Null callback or empty draft must also return false
+        assertFalse(ComposeInputBar.dispatchDraft("important dictation", false, null));
+        assertFalse(ComposeInputBar.dispatchDraft("", false, callbacks));
+
+        // Once connected, callback returns true -> draft may be cleared
+        connected[0] = true;
+        assertTrue(ComposeInputBar.dispatchDraft("important dictation", true, callbacks));
+        assertEquals(Collections.singletonList("important dictation:true"), sent);
     }
 
     // -------------------------------------------------------------------------

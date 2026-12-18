@@ -80,6 +80,9 @@ public class KeyboardShortcutBar extends LinearLayout implements KeyboardShortcu
 
         setOrientation(HORIZONTAL);
         setGravity(Gravity.CENTER_VERTICAL);
+        setClickable(true);
+        setFocusable(false);
+        setFocusableInTouchMode(false);
         setBackgroundColor(SideLanternTheme.surface(context));
         setPadding(dp(6), dp(4), dp(4), dp(4));
 

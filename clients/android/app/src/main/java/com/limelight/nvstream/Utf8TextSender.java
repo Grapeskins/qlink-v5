@@ -29,7 +29,9 @@ public class Utf8TextSender {
     public static final int MAX_UTF8_CHUNK_BYTES = 28;
     public static final long DEFAULT_PACING_MS = 8L;
 
+    public static final int VK_BACK = 0x08;
     public static final int VK_RETURN = 0x0D;
+    public static final short KEY_BACK = (short) (VK_BACK | 0x8000);
     public static final short KEY_RETURN = (short) (VK_RETURN | 0x8000);
     public static final short KEY_SHIFT = (short) (KeyboardShortcut.VK_SHIFT | 0x8000);
 
@@ -226,20 +228,76 @@ public class Utf8TextSender {
     }
 
     /**
-     * Queues {@code text} for serial paced delivery on the background thread.
+     * Builds the ordered wire-event plan for sending {@code count} virtual Backspace taps.
      */
-    public void send(String text, boolean submitEnter) {
-        if (isShutdown) {
-            return;
+    public static List<Step> buildBackspacePlan(int count, byte modifiers) {
+        if (count <= 0) {
+            return Collections.emptyList();
         }
-        final List<Step> steps = buildPlan(text, submitEnter);
-        if (steps.isEmpty()) {
-            return;
+        List<Step> steps = new ArrayList<>(count * 2);
+        for (int i = 0; i < count; i++) {
+            steps.add(Step.keyEvent(KEY_BACK, KeyboardPacket.KEY_DOWN, modifiers));
+            steps.add(Step.keyEvent(KEY_BACK, KeyboardPacket.KEY_UP, modifiers));
+        }
+        return steps;
+    }
+
+    /**
+     * Builds the ordered wire-event plan for a single virtual key tap (key down + key up).
+     */
+    public static List<Step> buildVirtualKeyTapPlan(int vk, byte modifiers) {
+        if (vk == 0) {
+            return Collections.emptyList();
+        }
+        short keyCode = (short) (vk | 0x8000);
+        List<Step> steps = new ArrayList<>(2);
+        steps.add(Step.keyEvent(keyCode, KeyboardPacket.KEY_DOWN, modifiers));
+        steps.add(Step.keyEvent(keyCode, KeyboardPacket.KEY_UP, modifiers));
+        return steps;
+    }
+
+    /**
+     * Queues {@code text} for serial paced delivery on the background thread.
+     *
+     * @return {@code true} if steps were queued, {@code false} if shut down or nothing to send.
+     */
+    public boolean send(String text, boolean submitEnter) {
+        return enqueueSteps(buildPlan(text, submitEnter));
+    }
+
+    /**
+     * Queues {@code count} virtual Backspace taps on the same single serial executor as
+     * {@link #send(String, boolean)} so voice/IME revisions execute in strict FIFO order.
+     */
+    public boolean sendBackspaces(int count) {
+        return sendBackspaces(count, 0);
+    }
+
+    /**
+     * Queues {@code count} virtual Backspace taps with the given modifier flags on the same
+     * single serial executor as {@link #send(String, boolean)}.
+     */
+    public boolean sendBackspaces(int count, int modifiers) {
+        return enqueueSteps(buildBackspacePlan(count, (byte) modifiers));
+    }
+
+    /**
+     * Queues a single virtual key tap on the same single serial executor as
+     * {@link #send(String, boolean)} so Return / locked-modifier hotkeys stay strictly ordered
+     * with surrounding UTF-8 text and backspaces.
+     */
+    public boolean sendVirtualKeyTap(int vk, int modifiers) {
+        return enqueueSteps(buildVirtualKeyTapPlan(vk, (byte) modifiers));
+    }
+
+    private boolean enqueueSteps(final List<Step> steps) {
+        if (isShutdown || steps == null || steps.isEmpty()) {
+            return false;
         }
         final long taskGen = generation.get();
         synchronized (pendingLock) {
             if (isShutdown) {
-                return;
+                return false;
             }
             final Future<?>[] holder = new Future<?>[1];
             Future<?> future = executor.submit(() -> {
@@ -277,6 +335,7 @@ public class Utf8TextSender {
             });
             holder[0] = future;
             pendingFutures.add(future);
+            return true;
         }
     }
 

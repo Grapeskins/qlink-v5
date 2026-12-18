@@ -10,6 +10,7 @@ import android.view.View;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 
 /**
  * Invisible 1x1 editor view that bridges Android soft keyboards (IME) and native voice
@@ -70,6 +71,65 @@ public class ImeProxyView extends View {
         editable.clear();
         Selection.setSelection(editable, 0);
         directImeBuffer.reset();
+        notifyImmSelection();
+    }
+
+    private void notifyImmSelection() {
+        Context ctx = getContext();
+        if (ctx == null) {
+            return;
+        }
+        InputMethodManager imm = (InputMethodManager) ctx.getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm == null) {
+            return;
+        }
+        int selStart = Selection.getSelectionStart(editable);
+        int selEnd = Selection.getSelectionEnd(editable);
+        if (selStart < 0 || selEnd < 0) {
+            selStart = editable.length();
+            selEnd = editable.length();
+            Selection.setSelection(editable, selStart, selEnd);
+        }
+        int compStart = BaseInputConnection.getComposingSpanStart(editable);
+        int compEnd = BaseInputConnection.getComposingSpanEnd(editable);
+        if (compStart < 0 || compEnd <= compStart) {
+            compStart = -1;
+            compEnd = -1;
+        }
+        imm.updateSelection(this, selStart, selEnd, compStart, compEnd);
+    }
+
+    private static boolean deleteBackwardInEditable(Editable editable) {
+        int len = editable.length();
+        if (len == 0) {
+            return false;
+        }
+        int selStart = Selection.getSelectionStart(editable);
+        int selEnd = Selection.getSelectionEnd(editable);
+        if (selStart < 0 || selEnd < 0) {
+            int compEnd = BaseInputConnection.getComposingSpanEnd(editable);
+            int fallback = (compEnd >= 0 && compEnd <= len) ? compEnd : len;
+            selStart = fallback;
+            selEnd = fallback;
+        }
+        int minSel = Math.max(0, Math.min(len, Math.min(selStart, selEnd)));
+        int maxSel = Math.max(0, Math.min(len, Math.max(selStart, selEnd)));
+        if (maxSel > minSel) {
+            editable.delete(minSel, maxSel);
+            Selection.setSelection(editable, minSel);
+        } else if (minSel > 0) {
+            int delStart = DirectImeBuffer.previousCodePointIndex(editable, minSel);
+            editable.delete(delStart, minSel);
+            Selection.setSelection(editable, delStart);
+        } else {
+            return false;
+        }
+        int newCompStart = BaseInputConnection.getComposingSpanStart(editable);
+        int newCompEnd = BaseInputConnection.getComposingSpanEnd(editable);
+        if (newCompStart < 0 || newCompEnd <= newCompStart) {
+            BaseInputConnection.removeComposingSpans(editable);
+        }
+        return true;
     }
 
     @Override
@@ -79,6 +139,14 @@ public class ImeProxyView extends View {
 
     @Override
     public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+        BaseInputConnection.removeComposingSpans(editable);
+        directImeBuffer.resetTransientConnectionState();
+        String shadow = directImeBuffer.getRemoteShadow();
+        if (!editable.toString().equals(shadow)) {
+            editable.replace(0, editable.length(), shadow);
+            Selection.setSelection(editable, editable.length());
+        }
+
         outAttrs.inputType = DIRECT_INPUT_TYPE;
         outAttrs.imeOptions = DIRECT_IME_OPTIONS;
         if (Selection.getSelectionStart(editable) < 0 || Selection.getSelectionEnd(editable) < 0) {
@@ -175,10 +243,16 @@ public class ImeProxyView extends View {
                     int compEnd = getComposingSpanEnd(editable);
                     boolean composing = compStart >= 0 && compEnd > compStart;
 
-                    if (event.getKeyCode() == KeyEvent.KEYCODE_DEL && composing) {
-                        boolean handled = super.sendKeyEvent(event);
-                        syncAndTrim(0);
-                        return handled;
+                    if (event.getKeyCode() == KeyEvent.KEYCODE_DEL) {
+                        boolean isDown = event.getAction() == KeyEvent.ACTION_DOWN;
+                        boolean isUp = event.getAction() == KeyEvent.ACTION_UP;
+                        if (directImeBuffer.shouldConsumeKeyDel(isDown, isUp, composing)) {
+                            if (isDown && composing && deleteBackwardInEditable(editable)) {
+                                syncAndTrim(0);
+                                notifyImmSelection();
+                            }
+                            return true;
+                        }
                     }
 
                     if (listener != null && listener.onImeKeyEvent(event)) {
@@ -188,6 +262,7 @@ public class ImeProxyView extends View {
                                 if (removed > 0 && editable.length() >= removed) {
                                     editable.delete(editable.length() - removed, editable.length());
                                     Selection.setSelection(editable, editable.length());
+                                    notifyImmSelection();
                                 }
                             } else if (isCursorResetKey(event.getKeyCode())) {
                                 resetBuffer();
@@ -219,6 +294,7 @@ public class ImeProxyView extends View {
                     editable.delete(0, trimCount);
                     Selection.setSelection(editable, editable.length());
                     directImeBuffer.applyTrimmedPrefix(trimCount);
+                    notifyImmSelection();
                 }
             }
         };
