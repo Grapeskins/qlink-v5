@@ -79,8 +79,61 @@ typedef void (^SLTextInputSendKeyBlock)(void);
            submitEnter:(BOOL)submitEnter
             completion:(nullable dispatch_block_t)completion;
 
+- (void)sendReturnWithCompletion:(nullable dispatch_block_t)completion;
+- (void)sendBackspaceWithCompletion:(nullable dispatch_block_t)completion;
+- (void)sendSerializedBlock:(dispatch_block_t)block
+                 completion:(nullable dispatch_block_t)completion;
+
 /// Cancels all queued/pending text input steps immediately.
 - (void)cancelPending;
+
+@end
+
+/// Tracks UITextInput dictation placeholder and recording lifecycle so iOS 16+
+/// Live Dictation (where primaryLanguage stays e.g. "zh-Hans"/"en-US") is
+/// accurately recognized without prematurely resetting the direct-mode sentinel.
+@interface SLDictationStateTracker : NSObject
+
+@property (nonatomic, readonly, getter=isDictationActive) BOOL dictationActive;
+
++ (BOOL)isDictationModeActiveWithFieldDictationActive:(BOOL)dictationActive
+                                      primaryLanguage:(nullable NSString *)primaryLanguage;
+
+- (void)didInsertDictationResultPlaceholder;
+- (BOOL)didRemoveDictationResultPlaceholderWithWillInsertResult:(BOOL)willInsertResult;
+- (void)didEndDictationRecording;
+- (void)didFailDictationRecognition;
+- (void)reset;
+
+@end
+
+typedef struct {
+    double originY;
+    double height;
+    double availableHeight;
+} SLComposeBarVerticalLayout;
+
+/// Pure geometry helpers shared by StreamFrameViewController and SLComposeInputBar
+/// for height clamping, scroll activation/reset, and keyboard pan overlap.
+@interface SLComposeBarLayoutHelper : NSObject
+
++ (SLComposeBarVerticalLayout)verticalLayoutForBoundsMaxY:(double)boundsMaxY
+                                              safeAreaTop:(double)safeAreaTop
+                                           safeAreaBottom:(double)safeAreaBottom
+                                          keyboardOverlap:(double)keyboardOverlap
+                                          preferredHeight:(double)preferredHeight;
+
++ (double)contentHeightForBarHeight:(double)barHeight verticalPadding:(double)verticalPadding;
+
++ (BOOL)shouldEnableScrollForFittedTextHeight:(double)fittedHeight contentHeight:(double)contentHeight;
+
++ (BOOL)shouldResetContentOffsetForShouldScroll:(BOOL)shouldScroll
+                                       offsetX:(double)offsetX
+                                       offsetY:(double)offsetY;
+
++ (double)keyboardPanOverlapForKeyboardOverlap:(double)keyboardOverlap
+                                safeAreaBottom:(double)safeAreaBottom
+                                 composeHeight:(double)composeHeight;
 
 @end
 

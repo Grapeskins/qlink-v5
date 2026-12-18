@@ -17,6 +17,7 @@
 #import "SettingsSidebar.h"
 #import "SLComposeInputBar.h"
 #import "SLKeyboardFrameTracker.h"
+#import "SLTextInputSender.h"
 #import "SideLanternNavigationController.h"
 #import "StreamSettingsButton.h"
 #import "StreamWorkspaceViewController.h"
@@ -835,11 +836,14 @@ static BOOL StreamHasTextResponder(UIView *view) {
     }
     CGRect bounds = self.view.bounds;
     CGFloat width = CGRectGetWidth(bounds);
-    CGFloat barHeight = [_composeInputBar preferredHeightForWidth:width];
+    CGFloat preferredHeight = [_composeInputBar preferredHeightForWidth:width];
     CGFloat keyboardOverlap = [SLKeyboardFrameTracker.sharedTracker keyboardOverlapInView:self.view];
-    CGFloat bottomOffset = MAX(keyboardOverlap, self.view.safeAreaInsets.bottom);
-    CGFloat y = MAX(self.view.safeAreaInsets.top, CGRectGetMaxY(bounds) - bottomOffset - barHeight);
-    CGRect targetFrame = CGRectMake(CGRectGetMinX(bounds), y, width, barHeight);
+    SLComposeBarVerticalLayout layout = [SLComposeBarLayoutHelper verticalLayoutForBoundsMaxY:CGRectGetMaxY(bounds)
+                                                                                  safeAreaTop:self.view.safeAreaInsets.top
+                                                                               safeAreaBottom:self.view.safeAreaInsets.bottom
+                                                                              keyboardOverlap:keyboardOverlap
+                                                                              preferredHeight:preferredHeight];
+    CGRect targetFrame = CGRectMake(CGRectGetMinX(bounds), (CGFloat)layout.originY, width, (CGFloat)layout.height);
     if (animated && duration > 0) {
         [UIView animateWithDuration:duration
                               delay:0
@@ -891,7 +895,10 @@ static BOOL StreamHasTextResponder(UIView *view) {
         if (overlap <= 0) {
             overlap = [SLKeyboardFrameTracker.sharedTracker keyboardOverlapInView:self.view];
         }
-        overlap += [self visibleComposeInputBarHeight];
+        CGFloat composeHeight = [self visibleComposeInputBarHeight];
+        overlap = (CGFloat)[SLComposeBarLayoutHelper keyboardPanOverlapForKeyboardOverlap:overlap
+                                                                           safeAreaBottom:self.view.safeAreaInsets.bottom
+                                                                            composeHeight:composeHeight];
     }
     BOOL active = _streamView.keyboardVisible && !separate && overlap > self.view.safeAreaInsets.bottom + 1;
     if (active) {
@@ -988,9 +995,11 @@ static BOOL StreamHasTextResponder(UIView *view) {
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     if (_isEditingGamepadLayout || (_resumeOverlayView != nil && !_resumeOverlayView.hidden)) return NO;
-    // A drag starting on the docked button or an interactive virtual gamepad control must not trigger exit.
+    // A drag starting on the docked button, compose bar, or an interactive virtual gamepad control must not trigger exit.
     if (gestureRecognizer == _exitSwipeRecognizer) {
         if ([touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_settingsFloatButton]) return NO;
+        if (_composeInputBar != nil && !_composeInputBar.hidden &&
+            [touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_composeInputBar]) return NO;
         if (_settingsSidebar.visible) return NO;
         if ([_streamView hasActiveInteractiveOnScreenControlTouches] || [_streamView isTouchOnInteractiveOnScreenControl:touch]) return NO;
     }

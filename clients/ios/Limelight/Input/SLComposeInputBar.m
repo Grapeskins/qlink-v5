@@ -7,6 +7,7 @@
 //
 
 #import "SLComposeInputBar.h"
+#import "SLTextInputSender.h"
 
 #if !TARGET_OS_TV
 
@@ -30,7 +31,7 @@ static const NSInteger kMaxVisibleLines = 4;
     if (@available(iOS 15.0, *)) {
         cmdReturn.wantsPriorityOverSystemBehavior = YES;
     }
-    return @[cmdReturn];
+    return [([super keyCommands] ?: @[]) arrayByAddingObject:cmdReturn];
 }
 
 - (void)handleCommandReturn:(UIKeyCommand *)command {
@@ -188,6 +189,7 @@ static const NSInteger kMaxVisibleLines = 4;
 
 - (void)setDraftText:(NSString *)draftText {
     _textView.text = draftText ?: @"";
+    _textView.contentOffset = CGPointZero;
     [self updateControlsForDraftState];
     [self notifyPreferredHeightIfNeeded];
     [self setNeedsLayout];
@@ -208,9 +210,13 @@ static const NSInteger kMaxVisibleLines = 4;
 
 - (void)clearDraft {
     if (_textView.text.length == 0) {
+        if (!CGPointEqualToPoint(_textView.contentOffset, CGPointZero)) {
+            _textView.contentOffset = CGPointZero;
+        }
         return;
     }
     _textView.text = @"";
+    _textView.contentOffset = CGPointZero;
     [self updateControlsForDraftState];
     [self notifyPreferredHeightIfNeeded];
     [self setNeedsLayout];
@@ -230,6 +236,7 @@ static const NSInteger kMaxVisibleLines = 4;
         return;
     }
     _textView.text = @"";
+    _textView.contentOffset = CGPointZero;
     [self updateControlsForDraftState];
     [self notifyPreferredHeightIfNeeded];
     [self setNeedsLayout];
@@ -315,16 +322,18 @@ static const NSInteger kMaxVisibleLines = 4;
     CGFloat right = CGRectGetWidth(bounds) - self.safeAreaInsets.right - kBarHorizontalPadding;
     CGFloat contentTop = kBarVerticalPadding;
     CGFloat contentBottom = CGRectGetHeight(bounds) - kBarVerticalPadding;
-    CGFloat contentHeight = MAX([self minimumTextHeight], contentBottom - contentTop);
+    CGFloat contentHeight = (CGFloat)[SLComposeBarLayoutHelper contentHeightForBarHeight:CGRectGetHeight(bounds)
+                                                                         verticalPadding:kBarVerticalPadding];
+    CGFloat actionHeight = MIN(kActionButtonHeight, contentHeight);
 
     CGSize sendEnterSize = [self buttonSizeForButton:_sendEnterButton];
     CGSize sendSize = [self buttonSizeForButton:_sendButton];
 
     CGFloat sendEnterX = right - sendEnterSize.width;
     CGFloat sendX = sendEnterX - kControlSpacing - sendSize.width;
-    CGFloat buttonY = contentBottom - kActionButtonHeight;
-    _sendEnterButton.frame = CGRectMake(sendEnterX, buttonY, sendEnterSize.width, sendEnterSize.height);
-    _sendButton.frame = CGRectMake(sendX, buttonY, sendSize.width, sendSize.height);
+    CGFloat buttonY = contentBottom - actionHeight;
+    _sendEnterButton.frame = CGRectMake(sendEnterX, buttonY, sendEnterSize.width, actionHeight);
+    _sendButton.frame = CGRectMake(sendX, buttonY, sendSize.width, actionHeight);
 
     CGFloat fieldWidth = MAX(80.0, sendX - kControlSpacing - left);
     _fieldContainerView.frame = CGRectMake(left, contentTop, fieldWidth, contentHeight);
@@ -334,18 +343,23 @@ static const NSInteger kMaxVisibleLines = 4;
     CGFloat textWidth = MAX(40.0, fieldWidth - clearWidth - (hasText ? 4.0 : 0.0));
     _textView.frame = CGRectMake(0, 0, textWidth, contentHeight);
 
-    CGFloat maxH = [self maximumTextHeight];
     CGSize fitted = [_textView sizeThatFits:CGSizeMake(textWidth, CGFLOAT_MAX)];
-    BOOL shouldScroll = (fitted.height > maxH + 1.0);
+    BOOL shouldScroll = [SLComposeBarLayoutHelper shouldEnableScrollForFittedTextHeight:fitted.height
+                                                                          contentHeight:contentHeight];
     if (_textView.scrollEnabled != shouldScroll) {
         _textView.scrollEnabled = shouldScroll;
+    }
+    if ([SLComposeBarLayoutHelper shouldResetContentOffsetForShouldScroll:shouldScroll
+                                                                  offsetX:_textView.contentOffset.x
+                                                                  offsetY:_textView.contentOffset.y]) {
+        _textView.contentOffset = CGPointZero;
     }
 
     if (hasText) {
         _clearButton.frame = CGRectMake(fieldWidth - kClearButtonWidth - 2.0,
-                                        contentHeight - kActionButtonHeight,
+                                        contentHeight - actionHeight,
                                         kClearButtonWidth,
-                                        kActionButtonHeight);
+                                        actionHeight);
     }
 
     CGFloat placeholderX = _textView.textContainerInset.left + _textView.textContainer.lineFragmentPadding;

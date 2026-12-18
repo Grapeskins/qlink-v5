@@ -64,6 +64,8 @@ static const useconds_t kKeyHoldDurationUsec = 15 * 1000;
     dispatch_queue_t _serialQueue;
     NSCondition *_cancelCondition;
     uint64_t _generation;
+    NSTimeInterval _lastEventUptime;
+    uint64_t _lastEventGeneration;
 }
 
 + (BOOL)isComposeModeEnabled {
@@ -237,6 +239,8 @@ static const useconds_t kKeyHoldDurationUsec = 15 * 1000;
         _serialQueue = dispatch_queue_create("com.sidelantern.text-input-sender", DISPATCH_QUEUE_SERIAL);
         _cancelCondition = [[NSCondition alloc] init];
         _generation = 0;
+        _lastEventUptime = 0;
+        _lastEventGeneration = 0;
         _pacingIntervalMs = kDefaultPacingIntervalMs;
         _sendUtf8ChunkBlock = [sendUtf8Chunk copy];
         _sendShiftReturnBlock = [sendShiftReturn copy];
@@ -339,6 +343,17 @@ static const useconds_t kKeyHoldDurationUsec = 15 * 1000;
 #endif
 }
 
+- (BOOL)waitInterEventPacingIfNeededMs:(NSTimeInterval)pacingMs forGeneration:(uint64_t)capturedGen {
+    if (pacingMs <= 0 || _lastEventUptime <= 0 || _lastEventGeneration != capturedGen) {
+        return ![self isGenerationCancelled:capturedGen];
+    }
+    NSTimeInterval elapsedMs = (NSProcessInfo.processInfo.systemUptime - _lastEventUptime) * 1000.0;
+    if (elapsedMs < pacingMs) {
+        return [self waitPacingIntervalMs:(pacingMs - elapsedMs) forGeneration:capturedGen];
+    }
+    return ![self isGenerationCancelled:capturedGen];
+}
+
 - (void)sendText:(NSString *)text
      submitEnter:(BOOL)submitEnter
       completion:(dispatch_block_t)completion {
@@ -376,6 +391,9 @@ static const useconds_t kKeyHoldDurationUsec = 15 * 1000;
         if (strongSelf == nil) {
             return;
         }
+        if (![strongSelf waitInterEventPacingIfNeededMs:pacingMs forGeneration:capturedGen]) {
+            return;
+        }
         NSUInteger emitted = 0;
 
         for (NSUInteger i = 0; i < backspaceCount; i++) {
@@ -383,6 +401,8 @@ static const useconds_t kKeyHoldDurationUsec = 15 * 1000;
                 return;
             }
             sendBackspace();
+            strongSelf->_lastEventUptime = NSProcessInfo.processInfo.systemUptime;
+            strongSelf->_lastEventGeneration = capturedGen;
             emitted += 1;
             if (emitted < totalEvents) {
                 if (![strongSelf waitPacingIntervalMs:pacingMs forGeneration:capturedGen]) {
@@ -411,6 +431,8 @@ static const useconds_t kKeyHoldDurationUsec = 15 * 1000;
                     sendReturn();
                     break;
             }
+            strongSelf->_lastEventUptime = NSProcessInfo.processInfo.systemUptime;
+            strongSelf->_lastEventGeneration = capturedGen;
             emitted += 1;
             if (emitted < totalEvents) {
                 if (![strongSelf waitPacingIntervalMs:pacingMs forGeneration:capturedGen]) {
@@ -423,6 +445,146 @@ static const useconds_t kKeyHoldDurationUsec = 15 * 1000;
             completion();
         }
     });
+}
+
+- (void)sendSerializedBlock:(dispatch_block_t)block
+                 completion:(dispatch_block_t)completion {
+    if (block == nil) {
+        if (completion != nil) {
+            completion();
+        }
+        return;
+    }
+
+    [_cancelCondition lock];
+    uint64_t capturedGen = _generation;
+    [_cancelCondition unlock];
+
+    dispatch_block_t workBlock = [block copy];
+    NSTimeInterval pacingMs = _pacingIntervalMs;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(_serialQueue, ^{
+        SLTextInputSender *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        if (![strongSelf waitInterEventPacingIfNeededMs:pacingMs forGeneration:capturedGen]) {
+            return;
+        }
+        workBlock();
+        strongSelf->_lastEventUptime = NSProcessInfo.processInfo.systemUptime;
+        strongSelf->_lastEventGeneration = capturedGen;
+        if (completion != nil && ![strongSelf isGenerationCancelled:capturedGen]) {
+            completion();
+        }
+    });
+}
+
+- (void)sendReturnWithCompletion:(dispatch_block_t)completion {
+    SLTextInputSendKeyBlock sendReturn = [self resolvedReturnBlock];
+    [self sendSerializedBlock:sendReturn completion:completion];
+}
+
+- (void)sendBackspaceWithCompletion:(dispatch_block_t)completion {
+    SLTextInputSendKeyBlock sendBackspace = [self resolvedBackspaceBlock];
+    [self sendSerializedBlock:sendBackspace completion:completion];
+}
+
+@end
+
+@implementation SLDictationStateTracker {
+    NSUInteger _activePlaceholderCount;
+    BOOL _dictationActive;
+}
+
++ (BOOL)isDictationModeActiveWithFieldDictationActive:(BOOL)dictationActive
+                                      primaryLanguage:(NSString *)primaryLanguage {
+    return dictationActive || [primaryLanguage isEqualToString:@"dictation"];
+}
+
+- (BOOL)isDictationActive {
+    return _dictationActive;
+}
+
+- (void)didInsertDictationResultPlaceholder {
+    _activePlaceholderCount += 1;
+    _dictationActive = YES;
+}
+
+- (BOOL)didRemoveDictationResultPlaceholderWithWillInsertResult:(BOOL)willInsertResult {
+    if (_activePlaceholderCount > 0) {
+        _activePlaceholderCount -= 1;
+    }
+    if (!willInsertResult && _activePlaceholderCount == 0 && _dictationActive) {
+        _dictationActive = NO;
+        return YES;
+    }
+    return NO;
+}
+
+- (void)didEndDictationRecording {
+    _activePlaceholderCount = 0;
+    _dictationActive = NO;
+}
+
+- (void)didFailDictationRecognition {
+    _activePlaceholderCount = 0;
+    _dictationActive = NO;
+}
+
+- (void)reset {
+    _activePlaceholderCount = 0;
+    _dictationActive = NO;
+}
+
+@end
+
+@implementation SLComposeBarLayoutHelper
+
++ (SLComposeBarVerticalLayout)verticalLayoutForBoundsMaxY:(double)boundsMaxY
+                                              safeAreaTop:(double)safeAreaTop
+                                           safeAreaBottom:(double)safeAreaBottom
+                                          keyboardOverlap:(double)keyboardOverlap
+                                          preferredHeight:(double)preferredHeight {
+    double bottomOffset = MAX(keyboardOverlap, safeAreaBottom);
+    double availableHeight = MAX(0.0, boundsMaxY - bottomOffset - safeAreaTop);
+    double clampedPreferred = MAX(0.0, preferredHeight);
+    double barHeight = MIN(clampedPreferred, availableHeight);
+    double originY = boundsMaxY - bottomOffset - barHeight;
+    SLComposeBarVerticalLayout layout = {
+        .originY = originY,
+        .height = barHeight,
+        .availableHeight = availableHeight,
+    };
+    return layout;
+}
+
++ (double)contentHeightForBarHeight:(double)barHeight verticalPadding:(double)verticalPadding {
+    double contentTop = verticalPadding;
+    double contentBottom = barHeight - verticalPadding;
+    return MAX(0.0, contentBottom - contentTop);
+}
+
++ (BOOL)shouldEnableScrollForFittedTextHeight:(double)fittedHeight contentHeight:(double)contentHeight {
+    return (fittedHeight > contentHeight + 1.0);
+}
+
++ (BOOL)shouldResetContentOffsetForShouldScroll:(BOOL)shouldScroll
+                                       offsetX:(double)offsetX
+                                       offsetY:(double)offsetY {
+    if (shouldScroll) {
+        return NO;
+    }
+    return (offsetX != 0.0 || offsetY != 0.0);
+}
+
++ (double)keyboardPanOverlapForKeyboardOverlap:(double)keyboardOverlap
+                                safeAreaBottom:(double)safeAreaBottom
+                                 composeHeight:(double)composeHeight {
+    if (composeHeight > 0.0) {
+        return MAX(keyboardOverlap, safeAreaBottom) + composeHeight;
+    }
+    return keyboardOverlap;
 }
 
 @end

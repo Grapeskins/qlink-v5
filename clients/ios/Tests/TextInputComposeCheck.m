@@ -227,7 +227,212 @@ static void CheckDispatchPacingAndCancellation(void) {
     Require(waited == 0, @"Sender did not recover after cancelPending");
     [eventsLock lock];
     Require([events isEqualToArray:@[@"recovered"]], @"Post-cancel send output mismatch");
+    [events removeAllObjects];
     [eventsLock unlock];
+
+    // 4. Serialized FIFO ordering across sendText, sendSerializedBlock (single-char ASCII),
+    //    sendBackspaceWithCompletion, and sendReturnWithCompletion (no reordering!)
+    sender.pacingIntervalMs = 2.0;
+    sender.sendUtf8ChunkBlock = ^(const char *utf8Bytes, unsigned int length) {
+        NSString *chunk = [[NSString alloc] initWithBytes:utf8Bytes length:length encoding:NSUTF8StringEncoding];
+        [eventsLock lock];
+        [events addObject:[@"UTF8:" stringByAppendingString:chunk ?: @""]];
+        [eventsLock unlock];
+    };
+    dispatch_semaphore_t fifoDone = dispatch_semaphore_create(0);
+    [sender sendSerializedBlock:^{
+        usleep(10 * 1000); // Simulate low-level ASCII key hold time
+        [eventsLock lock];
+        [events addObject:@"LOW_LEVEL:a"];
+        [eventsLock unlock];
+    } completion:nil];
+    [sender sendText:@"一二三四五六七八九十" submitEnter:NO completion:nil];
+    [sender sendSerializedBlock:^{
+        [eventsLock lock];
+        [events addObject:@"LOW_LEVEL:b"];
+        [eventsLock unlock];
+    } completion:nil];
+    [sender sendBackspaceWithCompletion:nil];
+    [sender sendReturnWithCompletion:^{
+        dispatch_semaphore_signal(fifoDone);
+    }];
+
+    waited = dispatch_semaphore_wait(fifoDone, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+    Require(waited == 0, @"Timed out waiting for serialized FIFO ordering test");
+    NSArray<NSString *> *expectedFifo = @[
+        @"LOW_LEVEL:a",
+        @"UTF8:一二三四五六七八九",
+        @"UTF8:十",
+        @"LOW_LEVEL:b",
+        @"BACKSPACE",
+        @"RETURN",
+    ];
+    [eventsLock lock];
+    Require([events isEqualToArray:expectedFifo],
+            [NSString stringWithFormat:@"Serialized FIFO ordering mismatch: %@", events]);
+    [events removeAllObjects];
+    [eventsLock unlock];
+
+    // 5. Cancellation drops queued sendSerializedBlock / sendBackspace / sendReturn
+    sender.pacingIntervalMs = 50.0;
+    dispatch_semaphore_t gateEntered = dispatch_semaphore_create(0);
+    dispatch_semaphore_t gateRelease = dispatch_semaphore_create(0);
+    __block BOOL staleReturnRan = NO;
+    [sender sendSerializedBlock:^{
+        dispatch_semaphore_signal(gateEntered);
+        dispatch_semaphore_wait(gateRelease, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    } completion:nil];
+    [sender sendBackspaceWithCompletion:nil];
+    [sender sendReturnWithCompletion:^{
+        staleReturnRan = YES;
+    }];
+    waited = dispatch_semaphore_wait(gateEntered, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    Require(waited == 0, @"Gate block did not start");
+    [sender cancelPending];
+    dispatch_semaphore_signal(gateRelease);
+    usleep(80 * 1000);
+    [eventsLock lock];
+    Require(events.count == 0 && !staleReturnRan,
+            [NSString stringWithFormat:@"Cancelled queued keys still fired: %@", events]);
+    [eventsLock unlock];
+}
+
+static void CheckIOS16LiveDictationLifecycle(void) {
+    SLDictationStateTracker *tracker = [[SLDictationStateTracker alloc] init];
+    SLDirectKeyboardInputBuffer *buf = [[SLDirectKeyboardInputBuffer alloc] init];
+
+    Require(!tracker.isDictationActive, @"Tracker must start inactive");
+    Require(![SLDictationStateTracker isDictationModeActiveWithFieldDictationActive:tracker.isDictationActive
+                                                                    primaryLanguage:@"zh-Hans"],
+            @"Regular zh-Hans keyboard must not be treated as dictation");
+    Require([SLDictationStateTracker isDictationModeActiveWithFieldDictationActive:tracker.isDictationActive
+                                                                   primaryLanguage:@"dictation"],
+            @"Legacy iOS 15 primaryLanguage='dictation' must still report dictation active");
+
+    // iOS 16+ Live Dictation: primaryLanguage stays "zh-Hans", UIKit inserts placeholder
+    [tracker didInsertDictationResultPlaceholder];
+    Require(tracker.isDictationActive, @"insertDictationResultPlaceholder must activate dictationActive");
+    BOOL isDictation = [SLDictationStateTracker isDictationModeActiveWithFieldDictationActive:tracker.isDictationActive
+                                                                              primaryLanguage:@"zh-Hans"];
+    Require(isDictation, @"iOS 16+ Live Dictation with zh-Hans primaryLanguage must be detected");
+
+    // UIKit removes placeholder with willInsertResult:YES right before inserting text;
+    // dictationActive MUST stay YES so sentinel is NEVER prematurely reset mid-dictation!
+    BOOL didEndOnInsert = [tracker didRemoveDictationResultPlaceholderWithWillInsertResult:YES];
+    Require(!didEndOnInsert && tracker.isDictationActive,
+            @"removeDictationResultPlaceholder:willInsertResult:YES must keep dictationActive=YES");
+
+    // Phrase 1 arrives via EditingChanged (markedText == nil)
+    isDictation = [SLDictationStateTracker isDictationModeActiveWithFieldDictationActive:tracker.isDictationActive
+                                                                         primaryLanguage:@"zh-Hans"];
+    SLDirectKeyboardInputAction *p1 = [buf processEditingChangedWithText:@"0今天" hasMarkedText:NO isDictationMode:isDictation];
+    Require(p1.backspaceCount == 0 && [p1.textToSend isEqualToString:@"今天"] && !p1.shouldResetFieldToSentinel,
+            @"iOS 16+ Live Dictation phrase 1 must NOT reset sentinel");
+
+    // Phrase 2 arrives in same Live Dictation session without another placeholder
+    SLDirectKeyboardInputAction *p2 = [buf processEditingChangedWithText:@"0今天天气不错" hasMarkedText:NO isDictationMode:isDictation];
+    Require(p2.backspaceCount == 0 && [p2.textToSend isEqualToString:@"天气不错"] && !p2.shouldResetFieldToSentinel,
+            @"iOS 16+ Live Dictation phrase 2 must emit incremental delta without resetting sentinel");
+
+    // User stops dictation: dictationRecordingDidEnd clears dictationActive -> flush resets sentinel cleanly
+    [tracker didEndDictationRecording];
+    Require(!tracker.isDictationActive, @"dictationRecordingDidEnd must clear dictationActive");
+    isDictation = [SLDictationStateTracker isDictationModeActiveWithFieldDictationActive:tracker.isDictationActive
+                                                                         primaryLanguage:@"zh-Hans"];
+    Require(!isDictation, @"Dictation mode must be NO after dictationRecordingDidEnd");
+    SLDirectKeyboardInputAction *flush = [buf flushPendingWithText:@"0今天天气不错" hasMarkedText:NO isDictationMode:isDictation];
+    Require(flush.backspaceCount == 0 && flush.textToSend == nil && flush.shouldResetFieldToSentinel,
+            @"Flush after dictationRecordingDidEnd must reset sentinel without duplicating text");
+
+    // Recognition cancelled (willInsertResult:NO) ends dictation when last placeholder closes
+    [tracker didInsertDictationResultPlaceholder];
+    [tracker didInsertDictationResultPlaceholder];
+    Require(![tracker didRemoveDictationResultPlaceholderWithWillInsertResult:NO] && tracker.isDictationActive,
+            @"Closing 1 of 2 placeholders must keep dictationActive=YES");
+    Require([tracker didRemoveDictationResultPlaceholderWithWillInsertResult:NO] && !tracker.isDictationActive,
+            @"Closing final placeholder with willInsertResult:NO must end dictation");
+
+    // dictationRecognitionFailed clears active state immediately
+    [tracker didInsertDictationResultPlaceholder];
+    [tracker didFailDictationRecognition];
+    Require(!tracker.isDictationActive, @"dictationRecognitionFailed must clear dictationActive");
+
+    // reset (called from resignFirstResponder) clears active state immediately
+    [tracker didInsertDictationResultPlaceholder];
+    [tracker reset];
+    Require(!tracker.isDictationActive, @"reset must clear dictationActive");
+}
+
+static void CheckComposeBarHeightClampingAndScrollReset(void) {
+    // 1. Normal portrait iPhone (boundsMaxY=844, safeTop=47, safeBottom=34, kbOverlap=336, preferred=52)
+    SLComposeBarVerticalLayout portrait = [SLComposeBarLayoutHelper verticalLayoutForBoundsMaxY:844.0
+                                                                                    safeAreaTop:47.0
+                                                                                 safeAreaBottom:34.0
+                                                                                keyboardOverlap:336.0
+                                                                                preferredHeight:52.0];
+    Require(fabs(portrait.availableHeight - 461.0) < 0.01, @"Portrait availableHeight mismatch");
+    Require(fabs(portrait.height - 52.0) < 0.01, @"Portrait bar height should match preferredHeight");
+    Require(fabs(portrait.originY - 456.0) < 0.01, @"Portrait originY mismatch");
+    Require(fabs((portrait.originY + portrait.height) - (844.0 - 336.0)) < 0.01,
+            @"Portrait compose bar bottom must sit flush above keyboard");
+
+    // 2. Tight iPhone landscape + large Dynamic Type (boundsMaxY=375, safeTop=0, safeBottom=21, kbOverlap=285, preferred=140)
+    //    availableHeight = 375 - 285 - 0 = 90 < 140 -> MUST clamp height to 90 so bottom never goes under KeyboardShortcutBar!
+    SLComposeBarVerticalLayout landscape = [SLComposeBarLayoutHelper verticalLayoutForBoundsMaxY:375.0
+                                                                                     safeAreaTop:0.0
+                                                                                  safeAreaBottom:21.0
+                                                                                 keyboardOverlap:285.0
+                                                                                 preferredHeight:140.0];
+    Require(fabs(landscape.availableHeight - 90.0) < 0.01, @"Landscape availableHeight mismatch");
+    Require(fabs(landscape.height - 90.0) < 0.01, @"Landscape bar height must clamp to availableHeight");
+    Require(fabs(landscape.originY - 0.0) < 0.01, @"Landscape originY must stay at safeAreaTop");
+    Require(fabs((landscape.originY + landscape.height) - (375.0 - 285.0)) < 0.01,
+            @"Clamped landscape compose bar must never extend behind KeyboardShortcutBar");
+
+    // 3. Extreme degenerate space (keyboardOverlap leaves < safeAreaTop) -> clamps safely to 0
+    SLComposeBarVerticalLayout degenerate = [SLComposeBarLayoutHelper verticalLayoutForBoundsMaxY:320.0
+                                                                                      safeAreaTop:50.0
+                                                                                   safeAreaBottom:20.0
+                                                                                  keyboardOverlap:290.0
+                                                                                  preferredHeight:52.0];
+    Require(degenerate.availableHeight == 0.0 && degenerate.height == 0.0,
+            @"Degenerate available height must clamp cleanly to 0");
+
+    // 4. Content height and scroll activation when clamped below 4 lines
+    double contentH = [SLComposeBarLayoutHelper contentHeightForBarHeight:landscape.height verticalPadding:8.0];
+    Require(fabs(contentH - 74.0) < 0.01, @"Clamped contentHeight should be barHeight - 2*padding");
+    Require([SLComposeBarLayoutHelper contentHeightForBarHeight:10.0 verticalPadding:8.0] == 0.0,
+            @"Tiny bar height contentHeight must clamp to 0, never negative");
+    // Even if fittedHeight (96) < 4-line maxH (120), it exceeds clamped contentH (74) -> MUST scroll!
+    Require([SLComposeBarLayoutHelper shouldEnableScrollForFittedTextHeight:96.0 contentHeight:contentH],
+            @"Text taller than clamped contentHeight must enable scrolling");
+    Require(![SLComposeBarLayoutHelper shouldEnableScrollForFittedTextHeight:74.5 contentHeight:contentH],
+            @"Text within 1pt tolerance of contentHeight should not enable scrolling");
+
+    // 5. Scroll offset reset when non-scrollable
+    Require([SLComposeBarLayoutHelper shouldResetContentOffsetForShouldScroll:NO offsetX:0.0 offsetY:42.0],
+            @"Non-scrollable text view with non-zero vertical offset must reset contentOffset");
+    Require(![SLComposeBarLayoutHelper shouldResetContentOffsetForShouldScroll:NO offsetX:0.0 offsetY:0.0],
+            @"Non-scrollable text view already at CGPointZero needs no redundant reset");
+    Require(![SLComposeBarLayoutHelper shouldResetContentOffsetForShouldScroll:YES offsetX:0.0 offsetY:42.0],
+            @"Scrollable text view must preserve user scroll offset");
+
+    // 6. iPad floating keyboard pan overlap alignment
+    double floatingOverlap = [SLComposeBarLayoutHelper keyboardPanOverlapForKeyboardOverlap:0.0
+                                                                             safeAreaBottom:20.0
+                                                                              composeHeight:52.0];
+    Require(fabs(floatingOverlap - 72.0) < 0.01,
+            @"iPad floating keyboard overlap must include safeAreaBottom + composeHeight");
+    double dockedOverlap = [SLComposeBarLayoutHelper keyboardPanOverlapForKeyboardOverlap:300.0
+                                                                           safeAreaBottom:34.0
+                                                                            composeHeight:52.0];
+    Require(fabs(dockedOverlap - 352.0) < 0.01,
+            @"Docked keyboard overlap must be keyboardOverlap + composeHeight");
+    double hiddenComposeOverlap = [SLComposeBarLayoutHelper keyboardPanOverlapForKeyboardOverlap:300.0
+                                                                                  safeAreaBottom:34.0
+                                                                                   composeHeight:0.0];
+    Require(fabs(hiddenComposeOverlap - 300.0) < 0.01,
+            @"Hidden compose bar must leave keyboard overlap unchanged");
 }
 
 static void CheckDirectModeDictationBuffer(void) {
@@ -346,6 +551,44 @@ static void CheckSourceInvariants(NSString *iosRoot) {
                                                            error:nil];
     Require([streamViewSrc rangeOfString:@"LiSendUtf8TextEvent"].location == NSNotFound,
             @"StreamView.m must route UTF-8 text through SLTextInputSender, not raw LiSendUtf8TextEvent");
+    Require([streamViewSrc rangeOfString:@"sendReturnWithCompletion:"].location != NSNotFound,
+            @"StreamView.m must route direct-mode Return through SLTextInputSender");
+    Require([streamViewSrc rangeOfString:@"sendSerializedBlock:"].location != NSNotFound,
+            @"StreamView.m must serialize low-level key events through SLTextInputSender");
+
+    // SLComposeInputBar.m must preserve super keyCommands and reset contentOffset
+    NSString *composeBarSrc = [NSString stringWithContentsOfFile:[iosRoot stringByAppendingPathComponent:@"Limelight/Input/SLComposeInputBar.m"]
+                                                        encoding:NSUTF8StringEncoding
+                                                           error:nil];
+    Require([composeBarSrc rangeOfString:@"[super keyCommands]"].location != NSNotFound,
+            @"SLComposeTextView must preserve [super keyCommands]");
+    Require([composeBarSrc rangeOfString:@"contentOffset = CGPointZero"].location != NSNotFound,
+            @"SLComposeInputBar must reset _textView.contentOffset to CGPointZero");
+
+    // KeyboardInputField.m must implement UITextInput dictation lifecycle callbacks
+    NSString *keyFieldSrc = [NSString stringWithContentsOfFile:[iosRoot stringByAppendingPathComponent:@"Limelight/Input/KeyboardInputField.m"]
+                                                      encoding:NSUTF8StringEncoding
+                                                         error:nil];
+    Require([keyFieldSrc rangeOfString:@"insertDictationResultPlaceholder"].location != NSNotFound &&
+            [keyFieldSrc rangeOfString:@"removeDictationResultPlaceholder:"].location != NSNotFound &&
+            [keyFieldSrc rangeOfString:@"dictationRecordingDidEnd"].location != NSNotFound &&
+            [keyFieldSrc rangeOfString:@"dictationRecognitionFailed"].location != NSNotFound &&
+            [keyFieldSrc rangeOfString:@"resignFirstResponder"].location != NSNotFound,
+            @"KeyboardInputField.m must track full UITextInput dictation lifecycle");
+
+    // StreamFrameViewController.m must exclude _composeInputBar from _exitSwipeRecognizer
+    NSString *streamVcSrc = [NSString stringWithContentsOfFile:[iosRoot stringByAppendingPathComponent:@"Limelight/ViewControllers/StreamFrameViewController.m"]
+                                                      encoding:NSUTF8StringEncoding
+                                                         error:nil];
+    NSRange exitSwipeRange = [streamVcSrc rangeOfString:@"if (gestureRecognizer == _exitSwipeRecognizer)"];
+    Require(exitSwipeRange.location != NSNotFound, @"Missing _exitSwipeRecognizer guard in StreamFrameViewController.m");
+    NSString *exitSwipeBlock = [streamVcSrc substringFromIndex:exitSwipeRange.location];
+    NSRange endBrace = [exitSwipeBlock rangeOfString:@"}"];
+    if (endBrace.location != NSNotFound) {
+        exitSwipeBlock = [exitSwipeBlock substringToIndex:endBrace.location];
+    }
+    Require([exitSwipeBlock rangeOfString:@"isDescendantOfView:_composeInputBar"].location != NSNotFound,
+            @"_exitSwipeRecognizer must ignore touches inside _composeInputBar");
 
     // Verify bilingual localization keys in KeyboardShortcuts.strings
     NSArray<NSString *> *requiredKeys = @[
@@ -382,11 +625,13 @@ int main(int argc, const char *argv[]) {
         CheckMultiLineStepPlanning();
         CheckDispatchPacingAndCancellation();
         CheckDirectModeDictationBuffer();
+        CheckIOS16LiveDictationLifecycle();
+        CheckComposeBarHeightClampingAndScrollReset();
         CheckComposeModePersistence();
         if (argc > 1) {
             CheckSourceInvariants([NSString stringWithUTF8String:argv[1]]);
         }
-        puts("Text input & compose checks passed: UTF-8 28-byte chunking (ASCII/CJK/emoji/mixed), multi-line Shift+Return & Send Enter, pacing & cancelPending, direct-mode dictation/markedText buffer, Compose mode default persistence, and source invariants.");
+        puts("Text input & compose checks passed: UTF-8 28-byte chunking (ASCII/CJK/emoji/mixed), multi-line Shift+Return & Send Enter, serialized FIFO pacing & cancelPending, direct-mode dictation/markedText buffer, iOS 16+ Live Dictation lifecycle, Compose Bar height clamping & scroll reset, Compose mode default persistence, and source invariants.");
     }
     return 0;
 }

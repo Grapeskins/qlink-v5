@@ -1,5 +1,7 @@
 #import <Foundation/Foundation.h>
 
+NS_ASSUME_NONNULL_BEGIN
+
 typedef NS_OPTIONS(NSUInteger, KeyboardShortcutModifiers) {
     KeyboardShortcutShift = 0x01,
     KeyboardShortcutControl = 0x02,
@@ -17,12 +19,12 @@ FOUNDATION_EXPORT NSNotificationName const KeyboardShortcutsDidChangeNotificatio
 @property (nonatomic, copy, readonly) NSString *combination;
 @property (nonatomic, readonly) NSDictionary *dictionaryRepresentation;
 @property (nonatomic, readonly) NSArray<NSDictionary *> *keyEvents;
-- (instancetype)initWithIdentifier:(NSString *)identifier name:(NSString *)name keyCode:(unsigned short)keyCode modifiers:(KeyboardShortcutModifiers)modifiers;
+- (nullable instancetype)initWithIdentifier:(NSString *)identifier name:(nullable NSString *)name keyCode:(unsigned short)keyCode modifiers:(KeyboardShortcutModifiers)modifiers;
 - (NSString *)combinationForMacOS:(BOOL)macOS;
 + (BOOL)isMacOSHostPlatform:(nullable NSString *)hostPlatform;
-+ (instancetype)shortcutFromDictionary:(NSDictionary *)dictionary;
++ (nullable instancetype)shortcutFromDictionary:(NSDictionary *)dictionary;
 + (NSArray<NSDictionary *> *)keyChoices;
-+ (NSString *)titleForKeyCode:(unsigned short)keyCode;
++ (nullable NSString *)titleForKeyCode:(unsigned short)keyCode;
 + (NSArray<KeyboardShortcut *> *)builtInShortcuts;
 + (NSArray<KeyboardShortcut *> *)builtInShortcutsForHostPlatform:(nullable NSString *)hostPlatform;
 + (KeyboardShortcut *)showDesktopShortcutForHostPlatform:(nullable NSString *)hostPlatform;
@@ -36,3 +38,5 @@ FOUNDATION_EXPORT NSNotificationName const KeyboardShortcutsDidChangeNotificatio
 - (void)saveShortcut:(KeyboardShortcut *)shortcut;
 - (void)removeShortcutWithIdentifier:(NSString *)identifier;
 @end
+
+NS_ASSUME_NONNULL_END

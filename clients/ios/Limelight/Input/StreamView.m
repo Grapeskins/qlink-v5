@@ -761,6 +761,13 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
     if (text.length == 0) {
         return;
     }
+    // Release sticky toolbar modifiers before dispatching composed text so held
+    // modifiers cannot corrupt UTF-8 input or the trailing Shift+Return / Return chord.
+    for (NSNumber *code in [keysDown copy]) {
+        [KeyboardSupport sendVirtualKey:code.unsignedShortValue down:NO modifiers:0];
+    }
+    [keysDown removeAllObjects];
+    _keyboardToolbar.activeModifiers = 0;
     [_textInputSender sendText:text submitEnter:submitEnter completion:nil];
 }
 
@@ -1169,10 +1176,16 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
-    // This method is called when the "Return" key is pressed.
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_DOWN, 0);
-    usleep(50 * 1000);
-    LiSendKeyboardEvent(0x0d, KEY_ACTION_UP, 0);
+    // Flush pending direct-mode text before queuing Return on the serial sender
+    // so text and Return never reorder and the main thread never blocks.
+    if (textField.markedTextRange == nil) {
+        BOOL isDictation = [self isDirectFieldInDictationMode];
+        SLDirectKeyboardInputAction *action = [_directInputBuffer processEditingChangedWithText:textField.text
+                                                                                  hasMarkedText:NO
+                                                                                isDictationMode:isDictation];
+        [self applyDirectKeyboardInputAction:action toTextField:textField isDictationMode:isDictation];
+    }
+    [_textInputSender sendReturnWithCompletion:nil];
     return NO;
 }
 
@@ -1220,7 +1233,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 - (BOOL)isDirectFieldInDictationMode {
 #if !TARGET_OS_TV
     NSString *primaryLanguage = keyInputField.textInputMode.primaryLanguage;
-    return [primaryLanguage isEqualToString:@"dictation"];
+    return [SLDictationStateTracker isDictationModeActiveWithFieldDictationActive:keyInputField.isDictationActive
+                                                                  primaryLanguage:primaryLanguage];
 #else
     return NO;
 #endif
@@ -1245,6 +1259,8 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         } else {
             [_textInputSender sendText:action.textToSend submitEnter:NO completion:nil];
         }
+    } else if (action.backspaceCount == 1 && action.textToSend.length == 0) {
+        [_textInputSender sendBackspaceWithCompletion:nil];
     } else if (action.backspaceCount > 0 || action.textToSend.length > 0) {
         [_textInputSender sendBackspaces:action.backspaceCount
                                 thenText:action.textToSend
@@ -1306,7 +1322,7 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
 }
 
 - (void)sendLowLevelEvent:(struct KeyEvent)event {
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+    dispatch_block_t sendBlock = ^{
         // When we want to send a modified key (like uppercase letters) we need to send the
         // modifier ("shift") seperately from the key itself.
         if (event.modifier != 0) {
@@ -1319,7 +1335,12 @@ static const double X1_MOUSE_SPEED_DIVISOR = 2.5;
         if (event.modifier != 0) {
             LiSendKeyboardEvent(event.modifierKeycode, KEY_ACTION_UP, event.modifier);
         }
-    });
+    };
+    if (_textInputSender != nil) {
+        [_textInputSender sendSerializedBlock:sendBlock completion:nil];
+    } else {
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), sendBlock);
+    }
 }
 
 - (BOOL)canBecomeFirstResponder {
