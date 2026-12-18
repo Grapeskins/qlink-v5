@@ -364,23 +364,106 @@ internal static class SetupSupport
         return policy.Rules;
     }
 
-    private static bool VerifyRule(dynamic rules, string name, bool allowOwned)
+    private enum RuleOwnership
     {
-        return VerifyAppRule(rules, name, EnginePath, allowOwned);
+        Absent,
+        OwnedExact,
+        OwnedStale
     }
 
-    private static bool VerifyAppRule(dynamic rules, string name, string appPath, bool allowOwned)
+    private static string NormalizeRulePath(string path)
     {
-        bool found = false;
+        if (String.IsNullOrWhiteSpace(path)) return "";
+        string expanded = Environment.ExpandEnvironmentVariables(path.Trim());
+        try
+        {
+            return Path.GetFullPath(expanded);
+        }
+        catch (ArgumentException)
+        {
+            return expanded;
+        }
+        catch (NotSupportedException)
+        {
+            return expanded;
+        }
+        catch (PathTooLongException)
+        {
+            return expanded;
+        }
+    }
+
+    private static bool IsOwnedBySideLantern(dynamic rule, string expectedAppPath)
+    {
+        if (String.Equals((string)rule.Grouping, FirewallGroup, StringComparison.Ordinal))
+            return true;
+        if (String.IsNullOrWhiteSpace(expectedAppPath))
+            return false;
+        string normalizedExpected = NormalizeRulePath(expectedAppPath);
+        if (String.IsNullOrWhiteSpace(normalizedExpected))
+            return false;
+        return String.Equals(NormalizeRulePath((string)rule.ApplicationName), normalizedExpected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static RuleOwnership InspectRule(dynamic rules, string name, bool allowExactReuse)
+    {
+        return InspectAppRule(rules, name, EnginePath, allowExactReuse);
+    }
+
+    private static RuleOwnership InspectAppRule(dynamic rules, string name, string appPath, bool allowExactReuse)
+    {
+        string expectedNormalized = NormalizeRulePath(appPath);
+        int ownedCount = 0;
+        bool exactPath = true;
+        bool exactGrouping = true;
+        bool allEnabled = true;
         foreach (dynamic rule in (IEnumerable)rules)
         {
             if (!String.Equals((string)rule.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!allowOwned || !String.Equals((string)rule.ApplicationName, appPath, StringComparison.OrdinalIgnoreCase) ||
-                !String.Equals((string)rule.Grouping, FirewallGroup, StringComparison.Ordinal))
-                throw new InvalidOperationException("A different application owns the firewall rule " + name + ".");
-            found = true;
+            if (!IsOwnedBySideLantern(rule, appPath))
+            {
+                string ruleApp = (string)rule.ApplicationName;
+                string ruleGroup = (string)rule.Grouping;
+                throw new InvalidOperationException(
+                    "A different application owns the firewall rule " + name +
+                    " (application: " + (String.IsNullOrEmpty(ruleApp) ? "<none>" : ruleApp) +
+                    ", grouping: " + (String.IsNullOrEmpty(ruleGroup) ? "<none>" : ruleGroup) + ").");
+            }
+            ownedCount++;
+            if (String.IsNullOrEmpty(expectedNormalized) ||
+                !String.Equals(NormalizeRulePath((string)rule.ApplicationName), expectedNormalized, StringComparison.OrdinalIgnoreCase))
+                exactPath = false;
+            if (!String.Equals((string)rule.Grouping, FirewallGroup, StringComparison.Ordinal))
+                exactGrouping = false;
+            if (!(bool)rule.Enabled)
+                allEnabled = false;
         }
-        return found;
+        if (ownedCount == 0) return RuleOwnership.Absent;
+        if (allowExactReuse && ownedCount == 1 && exactPath && exactGrouping && allEnabled)
+            return RuleOwnership.OwnedExact;
+        return RuleOwnership.OwnedStale;
+    }
+
+    private static bool HasRuleByName(dynamic rules, string name)
+    {
+        foreach (dynamic rule in (IEnumerable)rules)
+        {
+            if (String.Equals((string)rule.Name, name, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    private static void RemoveAllRulesByName(dynamic rules, string name)
+    {
+        for (int i = 0; i < 64; i++)
+        {
+            if (!HasRuleByName(rules, name))
+                return;
+            rules.Remove(name);
+        }
+        if (HasRuleByName(rules, name))
+            throw new InvalidOperationException("Unable to remove existing firewall rule " + name + ".");
     }
 
     private static void AddRule(dynamic rules, string name, int protocol, string ports)
@@ -517,13 +600,13 @@ internal static class SetupSupport
         }
         string owner = String.IsNullOrWhiteSpace(existingOwner) ? OwnerSid() : new SecurityIdentifier(existingOwner).Value;
         dynamic rules = Rules();
-        bool hasTcpRule = VerifyRule(rules, TcpRule, isUpgrade);
-        bool hasUdpRule = VerifyRule(rules, UdpRule, isUpgrade);
-        bool hasTsnetRule = VerifyAppRule(rules, TsnetUdpRule, TsnetPath, isUpgrade);
-        bool hasEasytierUdpRule = VerifyAppRule(rules, EasytierUdpRule, EasytierPath, isUpgrade);
-        bool hasEasytierTcpRule = VerifyAppRule(rules, EasytierTcpRule, EasytierPath, isUpgrade);
-        bool hasDesktopMdnsRule = VerifyAppRule(rules, DesktopMdnsRule, AppPath, isUpgrade);
-        bool hasDesktopMdnsBlockRule = VerifyAppRule(rules, DesktopMdnsBlockRule, AppPath, isUpgrade);
+        RuleOwnership tcpRuleState = InspectRule(rules, TcpRule, isUpgrade);
+        RuleOwnership udpRuleState = InspectRule(rules, UdpRule, isUpgrade);
+        RuleOwnership tsnetRuleState = InspectAppRule(rules, TsnetUdpRule, TsnetPath, isUpgrade);
+        RuleOwnership easytierUdpRuleState = InspectAppRule(rules, EasytierUdpRule, EasytierPath, isUpgrade);
+        RuleOwnership easytierTcpRuleState = InspectAppRule(rules, EasytierTcpRule, EasytierPath, isUpgrade);
+        RuleOwnership desktopMdnsRuleState = InspectAppRule(rules, DesktopMdnsRule, AppPath, isUpgrade);
+        RuleOwnership desktopMdnsBlockRuleState = InspectAppRule(rules, DesktopMdnsBlockRule, AppPath, isUpgrade);
         bool createdService = false, createdTcp = false, createdUdp = false, createdTsnet = false,
             createdEasytierUdp = false, createdEasytierTcp = false,
             createdDesktopMdns = false, createdDesktopMdnsBlock = false, createdMarker = false;
@@ -549,38 +632,61 @@ internal static class SetupSupport
             }
             // LC is QUERY_STATUS and RP is START. Only SYSTEM and Administrators have full control.
             Sc("sdset", ServiceName, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;" + owner + ")");
-            if (!hasTcpRule)
+            if (tcpRuleState != RuleOwnership.OwnedExact)
             {
+                if (tcpRuleState == RuleOwnership.OwnedStale)
+                    RemoveAllRulesByName(rules, TcpRule);
                 AddRule(rules, TcpRule, 6, "47984,47989,48010");
                 createdTcp = true;
             }
-            if (!hasUdpRule)
+            if (udpRuleState != RuleOwnership.OwnedExact)
             {
+                if (udpRuleState == RuleOwnership.OwnedStale)
+                    RemoveAllRulesByName(rules, UdpRule);
                 AddRule(rules, UdpRule, 17, "47998-48000,48002");
                 createdUdp = true;
             }
-            if (!hasTsnetRule && File.Exists(TsnetPath))
+            if (tsnetRuleState != RuleOwnership.OwnedExact)
             {
-                AddAppRule(rules, TsnetUdpRule, TsnetPath, 17, TsnetUdpPorts);
-                createdTsnet = true;
+                if (tsnetRuleState == RuleOwnership.OwnedStale)
+                    RemoveAllRulesByName(rules, TsnetUdpRule);
+                if (File.Exists(TsnetPath))
+                {
+                    AddAppRule(rules, TsnetUdpRule, TsnetPath, 17, TsnetUdpPorts);
+                    createdTsnet = true;
+                }
             }
-            if (!hasEasytierUdpRule && File.Exists(EasytierPath))
+            if (easytierUdpRuleState != RuleOwnership.OwnedExact)
             {
-                AddAppRule(rules, EasytierUdpRule, EasytierPath, 17, "*");
-                createdEasytierUdp = true;
+                if (easytierUdpRuleState == RuleOwnership.OwnedStale)
+                    RemoveAllRulesByName(rules, EasytierUdpRule);
+                if (File.Exists(EasytierPath))
+                {
+                    AddAppRule(rules, EasytierUdpRule, EasytierPath, 17, "*");
+                    createdEasytierUdp = true;
+                }
             }
-            if (!hasEasytierTcpRule && File.Exists(EasytierPath))
+            if (easytierTcpRuleState != RuleOwnership.OwnedExact)
             {
-                AddAppRule(rules, EasytierTcpRule, EasytierPath, 6, "*");
-                createdEasytierTcp = true;
+                if (easytierTcpRuleState == RuleOwnership.OwnedStale)
+                    RemoveAllRulesByName(rules, EasytierTcpRule);
+                if (File.Exists(EasytierPath))
+                {
+                    AddAppRule(rules, EasytierTcpRule, EasytierPath, 6, "*");
+                    createdEasytierTcp = true;
+                }
             }
-            if (!hasDesktopMdnsRule)
+            if (desktopMdnsRuleState != RuleOwnership.OwnedExact)
             {
+                if (desktopMdnsRuleState == RuleOwnership.OwnedStale)
+                    RemoveAllRulesByName(rules, DesktopMdnsRule);
                 AddDesktopMdnsRule(rules, AppPath);
                 createdDesktopMdns = true;
             }
-            if (!hasDesktopMdnsBlockRule)
+            if (desktopMdnsBlockRuleState != RuleOwnership.OwnedExact)
             {
+                if (desktopMdnsBlockRuleState == RuleOwnership.OwnedStale)
+                    RemoveAllRulesByName(rules, DesktopMdnsBlockRule);
                 AddDesktopMdnsBlockRule(rules, AppPath);
                 createdDesktopMdnsBlock = true;
             }
@@ -588,13 +694,13 @@ internal static class SetupSupport
         catch (Exception cause)
         {
             bool rolledBack = true;
-            if (createdDesktopMdnsBlock) rolledBack &= TryCleanup(() => rules.Remove(DesktopMdnsBlockRule));
-            if (createdDesktopMdns) rolledBack &= TryCleanup(() => rules.Remove(DesktopMdnsRule));
-            if (createdEasytierTcp) rolledBack &= TryCleanup(() => rules.Remove(EasytierTcpRule));
-            if (createdEasytierUdp) rolledBack &= TryCleanup(() => rules.Remove(EasytierUdpRule));
-            if (createdTsnet) rolledBack &= TryCleanup(() => rules.Remove(TsnetUdpRule));
-            if (createdUdp) rolledBack &= TryCleanup(() => rules.Remove(UdpRule));
-            if (createdTcp) rolledBack &= TryCleanup(() => rules.Remove(TcpRule));
+            if (createdDesktopMdnsBlock) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, DesktopMdnsBlockRule));
+            if (createdDesktopMdns) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, DesktopMdnsRule));
+            if (createdEasytierTcp) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, EasytierTcpRule));
+            if (createdEasytierUdp) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, EasytierUdpRule));
+            if (createdTsnet) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, TsnetUdpRule));
+            if (createdUdp) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, UdpRule));
+            if (createdTcp) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, TcpRule));
             if (createdService) rolledBack &= TryCleanup(() => Sc("delete", ServiceName));
             if (rolledBack && createdMarker)
                 rolledBack = TryCleanup(() => Registry.LocalMachine.DeleteSubKey(SetupKey, false));
@@ -638,13 +744,13 @@ internal static class SetupSupport
         if (image != null && !String.Equals(image, ServiceCommand(owner), StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException("The registered Windows service is not owned by this SideLantern installation.");
         dynamic rules = Rules();
-        bool hasTcpRule = VerifyRule(rules, TcpRule, true);
-        bool hasUdpRule = VerifyRule(rules, UdpRule, true);
-        bool hasTsnetRule = VerifyAppRule(rules, TsnetUdpRule, TsnetPath, true);
-        bool hasEasytierUdpRule = VerifyAppRule(rules, EasytierUdpRule, EasytierPath, true);
-        bool hasEasytierTcpRule = VerifyAppRule(rules, EasytierTcpRule, EasytierPath, true);
-        bool hasDesktopMdnsRule = VerifyAppRule(rules, DesktopMdnsRule, AppPath, true);
-        bool hasDesktopMdnsBlockRule = VerifyAppRule(rules, DesktopMdnsBlockRule, AppPath, true);
+        RuleOwnership tcpRuleState = InspectRule(rules, TcpRule, true);
+        RuleOwnership udpRuleState = InspectRule(rules, UdpRule, true);
+        RuleOwnership tsnetRuleState = InspectAppRule(rules, TsnetUdpRule, TsnetPath, true);
+        RuleOwnership easytierUdpRuleState = InspectAppRule(rules, EasytierUdpRule, EasytierPath, true);
+        RuleOwnership easytierTcpRuleState = InspectAppRule(rules, EasytierTcpRule, EasytierPath, true);
+        RuleOwnership desktopMdnsRuleState = InspectAppRule(rules, DesktopMdnsRule, AppPath, true);
+        RuleOwnership desktopMdnsBlockRuleState = InspectAppRule(rules, DesktopMdnsBlockRule, AppPath, true);
         if (image != null)
         {
             using (var service = new ServiceController(ServiceName))
@@ -659,13 +765,13 @@ internal static class SetupSupport
         }
         StopProcessesUnder(InstallPath, "side-lantern-tsnet");
         StopProcessesUnder(InstallPath, "side-lantern-easytier");
-        if (hasTcpRule) rules.Remove(TcpRule);
-        if (hasUdpRule) rules.Remove(UdpRule);
-        if (hasTsnetRule) rules.Remove(TsnetUdpRule);
-        if (hasEasytierUdpRule) rules.Remove(EasytierUdpRule);
-        if (hasEasytierTcpRule) rules.Remove(EasytierTcpRule);
-        if (hasDesktopMdnsRule) rules.Remove(DesktopMdnsRule);
-        if (hasDesktopMdnsBlockRule) rules.Remove(DesktopMdnsBlockRule);
+        if (tcpRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, TcpRule);
+        if (udpRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, UdpRule);
+        if (tsnetRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, TsnetUdpRule);
+        if (easytierUdpRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, EasytierUdpRule);
+        if (easytierTcpRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, EasytierTcpRule);
+        if (desktopMdnsRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, DesktopMdnsRule);
+        if (desktopMdnsBlockRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, DesktopMdnsBlockRule);
         Registry.LocalMachine.DeleteSubKey(SetupKey, false);
     }
 
