@@ -2083,3 +2083,59 @@ test('clicking #client-pair-cancel invokes api.cancelRemotePairing() exactly onc
   assert.equal(renderer.element('client-pair-dialog').open, false);
   assert.equal(cancelCalls, 1);
 });
+
+test('tailscale summary card shows localized P2P UDP port when active and hides it when stopped or 0', async () => {
+  const makeState = (language, remoteOverrides = {}) => getState({
+    platform: 'darwin',
+    preferences: { theme: 'system', launchAtLogin: false, language },
+    remoteAccess: {
+      available: true,
+      enabled: true,
+      phase: 'running',
+      ip: '100.64.0.10',
+      dnsName: 'fuxi-sl-server.tailnet.ts.net',
+      displayAddress: '100.64.0.10',
+      connectionMode: 'direct',
+      directIpFamily: 'ipv4',
+      wgPort: 41649,
+      error: null,
+      ...remoteOverrides
+    }
+  });
+
+  // Running with wgPort in EN
+  const renderer = mount(makeState('en'));
+  await nextTurn();
+  assert.equal(renderer.element('tailscale-summary-port').hidden, false);
+  assert.equal(renderer.element('tailscale-summary-port').textContent, 'P2P port: UDP 41649');
+  assert.equal(renderer.element('tailscale-summary-detail').textContent, 'Direct (IPv4) · 100.64.0.10 (fuxi-sl-server.tailnet.ts.net)');
+  assert.equal(renderer.element('remote-access-detail').textContent, 'Direct (IPv4) · 100.64.0.10 (fuxi-sl-server.tailnet.ts.net) · UDP 41649');
+
+  // Running with wgPort in zh-CN
+  renderer.publish(makeState('zh-CN'));
+  assert.equal(renderer.element('tailscale-summary-port').hidden, false);
+  assert.equal(renderer.element('tailscale-summary-port').textContent, 'P2P 端口：UDP 41649');
+  assert.equal(renderer.element('tailscale-summary-detail').textContent, '直连 (IPv4) · 100.64.0.10 (fuxi-sl-server.tailnet.ts.net)');
+  assert.equal(renderer.element('remote-access-detail').textContent, '直连 (IPv4) · 100.64.0.10 (fuxi-sl-server.tailnet.ts.net) · UDP 41649');
+
+  // Starting with wgPort already chosen shows the port badge
+  renderer.publish(makeState('en', { phase: 'starting', ip: '', displayAddress: '', connectionMode: '', wgPort: 41649 }));
+  assert.equal(renderer.element('tailscale-summary-port').hidden, false);
+  assert.equal(renderer.element('tailscale-summary-port').textContent, 'P2P port: UDP 41649');
+
+  // Running with wgPort = 0 hides the port badge and omits UDP suffix on host detail
+  renderer.publish(makeState('en', { wgPort: 0 }));
+  assert.equal(renderer.element('tailscale-summary-port').hidden, true);
+  assert.equal(renderer.element('tailscale-summary-port').textContent, '');
+  assert.equal(renderer.element('remote-access-detail').textContent, 'Direct (IPv4) · 100.64.0.10 (fuxi-sl-server.tailnet.ts.net)');
+
+  // Stopped hides the port badge even if stale wgPort were present
+  renderer.publish(makeState('zh-CN', { enabled: false, phase: 'stopped', ip: '', displayAddress: '', wgPort: 41649 }));
+  assert.equal(renderer.element('tailscale-summary-port').hidden, true);
+  assert.equal(renderer.element('tailscale-summary-port').textContent, '');
+
+  // Needs login hides the port badge
+  renderer.publish(makeState('en', { phase: 'needs_login', ip: '', displayAddress: '', wgPort: 41649 }));
+  assert.equal(renderer.element('tailscale-summary-port').hidden, true);
+  assert.equal(renderer.element('tailscale-summary-port').textContent, '');
+});

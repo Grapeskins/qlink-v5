@@ -178,7 +178,10 @@
                 <p class="aside-note" id="tailscale-summary-detail" data-i18n="tailscaleCardHelp">可选的跨网连接。关闭后仍可通过局域网串流。</p>
                 <p class="host-error notice" id="tailscale-summary-error" role="status" hidden></p>
                 <div class="network-controls">
-                  <span class="muted small-text" id="tailscale-summary-ip"></span>
+                  <div class="network-meta">
+                    <span class="muted small-text" id="tailscale-summary-ip"></span>
+                    <span class="muted small-text" id="tailscale-summary-port" hidden></span>
+                  </div>
                   <button type="button" class="switch" role="switch" id="tailscale-summary-switch" aria-checked="false" aria-label="开启内置 Tailscale" data-i18n-label="tailscaleToggleLabel"></button>
                 </div>
                 <div class="inline-controls network-actions">

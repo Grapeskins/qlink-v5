@@ -70,6 +70,7 @@
     tailscaleCardHelp: ['Optional cross-network access. LAN streaming works even when off.', '可选的跨网连接。关闭后仍可通过局域网串流。'],
     tailscaleNotAvailable: ['Built-in Tailscale is unavailable in this environment.', '当前环境未包含内置 Tailscale 组件。'],
     tailscaleToggleLabel: ['Enable built-in Tailscale', '开启内置 Tailscale'],
+    tailscaleWgPortLabel: ['P2P port: UDP {port}', 'P2P 端口：UDP {port}'],
     easytierCardTitle: ['EasyTier (BYO Node)', '自带节点直连（EasyTier）'],
     easytierHostTitle: ['EasyTier (BYO Node)', '自带节点直连（EasyTier）'],
     easytierCardHelp: ['No account needed. Enter your own node (VPS, public IP, or IPv6) for P2P hole punching; invite tokens include node addresses.', '免注册账号，填写自有节点（轻量云 / 公网 IP / IPv6）即可跨网 P2P 打洞；复制口令会自动附带节点地址。'],

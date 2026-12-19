@@ -45,6 +45,13 @@ function normalizeDirectIpFamily(rawFamily) {
   return lower === 'ipv4' || lower === 'ipv6' ? lower : '';
 }
 
+function normalizeWgPort(rawPort) {
+  if (typeof rawPort !== 'number' && typeof rawPort !== 'string') return 0;
+  if (typeof rawPort === 'string' && !rawPort.trim()) return 0;
+  const port = Number(rawPort);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 0;
+}
+
 function createTailscaleController({
   binaryPath,
   stateDirectory,
@@ -80,6 +87,7 @@ function createTailscaleController({
     hostname,
     connectionMode: '',
     directIpFamily: '',
+    wgPort: 0,
     authUrl: '',
     peers: [],
     activeTarget: null,
@@ -295,16 +303,19 @@ function createTailscaleController({
       const nextIp = typeof event.ip === 'string' ? event.ip : '';
       const nextMode = phase === 'running' && typeof event.connectionMode === 'string' ? event.connectionMode : '';
       const nextDirectIpFamily = phase === 'running' && nextMode === 'direct' ? normalizeDirectIpFamily(event.directIpFamily) : '';
+      const nextWgPort = phase === 'running' || phase === 'starting' ? normalizeWgPort(event.wgPort) : 0;
       const nextHosting = typeof event.hostingEnabled === 'boolean' ? event.hostingEnabled : state.hostingEnabled;
       if (
         phase !== state.phase ||
         nextIp !== state.ip ||
         nextMode !== state.connectionMode ||
         nextDirectIpFamily !== state.directIpFamily ||
+        nextWgPort !== state.wgPort ||
         nextHosting !== state.hostingEnabled
       ) {
         const familySuffix = nextMode === 'direct' && nextDirectIpFamily ? ` family=${nextDirectIpFamily}` : '';
-        emitLog(`[lifecycle] status phase=${phase} ip=${nextIp || '-'} mode=${nextMode || '-'}${familySuffix} hosting=${nextHosting}`);
+        const wgPortSuffix = nextWgPort > 0 ? ` wgPort=${nextWgPort}` : '';
+        emitLog(`[lifecycle] status phase=${phase} ip=${nextIp || '-'} mode=${nextMode || '-'}${familySuffix} hosting=${nextHosting}${wgPortSuffix}`);
       }
       update({
         phase,
@@ -313,6 +324,7 @@ function createTailscaleController({
         hostname: typeof event.hostname === 'string' && event.hostname ? event.hostname : state.hostname,
         connectionMode: nextMode,
         directIpFamily: nextDirectIpFamily,
+        wgPort: nextWgPort,
         hostingEnabled: nextHosting,
         authUrl: clearAuth ? '' : state.authUrl,
         ...(phase !== 'running' ? { peers: phase === 'stopped' ? [] : state.peers, activeTarget: phase === 'stopped' ? null : state.activeTarget } : {}),
@@ -384,6 +396,7 @@ function createTailscaleController({
           dnsName: '',
           connectionMode: '',
           directIpFamily: '',
+          wgPort: 0,
           authUrl: '',
           peers: [],
           activeTarget: null,
@@ -403,6 +416,7 @@ function createTailscaleController({
             dnsName: '',
             connectionMode: '',
             directIpFamily: '',
+            wgPort: 0,
             authUrl: '',
             peers: [],
             activeTarget: null
@@ -414,6 +428,7 @@ function createTailscaleController({
             dnsName: '',
             connectionMode: '',
             directIpFamily: '',
+            wgPort: 0,
             authUrl: '',
             peers: [],
             activeTarget: null,
@@ -424,7 +439,7 @@ function createTailscaleController({
       rejectAllPendingRpc('Tailscale 服务已停止。');
     });
 
-    update({ phase: 'starting', error: null });
+    update({ phase: 'starting', wgPort: 0, error: null });
     const startCmd = { type: 'start', stateDir: stateDirectory, hostname, basePort: currentPort };
     if (explicitHostingConfigured) {
       startCmd.hostingEnabled = desiredHostingEnabled;
@@ -441,6 +456,7 @@ function createTailscaleController({
         dnsName: '',
         connectionMode: '',
         directIpFamily: '',
+        wgPort: 0,
         authUrl: '',
         peers: [],
         activeTarget: null,
@@ -475,6 +491,7 @@ function createTailscaleController({
       dnsName: '',
       connectionMode: '',
       directIpFamily: '',
+      wgPort: 0,
       authUrl: '',
       peers: [],
       activeTarget: null,
@@ -694,6 +711,7 @@ function createTailscaleController({
 
     logout: () => schedule(async () => {
       lastOpenedAuthUrl = '';
+      update({ wgPort: 0 });
       if (child) {
         sendCommand({ type: 'logout' });
       }

@@ -640,3 +640,111 @@ test('createTailscaleController persists updated host basePort across restarts a
   spawned[1].emit('exit', 0, null);
   await teardownPromise;
 });
+
+test('createTailscaleController parses wgPort from status events, logs it, and resets on logout/stop/exit', async (t) => {
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'sl-tsnet-wgport-')));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const spawned = [];
+  const logged = [];
+  const snapshots = [];
+  const controller = createTailscaleController({
+    binaryPath: '/usr/local/bin/side-lantern-tsnet',
+    stateDirectory: dir,
+    port: 47989,
+    hostname: 'fuxi-sl-server',
+    spawn() {
+      const p = new FakeHelperProcess();
+      spawned.push(p);
+      return p;
+    },
+    onChange(next) {
+      snapshots.push(next);
+    },
+    onLog(line) {
+      logged.push(String(line));
+    }
+  });
+
+  // Initial state exposes wgPort: 0
+  assert.equal(controller.getState().wgPort, 0);
+
+  await controller.setEnabled(true);
+  await new Promise((r) => setImmediate(r));
+  const proc1 = spawned[0];
+  assert.equal(controller.getState().wgPort, 0);
+
+  // Starting status event populates wgPort and logs it
+  proc1.emitEvent({ type: 'status', phase: 'starting', wgPort: 41649, hostingEnabled: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(controller.getState().wgPort, 41649);
+  assert.equal(snapshots.at(-1).wgPort, 41649);
+
+  // Running status event updates wgPort and logs it
+  proc1.emitEvent({
+    type: 'status',
+    phase: 'running',
+    ip: '100.64.0.10',
+    connectionMode: 'direct',
+    directIpFamily: 'ipv4',
+    wgPort: 41644,
+    hostingEnabled: true
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(controller.getState().wgPort, 41644);
+
+  // Absent or invalid wgPort values fall back cleanly to 0
+  for (const invalid of [undefined, null, 0, -1, 65536, 41649.5, 'not-a-port', '', true]) {
+    proc1.emitEvent({
+      type: 'status',
+      phase: 'running',
+      ip: '100.64.0.10',
+      connectionMode: 'idle',
+      wgPort: invalid,
+      hostingEnabled: true
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(controller.getState().wgPort, 0, `expected invalid wgPort ${String(invalid)} to normalize to 0`);
+  }
+
+  // Restore valid wgPort then verify logout resets wgPort to 0
+  proc1.emitEvent({ type: 'status', phase: 'running', ip: '100.64.0.10', connectionMode: 'idle', wgPort: 41649, hostingEnabled: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(controller.getState().wgPort, 41649);
+
+  await controller.logout();
+  assert.equal(controller.getState().wgPort, 0);
+
+  // Non-running/non-starting phase (needs_login) keeps wgPort at 0 even if event carries one
+  proc1.emitEvent({ type: 'status', phase: 'needs_login', wgPort: 41649, hostingEnabled: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(controller.getState().wgPort, 0);
+
+  // Unexpected helper exit resets wgPort to 0
+  proc1.emitEvent({ type: 'status', phase: 'running', ip: '100.64.0.10', connectionMode: 'idle', wgPort: 41649, hostingEnabled: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(controller.getState().wgPort, 41649);
+  proc1.emit('exit', 1, null);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(controller.getState().phase, 'error');
+  assert.equal(controller.getState().wgPort, 0);
+
+  // Clean stop/teardown resets wgPort to 0
+  await controller.setEnabled(true);
+  await new Promise((r) => setImmediate(r));
+  const proc2 = spawned[1];
+  proc2.emitEvent({ type: 'status', phase: 'running', ip: '100.64.0.10', connectionMode: 'idle', wgPort: 41649, hostingEnabled: true });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(controller.getState().wgPort, 41649);
+
+  const stopPromise = controller.setEnabled(false);
+  await new Promise((r) => setImmediate(r));
+  proc2.emit('exit', 0, null);
+  await stopPromise;
+  assert.equal(controller.getState().phase, 'stopped');
+  assert.equal(controller.getState().wgPort, 0);
+
+  const combined = logged.join('\n');
+  assert.match(combined, /status phase=starting ip=- mode=- hosting=true wgPort=41649/);
+  assert.match(combined, /status phase=running ip=100\.64\.0\.10 mode=direct family=ipv4 hosting=true wgPort=41644/);
+});

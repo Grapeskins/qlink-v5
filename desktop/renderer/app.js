@@ -742,6 +742,13 @@ function renderTailscaleSummaryCard(snapshot) {
   setText('tailscale-summary-detail', detail);
   setStatusMessage('tailscale-summary-error', ts.error || '');
   setText('tailscale-summary-ip', phase === 'running' ? (ts.displayAddress || ts.ip || '') : '');
+  const portBadge = byId('tailscale-summary-port');
+  if (portBadge) {
+    const wgPort = Number.isInteger(ts.wgPort) && ts.wgPort > 0 && ts.wgPort <= 65535 ? ts.wgPort : 0;
+    const showPort = available && (phase === 'running' || phase === 'starting') && wgPort > 0;
+    portBadge.hidden = !showPort;
+    portBadge.textContent = showPort ? t('tailscaleWgPortLabel', { port: wgPort }) : '';
+  }
 
   const tsSwitch = byId('tailscale-summary-switch');
   if (tsSwitch) {
@@ -953,6 +960,10 @@ function renderRemoteAccess(snapshot) {
     detailText = t('remoteAccessNeedsApprovalHelp');
   } else if (phase === 'running' && (ts.displayAddress || ts.ip)) {
     detailText = formatRemoteAccessDetail(ts);
+    const wgPort = Number.isInteger(ts.wgPort) && ts.wgPort > 0 && ts.wgPort <= 65535 ? ts.wgPort : 0;
+    if (wgPort > 0) {
+      detailText = `${detailText} · UDP ${wgPort}`;
+    }
   }
   setText('remote-access-detail', detailText);
   setStatusMessage('remote-access-error', ts.error || '');
