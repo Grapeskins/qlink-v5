@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"hash/fnv"
 	"net"
 	"net/netip"
 	"sort"
@@ -104,6 +105,13 @@ func PickListenPort(start, end uint16) uint16 {
 	return pickListenPortWithProbe(start, end, probeUDPPortAvailable)
 }
 
+// PickListenPortForSeed picks an available UDP port in [start, end] (inclusive),
+// starting from a deterministic seed-derived offset and wrapping around the range.
+// Falls back to 0 (OS ephemeral) only if every port in the range is unavailable.
+func PickListenPortForSeed(start, end uint16, seed string) uint16 {
+	return pickListenPortForSeedWithProbe(start, end, seed, probeUDPPortAvailable)
+}
+
 func probeUDPPortAvailable(port uint16) bool {
 	conn, err := net.ListenPacket("udp4", fmt.Sprintf(":%d", port))
 	if err != nil {
@@ -114,12 +122,25 @@ func probeUDPPortAvailable(port uint16) bool {
 }
 
 func pickListenPortWithProbe(start, end uint16, available func(uint16) bool) uint16 {
+	return pickListenPortForSeedWithProbe(start, end, "", available)
+}
+
+func pickListenPortForSeedWithProbe(start, end uint16, seed string, available func(uint16) bool) uint16 {
 	if start == 0 || end < start || available == nil {
 		return 0
 	}
-	for port := int(start); port <= int(end); port++ {
-		if available(uint16(port)) {
-			return uint16(port)
+	count := uint32(end-start) + 1
+	normalized := strings.ToLower(strings.TrimSpace(seed))
+	offset := uint32(0)
+	if normalized != "" {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(normalized))
+		offset = h.Sum32() % count
+	}
+	for i := uint32(0); i < count; i++ {
+		port := start + uint16((offset+i)%count)
+		if available(port) {
+			return port
 		}
 	}
 	return 0

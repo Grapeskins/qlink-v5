@@ -165,8 +165,8 @@ func (h *helper) start(cmd Command) {
 
 	hostname := SanitizeHostname(cmd.Hostname)
 	ctx, cancel := context.WithCancel(context.Background())
-	wgPort := PickListenPort(DefaultWGPortStart, DefaultWGPortEnd)
-	log.Printf("tsnet wireguard listen udp port=%d (preferred range %d-%d)", wgPort, DefaultWGPortStart, DefaultWGPortEnd)
+	wgPort := PickListenPortForSeed(DefaultWGPortStart, DefaultWGPortEnd, hostname)
+	log.Printf("tsnet wireguard listen udp port=%d (preferred range %d-%d, hostname=%s)", wgPort, DefaultWGPortStart, DefaultWGPortEnd, hostname)
 
 	netns.SetEnabled(false)
 	srv := &tsnet.Server{
