@@ -771,6 +771,7 @@ async function exportLogs() {
     tailscalePhase: snapshot.remoteAccess?.phase || 'stopped',
     tailscaleMode: snapshot.remoteAccess?.connectionMode || '',
     tailscaleDirectIpFamily: snapshot.remoteAccess?.directIpFamily || '',
+    tailscaleWgPort: snapshot.remoteAccess?.wgPort || 0,
     easytierPhase: snapshot.easytier?.phase || 'stopped',
     easytierMode: snapshot.easytier?.connectionMode || '',
     easytierIp: snapshot.easytier?.ip || '',

@@ -45,6 +45,7 @@ function createUnavailableController() {
       hostname: 'SideLantern',
       connectionMode: '',
       directIpFamily: '',
+      wgPort: 0,
       authUrl: '',
       peers: [],
       activeTarget: null,

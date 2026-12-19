@@ -327,7 +327,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   user-select: none;
 }
 .easytier-details > summary:hover { color: var(--ink); }
-.easytier-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
+.network-meta, .easytier-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; }
 .easytier-section { display: grid; gap: 10px; margin-top: 10px; }
 .easytier-block { display: grid; gap: 6px; }
 .easytier-label { font-size: 12px; font-weight: 600; color: var(--ink); }
