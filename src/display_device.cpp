@@ -136,7 +136,16 @@ namespace display_device {
       Resolution initial;  ///< Desktop resolution after temporary layout preparation.
     };
 
+    /** @brief Saved mode to restore when an already-active Windows MttVDD display was auto-adapted for a stream. */
+    struct windows_virtual_mode_restore_t {
+      std::string device_id;  ///< Stable display device ID to restore.
+      Resolution resolution;  ///< Previous resolution before stream auto-adaptation.
+      std::optional<unsigned int> refresh_rate;  ///< Previous refresh rate in Hz when known.
+    };
+
     using apply_virtual_resolution_fn_t = std::function<bool(const std::string &, const Resolution &)>;
+    using apply_virtual_mode_fn_t = std::function<bool(const std::string &, const Resolution &, std::optional<unsigned int>)>;
+    using enumerate_virtual_modes_fn_t = std::function<std::vector<virtual_display_mode_t>(const std::string &, std::optional<virtual_display_mode_t> &)>;
     using set_pending_single_display_mode_fn_t = std::function<void(std::optional<std::pair<std::string, Resolution>>)>;
 
     /**
@@ -150,6 +159,8 @@ namespace display_device {
       std::filesystem::path virtual_resolution_file;  ///< Per-profile store separate from temporary layout recovery.
       std::optional<virtual_resolution_observation_t> virtual_resolution;  ///< Active virtual screen whose desktop mode may have changed.
       apply_virtual_resolution_fn_t apply_virtual_resolution {};  ///< Applies a virtual display's resolution without recording it for revert.
+      apply_virtual_mode_fn_t apply_virtual_mode {};  ///< Applies a virtual display's resolution and optional refresh rate without recording it for revert.
+      enumerate_virtual_modes_fn_t enumerate_virtual_modes {};  ///< Enumerates live modes and current mode for an active virtual display.
       set_pending_single_display_mode_fn_t set_pending_single_display_mode {};  ///< Hints an atomic single-display resolution for the next topology switch.
 #ifdef SUNSHINE_TESTS
       std::optional<std::chrono::milliseconds> test_retry_interval {};  ///< Override for the revert retry delay.
@@ -784,14 +795,32 @@ namespace display_device {
         pending_single_display_mode = std::move(mode);
       }
 
-      [[nodiscard]] bool apply_resolution_direct(const std::string &device_id, const Resolution &resolution) {
+      [[nodiscard]] bool apply_virtual_mode_direct(
+        const std::string &device_id,
+        const Resolution &resolution,
+        std::optional<unsigned int> refresh_rate = std::nullopt
+      ) {
         auto modes = inner->getCurrentDisplayModes({device_id});
         const auto it = modes.find(device_id);
         if (it == modes.end()) {
           return false;
         }
+        const auto previous_mode = it->second;
         it->second.m_resolution = resolution;
+        if (refresh_rate && *refresh_rate > 1) {
+          it->second.m_refresh_rate = Rational {*refresh_rate, 1};
+          if (inner->setDisplayModes(modes)) {
+            return true;
+          }
+          BOOST_LOG(debug) << "Direct virtual mode apply with refresh rate " << *refresh_rate
+                           << "Hz failed for " << device_id << "; falling back to resolution only.";
+          it->second.m_refresh_rate = previous_mode.m_refresh_rate;
+        }
         return inner->setDisplayModes(modes);
+      }
+
+      [[nodiscard]] bool apply_resolution_direct(const std::string &device_id, const Resolution &resolution) {
+        return apply_virtual_mode_direct(device_id, resolution, std::nullopt);
       }
 
       [[nodiscard]] bool isApiAccessAvailable() const override {
@@ -1139,6 +1168,8 @@ namespace display_device {
     std::unique_ptr<SettingsManagerInterface> make_settings_manager([[maybe_unused]] const std::filesystem::path &persistence_filepath, [[maybe_unused]] const config::video_t &video_config) {
       DD_DATA.persistence_watch.reset();
       DD_DATA.apply_virtual_resolution = {};
+      DD_DATA.apply_virtual_mode = {};
+      DD_DATA.enumerate_virtual_modes = {};
       DD_DATA.set_pending_single_display_mode = {};
 #ifdef _WIN32
       auto api = std::make_shared<WinApiLayer>();
@@ -1146,6 +1177,12 @@ namespace display_device {
       auto display_device = std::make_shared<virtual_resolution_display_device_t>(std::move(api), std::move(inner));
       DD_DATA.apply_virtual_resolution = [display_device](const std::string &device_id, const Resolution &resolution) {
         return display_device->apply_resolution_direct(device_id, resolution);
+      };
+      DD_DATA.apply_virtual_mode = [display_device](const std::string &device_id, const Resolution &resolution, std::optional<unsigned int> refresh_rate) {
+        return display_device->apply_virtual_mode_direct(device_id, resolution, refresh_rate);
+      };
+      DD_DATA.enumerate_virtual_modes = [display_device](const std::string &device_id, std::optional<virtual_display_mode_t> &current_mode) {
+        return enumerate_windows_display_modes(display_device->getDisplayName(device_id), current_mode);
       };
       DD_DATA.set_pending_single_display_mode = [display_device](std::optional<std::pair<std::string, Resolution>> mode) {
         display_device->set_pending_single_display_mode(std::move(mode));
@@ -1201,18 +1238,61 @@ namespace display_device {
       return resolution.m_width && resolution.m_height ? std::optional {resolution} : std::nullopt;
     }
 
-    /** @brief Restore the virtual display's resolution if it stayed active after topology revert and Windows reset its mode. */
+    /** @brief Restore the virtual display's resolution and optional refresh rate if it stayed active after topology revert.
+     * @param restore_virtual_mode Optional saved mode (with refresh rate) captured before stream auto-adaptation.
+     * @param restore_virtual_resolution Optional saved resolution captured when tracking manual changes.
+     * @param apply_virtual_mode Direct virtual display mode applier supporting optional refresh rate.
+     * @param apply_virtual_resolution Legacy resolution-only direct virtual display applier.
+     * @param enumerate_virtual_modes Optional live mode enumeration callback for checking current refresh rate.
+     * @param settings_iface Settings manager used to query active displays.
+     */
     void restore_active_virtual_resolution(
+      const std::optional<windows_virtual_mode_restore_t> &restore_virtual_mode,
       const std::optional<std::pair<std::string, Resolution>> &restore_virtual_resolution,
+      const apply_virtual_mode_fn_t &apply_virtual_mode,
       const apply_virtual_resolution_fn_t &apply_virtual_resolution,
+      const enumerate_virtual_modes_fn_t &enumerate_virtual_modes,
       SettingsManagerInterface &settings_iface
     ) {
-      if (!restore_virtual_resolution || !apply_virtual_resolution) {
+      if (!apply_virtual_mode && !apply_virtual_resolution) {
+        return;
+      }
+
+      if (restore_virtual_mode) {
+        const auto devices = settings_iface.enumAvailableDevices();
+        const auto it = std::ranges::find(devices, restore_virtual_mode->device_id, &EnumeratedDevice::m_device_id);
+        if (it == devices.end() || !it->m_info) {
+          return;
+        }
+        std::optional<virtual_display_mode_t> live_current;
+        if (enumerate_virtual_modes) {
+          static_cast<void>(enumerate_virtual_modes(restore_virtual_mode->device_id, live_current));
+        }
+        const auto current_res = live_current ? Resolution {live_current->width, live_current->height} : it->m_info->m_resolution;
+        const unsigned int current_fps = live_current ? live_current->refresh_rate : 0U;
+        const bool res_differs = current_res != restore_virtual_mode->resolution;
+        const bool fps_differs = restore_virtual_mode->refresh_rate && *restore_virtual_mode->refresh_rate > 1 &&
+                                 current_fps > 1 && current_fps != *restore_virtual_mode->refresh_rate;
+        if (res_differs || fps_differs) {
+          const bool ok = apply_virtual_mode ?
+                            apply_virtual_mode(restore_virtual_mode->device_id, restore_virtual_mode->resolution, restore_virtual_mode->refresh_rate) :
+                            apply_virtual_resolution(restore_virtual_mode->device_id, restore_virtual_mode->resolution);
+          if (!ok) {
+            BOOST_LOG(warning) << "Could not restore the virtual display mode after reverting the display layout.";
+          }
+        }
+        return;
+      }
+
+      if (!restore_virtual_resolution) {
         return;
       }
       const auto current = active_resolution(settings_iface.enumAvailableDevices(), restore_virtual_resolution->first);
       if (current && *current != restore_virtual_resolution->second) {
-        if (!apply_virtual_resolution(restore_virtual_resolution->first, restore_virtual_resolution->second)) {
+        const bool ok = apply_virtual_mode ?
+                          apply_virtual_mode(restore_virtual_resolution->first, restore_virtual_resolution->second, std::nullopt) :
+                          apply_virtual_resolution(restore_virtual_resolution->first, restore_virtual_resolution->second);
+        if (!ok) {
           BOOST_LOG(warning) << "Could not restore the virtual desktop resolution after reverting the display layout.";
         }
       }
@@ -1223,8 +1303,11 @@ namespace display_device {
      * @param try_once Stop after a single revert regardless of the result.
      * @param tried_out_devices Device snapshot from the previous attempt. Updated when another try must wait for a device change.
      * @param persistence_watch Observes whether a settings record is still stored.
+     * @param restore_virtual_mode Optional virtual display mode (resolution and refresh rate) to restore after revert.
      * @param restore_virtual_resolution Virtual display resolution to preserve if the virtual display remains active after revert.
-     * @param apply_virtual_resolution Direct virtual display mode applier.
+     * @param apply_virtual_mode Direct virtual display mode applier supporting optional refresh rate.
+     * @param apply_virtual_resolution Direct virtual display resolution applier.
+     * @param enumerate_virtual_modes Optional live mode enumeration callback.
      * @param settings_iface Settings manager that performs the revert.
      * @param stop_token Token used to stop the scheduler once the revert is complete.
      */
@@ -1232,14 +1315,17 @@ namespace display_device {
       const bool try_once,
       StringSet &tried_out_devices,
       const std::shared_ptr<watched_settings_persistence_t> &persistence_watch,
+      const std::optional<windows_virtual_mode_restore_t> &restore_virtual_mode,
       const std::optional<std::pair<std::string, Resolution>> &restore_virtual_resolution,
+      const apply_virtual_mode_fn_t &apply_virtual_mode,
       const apply_virtual_resolution_fn_t &apply_virtual_resolution,
+      const enumerate_virtual_modes_fn_t &enumerate_virtual_modes,
       SettingsManagerInterface &settings_iface,
       SchedulerStopToken &stop_token
     ) {
       if (try_once) {
         if (settings_iface.revertSettings() == SettingsManagerInterface::RevertResult::Ok) {
-          restore_active_virtual_resolution(restore_virtual_resolution, apply_virtual_resolution, settings_iface);
+          restore_active_virtual_resolution(restore_virtual_mode, restore_virtual_resolution, apply_virtual_mode, apply_virtual_resolution, enumerate_virtual_modes, settings_iface);
         }
         stop_token.requestStop();
         return;
@@ -1271,7 +1357,7 @@ namespace display_device {
       // A saved record after success means an unplugged display still has HDR, mode, or primary settings to restore.
       const bool restores_pending {persistence_watch && persistence_watch->has_pending_restores()};
       if (result == Ok && !restores_pending) {
-        restore_active_virtual_resolution(restore_virtual_resolution, apply_virtual_resolution, settings_iface);
+        restore_active_virtual_resolution(restore_virtual_mode, restore_virtual_resolution, apply_virtual_mode, apply_virtual_resolution, enumerate_virtual_modes, settings_iface);
         stop_token.requestStop();
         return;
       }
@@ -1387,9 +1473,14 @@ namespace display_device {
 
     /**
      * @brief Reverts the configuration based on the provided option.
-     * @note This is function does not lock mutex.
+     * @param option Revert retry behavior.
+     * @param restore_virtual_mode Optional saved mode (with refresh rate) to restore after reverting topology.
+     * @note This function does not lock mutex.
      */
-    void revert_configuration_unlocked(const revert_option_e option) {
+    void revert_configuration_unlocked(
+      const revert_option_e option,
+      const std::optional<windows_virtual_mode_restore_t> &restore_virtual_mode = std::nullopt
+    ) {
       const auto restore_virtual_resolution = remember_virtual_resolution_unlocked();
       if (!DD_DATA.sm_instance) {
         // Platform is not supported, nothing to do.
@@ -1409,14 +1500,30 @@ namespace display_device {
       }
 
       const auto persistence_watch {DD_DATA.persistence_watch};
+      const auto apply_virtual_mode {DD_DATA.apply_virtual_mode};
       const auto apply_virtual_resolution {DD_DATA.apply_virtual_resolution};
+      const auto enumerate_virtual_modes {DD_DATA.enumerate_virtual_modes};
       DD_DATA.sm_instance->schedule(
         [try_once = (option == revert_option_e::try_once),
          tried_out_devices = StringSet {},
          persistence_watch,
+         restore_virtual_mode,
          restore_virtual_resolution,
-         apply_virtual_resolution](auto &settings_iface, auto &stop_token) mutable {
-          try_revert_settings(try_once, tried_out_devices, persistence_watch, restore_virtual_resolution, apply_virtual_resolution, settings_iface, stop_token);
+         apply_virtual_mode,
+         apply_virtual_resolution,
+         enumerate_virtual_modes](auto &settings_iface, auto &stop_token) mutable {
+          try_revert_settings(
+            try_once,
+            tried_out_devices,
+            persistence_watch,
+            restore_virtual_mode,
+            restore_virtual_resolution,
+            apply_virtual_mode,
+            apply_virtual_resolution,
+            enumerate_virtual_modes,
+            settings_iface,
+            stop_token
+          );
         },
         scheduler_option
       );
@@ -1463,6 +1570,8 @@ namespace display_device {
 
         DD_DATA.sm_instance = nullptr;
         DD_DATA.apply_virtual_resolution = {};
+        DD_DATA.apply_virtual_mode = {};
+        DD_DATA.enumerate_virtual_modes = {};
         DD_DATA.set_pending_single_display_mode = {};
 #ifdef __APPLE__
         platf::macos::virtual_display::disable();
@@ -1665,6 +1774,12 @@ namespace display_device {
     const auto active = [](const auto &device) {
       return device.m_info && !device.m_device_id.empty() && !device.m_display_name.empty();
     };
+    const auto valid_resolution = [](const EnumeratedDevice &device) -> std::optional<Resolution> {
+      if (!device.m_info || device.m_info->m_resolution.m_width == 0 || device.m_info->m_resolution.m_height == 0) {
+        return std::nullopt;
+      }
+      return device.m_info->m_resolution;
+    };
     const auto primary = std::ranges::find_if(devices, [&](const auto &device) {
       return active(device) && device.m_info->m_primary;
     });
@@ -1672,7 +1787,7 @@ namespace display_device {
       if (primary == devices.end()) {
         return {.reason = "primary_display_unavailable"};
       }
-      return {primary->m_device_id, primary->m_display_name, {}};
+      return {primary->m_device_id, primary->m_display_name, {}, false, virtual_targets.contains(primary->m_device_id), valid_resolution(*primary)};
     }
 
     if (primary == devices.end()) {
@@ -1705,7 +1820,7 @@ namespace display_device {
                                             }) != (needs_activation ? 1 : 2)) {
       return {.reason = "other_displays_active"};
     }
-    return {target->m_device_id, target->m_display_name, {}, needs_activation, virtual_targets.contains(target->m_device_id)};
+    return {target->m_device_id, target->m_display_name, {}, needs_activation, virtual_targets.contains(target->m_device_id), valid_resolution(*target)};
   }
 
   namespace {
@@ -1717,6 +1832,7 @@ namespace display_device {
       bool restore_layout {false};  ///< Whether applying the temporary layout was attempted.
       bool remember_resolution {false};  ///< Whether a virtual desktop resolution is tracked for this capture.
       bool destroy_macos_virtual_display {false};  ///< Whether a temporary macOS virtual display should be removed on release.
+      std::optional<windows_virtual_mode_restore_t> restore_windows_virtual_display_mode;  ///< Previous mode to restore when an existing Windows MttVDD display was resized for the stream.
 #ifdef __APPLE__
       std::optional<platf::macos::virtual_display::mode_t> restore_macos_virtual_display_mode;  ///< Previous mode to restore when an existing macOS virtual display was resized for the stream.
 #endif
@@ -1729,12 +1845,26 @@ namespace display_device {
 #else
           false;
 #endif
-        if (restore_layout || remember_resolution || destroy_macos_virtual_display || has_macos_restore) {
+        const bool has_windows_restore = restore_windows_virtual_display_mode.has_value();
+        if (restore_layout || remember_resolution || destroy_macos_virtual_display || has_macos_restore || has_windows_restore) {
           std::lock_guard lock {DD_DATA.mutex};
           if (restore_layout) {
-            revert_configuration_unlocked(revert_option_e::try_indefinitely);
-          } else if (remember_resolution) {
-            remember_virtual_resolution_unlocked();
+            revert_configuration_unlocked(revert_option_e::try_indefinitely, restore_windows_virtual_display_mode);
+          } else {
+            if (remember_resolution) {
+              remember_virtual_resolution_unlocked();
+            }
+            if (restore_windows_virtual_display_mode && (DD_DATA.apply_virtual_mode || DD_DATA.apply_virtual_resolution)) {
+              const auto &restore = *restore_windows_virtual_display_mode;
+              const bool ok = DD_DATA.apply_virtual_mode ?
+                                DD_DATA.apply_virtual_mode(restore.device_id, restore.resolution, restore.refresh_rate) :
+                                DD_DATA.apply_virtual_resolution(restore.device_id, restore.resolution);
+              if (!ok) {
+                BOOST_LOG(warning) << "Could not restore Windows virtual display mode to "
+                                   << restore.resolution.m_width << 'x' << restore.resolution.m_height
+                                   << (restore.refresh_rate ? std::format("@{}Hz", *restore.refresh_rate) : std::string {}) << '.';
+              }
+            }
           }
 #ifdef __APPLE__
           if (destroy_macos_virtual_display) {
@@ -1855,6 +1985,283 @@ namespace display_device {
         }
       } else {
         best = mode;
+      }
+    }
+    return best;
+  }
+
+  namespace {
+    /**
+     * @brief Compare two refresh rates against a requested frame rate.
+     * @param lhs First candidate refresh rate in Hz.
+     * @param rhs Second candidate refresh rate in Hz.
+     * @param req_fps Requested frame rate in Hz (non-positive prefers highest refresh rate).
+     * @return True when `lhs` is strictly preferred over `rhs`.
+     */
+    bool is_better_refresh_rate(const unsigned int lhs, const unsigned int rhs, const int req_fps) {
+      if (req_fps <= 0) {
+        return lhs > rhs;
+      }
+      const auto target_fps = static_cast<unsigned int>(req_fps);
+      const auto rank = [&](const unsigned int fps) -> std::pair<int, unsigned int> {
+        if (fps == target_fps) {
+          return {0, 0};
+        }
+        if (fps > target_fps) {
+          return {1, fps - target_fps};
+        }
+        return {2, target_fps - fps};
+      };
+      return rank(lhs) < rank(rhs);
+    }
+
+    /**
+     * @brief Report whether two virtual display modes match for auto-resolution switching.
+     * @param lhs First mode.
+     * @param rhs Second mode.
+     * @return True when dimensions match and refresh rates match (if both are known).
+     */
+    bool virtual_display_modes_match(const virtual_display_mode_t &lhs, const virtual_display_mode_t &rhs) {
+      if (lhs.width != rhs.width || lhs.height != rhs.height) {
+        return false;
+      }
+      if (lhs.refresh_rate > 1 && rhs.refresh_rate > 1) {
+        return lhs.refresh_rate == rhs.refresh_rate;
+      }
+      return true;
+    }
+
+    /**
+     * @brief Extract normalized even dimensions from a client stream request.
+     * @param requested_mode Optional client-requested mode.
+     * @return Even resolution when positive and valid, otherwise `std::nullopt`.
+     */
+    std::optional<Resolution> normalized_requested_resolution(const std::optional<stream_request_mode_t> &requested_mode) {
+      if (!requested_mode || requested_mode->width <= 0 || requested_mode->height <= 0) {
+        return std::nullopt;
+      }
+      const auto width = static_cast<unsigned int>(requested_mode->width) & ~1U;
+      const auto height = static_cast<unsigned int>(requested_mode->height) & ~1U;
+      if (width == 0 || height == 0) {
+        return std::nullopt;
+      }
+      return Resolution {width, height};
+    }
+
+    /**
+     * @brief Read the active resolution and rounded refresh rate of a display device.
+     * @param devices Enumerated display topology snapshot.
+     * @param id Stable display device ID.
+     * @return Active mode when present with non-zero dimensions, otherwise `std::nullopt`.
+     */
+    std::optional<virtual_display_mode_t> active_mode(const EnumeratedDeviceList &devices, const std::string &id) {
+      const auto it = std::ranges::find(devices, id, &EnumeratedDevice::m_device_id);
+      if (it == devices.end() || !it->m_info) {
+        return std::nullopt;
+      }
+      const auto &resolution = it->m_info->m_resolution;
+      if (resolution.m_width == 0 || resolution.m_height == 0) {
+        return std::nullopt;
+      }
+      return virtual_display_mode_t {
+        resolution.m_width,
+        resolution.m_height,
+        rounded_refresh_rate(it->m_info->m_refresh_rate),
+      };
+    }
+
+    /**
+     * @brief Convert a `virtual_display_mode_t` to a `windows_virtual_mode_restore_t`.
+     * @param device_id Stable virtual display device ID.
+     * @param mode Previous active mode before stream adaptation.
+     * @return Restore record capturing resolution and optional refresh rate.
+     */
+    windows_virtual_mode_restore_t make_windows_restore(const std::string &device_id, const virtual_display_mode_t &mode) {
+      return {
+        .device_id = device_id,
+        .resolution = Resolution {mode.width, mode.height},
+        .refresh_rate = mode.refresh_rate > 1 ? std::optional {mode.refresh_rate} : std::nullopt,
+      };
+    }
+
+    /**
+     * @brief Resolve the best virtual display mode for a client request using live mode enumeration when available.
+     * @param device_id Stable virtual display device ID.
+     * @param requested_mode Valid client-requested stream geometry.
+     * @param live_current Receives the active live mode when enumeration is available.
+     * @return Selected mode, or `std::nullopt` when no eligible mode is available.
+     */
+    std::optional<virtual_display_mode_t> resolve_requested_virtual_mode(
+      const std::string &device_id,
+      const stream_request_mode_t &requested_mode,
+      std::optional<virtual_display_mode_t> &live_current
+    ) {
+      live_current.reset();
+      if (!DD_DATA.enumerate_virtual_modes) {
+        const auto norm_res = normalized_requested_resolution(requested_mode);
+        if (!norm_res) {
+          return std::nullopt;
+        }
+        return virtual_display_mode_t {
+          norm_res->m_width,
+          norm_res->m_height,
+          requested_mode.fps > 1 ? static_cast<unsigned int>(requested_mode.fps) : 0U,
+        };
+      }
+      const auto supported = DD_DATA.enumerate_virtual_modes(device_id, live_current);
+      if (supported.empty()) {
+        return std::nullopt;
+      }
+      return select_nearest_virtual_display_mode(supported, requested_mode.width, requested_mode.height, requested_mode.fps);
+    }
+
+    /**
+     * @brief Apply a virtual display resolution and optional refresh rate directly when supported.
+     * @param settings_iface Settings manager used only as a fallback when no direct applier is installed.
+     * @param config Base configuration used for the fallback path.
+     * @param device_id Stable virtual display device ID.
+     * @param resolution Target resolution in pixels.
+     * @param refresh_rate Optional target refresh rate in Hz.
+     * @return True if the mode change succeeded.
+     */
+    bool apply_direct_virtual_mode(
+      SettingsManagerInterface &settings_iface,
+      SingleDisplayConfiguration config,
+      const std::string &device_id,
+      const Resolution &resolution,
+      const std::optional<unsigned int> refresh_rate
+    ) {
+      if (DD_DATA.apply_virtual_mode) {
+        return DD_DATA.apply_virtual_mode(device_id, resolution, refresh_rate);
+      }
+      if (DD_DATA.apply_virtual_resolution) {
+        return DD_DATA.apply_virtual_resolution(device_id, resolution);
+      }
+      config.m_resolution = resolution;
+      if (refresh_rate && *refresh_rate > 1) {
+        config.m_refresh_rate = FloatingPoint {Rational {*refresh_rate, 1}};
+      }
+      return settings_iface.applySettings(config) == SettingsManagerInterface::ApplyResult::Ok;
+    }
+  }  // namespace
+
+  std::optional<virtual_display_mode_t> select_nearest_virtual_display_mode(
+    const std::vector<virtual_display_mode_t> &supported_modes,
+    const int req_w,
+    const int req_h,
+    const int req_fps
+  ) {
+    if (req_w <= 0 || req_h <= 0) {
+      return std::nullopt;
+    }
+    const unsigned int norm_w = static_cast<unsigned int>(req_w) & ~1U;
+    const unsigned int norm_h = static_cast<unsigned int>(req_h) & ~1U;
+    if (norm_w == 0 || norm_h == 0) {
+      return std::nullopt;
+    }
+
+    const auto normalized = normalize_virtual_display_modes(supported_modes);
+    if (normalized.empty()) {
+      return std::nullopt;
+    }
+
+    std::optional<virtual_display_mode_t> exact;
+    for (const auto &mode : normalized) {
+      if (mode.width != norm_w || mode.height != norm_h) {
+        continue;
+      }
+      if (!exact || is_better_refresh_rate(mode.refresh_rate, exact->refresh_rate, req_fps)) {
+        exact = mode;
+      }
+    }
+    if (exact) {
+      return exact;
+    }
+
+    constexpr double ASPECT_TOLERANCE = 0.03;
+    constexpr double EPSILON = 1e-9;
+    constexpr unsigned int MIN_FALLBACK_WIDTH = 640;
+    constexpr unsigned int MIN_FALLBACK_HEIGHT = 360;
+
+    const bool req_landscape = norm_w >= norm_h;
+    const double req_aspect = static_cast<double>(norm_w) / static_cast<double>(norm_h);
+    const double req_area = static_cast<double>(norm_w) * static_cast<double>(norm_h);
+
+    struct score_t {
+      double aspect_bucket {0.0};
+      double scale_error {0.0};
+      bool downscaled {false};
+      double raw_aspect_error {0.0};
+    };
+
+    const auto score_mode = [&](const virtual_display_mode_t &mode) -> score_t {
+      const double aspect = static_cast<double>(mode.width) / static_cast<double>(mode.height);
+      const double area = static_cast<double>(mode.width) * static_cast<double>(mode.height);
+      const double raw_aspect_error = std::abs(std::log(aspect / req_aspect));
+      const double scale_log = std::log(area / req_area);
+      return {
+        .aspect_bucket = raw_aspect_error < ASPECT_TOLERANCE ? 0.0 : raw_aspect_error,
+        .scale_error = std::abs(scale_log),
+        .downscaled = scale_log < -EPSILON,
+        .raw_aspect_error = raw_aspect_error,
+      };
+    };
+
+    std::optional<virtual_display_mode_t> best;
+    score_t best_score;
+    for (const auto &mode : normalized) {
+      if (mode.width < MIN_FALLBACK_WIDTH || mode.height < MIN_FALLBACK_HEIGHT) {
+        continue;
+      }
+      if ((mode.width >= mode.height) != req_landscape) {
+        continue;
+      }
+
+      const auto candidate_score = score_mode(mode);
+      if (!best) {
+        best = mode;
+        best_score = candidate_score;
+        continue;
+      }
+
+      if (std::abs(candidate_score.aspect_bucket - best_score.aspect_bucket) > EPSILON) {
+        if (candidate_score.aspect_bucket < best_score.aspect_bucket) {
+          best = mode;
+          best_score = candidate_score;
+        }
+        continue;
+      }
+      if (std::abs(candidate_score.scale_error - best_score.scale_error) > EPSILON) {
+        if (candidate_score.scale_error < best_score.scale_error) {
+          best = mode;
+          best_score = candidate_score;
+        }
+        continue;
+      }
+      if (candidate_score.downscaled != best_score.downscaled) {
+        if (!candidate_score.downscaled) {
+          best = mode;
+          best_score = candidate_score;
+        }
+        continue;
+      }
+      if (mode.width != best->width || mode.height != best->height) {
+        if (std::abs(candidate_score.raw_aspect_error - best_score.raw_aspect_error) > EPSILON) {
+          if (candidate_score.raw_aspect_error < best_score.raw_aspect_error) {
+            best = mode;
+            best_score = candidate_score;
+          }
+          continue;
+        }
+        if (is_better_refresh_rate(mode.refresh_rate, best->refresh_rate, req_fps)) {
+          best = mode;
+          best_score = candidate_score;
+        }
+        continue;
+      }
+      if (is_better_refresh_rate(mode.refresh_rate, best->refresh_rate, req_fps)) {
+        best = mode;
+        best_score = candidate_score;
       }
     }
     return best;
@@ -2168,7 +2575,7 @@ namespace display_device {
   std::shared_ptr<platf::deinit_t> prepare_stream_display(
     stream_mode_e mode,
     const stream_display_t &target,
-    [[maybe_unused]] std::optional<stream_request_mode_t> requested_mode
+    std::optional<stream_request_mode_t> requested_mode
   ) {
     if (target.device_id.empty() || explicit_capture_claimed.exchange(true)) {
       return {};
@@ -2274,44 +2681,95 @@ namespace display_device {
         return false;
       }
       const bool virtual_resolution_enabled = target.is_mttvdd && !DD_DATA.virtual_resolution_file.empty();
-      const auto track_resolution = [&](const EnumeratedDeviceList &devices) {
+      const auto requested_res = target.is_mttvdd ? normalized_requested_resolution(requested_mode) : std::nullopt;
+      const bool auto_match_virtual = target.is_mttvdd && requested_res.has_value();
+      const auto track_resolution = [&](const EnumeratedDeviceList &devices, const std::optional<Resolution> &override_initial = std::nullopt) {
         if (virtual_resolution_enabled) {
-          if (const auto resolution = active_resolution(devices, target.device_id)) {
+          if (const auto resolution = override_initial.or_else([&] {
+                return active_resolution(devices, target.device_id);
+              })) {
             DD_DATA.virtual_resolution = virtual_resolution_observation_t {target.device_id, *resolution};
             claim->remember_resolution = true;
           }
         }
       };
-      if (mode == stream_mode_e::extend && !current.needs_activation) {
-        track_resolution(before);
-        return true;
-      }
-      stop_token.requestStop();
-      claim->restore_layout = true;
-      std::optional<Resolution> preferred;
-      if (virtual_resolution_enabled) {
-        preferred = active_resolution(before, target.device_id);
-        if (!preferred) {
-          preferred = load_virtual_resolution(DD_DATA.virtual_resolution_file, target.device_id);
-        }
-      }
 
       SingleDisplayConfiguration config;
       config.m_device_id = target.device_id;
       using enum SingleDisplayConfiguration::DevicePreparation;
       config.m_device_prep = mode == stream_mode_e::secondary ? EnsureOnlyDisplay : EnsureActive;
+
+      if (mode == stream_mode_e::extend && !current.needs_activation) {
+        if (auto_match_virtual) {
+          std::optional<virtual_display_mode_t> live_current;
+          const auto chosen = resolve_requested_virtual_mode(target.device_id, *requested_mode, live_current);
+          const auto previous_mode = live_current.or_else([&] {
+            return active_mode(before, target.device_id);
+          });
+          if (chosen && (!previous_mode || !virtual_display_modes_match(*chosen, *previous_mode))) {
+            const Resolution target_res {chosen->width, chosen->height};
+            const auto target_fps = chosen->refresh_rate > 1 ? std::optional {chosen->refresh_rate} : std::nullopt;
+            if (apply_direct_virtual_mode(settings_iface, config, target.device_id, target_res, target_fps)) {
+              if (previous_mode) {
+                claim->restore_windows_virtual_display_mode = make_windows_restore(target.device_id, *previous_mode);
+              }
+            } else {
+              BOOST_LOG(warning) << "Could not resize active virtual display to " << target_res.m_width << "x" << target_res.m_height
+                                 << "; keeping existing mode.";
+            }
+          }
+          return true;
+        }
+        track_resolution(before);
+        return true;
+      }
+
+      stop_token.requestStop();
+      claim->restore_layout = true;
+
+      std::optional<virtual_display_mode_t> previous_active_mode;
+      std::optional<Resolution> hint_resolution;
+      std::optional<Resolution> saved_preferred;
+      if (auto_match_virtual) {
+        if (!current.needs_activation) {
+          std::optional<virtual_display_mode_t> pre_live_current;
+          const auto pre_chosen = resolve_requested_virtual_mode(target.device_id, *requested_mode, pre_live_current);
+          previous_active_mode = pre_live_current.or_else([&] {
+            return active_mode(before, target.device_id);
+          });
+          if (pre_chosen) {
+            hint_resolution = Resolution {pre_chosen->width, pre_chosen->height};
+          } else {
+            hint_resolution = requested_res;
+          }
+        } else {
+          hint_resolution = requested_res;
+          if (virtual_resolution_enabled) {
+            saved_preferred = load_virtual_resolution(DD_DATA.virtual_resolution_file, target.device_id);
+          }
+        }
+      } else if (virtual_resolution_enabled) {
+        saved_preferred = active_resolution(before, target.device_id);
+        if (!saved_preferred) {
+          saved_preferred = load_virtual_resolution(DD_DATA.virtual_resolution_file, target.device_id);
+        }
+        hint_resolution = saved_preferred;
+      }
+
       {
         struct clear_hint_guard_t {
           const set_pending_single_display_mode_fn_t &setter;
+          bool active {false};
           ~clear_hint_guard_t() {
-            if (setter) {
+            if (active && setter) {
               setter(std::nullopt);
             }
           }
         } clear_hint_guard {DD_DATA.set_pending_single_display_mode};
 
-        if (mode == stream_mode_e::secondary && preferred && DD_DATA.set_pending_single_display_mode) {
-          DD_DATA.set_pending_single_display_mode(std::pair {target.device_id, *preferred});
+        if (mode == stream_mode_e::secondary && hint_resolution && DD_DATA.set_pending_single_display_mode) {
+          DD_DATA.set_pending_single_display_mode(std::pair {target.device_id, *hint_resolution});
+          clear_hint_guard.active = true;
         }
         if (settings_iface.applySettings(config) != SettingsManagerInterface::ApplyResult::Ok) {
           return false;
@@ -2319,17 +2777,44 @@ namespace display_device {
       }
 
       auto devices = settings_iface.enumAvailableDevices();
-      if (preferred && preferred != active_resolution(devices, target.device_id)) {
+      std::optional<Resolution> applied_resolution;
+      if (auto_match_virtual) {
+        std::optional<virtual_display_mode_t> live_current;
+        const auto chosen = resolve_requested_virtual_mode(target.device_id, *requested_mode, live_current);
+        const auto post_mode = live_current.or_else([&] {
+          return active_mode(devices, target.device_id);
+        });
+        if (chosen) {
+          const Resolution target_res {chosen->width, chosen->height};
+          const auto target_fps = chosen->refresh_rate > 1 ? std::optional {chosen->refresh_rate} : std::nullopt;
+          if (!post_mode || !virtual_display_modes_match(*chosen, *post_mode)) {
+            if (apply_direct_virtual_mode(settings_iface, config, target.device_id, target_res, target_fps)) {
+              applied_resolution = target_res;
+            } else {
+              BOOST_LOG(warning) << "Virtual desktop resolution " << target_res.m_width << "x" << target_res.m_height
+                                 << " is unavailable. Continuing with the Windows-selected mode.";
+            }
+            devices = settings_iface.enumAvailableDevices();
+          } else {
+            applied_resolution = target_res;
+          }
+        } else if (current.needs_activation && saved_preferred && saved_preferred != active_resolution(devices, target.device_id)) {
+          if (apply_direct_virtual_mode(settings_iface, config, target.device_id, *saved_preferred, std::nullopt)) {
+            applied_resolution = saved_preferred;
+          } else {
+            BOOST_LOG(warning) << "Virtual desktop resolution is unavailable. Continuing with the Windows-selected mode.";
+          }
+          devices = settings_iface.enumAvailableDevices();
+        }
+        if (!current.needs_activation && previous_active_mode) {
+          claim->restore_windows_virtual_display_mode = make_windows_restore(target.device_id, *previous_active_mode);
+        }
+      } else if (saved_preferred && saved_preferred != active_resolution(devices, target.device_id)) {
         // Apply the virtual display's desktop resolution directly so SettingsManager does not record
         // Windows' fallback mode (e.g. 1366x768) as an original mode to revert to when the stream ends.
-        bool mode_applied = false;
-        if (DD_DATA.apply_virtual_resolution) {
-          mode_applied = DD_DATA.apply_virtual_resolution(target.device_id, *preferred);
+        if (apply_direct_virtual_mode(settings_iface, config, target.device_id, *saved_preferred, std::nullopt)) {
+          applied_resolution = saved_preferred;
         } else {
-          config.m_resolution = preferred;
-          mode_applied = settings_iface.applySettings(config) == SettingsManagerInterface::ApplyResult::Ok;
-        }
-        if (!mode_applied) {
           BOOST_LOG(warning) << "Virtual desktop resolution is unavailable. Continuing with the Windows-selected mode.";
         }
         devices = settings_iface.enumAvailableDevices();
@@ -2353,7 +2838,10 @@ namespace display_device {
                  })) {
         return false;
       }
-      track_resolution(devices);
+      // Do not overwrite virtual_display_resolutions.json when auto-adapting an already-active MttVDD.
+      if (!(auto_match_virtual && !current.needs_activation)) {
+        track_resolution(devices, applied_resolution);
+      }
       return true;
     });
     if (!applied) {
@@ -2455,12 +2943,25 @@ namespace display_device {
     DD_DATA.persistence_watch = std::dynamic_pointer_cast<watched_settings_persistence_t>(persistence);
     DD_DATA.virtual_resolution_file = resolution_file;
     DD_DATA.apply_virtual_resolution = std::move(apply_virtual_resolution);
+    DD_DATA.apply_virtual_mode = {};
+    DD_DATA.enumerate_virtual_modes = {};
     DD_DATA.set_pending_single_display_mode = {};
     if (!manager || !DD_DATA.persistence_watch) {
       return;
     }
 
     DD_DATA.sm_instance = std::make_unique<RetryScheduler<SettingsManagerInterface>>(std::move(manager));
+  }
+
+  void test_set_virtual_display_hooks(
+    std::function<std::vector<virtual_display_mode_t>(const std::string &, std::optional<virtual_display_mode_t> &)> enumerate_virtual_modes,
+    std::function<bool(const std::string &, const Resolution &, std::optional<unsigned int>)> apply_virtual_mode,
+    std::function<void(std::optional<std::pair<std::string, Resolution>>)> set_pending_single_display_mode
+  ) {
+    std::lock_guard lock {DD_DATA.mutex};
+    DD_DATA.enumerate_virtual_modes = std::move(enumerate_virtual_modes);
+    DD_DATA.apply_virtual_mode = std::move(apply_virtual_mode);
+    DD_DATA.set_pending_single_display_mode = std::move(set_pending_single_display_mode);
   }
 
   void test_set_retry_interval(const std::chrono::milliseconds interval) {
@@ -2483,6 +2984,8 @@ namespace display_device {
     DD_DATA.virtual_resolution_file.clear();
     DD_DATA.virtual_resolution.reset();
     DD_DATA.apply_virtual_resolution = {};
+    DD_DATA.apply_virtual_mode = {};
+    DD_DATA.enumerate_virtual_modes = {};
     DD_DATA.set_pending_single_display_mode = {};
     DD_DATA.test_retry_interval.reset();
   }

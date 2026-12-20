@@ -256,8 +256,19 @@ namespace platf::macos::virtual_display {
       return std::nullopt;
     }
 
-    const unsigned int even_width = static_cast<unsigned int>(width) & ~1U;
-    const unsigned int even_height = static_cast<unsigned int>(height) & ~1U;
+    double scaled_width = static_cast<double>(width);
+    double scaled_height = static_cast<double>(height);
+    if (scaled_width > static_cast<double>(MAX_VIRTUAL_WIDTH) || scaled_height > static_cast<double>(MAX_VIRTUAL_HEIGHT)) {
+      const double scale = std::min(
+        static_cast<double>(MAX_VIRTUAL_WIDTH) / scaled_width,
+        static_cast<double>(MAX_VIRTUAL_HEIGHT) / scaled_height
+      );
+      scaled_width = std::floor(scaled_width * scale);
+      scaled_height = std::floor(scaled_height * scale);
+    }
+
+    const unsigned int even_width = static_cast<unsigned int>(scaled_width) & ~1U;
+    const unsigned int even_height = static_cast<unsigned int>(scaled_height) & ~1U;
     const unsigned int clamped_refresh = refresh_rate > 0 ?
                                            std::clamp(static_cast<unsigned int>(refresh_rate), MIN_VIRTUAL_REFRESH, MAX_VIRTUAL_REFRESH) :
                                            DEFAULT_MODE.refresh_rate;

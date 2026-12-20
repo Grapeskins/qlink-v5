@@ -15,8 +15,33 @@
     </global>
     <resolutions>
         <resolution>
+            <width>1152</width>
+            <height>720</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1280</width>
+            <height>720</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
             <width>1280</width>
             <height>800</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1440</width>
+            <height>1080</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1546</width>
+            <height>1080</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>1728</width>
+            <height>1080</height>
             <refresh_rate>30</refresh_rate>
         </resolution>
         <resolution>
@@ -30,8 +55,28 @@
             <refresh_rate>30</refresh_rate>
         </resolution>
         <resolution>
+            <width>1920</width>
+            <height>1440</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
             <width>2048</width>
             <height>1536</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2266</width>
+            <height>1488</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2304</width>
+            <height>1440</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2340</width>
+            <height>1080</height>
             <refresh_rate>30</refresh_rate>
         </resolution>
         <resolution>
@@ -52,6 +97,16 @@
         <resolution>
             <width>2420</width>
             <height>1668</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2556</width>
+            <height>1180</height>
+            <refresh_rate>30</refresh_rate>
+        </resolution>
+        <resolution>
+            <width>2560</width>
+            <height>1080</height>
             <refresh_rate>30</refresh_rate>
         </resolution>
         <resolution>

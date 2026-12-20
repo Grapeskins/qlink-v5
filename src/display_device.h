@@ -168,6 +168,7 @@ namespace display_device {
     std::string_view reason;  ///< Empty for a valid target, otherwise the protocol failure reason.
     bool needs_activation {false};  ///< The target is available but not yet active in Windows.
     bool is_mttvdd {false};  ///< The target was matched to the MttVDD hardware ID.
+    std::optional<Resolution> current_resolution;  ///< Current desktop resolution when the target is active and reports valid dimensions.
   };
 
   /** @brief Find the IDs of available virtual display targets managed by SideLantern.
@@ -287,6 +288,27 @@ namespace display_device {
     std::optional<unsigned int> refresh_rate = std::nullopt
   );
 
+  /** @brief Select the exact or nearest supported virtual display mode for a client stream request.
+   *
+   * Rejects non-positive requested dimensions and rounds odd dimensions down to even pixels.
+   * Prefers an exact `(width, height)` match, otherwise falls back to same-orientation candidates
+   * at least `640x360` ranked by quantized aspect-ratio error (`< 0.03` grouped together), pixel
+   * scale error (preferring slight supersampling on ties), and refresh-rate closeness (exact, then
+   * smallest `>= req_fps`, then highest `< req_fps`).
+   *
+   * @param supported_modes Available display modes reported by the virtual display driver.
+   * @param req_w Client-requested stream width in pixels.
+   * @param req_h Client-requested stream height in pixels.
+   * @param req_fps Client-requested stream frame rate in Hz (non-positive selects the highest refresh rate).
+   * @return Best matching mode, or `std::nullopt` when inputs are invalid or no eligible mode exists.
+   */
+  [[nodiscard]] std::optional<virtual_display_mode_t> select_nearest_virtual_display_mode(
+    const std::vector<virtual_display_mode_t> &supported_modes,
+    int req_w,
+    int req_h,
+    int req_fps = 0
+  );
+
   /** @brief Compute virtual display control status from a display topology snapshot.
    * @param devices Enumerated display devices.
    * @param virtual_targets Verified virtual display device IDs.
@@ -397,6 +419,18 @@ namespace display_device {
     const std::shared_ptr<SettingsPersistenceInterface> &persistence,
     const std::filesystem::path &resolution_file = {},
     std::function<bool(const std::string &, const Resolution &)> apply_virtual_resolution = {}
+  );
+
+  /**
+   * @brief Install optional virtual display mode hooks for unit tests.
+   * @param enumerate_virtual_modes Live mode enumeration callback keyed by stable device ID.
+   * @param apply_virtual_mode Direct resolution and optional refresh-rate applier.
+   * @param set_pending_single_display_mode Optional callback receiving the atomic single-display hint.
+   */
+  void test_set_virtual_display_hooks(
+    std::function<std::vector<virtual_display_mode_t>(const std::string &, std::optional<virtual_display_mode_t> &)> enumerate_virtual_modes,
+    std::function<bool(const std::string &, const Resolution &, std::optional<unsigned int>)> apply_virtual_mode,
+    std::function<void(std::optional<std::pair<std::string, Resolution>>)> set_pending_single_display_mode = {}
   );
 
   /**

@@ -8,7 +8,7 @@ iPad 用户在选定主机后主动选择「只连主屏」「只连副屏」或
 
 ## 客户端协议
 
-使用配对后已有的 GameStream HTTPS 端口、客户端证书和服务端证书校验。`GET /sidelantern/v1/stream-modes` 返回 GameStream XML，根节点有 `status_code="200"` 和 `version="1"`。每个 `mode` 节点有 `id`、`available`（`1` 或 `0`）和 `reason`。可用时原因是空字符串。旧主机可以继续使用普通桌面串流。
+使用配对后已有的 GameStream HTTPS 端口、客户端证书和服务端证书校验。`GET /sidelantern/v1/stream-modes` 返回 GameStream XML，根节点有 `status_code="200"` 和 `version="1"`。每个 `mode` 节点有 `id`、`available`（`1` 或 `0`）、`reason` 和可选元数据 `is_virtual`（`1` 表示非加入模式下该可用目标为受管理的虚拟显示器，否则为 `0`）。当目标当前处于活动状态且上报有效桌面分辨率时，`mode` 节点额外返回 `width` 和 `height` 属性。可用时原因是空字符串。旧主机可以继续使用普通桌面串流。
 
 开始桌面串流时，iPad 选用 `/applist` 中的 `Desktop` 条目，并在现有 `/launch` 或 `/resume` 请求的参数中追加 `sidelantern_mode=primary|secondary|extend`。主机再次检查模式和显示器状态。成功时沿用现有的 RTSP 会话地址。拒绝时 `status_code` 为非 200，`sidelantern_reason` 为稳定的原因代码。发现接口只描述当前状态，串流请求本身决定是否能够开始。
 
@@ -16,7 +16,10 @@ iPad 用户在选定主机后主动选择「只连主屏」「只连副屏」或
 
 副屏模式优先使用主机明确选定的非主屏目标。没有此类配置时，通过 Windows 显示设备的硬件 ID 识别 MttVDD，自动选取唯一可用的输出。驱动已提供可用输出但输出未启用时，连接时可自动加入 Windows 扩展布局。驱动尚未提供输出时，需先在驱动控制面板启用一个。若出现多个可用虚拟输出，需在主机选定其中一个。处于镜像布局的输出需先改为独立输出。首路串流选择 `primary` 时解析当前主显示器。失败原因包括 `unknown_mode`、`primary_display_unavailable`、`secondary_display_unavailable`、`multiple_secondary_displays`、`other_displays_active`、`display_preparation_failed` 和 `unsupported_platform`。
 
-串流期间在 Windows「显示设置」修改 MttVDD 的桌面分辨率后，主机会在正常断开或退出时按虚拟屏 ID 保存。下次临时启用该屏时，主机尝试应用保存的分辨率。虚拟屏已经启用时，使用它当前的桌面分辨率。若驱动不再支持保存的分辨率，这次会话使用 Windows 选出的模式，原偏好保留到用户再次手动修改。这个偏好独立于串流画面的编码分辨率。
+当客户端以有效的请求分辨率和帧率启动由虚拟显示器承载的 `secondary` 或 `extend` 串流时，主机会自动适配虚拟显示器的桌面模式，但绝不修改物理显示器的分辨率：
+
+- **Windows（MttVDD）**：通过 `select_nearest_virtual_display_mode()` 在驱动实时枚举的模式中选择最佳匹配。优先精确匹配偶数归一化后的 `(width, height)` 并按「精确帧率 → 最小 `>= req_fps` → 最大 `< req_fps`」挑选刷新率；无精确分辨率时，在同方向且不小于 `640×360` 的候选中依次按宽高比误差（`< 0.03` 归入同一桶）、像素缩放误差（相等时偏好略微超采样）和刷新率接近度选取最接近的模式，避免回落到 `1366×768`。对于 `secondary` 与 `extend` 的已启用和未启用四种路径均适用；`secondary` 未启用或已启用切换时通过 `pending_single_display_mode` 传入目标分辨率提示以实现原子切换，再按实时枚举应用完整分辨率与可选刷新率（刷新率应用失败时优雅回退到仅改分辨率）。调整**已启用**的 MttVDD 时会在流退出时恢复原分辨率与刷新率，且不覆盖 `virtual_display_resolutions.json`；临时启用 MttVDD 时以实际应用的分辨率初始化变更观测，仅当用户在串流期间于 Windows「显示设置」手动修改分辨率时才写入 `virtual_display_resolutions.json`。未携带有效请求分辨率时，沿用已保存偏好（若存在）或当前模式。
+- **macOS（`CGVirtualDisplay`）**：`extend` 会按客户端请求模式动态创建或调整虚拟显示器。若请求尺寸超出 `3840×2160` 上限，`sanitize_requested_mode()` 会按原始宽高比等比缩放至 `3840×2160` 以内并向下对齐为偶数尺寸，而不是直接回退到 `1920×1080`。调整已启用的虚拟显示器时，同样在流结束后恢复原模式且不覆盖已保存偏好。
 
 ## 串流中的手动画质设置
 

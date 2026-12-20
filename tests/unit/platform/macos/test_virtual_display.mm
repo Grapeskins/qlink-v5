@@ -74,11 +74,18 @@ TEST(MacosVirtualDisplayTest, SanitizeRequestedModeValidatesCommonAndEdgeCases) 
   EXPECT_EQ(sanitize_requested_mode(2560, 1440, 24), (mode_t {2560, 1440, 30}));
   EXPECT_EQ(sanitize_requested_mode(2560, 1440, 144), (mode_t {2560, 1440, 120}));
 
-  // Non-positive or out-of-range dimensions are rejected.
+  // Dimensions above 3840x2160 scale down proportionally to even pixels within CGVirtualDisplay bounds.
+  EXPECT_EQ(sanitize_requested_mode(7680, 4320, 60), (mode_t {3840, 2160, 60}));
+  EXPECT_EQ(sanitize_requested_mode(5120, 2160, 60), (mode_t {3840, 1620, 60}));
+  EXPECT_EQ(sanitize_requested_mode(5120, 2880, 120), (mode_t {3840, 2160, 120}));
+  EXPECT_EQ(sanitize_requested_mode(4096, 2160, 60), (mode_t {3840, 2024, 60}));
+  EXPECT_EQ(sanitize_requested_mode(3840, 2400, 60), (mode_t {3456, 2160, 60}));
+
+  // Non-positive, undersized, or extreme-aspect dimensions that scale below minimum height are rejected.
   EXPECT_EQ(sanitize_requested_mode(0, 0, 60), std::nullopt);
   EXPECT_EQ(sanitize_requested_mode(-1920, 1080, 60), std::nullopt);
   EXPECT_EQ(sanitize_requested_mode(320, 240, 60), std::nullopt);
-  EXPECT_EQ(sanitize_requested_mode(7680, 4320, 60), std::nullopt);
+  EXPECT_EQ(sanitize_requested_mode(5000, 500, 60), std::nullopt);
 }
 
 TEST(MacosVirtualDisplayTest, ResolveExtendModePrefersClientThenSavedThenDefault) {

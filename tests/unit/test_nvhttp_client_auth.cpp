@@ -229,8 +229,9 @@ TEST_F(ClientAuthorizationTest, InterleavedHttpsRequestsUseTheirOwnPairedIdentit
   for (const auto *id : {"primary", "secondary", "extend"}) {
     EXPECT_NE(modes.find(std::string {"id=\""} + id + '"'), std::string::npos);
   }
+  EXPECT_NE(modes.find("is_virtual=\""), std::string::npos) << modes;
 #ifdef __APPLE__
-  EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\"/>"), std::string::npos);
+  EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\" is_virtual=\"0\"/>"), std::string::npos) << modes;
 #endif
   for (const auto *path : {"/launch?sidelantern_mode=invalid", "/resume?sidelantern_mode=invalid"}) {
     const auto rejected = request_mode(path).second;

@@ -12,7 +12,9 @@
 #include <condition_variable>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 // lib includes
@@ -1387,4 +1389,311 @@ TEST(VirtualDisplayControl, WindowsRuntimeApiRespectsPlatformAndStreamClaim) {
   EXPECT_EQ(result.http_status, 400);
   EXPECT_EQ(result.error, "unsupported");
 #endif
+}
+
+TEST(DisplayStreamMode, SelectStreamDisplayPopulatesCurrentResolutionAndVirtualFlag) {
+  using enum display_device::stream_mode_e;
+  auto main = active_display("main", true, 0);
+  main.m_info->m_resolution = {3840, 2160};
+  auto vdd = active_display("vdd", false, 3840);
+  vdd.m_info->m_resolution = {2560, 1440};
+
+  const display_device::EnumeratedDeviceList active_devices {main, vdd};
+  const auto primary_target = display_device::select_stream_display(primary, active_devices, "", {"vdd"});
+  EXPECT_TRUE(primary_target.reason.empty());
+  EXPECT_FALSE(primary_target.is_mttvdd);
+  EXPECT_EQ(primary_target.current_resolution, (resolution_t {3840, 2160}));
+
+  const auto extend_target = display_device::select_stream_display(extend, active_devices, "", {"vdd"});
+  EXPECT_TRUE(extend_target.reason.empty());
+  EXPECT_TRUE(extend_target.is_mttvdd);
+  EXPECT_EQ(extend_target.current_resolution, (resolution_t {2560, 1440}));
+
+  const display_device::EnumeratedDeviceList inactive_devices {main, {.m_device_id = "vdd"}};
+  const auto inactive_target = display_device::select_stream_display(extend, inactive_devices, "", {"vdd"});
+  EXPECT_TRUE(inactive_target.reason.empty());
+  EXPECT_TRUE(inactive_target.is_mttvdd);
+  EXPECT_TRUE(inactive_target.needs_activation);
+  EXPECT_FALSE(inactive_target.current_resolution.has_value());
+}
+
+TEST(VirtualDisplayControl, SelectNearestVirtualDisplayModeExactRefreshAndFallback) {
+  using mode_t = display_device::virtual_display_mode_t;
+  const std::vector<mode_t> supported {
+    {320, 240, 60},
+    {1080, 2340, 60},
+    {1080, 2400, 60},
+    {1280, 720, 60},
+    {1280, 720, 120},
+    {1920, 1080, 30},
+    {1920, 1080, 60},
+    {1920, 1080, 120},
+    {2340, 1080, 60},
+    {2400, 1080, 60},
+    {2560, 1440, 60},
+    {2560, 1440, 144},
+    {3840, 2160, 60},
+    {3840, 2160, 120},
+  };
+
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode(supported, 0, 1080, 60).has_value());
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode(supported, -1920, 1080, 60).has_value());
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode(supported, 1, 1, 60).has_value());
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode({}, 1920, 1080, 60).has_value());
+
+  // Exact match (odd dimensions normalized down to even pixels).
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1921, 1081, 60), (mode_t {1920, 1080, 60}));
+  // Refresh rate preference: exact > smallest >= req_fps > highest < req_fps; non-positive picks highest.
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1920, 1080, 90), (mode_t {1920, 1080, 120}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1920, 1080, 165), (mode_t {1920, 1080, 120}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1920, 1080, 0), (mode_t {1920, 1080, 120}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 2560, 1440, 120), (mode_t {2560, 1440, 144}));
+
+  // Aspect tolerance bucket (< 0.03): compare 2340x1080 vs 2400x1080 by pixel scale error.
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 2380, 1080, 60), (mode_t {2400, 1080, 60}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 2350, 1080, 60), (mode_t {2340, 1080, 60}));
+
+  // Non-standard 16:9 request picks nearest 16:9 mode by pixel scale instead of falling back to tiny modes.
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 2000, 1125, 60), (mode_t {1920, 1080, 60}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 3200, 1800, 60), (mode_t {3840, 2160, 60}));
+
+  // Orientation filtering picks portrait mode for portrait request and excludes < 640x360 modes.
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1080, 2400, 60), (mode_t {1080, 2400, 60}));
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode({{320, 240, 60}}, 640, 480, 60).has_value());
+
+  // Equal log-area distance (exact 0.25x vs 4.0x area) prefers supersampling over downscaling.
+  const std::vector<mode_t> tied_scale {
+    {960, 540, 60},
+    {3840, 2160, 60},
+  };
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(tied_scale, 1920, 1080, 60), (mode_t {3840, 2160, 60}));
+}
+
+TEST(DisplayStreamMode, MttvddAutoResolutionCoversActiveAndInactiveExtendAndSecondaryPaths) {
+  using enum display_device::stream_mode_e;
+  using mode_t = display_device::virtual_display_mode_t;
+  const auto settings_file = std::filesystem::current_path() / std::format("virtual-display-auto-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::string saved_pref = "{\n  \"virtual\": [2560, 1600]\n}\n";
+  auto write_pref = [&](const std::string &content) {
+    std::ofstream out {settings_file, std::ios::binary | std::ios::trunc};
+    out << content;
+  };
+  auto read_pref = [&] {
+    std::ifstream in {settings_file, std::ios::binary};
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    return buf.str();
+  };
+  auto cleanup = util::fail_guard([&] {
+    std::error_code error;
+    std::filesystem::remove(settings_file, error);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+
+  const std::vector<mode_t> live_modes {
+    {1280, 720, 60},
+    {1920, 1080, 60},
+    {1920, 1080, 120},
+    {2560, 1440, 60},
+    {2560, 1600, 60},
+    {3840, 2160, 60},
+    {3840, 2160, 120},
+  };
+
+  auto install = [&](const display_device::EnumeratedDeviceList &initial, mode_t &live_current, std::vector<std::pair<resolution_t, std::optional<unsigned int>>> &applied_modes, std::vector<std::optional<std::pair<std::string, resolution_t>>> &hints) {
+    display_device::test_reset_display_device();
+    const auto persistence = display_device::test_make_watched_persistence();
+    auto manager = std::make_unique<redock_settings_manager_t>(persistence);
+    auto *manager_ptr = manager.get();
+    manager_ptr->set_devices(initial);
+    manager_ptr->set_keep_pending(false);
+    display_device::test_install_settings_manager(std::move(manager), persistence, settings_file);
+    display_device::test_set_virtual_display_hooks(
+      [&live_current, &live_modes](const std::string &, std::optional<mode_t> &current_out) {
+        current_out = live_current;
+        return live_modes;
+      },
+      [manager_ptr, &live_current, &applied_modes](const std::string &device_id, const resolution_t &res, std::optional<unsigned int> fps) {
+        applied_modes.emplace_back(res, fps);
+        live_current = {res.m_width, res.m_height, fps.value_or(live_current.refresh_rate)};
+        return manager_ptr->apply_virtual_resolution_direct(device_id, res);
+      },
+      [&hints](std::optional<std::pair<std::string, resolution_t>> hint) {
+        hints.push_back(std::move(hint));
+      }
+    );
+    return manager_ptr;
+  };
+
+  // Path 1: secondary + inactive MttVDD passes resolution hint, applies nearest 4K mode, detaches on exit, preserves saved pref unless user changes mode.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    const display_device::EnumeratedDeviceList initial {main, {.m_device_id = "virtual"}};
+    mode_t live_current {1366, 768, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    auto *manager_ptr = install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {3840, 2160, 60});
+    ASSERT_TRUE(claim);
+    ASSERT_FALSE(hints.empty());
+    ASSERT_TRUE(hints.front().has_value());
+    EXPECT_EQ(hints.front()->second, (resolution_t {3840, 2160}));
+    EXPECT_FALSE(hints.back().has_value());
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[0].second, 60U);
+    EXPECT_EQ(manager_ptr->resolution_apply_count(), 0);
+
+    claim.reset();
+    EXPECT_EQ(display_device::enumerate_devices(), initial);
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Path 1b: temporarily activated MttVDD records virtual_display_resolutions.json ONLY when user manually changes resolution mid-stream.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    const display_device::EnumeratedDeviceList initial {main, {.m_device_id = "virtual"}};
+    mode_t live_current {1366, 768, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    auto *manager_ptr = install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {1280, 720, 60});
+    ASSERT_TRUE(claim);
+    auto active = display_device::enumerate_devices();
+    ASSERT_TRUE(active[1].m_info);
+    active[1].m_info->m_resolution = {1920, 1080};
+    manager_ptr->set_devices(active);
+    claim.reset();
+    EXPECT_NE(read_pref().find("1920"), std::string::npos);
+  }
+
+  // Path 2: secondary + already-active MttVDD captures & restores previous resolution and refresh rate without touching saved pref.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto vdd = active_display("virtual", false, 1920);
+    vdd.m_info->m_resolution = {1920, 1080};
+    vdd.m_info->m_refresh_rate = rational_t {60, 1};
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    mode_t live_current {1920, 1080, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {3840, 2160, 120});
+    ASSERT_TRUE(claim);
+    ASSERT_FALSE(hints.empty());
+    ASSERT_TRUE(hints.front().has_value());
+    EXPECT_EQ(hints.front()->second, (resolution_t {3840, 2160}));
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[0].second, 120U);
+
+    claim.reset();
+    ASSERT_EQ(applied_modes.size(), 2U);
+    EXPECT_EQ(applied_modes[1].first, (resolution_t {1920, 1080}));
+    EXPECT_EQ(applied_modes[1].second, 60U);
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Path 3: extend + already-active MttVDD resizes in place without touching Primary, restores resolution & refresh rate on exit, preserves saved pref.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {2560, 1440};
+    auto vdd = active_display("virtual", false, 2560);
+    vdd.m_info->m_resolution = {1920, 1080};
+    vdd.m_info->m_refresh_rate = rational_t {60, 1};
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    mode_t live_current {1920, 1080, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {1920, 1080, 120});
+    ASSERT_TRUE(claim);
+    EXPECT_TRUE(hints.empty());
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {1920, 1080}));
+    EXPECT_EQ(applied_modes[0].second, 120U);
+    EXPECT_EQ(display_device::enumerate_devices().front(), main);
+
+    claim.reset();
+    ASSERT_EQ(applied_modes.size(), 2U);
+    EXPECT_EQ(applied_modes[1].first, (resolution_t {1920, 1080}));
+    EXPECT_EQ(applied_modes[1].second, 60U);
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Path 4: extend + inactive MttVDD prefers client requested_mode, falls back to saved pref when requested_mode is absent, and detaches on exit.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    const display_device::EnumeratedDeviceList initial {main, {.m_device_id = "virtual"}};
+    mode_t live_current {1366, 768, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {3840, 2160, 60});
+    ASSERT_TRUE(claim);
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[0].second, 60U);
+    claim.reset();
+    EXPECT_EQ(display_device::enumerate_devices(), initial);
+    EXPECT_EQ(read_pref(), saved_pref);
+
+    applied_modes.clear();
+    live_current = {1366, 768, 60};
+    claim = display_device::prepare_stream_display(extend, target, std::nullopt);
+    ASSERT_TRUE(claim);
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {2560, 1600}));
+    claim.reset();
+    EXPECT_EQ(display_device::enumerate_devices(), initial);
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Safety invariant: physical displays are never auto-resized or given resolution hints.
+  {
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto physical = active_display("physical", false, 1920);
+    physical.m_info->m_resolution = {2560, 1440};
+    const display_device::EnumeratedDeviceList initial {main, physical};
+    mode_t live_current {2560, 1440, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    auto *manager_ptr = install(initial, live_current, applied_modes, hints);
+
+    const auto extend_physical = display_device::select_stream_display(extend, initial, "physical", {"virtual"});
+    ASSERT_FALSE(extend_physical.is_mttvdd);
+    auto claim = display_device::prepare_stream_display(extend, extend_physical, display_device::stream_request_mode_t {3840, 2160, 120});
+    ASSERT_TRUE(claim);
+    EXPECT_TRUE(applied_modes.empty());
+    EXPECT_TRUE(hints.empty());
+    EXPECT_EQ(manager_ptr->resolution_apply_count(), 0);
+    claim.reset();
+
+    const auto secondary_physical = display_device::select_stream_display(secondary, initial, "physical", {"virtual"});
+    ASSERT_FALSE(secondary_physical.is_mttvdd);
+    claim = display_device::prepare_stream_display(secondary, secondary_physical, display_device::stream_request_mode_t {3840, 2160, 120});
+    ASSERT_TRUE(claim);
+    EXPECT_TRUE(applied_modes.empty());
+    EXPECT_TRUE(hints.empty());
+    EXPECT_EQ(manager_ptr->resolution_apply_count(), 0);
+    claim.reset();
+  }
 }

@@ -2403,11 +2403,18 @@ namespace nvhttp {
       root.put("<xmlattr>.clipboard_version", clipboard_sync::PROTOCOL_VERSION);
       root.put("<xmlattr>.clipboard_enabled", clipboard_enabled ? 1 : 0);
       for (const auto &[id, mode] : stream_modes) {
-        const auto reason = joining ? std::string_view {} : mode_display(mode, devices, virtual_targets).reason;
+        const auto target = joining ? display_device::stream_display_t {} : mode_display(mode, devices, virtual_targets);
+        const auto reason = target.reason;
+        const bool available = reason.empty();
         auto &item = root.add_child("mode", pt::ptree {});
         item.put("<xmlattr>.id", std::string {id});
-        item.put("<xmlattr>.available", reason.empty() ? 1 : 0);
+        item.put("<xmlattr>.available", available ? 1 : 0);
         item.put("<xmlattr>.reason", std::string {reason});
+        item.put("<xmlattr>.is_virtual", (!joining && available && target.is_mttvdd) ? 1 : 0);
+        if (!joining && available && target.current_resolution && target.current_resolution->m_width > 0 && target.current_resolution->m_height > 0) {
+          item.put("<xmlattr>.width", target.current_resolution->m_width);
+          item.put("<xmlattr>.height", target.current_resolution->m_height);
+        }
       }
       std::ostringstream data;
       pt::write_xml(data, tree);
