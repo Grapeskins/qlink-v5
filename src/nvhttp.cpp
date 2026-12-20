@@ -2358,7 +2358,7 @@ namespace nvhttp {
       ticket.display_claim = display_device::prepare_stream_display(
         *request.mode,
         request.display,
-        display_device::stream_request_mode_t {ticket.width, ticket.height, ticket.fps}
+        display_device::stream_request_mode_t {ticket.width, ticket.height, ticket.fps, ticket.enable_hdr}
       );
       const auto capture_output = ticket.display_claim ? display_device::map_output_name(request.display.device_id) : std::string {};
       if (capture_output.empty() || video::probe_encoders(capture_output)) {

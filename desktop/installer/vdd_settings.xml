@@ -152,7 +152,7 @@
     </logging>
     <colour>
         <SDR10bit>false</SDR10bit>
-        <HDRPlus>false</HDRPlus>
+        <HDRPlus>true</HDRPlus>
         <ColourFormat>RGB</ColourFormat>
     </colour>
     <cursor>

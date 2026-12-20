@@ -190,11 +190,12 @@ namespace display_device {
    */
   [[nodiscard]] stream_display_t select_stream_display(stream_mode_e mode, const EnumeratedDeviceList &devices, std::string_view configured_output, const StringSet &virtual_targets = {});
 
-  /** @brief Client-requested stream geometry used when sizing temporary virtual displays. */
+  /** @brief Client-requested stream geometry and HDR preference used when configuring temporary virtual displays. */
   struct stream_request_mode_t {
     int width {0};  ///< Client-requested stream width in pixels.
     int height {0};  ///< Client-requested stream height in pixels.
     int fps {0};  ///< Client-requested stream frame rate in Hz.
+    std::optional<bool> enable_hdr;  ///< Optional client HDR request (`true` = HDR, `false` = SDR, `std::nullopt` = leave unchanged).
   };
 
   /** @brief Claim the capture source and apply any temporary display changes required by the mode.
@@ -431,6 +432,16 @@ namespace display_device {
     std::function<std::vector<virtual_display_mode_t>(const std::string &, std::optional<virtual_display_mode_t> &)> enumerate_virtual_modes,
     std::function<bool(const std::string &, const Resolution &, std::optional<unsigned int>)> apply_virtual_mode,
     std::function<void(std::optional<std::pair<std::string, Resolution>>)> set_pending_single_display_mode = {}
+  );
+
+  /**
+   * @brief Install optional virtual display HDR hooks for unit tests.
+   * @param get_virtual_hdr_state Callback returning the virtual display's current HDR state.
+   * @param set_virtual_hdr_state Callback applying a requested HDR state to the virtual display.
+   */
+  void test_set_virtual_display_hdr_hooks(
+    std::function<std::optional<HdrState>(const std::string &)> get_virtual_hdr_state,
+    std::function<bool(const std::string &, HdrState)> set_virtual_hdr_state
   );
 
   /**

@@ -194,7 +194,7 @@ TEST(MacosVirtualDisplayTest, ExtendStreamDynamicallyMatchesClientModeAndRestore
       auto claim = display_device::prepare_stream_display(
         display_device::stream_mode_e::extend,
         target,
-        display_device::stream_request_mode_t {3440, 1440, 60}
+        display_device::stream_request_mode_t {3440, 1440, 60, std::nullopt}
       );
       ASSERT_NE(claim, nullptr);
       const auto active_id = platf::macos::virtual_display::active_display_id();
@@ -229,7 +229,7 @@ TEST(MacosVirtualDisplayTest, ExtendStreamDynamicallyMatchesClientModeAndRestore
       auto claim = display_device::prepare_stream_display(
         display_device::stream_mode_e::extend,
         target,
-        display_device::stream_request_mode_t {2560, 1600, 60}
+        display_device::stream_request_mode_t {2560, 1600, 60, std::nullopt}
       );
       ASSERT_NE(claim, nullptr);
       EXPECT_EQ(platf::macos::virtual_display::active_display_id(), manual_id);
