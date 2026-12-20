@@ -216,41 +216,311 @@ echo "Relocating non-system dylibs for self-contained distribution..."
 FRAMEWORKS_DIR="$ENGINE_DEST/Frameworks"
 SUNSHINE_BIN="$ENGINE_DEST/MacOS/Sunshine"
 
+HOMEBREW_LIB_DIRS=()
+if command -v brew >/dev/null 2>&1; then
+  brew_prefix="$(brew --prefix 2>/dev/null || true)"
+  if [[ -n "$brew_prefix" && -d "$brew_prefix/lib" ]]; then
+    HOMEBREW_LIB_DIRS+=("$brew_prefix/lib")
+  fi
+fi
+for candidate_brew_lib in /opt/homebrew/lib /usr/local/lib; do
+  if [[ -d "$candidate_brew_lib" ]]; then
+    already_listed=0
+    if [[ ${#HOMEBREW_LIB_DIRS[@]} -gt 0 ]]; then
+      for existing in "${HOMEBREW_LIB_DIRS[@]}"; do
+        if [[ "$existing" == "$candidate_brew_lib" ]]; then
+          already_listed=1
+          break
+        fi
+      done
+    fi
+    if [[ "$already_listed" -eq 0 ]]; then
+      HOMEBREW_LIB_DIRS+=("$candidate_brew_lib")
+    fi
+  fi
+done
+
+get_macho_rpaths() {
+  local target="$1"
+  [[ -e "$target" ]] || return 0
+  otool -l "$target" | awk '
+    $1 == "cmd" && $2 == "LC_RPATH" { in_rpath = 1; next }
+    in_rpath && $1 == "path" {
+      sub(/^[[:space:]]*path[[:space:]]+/, "")
+      sub(/[[:space:]]+\(offset [0-9]+\)$/, "")
+      if ($0 != "" && !seen[$0]++) print
+      in_rpath = 0
+    }
+  '
+}
+
+get_macho_ids() {
+  local target="$1"
+  [[ -e "$target" ]] || return 0
+  otool -D "$target" | awk '
+    /:$/ { next }
+    {
+      sub(/^[[:space:]]+/, "")
+      sub(/[[:space:]]+$/, "")
+      if ($0 != "" && !seen[$0]++) print
+    }
+  '
+}
+
+get_macho_deps() {
+  local target="$1"
+  [[ -e "$target" ]] || return 0
+  {
+    otool -D "$target"
+    printf '%s\n' "__OTOOL_DEPS_SECTION__"
+    otool -L "$target"
+  } | awk '
+    $0 == "__OTOOL_DEPS_SECTION__" { in_deps = 1; slice_key = ""; entry = 0; next }
+    !in_deps {
+      if ($0 ~ /:$/) { slice_key = $0; next }
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line != "" && slice_key != "") slice_id[slice_key] = line
+      next
+    }
+    {
+      if ($0 ~ /:$/) { slice_key = $0; entry = 0; next }
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+\(compatibility version .*$/, "", line)
+      if (line == "") next
+      entry++
+      if (entry == 1 && (slice_key in slice_id) && line == slice_id[slice_key]) next
+      if (!seen[line]++) print line
+    }
+  '
+}
+
+normalize_path() {
+  /usr/bin/python3 -c 'import os, sys; print(os.path.normpath(sys.argv[1]))' "$1"
+}
+
+realpath_file() {
+  /usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+canonical_existing_path() {
+  local p="$1"
+  local resolved
+  resolved="$(realpath_file "$p")"
+  if [[ -f "$resolved" ]]; then
+    printf '%s\n' "$resolved"
+    return 0
+  fi
+  return 1
+}
+
+resolve_existing_file() {
+  local candidate="$1"
+  local dir base
+  dir="$(dirname "$candidate")"
+  base="$(basename "$candidate")"
+  if [[ -d "$dir" && -f "$dir/$base" ]]; then
+    printf '%s/%s\n' "$(cd "$dir" && pwd)" "$base"
+    return 0
+  fi
+  return 1
+}
+
+path_is_within() {
+  local path="$1"
+  local root="$2"
+  [[ "$path" == "$root" || "$path" == "$root/"* ]]
+}
+
+expand_rpath_dir() {
+  local entry="$1"
+  local loader_dir="$2"
+  local exec_dir="$3"
+  case "$entry" in
+    @loader_path)
+      printf '%s\n' "$loader_dir"
+      ;;
+    @loader_path/*)
+      printf '%s/%s\n' "$loader_dir" "${entry#@loader_path/}"
+      ;;
+    @executable_path)
+      printf '%s\n' "$exec_dir"
+      ;;
+    @executable_path/*)
+      printf '%s/%s\n' "$exec_dir" "${entry#@executable_path/}"
+      ;;
+    *)
+      printf '%s\n' "$entry"
+      ;;
+  esac
+}
+
+resolve_dep_source() {
+  local dep="$1"
+  local source_target="$2"
+  local source_exec_dir="$3"
+  local inherited_rpaths="${4:-}"
+  local source_dir source_real_dir
+  source_dir="$(cd "$(dirname "$source_target")" && pwd)"
+  source_real_dir="$(dirname "$(realpath_file "$source_target")")"
+
+  local resolved=""
+  case "$dep" in
+    @rpath/*)
+      local rel="${dep#@rpath/}"
+      local base_rel
+      base_rel="$(basename "$rel")"
+      local rpath expanded
+      while IFS= read -r rpath; do
+        [[ -z "$rpath" ]] && continue
+        expanded="$(expand_rpath_dir "$rpath" "$source_dir" "$source_exec_dir")"
+        if resolved="$(resolve_existing_file "$expanded/$rel")"; then
+          printf '%s\n' "$resolved"
+          return 0
+        fi
+        if [[ "$source_real_dir" != "$source_dir" ]]; then
+          expanded="$(expand_rpath_dir "$rpath" "$source_real_dir" "$source_exec_dir")"
+          if resolved="$(resolve_existing_file "$expanded/$rel")"; then
+            printf '%s\n' "$resolved"
+            return 0
+          fi
+        fi
+      done < <(
+        get_macho_rpaths "$source_target"
+        if [[ -n "$inherited_rpaths" ]]; then
+          printf '%s\n' "$inherited_rpaths"
+        fi
+      )
+
+      if resolved="$(resolve_existing_file "$source_dir/$rel")"; then
+        printf '%s\n' "$resolved"
+        return 0
+      fi
+      if [[ "$source_real_dir" != "$source_dir" ]]; then
+        if resolved="$(resolve_existing_file "$source_real_dir/$rel")"; then
+          printf '%s\n' "$resolved"
+          return 0
+        fi
+      fi
+      if [[ ${#HOMEBREW_LIB_DIRS[@]} -gt 0 ]]; then
+        local lib_dir
+        for lib_dir in "${HOMEBREW_LIB_DIRS[@]}"; do
+          if resolved="$(resolve_existing_file "$lib_dir/$rel")"; then
+            printf '%s\n' "$resolved"
+            return 0
+          fi
+          if [[ "$base_rel" != "$rel" ]]; then
+            if resolved="$(resolve_existing_file "$lib_dir/$base_rel")"; then
+              printf '%s\n' "$resolved"
+              return 0
+            fi
+          fi
+        done
+      fi
+      return 1
+      ;;
+    @loader_path/*)
+      local rel="${dep#@loader_path/}"
+      local base_rel
+      base_rel="$(basename "$rel")"
+      if resolved="$(resolve_existing_file "$source_dir/$rel")"; then
+        printf '%s\n' "$resolved"
+        return 0
+      fi
+      if [[ "$source_real_dir" != "$source_dir" ]]; then
+        if resolved="$(resolve_existing_file "$source_real_dir/$rel")"; then
+          printf '%s\n' "$resolved"
+          return 0
+        fi
+      fi
+      if [[ "$rel" == ../lib/* && ${#HOMEBREW_LIB_DIRS[@]} -gt 0 ]]; then
+        local lib_dir
+        for lib_dir in "${HOMEBREW_LIB_DIRS[@]}"; do
+          if resolved="$(resolve_existing_file "$lib_dir/$base_rel")"; then
+            printf '%s\n' "$resolved"
+            return 0
+          fi
+        done
+      fi
+      return 1
+      ;;
+    @executable_path/*)
+      local rel="${dep#@executable_path/}"
+      if resolved="$(resolve_existing_file "$source_exec_dir/$rel")"; then
+        printf '%s\n' "$resolved"
+        return 0
+      fi
+      return 1
+      ;;
+    *)
+      if resolved="$(resolve_existing_file "$dep")"; then
+        printf '%s\n' "$resolved"
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+}
+
 relocate_target() {
   local target="$1"
   local loader_prefix="$2"
   local frameworks_dir="${3:-$FRAMEWORKS_DIR}"
-  local target_dir
-  target_dir="$(cd "$(dirname "$target")" && pwd)"
+  local source_target="${4:-$target}"
+  local source_exec_dir="${5:-$(cd "$(dirname "$source_target")" && pwd)}"
+  local inherited_rpaths="${6:-}"
+
+  local source_dir source_real_dir
+  source_dir="$(cd "$(dirname "$source_target")" && pwd)"
+  source_real_dir="$(dirname "$(realpath_file "$source_target")")"
+
+  local next_inherited_rpaths="$inherited_rpaths"
+  local rpath expanded_rp
+  while IFS= read -r rpath; do
+    [[ -z "$rpath" ]] && continue
+    expanded_rp="$(expand_rpath_dir "$rpath" "$source_dir" "$source_exec_dir")"
+    if [[ -n "$next_inherited_rpaths" ]]; then
+      if ! printf '%s\n' "$next_inherited_rpaths" | grep -Fxq -- "$expanded_rp"; then
+        next_inherited_rpaths+=$'\n'"$expanded_rp"
+      fi
+    else
+      next_inherited_rpaths="$expanded_rp"
+    fi
+    if [[ "$source_real_dir" != "$source_dir" ]]; then
+      expanded_rp="$(expand_rpath_dir "$rpath" "$source_real_dir" "$source_exec_dir")"
+      if ! printf '%s\n' "$next_inherited_rpaths" | grep -Fxq -- "$expanded_rp"; then
+        next_inherited_rpaths+=$'\n'"$expanded_rp"
+      fi
+    fi
+  done < <(get_macho_rpaths "$source_target")
 
   local -a deps=()
   local dep
   while IFS= read -r dep; do
     [[ -n "$dep" ]] && deps+=("$dep")
-  done < <(otool -L "$target" | tail -n +2 | awk '{print $1}')
+  done < <(get_macho_deps "$target")
+
+  [[ ${#deps[@]} -eq 0 ]] && return 0
 
   for dep in "${deps[@]}"; do
     case "$dep" in
-      /System/*|/usr/lib/*|@executable_path/*|@rpath/*)
-        continue
-        ;;
-      @loader_path/*)
-        local rel="${dep#@loader_path/}"
-        if [[ -f "$target_dir/$rel" ]]; then
-          continue
-        fi
-        local base_rel
-        base_rel="$(basename "$rel")"
-        if [[ -f "$frameworks_dir/$base_rel" ]]; then
-          chmod u+w "$target"
-          install_name_tool -change "$dep" "${loader_prefix}/$base_rel" "$target"
-        fi
+      /System/*|/usr/lib/*)
         continue
         ;;
     esac
 
-    if [[ ! -f "$dep" ]]; then
-      echo "Unresolvable non-system dependency referenced by $target: $dep" >&2
+    local resolved=""
+    if ! resolved="$(resolve_dep_source "$dep" "$source_target" "$source_exec_dir" "$inherited_rpaths")"; then
+      echo "Unresolvable non-system dependency referenced by $target (source: $source_target): $dep" >&2
+      echo "  Searched source dir: $source_dir (real: $source_real_dir)" >&2
+      if [[ -n "$next_inherited_rpaths" ]]; then
+        echo "  Searched rpaths: $(printf '%s' "$next_inherited_rpaths" | tr '\n' ' ')" >&2
+      fi
+      if [[ ${#HOMEBREW_LIB_DIRS[@]} -gt 0 ]]; then
+        echo "  Searched Homebrew lib dirs: ${HOMEBREW_LIB_DIRS[*]}" >&2
+      fi
       exit 1
     fi
 
@@ -258,19 +528,23 @@ relocate_target() {
     base="$(basename "$dep")"
     local copied="$frameworks_dir/$base"
     if [[ ! -f "$copied" ]]; then
-      cp -L "$dep" "$copied"
+      cp -L "$resolved" "$copied"
       chmod 755 "$copied"
       install_name_tool -id "@loader_path/$base" "$copied"
-      relocate_target "$copied" "@loader_path" "$frameworks_dir"
+      relocate_target "$copied" "@loader_path" "$frameworks_dir" "$resolved" "$source_exec_dir" "$next_inherited_rpaths"
     fi
-    chmod u+w "$target"
-    install_name_tool -change "$dep" "${loader_prefix}/$base" "$target"
+
+    local new_dep="${loader_prefix}/$base"
+    if [[ "$dep" != "$new_dep" ]]; then
+      chmod u+w "$target"
+      install_name_tool -change "$dep" "$new_dep" "$target"
+    fi
   done
 }
 
-relocate_target "$SUNSHINE_BIN" "@loader_path/../Frameworks" "$FRAMEWORKS_DIR"
-relocate_target "$ENGINE_DEST/MacOS/side-lantern-tsnet" "@loader_path/../Frameworks" "$FRAMEWORKS_DIR"
-relocate_target "$ENGINE_DEST/MacOS/side-lantern-easytier" "@loader_path/../Frameworks" "$FRAMEWORKS_DIR"
+relocate_target "$SUNSHINE_BIN" "@loader_path/../Frameworks" "$FRAMEWORKS_DIR" "$ENGINE_APP/Contents/MacOS/Sunshine"
+relocate_target "$ENGINE_DEST/MacOS/side-lantern-tsnet" "@loader_path/../Frameworks" "$FRAMEWORKS_DIR" "$TSNET_BIN"
+relocate_target "$ENGINE_DEST/MacOS/side-lantern-easytier" "@loader_path/../Frameworks" "$FRAMEWORKS_DIR" "$EASYTIER_BIN"
 
 PLAYER_DEST="$APP_BUNDLE/Contents/Resources/player"
 PLAYER_FRAMEWORKS_DIR="$PLAYER_DEST/Frameworks"
@@ -280,73 +554,207 @@ if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then
   mkdir -p "$PLAYER_FRAMEWORKS_DIR"
   cp "$PLAYER_BIN" "$PLAYER_BIN_DEST"
   chmod +x "$PLAYER_BIN_DEST"
-  relocate_target "$PLAYER_BIN_DEST" "@loader_path/Frameworks" "$PLAYER_FRAMEWORKS_DIR"
+  relocate_target "$PLAYER_BIN_DEST" "@loader_path/Frameworks" "$PLAYER_FRAMEWORKS_DIR" "$PLAYER_BIN"
 fi
 
-strip_homebrew_rpaths() {
+strip_stale_rpaths() {
   local target="$1"
+  local bundle_root="$2"
+  local exec_dir="$3"
   [[ -e "$target" ]] || return 0
+  local bundle_real exec_real binary_dir
+  bundle_real="$(cd "$bundle_root" && pwd -P)"
+  exec_real="$(cd "$exec_dir" && pwd -P)"
+  binary_dir="$(cd "$(dirname "$target")" && pwd -P)"
+
   local -a rpaths=()
   local rpath
   while IFS= read -r rpath; do
     [[ -n "$rpath" ]] && rpaths+=("$rpath")
-  done < <(otool -l "$target" | awk '
-    $1 == "cmd" && $2 == "LC_RPATH" { in_rpath = 1; next }
-    in_rpath && $1 == "path" {
-      sub(/^[[:space:]]*path[[:space:]]+/, "")
-      sub(/[[:space:]]+\(offset [0-9]+\)$/, "")
-      print
-      in_rpath = 0
-    }
-  ')
+  done < <(get_macho_rpaths "$target")
   [[ ${#rpaths[@]} -eq 0 ]] && return 0
+
   for rpath in "${rpaths[@]}"; do
+    local should_delete=0
     case "$rpath" in
       /opt/homebrew/*|/usr/local/opt/*|/usr/local/Cellar/*|/usr/local/lib|/usr/local/lib/*)
-        chmod u+w "$target"
-        install_name_tool -delete_rpath "$rpath" "$target"
+        should_delete=1
+        ;;
+      @loader_path/../lib|@loader_path/../lib/*)
+        should_delete=1
+        ;;
+      @loader_path|@loader_path/*|@executable_path|@executable_path/*)
+        local expanded_rp normalized_rp
+        expanded_rp="$(expand_rpath_dir "$rpath" "$binary_dir" "$exec_real")"
+        normalized_rp="$(normalize_path "$expanded_rp")"
+        if ! path_is_within "$normalized_rp" "$bundle_real"; then
+          should_delete=1
+        fi
+        ;;
+      /*)
+        should_delete=1
         ;;
     esac
+    if [[ "$should_delete" -eq 1 ]]; then
+      chmod u+w "$target"
+      install_name_tool -delete_rpath "$rpath" "$target"
+    fi
   done
 }
 
-verify_relocated_list=("$SUNSHINE_BIN" "$ENGINE_DEST/MacOS/side-lantern-tsnet" "$ENGINE_DEST/MacOS/side-lantern-easytier" "$FRAMEWORKS_DIR"/*.dylib)
-if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then
-  verify_relocated_list+=("$PLAYER_BIN_DEST" "$PLAYER_FRAMEWORKS_DIR"/*.dylib)
-fi
+verify_bundle_macho() {
+  local bundle_label="$1"
+  local bundle_root="$2"
+  local exec_dir="$3"
+  shift 3
+  local bundle_real exec_real
+  bundle_real="$(cd "$bundle_root" && pwd -P)"
+  exec_real="$(cd "$exec_dir" && pwd -P)"
 
-for binary in "${verify_relocated_list[@]}"; do
-  [[ -e "$binary" ]] || continue
-  strip_homebrew_rpaths "$binary"
-  while IFS= read -r dep; do
-    [[ -z "$dep" ]] && continue
-    case "$dep" in
-      /System/*|/usr/lib/*|@loader_path/*|@executable_path/*|@rpath/*)
-        ;;
-      *)
-        echo "Error: $binary still links non-relocated library: $dep" >&2
-        exit 1
-        ;;
-    esac
-  done < <(otool -L "$binary" | tail -n +2 | awk '{print $1}')
-  while IFS= read -r rpath; do
-    [[ -z "$rpath" ]] && continue
-    case "$rpath" in
-      /opt/homebrew/*|/usr/local/opt/*|/usr/local/Cellar/*|/usr/local/lib|/usr/local/lib/*)
-        echo "Error: $binary still carries Homebrew LC_RPATH: $rpath" >&2
-        exit 1
-        ;;
-    esac
-  done < <(otool -l "$binary" | awk '
-    $1 == "cmd" && $2 == "LC_RPATH" { in_rpath = 1; next }
-    in_rpath && $1 == "path" {
-      sub(/^[[:space:]]*path[[:space:]]+/, "")
-      sub(/[[:space:]]+\(offset [0-9]+\)$/, "")
-      print
-      in_rpath = 0
-    }
-  ')
+  local failures=0
+  local binary
+  for binary in "$@"; do
+    [[ -e "$binary" ]] || continue
+    local binary_dir
+    binary_dir="$(cd "$(dirname "$binary")" && pwd -P)"
+
+    if [[ "$binary" == *.dylib ]]; then
+      local expected_id id_count=0 own_id
+      expected_id="@loader_path/$(basename "$binary")"
+      while IFS= read -r own_id; do
+        [[ -z "$own_id" ]] && continue
+        id_count=$((id_count + 1))
+        if [[ "$own_id" != "$expected_id" ]]; then
+          echo "Error: [$bundle_label] $binary has unexpected LC_ID_DYLIB '$own_id' (expected '$expected_id')" >&2
+          failures=$((failures + 1))
+        fi
+      done < <(get_macho_ids "$binary")
+      if (( id_count == 0 )); then
+        echo "Error: [$bundle_label] $binary is missing LC_ID_DYLIB (expected '$expected_id')" >&2
+        failures=$((failures + 1))
+      fi
+    fi
+
+    local -a bin_rpaths=()
+    local rpath
+    while IFS= read -r rpath; do
+      [[ -z "$rpath" ]] && continue
+      bin_rpaths+=("$rpath")
+      case "$rpath" in
+        /opt/homebrew/*|/usr/local/opt/*|/usr/local/Cellar/*|/usr/local/lib|/usr/local/lib/*)
+          echo "Error: [$bundle_label] $binary still carries Homebrew LC_RPATH: $rpath" >&2
+          failures=$((failures + 1))
+          ;;
+        @loader_path/../lib|@loader_path/../lib/*)
+          echo "Error: [$bundle_label] $binary still carries non-bundle LC_RPATH: $rpath" >&2
+          failures=$((failures + 1))
+          ;;
+        @loader_path|@loader_path/*|@executable_path|@executable_path/*)
+          local expanded_rp normalized_rp
+          expanded_rp="$(expand_rpath_dir "$rpath" "$binary_dir" "$exec_real")"
+          normalized_rp="$(normalize_path "$expanded_rp")"
+          if ! path_is_within "$normalized_rp" "$bundle_real"; then
+            echo "Error: [$bundle_label] $binary has LC_RPATH escaping bundle root ($rpath -> $normalized_rp)" >&2
+            failures=$((failures + 1))
+          fi
+          ;;
+        /*)
+          echo "Error: [$bundle_label] $binary carries absolute LC_RPATH: $rpath" >&2
+          failures=$((failures + 1))
+          ;;
+        *)
+          echo "Error: [$bundle_label] $binary has unsupported LC_RPATH: $rpath" >&2
+          failures=$((failures + 1))
+          ;;
+      esac
+    done < <(get_macho_rpaths "$binary")
+
+    local dep
+    while IFS= read -r dep; do
+      [[ -z "$dep" ]] && continue
+      case "$dep" in
+        /System/*|/usr/lib/*)
+          continue
+          ;;
+        @loader_path/*)
+          local rel="${dep#@loader_path/}"
+          local candidate resolved_real=""
+          candidate="$(normalize_path "$binary_dir/$rel")"
+          if ! resolved_real="$(canonical_existing_path "$candidate")"; then
+            echo "Error: [$bundle_label] $binary references missing library: $dep (expected at $candidate)" >&2
+            failures=$((failures + 1))
+          elif ! path_is_within "$resolved_real" "$bundle_real"; then
+            echo "Error: [$bundle_label] $binary references library outside bundle root: $dep -> $resolved_real" >&2
+            failures=$((failures + 1))
+          fi
+          ;;
+        @executable_path/*)
+          local rel="${dep#@executable_path/}"
+          local candidate resolved_real=""
+          candidate="$(normalize_path "$exec_real/$rel")"
+          if ! resolved_real="$(canonical_existing_path "$candidate")"; then
+            echo "Error: [$bundle_label] $binary references missing library: $dep (expected at $candidate)" >&2
+            failures=$((failures + 1))
+          elif ! path_is_within "$resolved_real" "$bundle_real"; then
+            echo "Error: [$bundle_label] $binary references library outside bundle root: $dep -> $resolved_real" >&2
+            failures=$((failures + 1))
+          fi
+          ;;
+        @rpath/*)
+          local rel="${dep#@rpath/}"
+          local found_rpath=0
+          if [[ ${#bin_rpaths[@]} -gt 0 ]]; then
+            local rp expanded_rp candidate resolved_real
+            for rp in "${bin_rpaths[@]}"; do
+              expanded_rp="$(expand_rpath_dir "$rp" "$binary_dir" "$exec_real")"
+              candidate="$(normalize_path "$expanded_rp/$rel")"
+              if resolved_real="$(canonical_existing_path "$candidate")" && path_is_within "$resolved_real" "$bundle_real"; then
+                found_rpath=1
+                break
+              fi
+            done
+          fi
+          if [[ "$found_rpath" -eq 0 ]]; then
+            echo "Error: [$bundle_label] $binary still references unresolvable @rpath library: $dep" >&2
+            failures=$((failures + 1))
+          fi
+          ;;
+        *)
+          echo "Error: [$bundle_label] $binary still links non-relocated library: $dep" >&2
+          failures=$((failures + 1))
+          ;;
+      esac
+    done < <(get_macho_deps "$binary")
+  done
+
+  if (( failures > 0 )); then
+    echo "Error: [$bundle_label] $failures Mach-O relocation verification failure(s) detected." >&2
+    exit 1
+  fi
+  echo "Verified [$bundle_label] Mach-O dependencies and LC_RPATHs ($# target(s))."
+}
+
+shopt -s nullglob
+engine_relocated_list=("$SUNSHINE_BIN" "$ENGINE_DEST/MacOS/side-lantern-tsnet" "$ENGINE_DEST/MacOS/side-lantern-easytier" "$FRAMEWORKS_DIR"/*.dylib)
+player_relocated_list=()
+if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then
+  player_relocated_list=("$PLAYER_BIN_DEST" "$PLAYER_FRAMEWORKS_DIR"/*.dylib)
+fi
+shopt -u nullglob
+
+for binary in "${engine_relocated_list[@]}"; do
+  strip_stale_rpaths "$binary" "$ENGINE_DEST" "$ENGINE_DEST/MacOS"
 done
+verify_bundle_macho "engine" "$ENGINE_DEST" "$ENGINE_DEST/MacOS" "${engine_relocated_list[@]}"
+
+verify_relocated_list=("${engine_relocated_list[@]}")
+if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then
+  for binary in "${player_relocated_list[@]}"; do
+    strip_stale_rpaths "$binary" "$PLAYER_DEST" "$PLAYER_DEST"
+  done
+  verify_bundle_macho "player" "$PLAYER_DEST" "$PLAYER_DEST" "${player_relocated_list[@]}"
+  verify_relocated_list+=("${player_relocated_list[@]}")
+fi
 
 version_gt() {
   local lhs="$1"
@@ -564,6 +972,15 @@ fi
 
 codesign_item "$APP_BUNDLE" "$SCRIPT_DIR/entitlements.plist"
 codesign --verify --deep --strict "$APP_BUNDLE"
+if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then
+  echo "Smoke-checking bundled sidelantern-player dynamic linking..."
+  player_smoke_output=""
+  if ! player_smoke_output="$(env -u DYLD_LIBRARY_PATH -u DYLD_FALLBACK_LIBRARY_PATH -u DYLD_INSERT_LIBRARIES -u DYLD_FRAMEWORK_PATH "$PLAYER_BIN_DEST" --help 2>&1)"; then
+    echo "Error: Bundled sidelantern-player failed smoke check (--help):" >&2
+    printf '%s\n' "$player_smoke_output" >&2
+    exit 1
+  fi
+fi
 touch "$APP_BUNDLE"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 
