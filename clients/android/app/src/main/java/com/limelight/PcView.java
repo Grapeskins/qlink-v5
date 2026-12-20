@@ -606,6 +606,24 @@ public class PcView extends Activity {
         TvFocusHelper.setFocusKey(moreBtn, "btn:more");
         availableFocusKeys.add("btn:more");
         moreBtn.setOnClickListener(v -> {
+            if (UiHelper.isTelevision(PcView.this)) {
+                String[] options = new String[]{
+                        getString(R.string.sl_devices_add),
+                        getString(R.string.sl_app_settings_title)
+                };
+                new AlertDialog.Builder(PcView.this)
+                        .setTitle(R.string.sl_more)
+                        .setItems(options, (d, which) -> {
+                            if (which == 0) {
+                                startActivity(new Intent(PcView.this, AddComputerManually.class));
+                            } else if (which == 1) {
+                                startActivity(new Intent(PcView.this, AppSettingsActivity.class));
+                            }
+                        })
+                        .setNegativeButton(R.string.sl_cancel, null)
+                        .show();
+                return;
+            }
             android.widget.PopupMenu popup = new android.widget.PopupMenu(PcView.this, v);
             popup.getMenu().add(0, 1, 0, R.string.sl_devices_add);
             popup.getMenu().add(0, 2, 1, R.string.sl_app_settings_title);

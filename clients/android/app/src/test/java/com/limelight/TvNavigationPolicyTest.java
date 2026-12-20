@@ -4,6 +4,7 @@ import android.graphics.Color;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 
+import com.limelight.preferences.StreamSettings;
 import com.limelight.ui.SideLanternTheme;
 import com.limelight.ui.StreamSidebarOverlay;
 import com.limelight.ui.TvFocusHelper;
@@ -11,15 +12,26 @@ import com.limelight.ui.TvFocusHelper.NonTouchSeekBarCommitter;
 import com.limelight.ui.TvFocusHelper.TvKeyAction;
 
 import org.junit.Test;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.NodeList;
 
+import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import javax.xml.parsers.DocumentBuilderFactory;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -341,6 +353,74 @@ public class TvNavigationPolicyTest {
 
         // Touch mode on phones: never force focus promotion
         assertFalse(TvFocusHelper.shouldPromoteInitialFocus(false, true, false, false));
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. StreamSettings preferences.xml dependency integrity on Android TV
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void streamSettingsPreferencesLeaveNoOrphanedDependenciesOnRealAndroidTv() throws Exception {
+        File prefsFile = new File("src/main/res/xml/preferences.xml");
+        if (!prefsFile.isFile()) {
+            prefsFile = new File("app/src/main/res/xml/preferences.xml");
+        }
+        assertTrue("preferences.xml must exist for dependency verification", prefsFile.isFile());
+
+        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        factory.setNamespaceAware(true);
+        Document doc = factory.newDocumentBuilder().parse(prefsFile);
+        final String androidNs = "http://schemas.android.com/apk/res/android";
+
+        Set<String> allKeys = new HashSet<>();
+        Map<String, String> dependencyByKey = new HashMap<>();
+
+        NodeList elements = doc.getElementsByTagName("*");
+        for (int i = 0; i < elements.getLength(); i++) {
+            Element el = (Element) elements.item(i);
+            String key = el.getAttributeNS(androidNs, "key");
+            String dep = el.getAttributeNS(androidNs, "dependency");
+            if (key != null && !key.isEmpty()) {
+                allKeys.add(key);
+            }
+            if (dep != null && !dep.isEmpty()) {
+                assertFalse("Preference <" + el.getTagName() + "> with android:dependency=\"" + dep
+                        + "\" must declare an explicit android:key so StreamSettings can remove it cleanly",
+                        key == null || key.isEmpty());
+                dependencyByKey.put(key, dep);
+            }
+        }
+
+        // Every declared dependency must exist in preferences.xml
+        for (Map.Entry<String, String> entry : dependencyByKey.entrySet()) {
+            assertTrue("Missing dependency target " + entry.getValue() + " for " + entry.getKey(),
+                    allKeys.contains(entry.getValue()));
+        }
+
+        // Simulate a real Android TV (no touchscreen, no vibrator, no USB host, no accel/gyro, no PiP, no HDR)
+        Set<String> tvRemoved = new HashSet<>(StreamSettings.NON_TOUCHSCREEN_REMOVED_KEYS);
+        tvRemoved.add("checkbox_vibrate_fallback");
+        tvRemoved.add("seekbar_vibrate_fallback_strength");
+        tvRemoved.add("checkbox_vibrate_osc");
+        tvRemoved.add("checkbox_usb_bind_all");
+        tvRemoved.add("checkbox_usb_driver");
+        tvRemoved.add("checkbox_gamepad_motion_fallback");
+        tvRemoved.add("checkbox_enable_pip");
+        tvRemoved.add("checkbox_enable_hdr");
+
+        assertTrue("NON_TOUCHSCREEN_REMOVED_KEYS must remove delete_osc_layout (ConfirmDeleteOscPreference)",
+                StreamSettings.NON_TOUCHSCREEN_REMOVED_KEYS.contains("delete_osc_layout"));
+
+        Set<String> remainingKeys = new HashSet<>(allKeys);
+        remainingKeys.removeAll(tvRemoved);
+
+        for (String remainingKey : remainingKeys) {
+            String dep = dependencyByKey.get(remainingKey);
+            if (dep != null) {
+                assertTrue("Orphaned preference dependency on Android TV: " + remainingKey
+                        + " depends on removed key " + dep, remainingKeys.contains(dep));
+            }
+        }
     }
 
     private static final class FakeScheduler implements NonTouchSeekBarCommitter.Scheduler {

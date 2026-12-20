@@ -16,6 +16,7 @@ import android.preference.ListPreference;
 import android.preference.Preference;
 import android.preference.PreferenceCategory;
 import android.preference.PreferenceFragment;
+import android.preference.PreferenceGroup;
 import android.preference.PreferenceManager;
 import android.preference.PreferenceScreen;
 import android.util.DisplayMetrics;
@@ -41,8 +42,20 @@ import android.widget.TextView;
 
 import java.lang.reflect.Method;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 
 public class StreamSettings extends Activity {
+    public static final List<String> NON_TOUCHSCREEN_REMOVED_KEYS = Collections.unmodifiableList(Arrays.asList(
+            "list_touch_mode",
+            "checkbox_show_onscreen_controls",
+            "checkbox_vibrate_osc",
+            "checkbox_only_show_L3R3",
+            "checkbox_show_guide_button",
+            "seekbar_osc_opacity",
+            "delete_osc_layout"
+    ));
+
     private PreferenceConfiguration previousPrefs;
     private int previousDisplayPixelCount;
 
@@ -51,8 +64,13 @@ public class StreamSettings extends Activity {
 
     void reloadSettings() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
-            previousDisplayPixelCount = mode.getPhysicalWidth() * mode.getPhysicalHeight();
+            Display display = getWindowManager().getDefaultDisplay();
+            if (display != null) {
+                Display.Mode mode = display.getMode();
+                if (mode != null) {
+                    previousDisplayPixelCount = mode.getPhysicalWidth() * mode.getPhysicalHeight();
+                }
+            }
         }
         getFragmentManager().beginTransaction().replace(
                 R.id.stream_settings, new SettingsFragment()
@@ -127,14 +145,15 @@ public class StreamSettings extends Activity {
         super.onConfigurationChanged(newConfig);
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            Display.Mode mode = getWindowManager().getDefaultDisplay().getMode();
+            Display display = getWindowManager().getDefaultDisplay();
+            Display.Mode mode = display != null ? display.getMode() : null;
 
             // If the display's physical pixel count has changed, we consider that it's a new display
             // and we should reload our settings (which include display-dependent values).
             //
             // NB: We aren't using displayId here because that stays the same (DEFAULT_DISPLAY) when
             // switching between screens on a foldable device.
-            if (mode.getPhysicalWidth() * mode.getPhysicalHeight() != previousDisplayPixelCount) {
+            if (mode != null && mode.getPhysicalWidth() * mode.getPhysicalHeight() != previousDisplayPixelCount) {
                 reloadSettings();
             }
         }
@@ -322,22 +341,51 @@ public class StreamSettings extends Activity {
             if (screen == null || key == null) {
                 return;
             }
+            // Remove any dependent preferences first (including keyless ones) so
+            // Preference.registerDependency() can never throw IllegalStateException.
+            removePreferencesDependentOn(screen, key);
             Preference target = findPreference(key);
-            if (target == null) {
+            if (target != null) {
+                removePreferenceFromGroup(screen, target);
+            }
+        }
+
+        private void removePreferencesDependentOn(PreferenceGroup group, String dependencyKey) {
+            if (group == null || dependencyKey == null) {
                 return;
             }
-            for (int i = 0; i < screen.getPreferenceCount(); i++) {
-                Preference p = screen.getPreference(i);
-                if (p == target) {
-                    screen.removePreference(target);
-                    return;
+            for (int i = group.getPreferenceCount() - 1; i >= 0; i--) {
+                Preference child = group.getPreference(i);
+                if (child == null) {
+                    continue;
                 }
-                if (p instanceof PreferenceCategory) {
-                    if (((PreferenceCategory) p).removePreference(target)) {
-                        return;
+                if (dependencyKey.equals(child.getDependency())) {
+                    String childKey = child.getKey();
+                    group.removePreference(child);
+                    if (childKey != null) {
+                        removePreferencesDependentOn(getPreferenceScreen(), childKey);
                     }
+                } else if (child instanceof PreferenceGroup) {
+                    removePreferencesDependentOn((PreferenceGroup) child, dependencyKey);
                 }
             }
+        }
+
+        private boolean removePreferenceFromGroup(PreferenceGroup group, Preference target) {
+            if (group == null || target == null) {
+                return false;
+            }
+            if (group.removePreference(target)) {
+                return true;
+            }
+            for (int i = 0; i < group.getPreferenceCount(); i++) {
+                Preference child = group.getPreference(i);
+                if (child instanceof PreferenceGroup
+                        && removePreferenceFromGroup((PreferenceGroup) child, target)) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         @Override
@@ -353,13 +401,12 @@ public class StreamSettings extends Activity {
             addPreferencesFromResource(R.xml.preferences);
             PreferenceScreen screen = getPreferenceScreen();
 
-            // hide on-screen controls on non touch screen devices
-            if (!getActivity().getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)) {
-                removePreferenceByKey(screen, "checkbox_show_onscreen_controls");
-                removePreferenceByKey(screen, "checkbox_vibrate_osc");
-                removePreferenceByKey(screen, "checkbox_only_show_L3R3");
-                removePreferenceByKey(screen, "checkbox_show_guide_button");
-                removePreferenceByKey(screen, "seekbar_osc_opacity");
+            // Hide touch-only & on-screen controls on non-touchscreen devices and Android TV
+            if (!getActivity().getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+                    || UiHelper.isTelevision(getActivity())) {
+                for (String key : NON_TOUCHSCREEN_REMOVED_KEYS) {
+                    removePreferenceByKey(screen, key);
+                }
             }
 
             // Hide remote desktop mouse mode on pre-Oreo (which doesn't have pointer capture)
@@ -396,13 +443,13 @@ public class StreamSettings extends Activity {
             }
 
             // Remove the vibration options if the device can't vibrate
-            if (!((Vibrator)getActivity().getSystemService(Context.VIBRATOR_SERVICE)).hasVibrator()) {
+            Vibrator vibrator = (Vibrator) getActivity().getSystemService(Context.VIBRATOR_SERVICE);
+            if (vibrator == null || !vibrator.hasVibrator()) {
                 removePreferenceByKey(screen, "checkbox_vibrate_fallback");
                 removePreferenceByKey(screen, "seekbar_vibrate_fallback_strength");
                 removePreferenceByKey(screen, "checkbox_vibrate_osc");
             }
-            else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
-                    !((Vibrator)getActivity().getSystemService(Context.VIBRATOR_SERVICE)).hasAmplitudeControl() ) {
+            else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || !vibrator.hasAmplitudeControl()) {
                 // Remove the vibration strength selector if the device doesn't have amplitude control
                 removePreferenceByKey(screen, "seekbar_vibrate_fallback_strength");
             }
@@ -491,40 +538,52 @@ public class StreamSettings extends Activity {
                 MediaCodecInfo hevcDecoder = MediaCodecHelper.findProbableSafeDecoder("video/hevc", -1);
 
                 if (avcDecoder != null) {
-                    Range<Integer> avcWidthRange = avcDecoder.getCapabilitiesForType("video/avc").getVideoCapabilities().getSupportedWidths();
+                    try {
+                        MediaCodecInfo.CodecCapabilities caps = avcDecoder.getCapabilitiesForType("video/avc");
+                        MediaCodecInfo.VideoCapabilities videoCaps = caps != null ? caps.getVideoCapabilities() : null;
+                        Range<Integer> avcWidthRange = videoCaps != null ? videoCaps.getSupportedWidths() : null;
 
-                    LimeLog.info("AVC supported width range: "+avcWidthRange.getLower()+" - "+avcWidthRange.getUpper());
+                        if (avcWidthRange != null) {
+                            LimeLog.info("AVC supported width range: " + avcWidthRange.getLower() + " - " + avcWidthRange.getUpper());
 
-                    // If 720p is not reported as supported, ignore all results from this API
-                    if (avcWidthRange.contains(1280)) {
-                        if (avcWidthRange.contains(3840) && maxSupportedResW < 3840) {
-                            maxSupportedResW = 3840;
+                            // If 720p is not reported as supported, ignore all results from this API
+                            if (avcWidthRange.contains(1280)) {
+                                if (avcWidthRange.contains(3840) && maxSupportedResW < 3840) {
+                                    maxSupportedResW = 3840;
+                                } else if (avcWidthRange.contains(1920) && maxSupportedResW < 1920) {
+                                    maxSupportedResW = 1920;
+                                } else if (maxSupportedResW < 1280) {
+                                    maxSupportedResW = 1280;
+                                }
+                            }
                         }
-                        else if (avcWidthRange.contains(1920) && maxSupportedResW < 1920) {
-                            maxSupportedResW = 1920;
-                        }
-                        else if (maxSupportedResW < 1280) {
-                            maxSupportedResW = 1280;
-                        }
+                    } catch (Exception e) {
+                        LimeLog.warning("Failed to inspect AVC decoder capabilities: " + e.getMessage());
                     }
                 }
 
                 if (hevcDecoder != null) {
-                    Range<Integer> hevcWidthRange = hevcDecoder.getCapabilitiesForType("video/hevc").getVideoCapabilities().getSupportedWidths();
+                    try {
+                        MediaCodecInfo.CodecCapabilities caps = hevcDecoder.getCapabilitiesForType("video/hevc");
+                        MediaCodecInfo.VideoCapabilities videoCaps = caps != null ? caps.getVideoCapabilities() : null;
+                        Range<Integer> hevcWidthRange = videoCaps != null ? videoCaps.getSupportedWidths() : null;
 
-                    LimeLog.info("HEVC supported width range: "+hevcWidthRange.getLower()+" - "+hevcWidthRange.getUpper());
+                        if (hevcWidthRange != null) {
+                            LimeLog.info("HEVC supported width range: " + hevcWidthRange.getLower() + " - " + hevcWidthRange.getUpper());
 
-                    // If 720p is not reported as supported, ignore all results from this API
-                    if (hevcWidthRange.contains(1280)) {
-                        if (hevcWidthRange.contains(3840) && maxSupportedResW < 3840) {
-                            maxSupportedResW = 3840;
+                            // If 720p is not reported as supported, ignore all results from this API
+                            if (hevcWidthRange.contains(1280)) {
+                                if (hevcWidthRange.contains(3840) && maxSupportedResW < 3840) {
+                                    maxSupportedResW = 3840;
+                                } else if (hevcWidthRange.contains(1920) && maxSupportedResW < 1920) {
+                                    maxSupportedResW = 1920;
+                                } else if (maxSupportedResW < 1280) {
+                                    maxSupportedResW = 1280;
+                                }
+                            }
                         }
-                        else if (hevcWidthRange.contains(1920) && maxSupportedResW < 1920) {
-                            maxSupportedResW = 1920;
-                        }
-                        else if (maxSupportedResW < 1280) {
-                            maxSupportedResW = 1280;
-                        }
+                    } catch (Exception e) {
+                        LimeLog.warning("Failed to inspect HEVC decoder capabilities: " + e.getMessage());
                     }
                 }
 
@@ -614,7 +673,7 @@ public class StreamSettings extends Activity {
 
                 // We must now ensure our display is compatible with HDR10
                 boolean foundHdr10 = false;
-                if (hdrCaps != null) {
+                if (hdrCaps != null && hdrCaps.getSupportedHdrTypes() != null) {
                     // getHdrCapabilities() returns null on Lenovo Lenovo Mirage Solo (vega), Android 8.0
                     for (int hdrType : hdrCaps.getSupportedHdrTypes()) {
                         if (hdrType == Display.HdrCapabilities.HDR_TYPE_HDR10) {
