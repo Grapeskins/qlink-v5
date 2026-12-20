@@ -435,7 +435,7 @@ public final class TvFocusHelper {
             return TvKeyAction.PASSTHROUGH_TO_STREAM;
         }
 
-        // Keep physical gamepad Select/Start and Select+Start+LB+RB quit combos intact.
+        // Keep physical gamepad Select/Start and Select+Start+LB+RB sidebar shortcut combos intact.
         if (isPhysicalGamepad) {
             return TvKeyAction.PASSTHROUGH_TO_STREAM;
         }
