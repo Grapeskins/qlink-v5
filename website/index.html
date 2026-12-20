@@ -4,16 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SideLantern — 低延迟远程桌面、游戏串流与无线副屏</title>
-  <meta name="description" content="SideLantern 是面向 Windows、macOS、iOS / iPadOS 与 Android 的一体化低延迟远程桌面、游戏串流与无线扩展副屏套件。内置远程组网，开箱即连，开源免费。">
+  <meta name="description" content="SideLantern 是面向 Windows、macOS、iOS / iPadOS 与 Android / Android TV 的一体化低延迟远程桌面、游戏串流与无线扩展副屏套件。内置远程组网，开箱即连，开源免费。">
   <meta property="og:title" content="SideLantern — 低延迟远程桌面、游戏串流与无线副屏">
-  <meta property="og:description" content="Windows、macOS、iOS / iPadOS 与 Android 全端互通，内置远程直连与无线扩展副屏。">
+  <meta property="og:description" content="Windows、macOS、iOS / iPadOS 与 Android / Android TV 全端互通，内置远程直连与无线扩展副屏。">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://sidelantern.com/">
   <link rel="canonical" href="https://sidelantern.com/">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
-  <link rel="stylesheet" href="./styles.css?v=2">
+  <link rel="stylesheet" href="./styles.css?v=3">
   <script src="./releases.js?v=5" defer></script>
-  <script src="./app.js?v=2" defer></script>
+  <script src="./app.js?v=3" defer></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="svg-defs" aria-hidden="true">
@@ -31,6 +31,7 @@
     <symbol id="i-windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M3 5.5 10.6 4.4v7.1H3V5.5Zm8.8-1.3L21 3v8.5h-9.2V4.2ZM3 12.6h7.6v7.1L3 18.6v-6Zm8.8 0H21V21l-9.2-1.3v-7.1Z"/></symbol>
     <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18h3"/></symbol>
     <symbol id="i-android" viewBox="0 0 24 24"><path d="M5 11a7 7 0 0 1 14 0v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5ZM8.5 5.2 7 3m8.5 2.2L17 3"/><circle cx="9.5" cy="10" r="0.8" fill="currentColor"/><circle cx="14.5" cy="10" r="0.8" fill="currentColor"/></symbol>
+    <symbol id="i-tv" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="12.5" rx="2"/><path d="M8 20.5h8"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.2 4.2L19 7"/></symbol>
   </svg>
 
@@ -196,6 +197,17 @@
             <span class="feature-scope" data-i18n="f6Scope"></span>
           </article>
         </div>
+        <article class="tv-spotlight glow-card reveal" style="--delay:80ms">
+          <div class="feature-icon tv-spotlight-icon"><svg class="icon"><use href="#i-tv"/></svg></div>
+          <div class="tv-spotlight-body">
+            <div class="tv-spotlight-head">
+              <h3 data-i18n="tvTitle">Android TV 客厅大屏体验</h3>
+              <span class="tv-pill" data-i18n="tvBadge">全新适配</span>
+            </div>
+            <p data-i18n="tvDesc"></p>
+          </div>
+          <span class="tv-spotlight-scope" data-i18n="tvScope"></span>
+        </article>
       </div>
     </section>
 
@@ -216,7 +228,7 @@
                 <th>macOS</th>
                 <th>Windows</th>
                 <th>iOS / iPadOS</th>
-                <th>Android</th>
+                <th>Android / TV</th>
               </tr>
             </thead>
             <tbody id="matrix-body"></tbody>
@@ -296,7 +308,7 @@
           <div class="sponsor-copy">
             <span class="section-eyebrow" data-i18n="eyebrowSponsor">赞赏支持</span>
             <h2 class="section-title" data-i18n="sponsorTitle">如果 SideLantern 帮到了你，欢迎请作者喝杯咖啡</h2>
-            <p class="sponsor-desc" data-i18n="sponsorDesc">SideLantern 坚持开源免费，覆盖 Windows、macOS、iOS 与 Android 全四端持续打磨。你的每一份鼓励都会化作继续折腾低延迟串流与贡献 Token 的动力。</p>
+            <p class="sponsor-desc" data-i18n="sponsorDesc">SideLantern 坚持开源免费，覆盖 Windows、macOS、iOS / iPadOS 与 Android / TV 全端持续打磨。你的每一份鼓励都会化作继续折腾低延迟串流与贡献 Token 的动力。</p>
             <p class="sponsor-note" data-i18n="sponsorNote">说明：赞赏完全出于自愿无偿鼓励，不附带任何付费功能、授权许可或额外服务承诺；所有功能对全部用户永久开放。</p>
           </div>
           <div class="sponsor-qr-wrap">
