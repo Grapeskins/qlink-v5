@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "ManualVideoController.h"
+#import "SLVideoDecoderHelpers.h"
 #import "StreamModesResponse.h"
 #include <assert.h>
 
@@ -104,9 +105,114 @@ static void CheckOfficialBitrateBudget(void) {
     queryReply = nil;
 }
 
+static void CheckResolutionNormalization(void) {
+    NSInteger w = 0, h = 0;
+
+    // Odd dimensions normalize down to even pixels so ManualVideoSettings.valid accepts them.
+    assert(ManualVideoNormalizeResolution(2556, 1179, 256, 7680, YES, &w, &h));
+    assert(w == 2556 && h == 1178);
+    assert(Settings(w, h, 120, 20000).valid);
+
+    // Portrait window dimensions normalize to landscape when forceLandscape is YES.
+    assert(ManualVideoNormalizeResolution(1668, 2388, 256, 7680, YES, &w, &h));
+    assert(w == 2388 && h == 1668);
+    assert(Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoNormalizeResolution(1179, 2556, 256, 7680, YES, &w, &h));
+    assert(w == 2556 && h == 1178);
+
+    // Custom resolutions keep portrait orientation when requested, while still enforcing even pixels.
+    assert(ManualVideoNormalizeResolution(1081, 1921, 256, 7680, NO, &w, &h));
+    assert(w == 1080 && h == 1920);
+    assert(Settings(w, h, 60, 10000).valid);
+
+    // Clamping to min/max codec bounds and total 8K pixel cap.
+    assert(ManualVideoNormalizeResolution(100, 150, 256, 7680, YES, &w, &h));
+    assert(w == 256 && h == 256 && Settings(w, h, 60, 5000).valid);
+
+    assert(ManualVideoNormalizeResolution(9999, 2160, 256, 7680, YES, &w, &h));
+    assert(w == 7680 && h == 2160 && Settings(w, h, 60, 50000).valid);
+
+    assert(ManualVideoNormalizeResolution(9999, 2160, 256, 4096, YES, &w, &h));
+    assert(w == 4096 && h == 2160 && Settings(w, h, 60, 40000).valid);
+
+    assert(ManualVideoNormalizeResolution(7680, 7680, 256, 7680, YES, &w, &h));
+    assert(w == 5760 && h == 5760 && Settings(w, h, 60, 50000).valid);
+
+    assert(ManualVideoNormalizeResolution(6500, 5200, 256, 7680, YES, &w, &h));
+    assert((w % 2) == 0 && (h % 2) == 0 && Settings(w, h, 60, 50000).valid);
+
+    // Invalid inputs fail cleanly with zero outputs.
+    assert(!ManualVideoNormalizeResolution(0, 1080, 256, 7680, YES, &w, &h) && w == 0 && h == 0);
+    assert(!ManualVideoNormalizeResolution(-1920, 1080, 256, 7680, YES, &w, &h) && w == 0 && h == 0);
+    assert(!ManualVideoNormalizeResolution(NAN, 1080, 256, 7680, YES, &w, &h) && w == 0 && h == 0);
+    assert(!ManualVideoNormalizeResolution(INFINITY, 1080, 256, 7680, YES, &w, &h) && w == 0 && h == 0);
+
+    // Safe area normalization on iPhone 15 Pro (landscape & portrait) and iPad Pro 11" (landscape & portrait).
+    assert(ManualVideoSafeAreaResolution(852, 393, 59, 59, 0, 21, 3.0, 7680, YES, &w, &h));
+    assert(w == 2202 && h == 1178 && Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoSafeAreaResolution(393, 852, 0, 0, 59, 34, 3.0, 7680, YES, &w, &h));
+    assert(w == 2276 && h == 1178 && Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoSafeAreaResolution(1194, 834, 0, 0, 0, 20, 2.0, 7680, YES, &w, &h));
+    assert(w == 2388 && h == 1668 && Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoSafeAreaResolution(834, 1194, 0, 0, 24, 20, 2.0, 7680, YES, &w, &h));
+    assert(w == 2300 && h == 1668 && Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoSafeAreaResolution(834, 1194, 0, 0, 24, 20, 2.0, 7680, NO, &w, &h));
+    assert(w == 1668 && h == 2300 && Settings(w, h, 120, 20000).valid);
+
+    assert(!ManualVideoSafeAreaResolution(300, 300, 200, 200, 0, 0, 2.0, 7680, YES, &w, &h) && w == 0 && h == 0);
+    assert(!ManualVideoSafeAreaResolution(1194, 834, 0, 0, 0, 0, 0.0, 7680, YES, &w, &h) && w == 0 && h == 0);
+}
+
+static void CheckVideoDecoderHelpers(void) {
+    // Stale parameter sets from an earlier IDR frame must be cleared before appending new ones.
+    assert(!SLVideoShouldResetParameterSets(false, 0, 10));
+    assert(!SLVideoShouldResetParameterSets(true, 10, 10));
+    assert(SLVideoShouldResetParameterSets(true, 10, 11));
+    assert(SLVideoShouldResetParameterSets(true, 100, 1));
+
+    // Display layer must be recreated on failure OR resolution change, never on identical healthy IDR.
+    assert(!SLVideoShouldReinitializeDisplayLayer(3840, 2160, 3840, 2160, false));
+    assert(SLVideoShouldReinitializeDisplayLayer(3840, 2160, 3840, 2160, true));
+    assert(SLVideoShouldReinitializeDisplayLayer(3840, 2160, 1920, 1080, false));
+    assert(SLVideoShouldReinitializeDisplayLayer(1920, 1080, 2388, 1668, false));
+    assert(!SLVideoShouldReinitializeDisplayLayer(1920, 1080, 0, 0, false));
+    assert(SLVideoShouldReinitializeDisplayLayer(1920, 1080, 0, 0, true));
+
+    // Start code validation prevents out-of-bounds reads on malformed parameter set NALUs.
+    const uint8_t start3[] = {0x00, 0x00, 0x01, 0x67, 0x42};
+    const uint8_t start3Exact4[] = {0x00, 0x00, 0x01, 0x67};
+    const uint8_t start4[] = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42};
+    const uint8_t start4Exact5[] = {0x00, 0x00, 0x00, 0x01, 0x67};
+    const uint8_t badShort[] = {0x00, 0x00, 0x01};
+    const uint8_t badShort4[] = {0x00, 0x00, 0x00, 0x01};
+    const uint8_t badPrefix[] = {0x01, 0x02, 0x03, 0x04, 0x05};
+    assert(SLVideoParameterSetStartCodeLength(NULL, 10) == 0);
+    assert(SLVideoParameterSetStartCodeLength(start3, -1) == 0);
+    assert(SLVideoParameterSetStartCodeLength(start3, 0) == 0);
+    assert(SLVideoParameterSetStartCodeLength(start3, sizeof(start3)) == 3);
+    assert(SLVideoParameterSetStartCodeLength(start3Exact4, sizeof(start3Exact4)) == 3);
+    assert(SLVideoParameterSetStartCodeLength(start4, sizeof(start4)) == 4);
+    assert(SLVideoParameterSetStartCodeLength(start4Exact5, sizeof(start4Exact5)) == 4);
+    assert(SLVideoParameterSetStartCodeLength(badShort, sizeof(badShort)) == 0);
+    assert(SLVideoParameterSetStartCodeLength(badShort4, sizeof(badShort4)) == 0);
+    assert(SLVideoParameterSetStartCodeLength(badPrefix, sizeof(badPrefix)) == 0);
+
+    // Zero-length parameter set guard avoids UB VLA construction on incomplete IDR frames.
+    assert(!SLVideoHasParameterSets(0));
+    assert(SLVideoHasParameterSets(2));
+    assert(SLVideoHasParameterSets(3));
+}
+
 int main(void) {
     @autoreleasepool {
         CheckOfficialBitrateBudget();
+        CheckResolutionNormalization();
+        CheckVideoDecoderHelpers();
         ManualVideoSettings *original = Settings(1920, 1080, 60, 9000);
         NSString *xml = @"<root version=\"1\" status_code=\"200\"><session_id>42</session_id><width>1920</width><height>1080</height><fps>60</fps><bitrate_kbps>9000</bitrate_kbps><status>idle</status></root>";
         assert(Parse(xml).validSession);

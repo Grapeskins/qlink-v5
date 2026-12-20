@@ -36,6 +36,9 @@
     NSLayoutConstraint *_settingsTop;
     NSLayoutConstraint *_settingsBottom;
     BOOL _editingCustomResolution;
+    BOOL _pendingResolutionCommit;
+    BOOL _pendingFrameRateCommit;
+    CGSize _resolutionTable[7];
     BOOL _manualVideoAvailable;
     BOOL _manualVideoUpdating;
     BOOL _manualVideoIsError;
@@ -89,9 +92,8 @@ static const int bitrateTable[] = {
     150000,
 };
 
-const int RESOLUTION_TABLE_SIZE = 7;
-const int RESOLUTION_TABLE_CUSTOM_INDEX = RESOLUTION_TABLE_SIZE - 1;
-CGSize resolutionTable[RESOLUTION_TABLE_SIZE];
+static const int RESOLUTION_TABLE_SIZE = 7;
+static const int RESOLUTION_TABLE_CUSTOM_INDEX = RESOLUTION_TABLE_SIZE - 1;
 
 static NSInteger BitrateForSliderValue(float value) {
     NSInteger count = (NSInteger)(sizeof(bitrateTable) / sizeof(*bitrateTable));
@@ -183,18 +185,103 @@ static UIColor *SettingsPineAccentColor(void) {
     [self.view setNeedsLayout];
 }
 
-BOOL isCustomResolution(CGSize res) {
+- (BOOL)isCustomResolution:(CGSize)res {
     if (res.width == 0 && res.height == 0) {
         return NO;
     }
-    
+
     for (int i = 0; i < RESOLUTION_TABLE_CUSTOM_INDEX; i++) {
-        if (res.width == resolutionTable[i].width && res.height == resolutionTable[i].height) {
+        if (res.width == _resolutionTable[i].width && res.height == _resolutionTable[i].height) {
             return NO;
         }
     }
-    
+
     return YES;
+}
+
+- (NSInteger)maxSupportedResolutionDimension {
+    if (@available(iOS 11.0, tvOS 11.0, *)) {
+        if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
+            return 7680;
+        }
+    }
+    return 4096;
+}
+
+- (UIWindow *)resolveActiveWindow {
+    UIWindow *window = self.viewIfLoaded.window ?: self.parentViewController.viewIfLoaded.window;
+    if (window != nil) {
+        return window;
+    }
+    window = ((AppDelegate *)UIApplication.sharedApplication.delegate).window;
+    if (window != nil) {
+        return window;
+    }
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) {
+            continue;
+        }
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (scene.activationState != UISceneActivationStateForegroundActive) {
+            continue;
+        }
+        for (UIWindow *candidate in windowScene.windows) {
+            if (candidate.isKeyWindow) {
+                return candidate;
+            }
+        }
+        if (windowScene.windows.firstObject != nil) {
+            return windowScene.windows.firstObject;
+        }
+    }
+    return nil;
+}
+
+- (void)refreshDynamicResolutionEntries {
+    UIWindow *window = [self resolveActiveWindow];
+    UIScreen *screen = window.windowScene.screen ?: window.screen ?: UIScreen.mainScreen;
+    CGFloat screenScale = screen.scale > 0 ? screen.scale : 1.0;
+    CGSize windowSize = (window != nil && window.bounds.size.width > 0 && window.bounds.size.height > 0)
+        ? window.bounds.size
+        : screen.bounds.size;
+    UIEdgeInsets insets = window != nil ? window.safeAreaInsets : UIEdgeInsetsZero;
+    NSInteger maxDim = [self maxSupportedResolutionDimension];
+    BOOL forceLandscape = !self.streaming || !(_manualVideoSettings && _manualVideoSettings.height > _manualVideoSettings.width);
+
+    NSInteger fullW = 0, fullH = 0;
+    if (!ManualVideoNormalizeResolution(windowSize.width * screenScale,
+                                        windowSize.height * screenScale,
+                                        256,
+                                        maxDim,
+                                        forceLandscape,
+                                        &fullW,
+                                        &fullH)) {
+        fullW = 1280;
+        fullH = 720;
+    }
+
+    NSInteger safeW = 0, safeH = 0;
+    if (!ManualVideoSafeAreaResolution(windowSize.width,
+                                       windowSize.height,
+                                       insets.left,
+                                       insets.right,
+                                       insets.top,
+                                       insets.bottom,
+                                       screenScale,
+                                       maxDim,
+                                       forceLandscape,
+                                       &safeW,
+                                       &safeH)) {
+        safeW = fullW;
+        safeH = fullH;
+    }
+
+    _resolutionTable[0] = CGSizeMake(640, 360);
+    _resolutionTable[1] = CGSizeMake(1280, 720);
+    _resolutionTable[2] = CGSizeMake(1920, 1080);
+    _resolutionTable[3] = CGSizeMake(3840, 2160);
+    _resolutionTable[4] = CGSizeMake(safeW, safeH);
+    _resolutionTable[5] = CGSizeMake(fullW, fullH);
 }
 
 - (void)viewDidLoad {
@@ -228,50 +315,58 @@ BOOL isCustomResolution(CGSize res) {
     _confirmedBitrate = _bitrate;
     _confirmedRemoteBitrate = _remoteBitrate;
 
-    // Get the size of the screen with and without safe area insets
-    UIWindow *window = self.view.window ?: self.parentViewController.view.window ?:
-        ((AppDelegate *)UIApplication.sharedApplication.delegate).window;
-    CGFloat screenScale = window.screen.scale;
-    CGFloat safeAreaWidth = (window.frame.size.width - window.safeAreaInsets.left - window.safeAreaInsets.right) * screenScale;
-    CGFloat fullScreenWidth = window.frame.size.width * screenScale;
-    CGFloat fullScreenHeight = window.frame.size.height * screenScale;
-    
     self.resolutionDisplayView.layer.cornerRadius = 10;
     self.resolutionDisplayView.clipsToBounds = YES;
-    UITapGestureRecognizer *resolutionDisplayViewTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(resolutionDisplayViewTapped:)];
-    [self.resolutionDisplayView addGestureRecognizer:resolutionDisplayViewTap];
-    
-    resolutionTable[0] = CGSizeMake(640, 360);
-    resolutionTable[1] = CGSizeMake(1280, 720);
-    resolutionTable[2] = CGSizeMake(1920, 1080);
-    resolutionTable[3] = CGSizeMake(3840, 2160);
-    resolutionTable[4] = CGSizeMake(safeAreaWidth, fullScreenHeight);
-    resolutionTable[5] = CGSizeMake(fullScreenWidth, fullScreenHeight);
-    resolutionTable[6] = CGSizeMake([currentSettings.width integerValue], [currentSettings.height integerValue]); // custom initial value
-    
-    // Don't populate the custom entry unless we have a custom resolution
-    if (!isCustomResolution(resolutionTable[6])) {
-        resolutionTable[6] = CGSizeMake(0, 0);
+    self.resolutionDisplayView.userInteractionEnabled = !self.streaming;
+    if (!self.streaming) {
+        UITapGestureRecognizer *resolutionDisplayViewTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(resolutionDisplayViewTapped:)];
+        [self.resolutionDisplayView addGestureRecognizer:resolutionDisplayViewTap];
     }
-    
-    NSInteger framerate;
-    switch ([currentSettings.framerate integerValue]) {
-        case 30:
-            framerate = 0;
+
+    [self refreshDynamicResolutionEntries];
+    NSInteger savedWidth = [currentSettings.width integerValue];
+    NSInteger savedHeight = [currentSettings.height integerValue];
+    NSInteger normalizedSavedW = 0, normalizedSavedH = 0;
+    if (ManualVideoNormalizeResolution(savedWidth,
+                                       savedHeight,
+                                       256,
+                                       [self maxSupportedResolutionDimension],
+                                       NO,
+                                       &normalizedSavedW,
+                                       &normalizedSavedH)) {
+        savedWidth = normalizedSavedW;
+        savedHeight = normalizedSavedH;
+    }
+    _resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX] = CGSizeMake(savedWidth, savedHeight);
+
+    // Don't populate the custom entry unless we have a custom resolution
+    if (![self isCustomResolution:_resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX]]) {
+        _resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX] = CGSizeMake(0, 0);
+    }
+
+    NSInteger targetFramerate = [currentSettings.framerate integerValue];
+    NSInteger framerate = NSNotFound;
+    for (NSInteger index = 0; index < self.framerateSelector.numberOfSegments; index++) {
+        if ([[self.framerateSelector titleForSegmentAtIndex:index] integerValue] == targetFramerate) {
+            framerate = index;
             break;
-        default:
-        case 60:
-            framerate = 1;
-            break;
-        case 120:
-            framerate = 2;
-            break;
+        }
+    }
+    if (framerate == NSNotFound) {
+        if (targetFramerate >= 1 && targetFramerate <= 240) {
+            framerate = self.framerateSelector.numberOfSegments;
+            [self.framerateSelector insertSegmentWithTitle:[NSString stringWithFormat:@"%ld FPS", (long)targetFramerate]
+                                                   atIndex:framerate
+                                                  animated:NO];
+        } else {
+            framerate = MIN((NSInteger)1, MAX((NSInteger)0, self.framerateSelector.numberOfSegments - 1));
+        }
     }
 
     NSInteger resolution = 1;
     for (int i = 0; i < RESOLUTION_TABLE_SIZE; i++) {
-        if ((int) resolutionTable[i].height == [currentSettings.height intValue]
-            && (int) resolutionTable[i].width == [currentSettings.width intValue]) {
+        if ((NSInteger)_resolutionTable[i].height == savedHeight
+            && (NSInteger)_resolutionTable[i].width == savedWidth) {
             resolution = i;
             break;
         }
@@ -332,6 +427,7 @@ BOOL isCustomResolution(CGSize res) {
     [self.resolutionSelector setSelectedSegmentIndex:resolution];
     [self.resolutionSelector addTarget:self action:@selector(newResolutionChosen) forControlEvents:UIControlEventValueChanged];
     [self.framerateSelector setSelectedSegmentIndex:MIN(framerate, self.framerateSelector.numberOfSegments - 1)];
+    [self.framerateSelector addTarget:self action:@selector(framerateChoiceChanged) forControlEvents:UIControlEventValueChanged];
     [self.framerateSelector addTarget:self action:@selector(updateBitrate) forControlEvents:UIControlEventValueChanged];
     [self.onscreenControlSelector setSelectedSegmentIndex:onscreenControls];
     [self.onscreenControlSelector setEnabled:self.streaming ? self.onScreenControlsAvailable : (currentSettings.touchMode == TouchModeRelative)];
@@ -475,7 +571,10 @@ BOOL isCustomResolution(CGSize res) {
         }
         if (view == self.resolutionDisplayView) {
             self.resolutionDisplayView.backgroundColor = UIColor.clearColor;
-            if (!self.streaming) [_allSettingRows.lastObject addArrangedSubview:view];
+            if (_allSettingRows.lastObject != nil &&
+                [_rowControls objectForKey:_allSettingRows.lastObject] == self.resolutionSelector) {
+                [_allSettingRows.lastObject addArrangedSubview:view];
+            }
             continue;
         }
         UIControl *source = [view isKindOfClass:UIControl.class] ? (UIControl *)view : nil;
@@ -748,6 +847,11 @@ BOOL isCustomResolution(CGSize res) {
 
 - (void)commitSettingChange:(UIControl *)sender {
     UIControl *source = [sender isKindOfClass:SettingsChoiceView.class] ? ((SettingsChoiceView *)sender).control : sender;
+    if (source == self.resolutionSelector) {
+        _pendingResolutionCommit = NO;
+    } else if (source == self.framerateSelector) {
+        _pendingFrameRateCommit = NO;
+    }
     ManualVideoFields fields = source == self.resolutionSelector ? ManualVideoResolution :
         source == self.framerateSelector ? ManualVideoFrameRate : source == self.bitrateSlider ? ManualVideoBitrate : 0;
     [self saveSettings];
@@ -785,7 +889,7 @@ BOOL isCustomResolution(CGSize res) {
     _manualVideoNotice.textColor = isError ? UIColor.systemRedColor : UIColor.secondaryLabelColor;
     _manualVideoNotice.hidden = message.length == 0;
     [self refreshVisibleSettingRows];
-    if (!updating && !_editingCustomResolution && !self.bitrateSlider.tracking) {
+    if (!updating && !_editingCustomResolution && !_pendingResolutionCommit && !_pendingFrameRateCommit && !self.bitrateSlider.tracking) {
         if (confirmedBitrateBudget > 0 && !_activeBitrateDirty) {
             [self setActiveBitrate:confirmedBitrateBudget];
             [self.bitrateSlider setValue:[self getSliderValueForBitrate:[self activeBitrate]] animated:NO];
@@ -798,10 +902,11 @@ BOOL isCustomResolution(CGSize res) {
 - (void)applyManualVideoControls {
     ManualVideoSettings *settings = _manualVideoSettings;
     if (!settings.valid) return;
-    resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX] = CGSizeMake(settings.width, settings.height);
+    [self refreshDynamicResolutionEntries];
+    _resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX] = CGSizeMake(settings.width, settings.height);
     NSInteger resolution = RESOLUTION_TABLE_CUSTOM_INDEX;
     for (NSInteger index = 0; index < RESOLUTION_TABLE_CUSTOM_INDEX; index++) {
-        if (resolutionTable[index].width == settings.width && resolutionTable[index].height == settings.height) { resolution = index; break; }
+        if (_resolutionTable[index].width == settings.width && _resolutionTable[index].height == settings.height) { resolution = index; break; }
     }
     self.resolutionSelector.selectedSegmentIndex = resolution;
     _lastSelectedResolutionIndex = resolution;
@@ -1245,12 +1350,22 @@ BOOL isCustomResolution(CGSize res) {
     [self updateBitrateText];
 }
 
+- (void)framerateChoiceChanged {
+    if (self.streaming) {
+        _pendingFrameRateCommit = YES;
+    }
+}
+
 - (void) newResolutionChosen {
     BOOL lastSegmentSelected = [self.resolutionSelector selectedSegmentIndex] + 1 == [self.resolutionSelector numberOfSegments];
     if (lastSegmentSelected) {
+        _pendingResolutionCommit = NO;
         [self promptCustomResolutionDialog];
     }
     else {
+        if (self.streaming) {
+            _pendingResolutionCommit = YES;
+        }
         [self updateBitrate];
         [self updateResolutionDisplayViewText];
         _lastSelectedResolutionIndex = [self.resolutionSelector selectedSegmentIndex];
@@ -1266,12 +1381,12 @@ BOOL isCustomResolution(CGSize res) {
         textField.clearButtonMode = UITextFieldViewModeAlways;
         textField.borderStyle = UITextBorderStyleRoundedRect;
         textField.keyboardType = UIKeyboardTypeNumberPad;
-        
-        if (resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].width == 0) {
+
+        if (self->_resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].width == 0) {
             textField.text = @"";
         }
         else {
-            textField.text = [NSString stringWithFormat:@"%d", (int) resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].width];
+            textField.text = [NSString stringWithFormat:@"%d", (int) self->_resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].width];
         }
     }];
 
@@ -1280,12 +1395,12 @@ BOOL isCustomResolution(CGSize res) {
         textField.clearButtonMode = UITextFieldViewModeAlways;
         textField.borderStyle = UITextBorderStyleRoundedRect;
         textField.keyboardType = UIKeyboardTypeNumberPad;
-        
-        if (resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].height == 0) {
+
+        if (self->_resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].height == 0) {
             textField.text = @"";
         }
         else {
-            textField.text = [NSString stringWithFormat:@"%d", (int) resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].height];
+            textField.text = [NSString stringWithFormat:@"%d", (int) self->_resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].height];
         }
     }];
 
@@ -1293,42 +1408,34 @@ BOOL isCustomResolution(CGSize res) {
         NSArray * textfields = alertController.textFields;
         UITextField *widthField = textfields[0];
         UITextField *heightField = textfields[1];
-        
-        long width = [widthField.text integerValue];
-        long height = [heightField.text integerValue];
+
+        NSInteger rawWidth = [widthField.text integerValue];
+        NSInteger rawHeight = [heightField.text integerValue];
         self->_editingCustomResolution = NO;
-        if (width <= 0 || height <= 0) {
+        self->_pendingResolutionCommit = NO;
+        NSInteger width = 0;
+        NSInteger height = 0;
+        if (!ManualVideoNormalizeResolution(rawWidth,
+                                            rawHeight,
+                                            256,
+                                            [self maxSupportedResolutionDimension],
+                                            NO,
+                                            &width,
+                                            &height)) {
             // Restore the previous selection
             [self.resolutionSelector setSelectedSegmentIndex:self->_lastSelectedResolutionIndex];
             [self refreshSettingsChoices];
             [self saveSettings];
             return;
         }
-        
-        // H.264 maximum
-        int maxResolutionDimension = 4096;
-        if (@available(iOS 11.0, tvOS 11.0, *)) {
-            if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
-                // HEVC maximum
-                maxResolutionDimension = 8192;
-            }
-        }
-        
-        // Cap to maximum valid dimensions
-        width = MIN(width, maxResolutionDimension);
-        height = MIN(height, maxResolutionDimension);
-        
-        // Cap to minimum valid dimensions
-        width = MAX(width, 256);
-        height = MAX(height, 256);
 
-        resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX] = CGSizeMake(width, height);
+        self->_resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX] = CGSizeMake(width, height);
         [self updateBitrate];
         [self updateResolutionDisplayViewText];
         self->_lastSelectedResolutionIndex = [self.resolutionSelector selectedSegmentIndex];
         [self settingValueChanged:self.resolutionSelector];
         if (self.streaming && self->_manualVideoAvailable) return;
-        
+
         UIAlertController *alertController = [UIAlertController alertControllerWithTitle:NSLocalizedStringFromTable(@"settings.custom_res.title", @"StreamTarget", nil) message:NSLocalizedStringFromTable(@"settings.custom_res.message", @"StreamTarget", nil) preferredStyle:UIAlertControllerStyleAlert];
         [alertController addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:alertController animated:YES completion:nil];
@@ -1336,6 +1443,7 @@ BOOL isCustomResolution(CGSize res) {
 
     [alertController addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
         self->_editingCustomResolution = NO;
+        self->_pendingResolutionCommit = NO;
         // Restore the previous selection
         [self.resolutionSelector setSelectedSegmentIndex:self->_lastSelectedResolutionIndex];
         [self refreshSettingsChoices];
@@ -1346,6 +1454,9 @@ BOOL isCustomResolution(CGSize res) {
 }
 
 - (void)resolutionDisplayViewTapped:(UITapGestureRecognizer *)sender {
+    if (self.streaming) {
+        return;
+    }
     NSURL *url = [NSURL URLWithString:@"https://moonlight-stream.org/custom-resolution"];
     if ([[UIApplication sharedApplication] canOpenURL:url]) {
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
@@ -1358,6 +1469,7 @@ BOOL isCustomResolution(CGSize res) {
     }
     UILabel *summary = [[UILabel alloc] init];
     summary.translatesAutoresizingMaskIntoConstraints = NO;
+    summary.accessibilityIdentifier = @"settings-resolution-summary";
     summary.text = [NSString stringWithFormat:NSLocalizedStringFromTable(@"settings.host_resolution", @"StreamTarget", nil),
         (long)[self getChosenStreamWidth], (long)[self getChosenStreamHeight]];
     summary.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
@@ -1416,7 +1528,12 @@ BOOL isCustomResolution(CGSize res) {
 }
 
 - (NSInteger) getChosenFrameRate {
-    return [[self.framerateSelector titleForSegmentAtIndex:self.framerateSelector.selectedSegmentIndex] integerValue];
+    NSInteger index = self.framerateSelector.selectedSegmentIndex;
+    if (index < 0 || index >= self.framerateSelector.numberOfSegments) {
+        return 60;
+    }
+    NSInteger fps = [[self.framerateSelector titleForSegmentAtIndex:index] integerValue];
+    return fps > 0 ? fps : 60;
 }
 
 - (uint32_t) getChosenCodecPreference {
@@ -1442,23 +1559,29 @@ BOOL isCustomResolution(CGSize res) {
 }
 
 - (NSInteger) getChosenStreamHeight {
+    NSInteger index = [self.resolutionSelector selectedSegmentIndex];
     // because the 4k resolution can be removed
-    BOOL lastSegmentSelected = [self.resolutionSelector selectedSegmentIndex] + 1 == [self.resolutionSelector numberOfSegments];
-    if (lastSegmentSelected) {
-        return resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].height;
+    if (index + 1 == [self.resolutionSelector numberOfSegments]) {
+        return (NSInteger)_resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].height;
+    }
+    if (index < 0 || index >= RESOLUTION_TABLE_SIZE) {
+        return 0;
     }
 
-    return resolutionTable[[self.resolutionSelector selectedSegmentIndex]].height;
+    return (NSInteger)_resolutionTable[index].height;
 }
 
 - (NSInteger) getChosenStreamWidth {
+    NSInteger index = [self.resolutionSelector selectedSegmentIndex];
     // because the 4k resolution can be removed
-    BOOL lastSegmentSelected = [self.resolutionSelector selectedSegmentIndex] + 1 == [self.resolutionSelector numberOfSegments];
-    if (lastSegmentSelected) {
-        return resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].width;
+    if (index + 1 == [self.resolutionSelector numberOfSegments]) {
+        return (NSInteger)_resolutionTable[RESOLUTION_TABLE_CUSTOM_INDEX].width;
+    }
+    if (index < 0 || index >= RESOLUTION_TABLE_SIZE) {
+        return 0;
     }
 
-    return resolutionTable[[self.resolutionSelector selectedSegmentIndex]].width;
+    return (NSInteger)_resolutionTable[index].width;
 }
 
 - (void) saveSettings {

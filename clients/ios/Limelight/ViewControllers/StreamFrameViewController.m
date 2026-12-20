@@ -1047,10 +1047,26 @@ static BOOL StreamHasTextResponder(UIView *view) {
     HttpManager *manager = [[HttpManager alloc] initWithAddress:self.streamConfig.host httpsPort:self.streamConfig.httpsPort serverCert:self.streamConfig.serverCert];
     manager.remoteRoute = self.streamConfig.remoteRoute;
     _manualVideoController = [[ManualVideoController alloc] initWithTransport:^(NSString *identifier, ManualVideoSettings *settings, void (^completion)(ManualVideoResponse *)) {
+        if (settings != nil) {
+            Log(LOG_I, @"Manual video POST: session=%@ %ldx%ld@%ld %ld kbps",
+                identifier, (long)settings.width, (long)settings.height, (long)settings.frameRate, (long)settings.bitrate);
+        }
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             ManualVideoResponse *response = [[ManualVideoResponse alloc] init];
             [manager executeRequestSynchronously:[HttpRequest requestForResponse:response
                 withUrlRequest:[manager newManualVideoRequestForSession:identifier settings:settings]]];
+            if (settings != nil || response.statusCode != 200 || ![response.state isEqualToString:@"idle"]) {
+                Log(LOG_I, @"Manual video reply: method=%@ http=%ld status=%ld state=%@ reason=%@ %ldx%ld@%ld %ld kbps",
+                    settings ? @"POST" : @"GET",
+                    (long)response.httpStatusCode,
+                    (long)response.statusCode,
+                    response.state ?: @"",
+                    response.reason ?: @"",
+                    (long)response.settings.width,
+                    (long)response.settings.height,
+                    (long)response.settings.frameRate,
+                    (long)response.settings.bitrate);
+            }
             dispatch_async(dispatch_get_main_queue(), ^{ completion(response); });
         });
     } schedule:nil];
@@ -1078,6 +1094,12 @@ static BOOL StreamHasTextResponder(UIView *view) {
                                                   forRemoteRoute:stream.streamConfig.remoteRoute];
                 }
             }
+            if (controller.appliedFields & ManualVideoResolution) {
+                stream.streamConfig.width = (int)settings.width;
+                stream.streamConfig.height = (int)settings.height;
+                [stream->_streamMan updateVideoWidth:(int)settings.width height:(int)settings.height];
+            }
+            stream.streamConfig.frameRate = (int)settings.frameRate;
             [stream->_streamMan updateVideoFrameRate:(int)settings.frameRate bitrate:stream.streamConfig.bitRate];
             ManualVideoFields fields = controller.appliedFields & ~ManualVideoBitrate;
             if (fields) [[[DataManager alloc] init] saveVideoWidth:fields & ManualVideoResolution ? @(settings.width) : nil
@@ -2780,7 +2802,8 @@ static BOOL StreamHasTextResponder(UIView *view) {
                 dynamicRange = 0; // SDR
             }
 
-            AVDisplayCriteria* displayCriteria = [[AVDisplayCriteria alloc] initWithRefreshRate:[_settings.framerate floatValue]
+            float refreshRate = self.streamConfig.frameRate > 0 ? (float)self.streamConfig.frameRate : [_settings.framerate floatValue];
+            AVDisplayCriteria* displayCriteria = [[AVDisplayCriteria alloc] initWithRefreshRate:refreshRate
                                                                               videoDynamicRange:dynamicRange];
             displayManager.preferredDisplayCriteria = displayCriteria;
         }
@@ -2834,8 +2857,10 @@ static BOOL StreamHasTextResponder(UIView *view) {
     if (![self isStreamAttemptGenerationCurrent:generation]) {
         return;
     }
+    Log(LOG_I, @"Video size changed to %dx%d", width, height);
     self.streamConfig.width = width;
     self.streamConfig.height = height;
+    [_streamMan updateVideoWidth:width height:height];
     [_streamView updateVideoWidth:width height:height];
 #if !TARGET_OS_TV
     [_streamView cancelControlTouches];

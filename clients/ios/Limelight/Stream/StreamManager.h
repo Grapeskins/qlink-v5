@@ -27,6 +27,7 @@
                                        hasRtt:(BOOL)hasRtt
                                         rttMs:(uint32_t)rttMs
                                    varianceMs:(uint32_t)varianceMs;
+- (void)updateVideoWidth:(int)width height:(int)height;
 - (void)updateVideoFrameRate:(int)frameRate bitrate:(int)bitrate;
 
 @end
