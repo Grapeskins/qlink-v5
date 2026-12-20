@@ -68,6 +68,7 @@ import android.os.Bundle;
 import android.os.IBinder;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -110,6 +111,8 @@ public class AppView extends Activity implements FileTransferManager.Listener {
     private LinearLayout contentStack;
     private String lastRenderSignature;
     private int lastRenderedOrientation = Configuration.ORIENTATION_UNDEFINED;
+    private boolean hasCompletedInitialHeroPromotion = false;
+    private boolean userMovedFocus = false;
     private TailscaleState tailscaleState = TailscaleState.stopped();
     private final TailscaleManager.Listener tailscaleListener = state -> {
         TailscaleState previous = tailscaleState;
@@ -238,6 +241,21 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         super.onConfigurationChanged(newConfig);
         lastRenderSignature = null;
         buildShellView();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event != null && event.getAction() == KeyEvent.ACTION_DOWN) {
+            int code = event.getKeyCode();
+            if (code == KeyEvent.KEYCODE_DPAD_UP
+                    || code == KeyEvent.KEYCODE_DPAD_DOWN
+                    || code == KeyEvent.KEYCODE_DPAD_LEFT
+                    || code == KeyEvent.KEYCODE_DPAD_RIGHT
+                    || code == KeyEvent.KEYCODE_TAB) {
+                userMovedFocus = true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     private void startComputerUpdates() {
@@ -535,7 +553,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         coverArea.setEnabled(canStreamDesktop);
         coverArea.setAlpha(canStreamDesktop ? 1.0f : 0.65f);
         coverArea.setOnClickListener(v -> launchDesktopEntry(StreamModesResponse.MODE_PRIMARY));
-        TvFocusHelper.applyCardFocus(coverArea, 14f);
+        TvFocusHelper.applyFocusRing(coverArea, 14f);
         TvFocusHelper.setFocusKey(coverArea, "hero:desktop");
         if (canStreamDesktop) {
             availableFocusKeys.add("hero:desktop");
@@ -660,9 +678,16 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         fallbackFocusKeys.add("btn:settings");
         fallbackFocusKeys.add("btn:back");
 
-        final String targetFocusKey = manageFocus
-                ? TvFocusHelper.resolveFocusKey(previousFocusKey, availableFocusKeys, fallbackFocusKeys)
-                : null;
+        final String targetFocusKey;
+        if (TvFocusHelper.shouldPromoteInitialFocus(
+                manageFocus, canStreamDesktop, hasCompletedInitialHeroPromotion, userMovedFocus)) {
+            hasCompletedInitialHeroPromotion = true;
+            targetFocusKey = "hero:desktop";
+        } else {
+            targetFocusKey = manageFocus
+                    ? TvFocusHelper.resolveFocusKey(previousFocusKey, availableFocusKeys, fallbackFocusKeys)
+                    : null;
+        }
         if (targetFocusKey != null) {
             TvFocusHelper.restoreFocusKey(contentStack, targetFocusKey);
         }

@@ -1,8 +1,10 @@
 package com.limelight;
 
+import android.graphics.Color;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 
+import com.limelight.ui.SideLanternTheme;
 import com.limelight.ui.StreamSidebarOverlay;
 import com.limelight.ui.TvFocusHelper;
 import com.limelight.ui.TvFocusHelper.NonTouchSeekBarCommitter;
@@ -305,6 +307,40 @@ public class TvNavigationPolicyTest {
                 StreamSidebarOverlay.resolveInitialFocusKey(false, false, false, true, true));
         assertEquals("sc:first",
                 StreamSidebarOverlay.resolveInitialFocusKey(false, true, true, true, true));
+    }
+
+    @Test
+    public void focusBorderColorUsesHighContrastOnAccentFilledChips() {
+        assertEquals(SideLanternTheme.ACCENT_PINE_DARK,
+                TvFocusHelper.resolveFocusBorderColor(true, false));
+        assertEquals(SideLanternTheme.ACCENT_PINE_LIGHT,
+                TvFocusHelper.resolveFocusBorderColor(false, false));
+
+        // Selected accent chips must never use the same pine accent as their border
+        assertEquals(Color.WHITE,
+                TvFocusHelper.resolveFocusBorderColor(true, true));
+        assertEquals(TvFocusHelper.HIGH_CONTRAST_BORDER_LIGHT,
+                TvFocusHelper.resolveFocusBorderColor(false, true));
+        assertFalse(TvFocusHelper.resolveFocusBorderColor(true, true) == SideLanternTheme.ACCENT_PINE_DARK);
+        assertFalse(TvFocusHelper.resolveFocusBorderColor(false, true) == SideLanternTheme.ACCENT_PINE_LIGHT);
+    }
+
+    @Test
+    public void initialHeroFocusPromotionRunsOnceWhenAvailableUnlessUserMovedFocus() {
+        // Before apps finish loading: do not promote yet
+        assertFalse(TvFocusHelper.shouldPromoteInitialFocus(true, false, false, false));
+
+        // Once hero becomes available on TV and user hasn't moved D-pad: promote to hero:desktop
+        assertTrue(TvFocusHelper.shouldPromoteInitialFocus(true, true, false, false));
+
+        // After promotion already completed: preserve whatever the user focuses next
+        assertFalse(TvFocusHelper.shouldPromoteInitialFocus(true, true, true, false));
+
+        // If user moved D-pad before apps finished loading: never yank focus away
+        assertFalse(TvFocusHelper.shouldPromoteInitialFocus(true, true, false, true));
+
+        // Touch mode on phones: never force focus promotion
+        assertFalse(TvFocusHelper.shouldPromoteInitialFocus(false, true, false, false));
     }
 
     private static final class FakeScheduler implements NonTouchSeekBarCommitter.Scheduler {

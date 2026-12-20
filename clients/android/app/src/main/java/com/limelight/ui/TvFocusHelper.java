@@ -16,6 +16,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.animation.DecelerateInterpolator;
+import android.widget.TextView;
 
 import com.limelight.R;
 import com.limelight.utils.UiHelper;
@@ -32,6 +33,8 @@ import java.util.List;
 public final class TvFocusHelper {
     public static final float FOCUS_STROKE_DP = 3f;
     public static final int FOCUS_FILL_ALPHA = 0x1F;
+    public static final int HIGH_CONTRAST_BORDER_DARK = Color.WHITE;
+    public static final int HIGH_CONTRAST_BORDER_LIGHT = 0xFF17241D;
     public static final float CARD_FOCUS_SCALE = 1.03f;
     public static final float CARD_FOCUS_ELEVATION_DP = 10f;
     public static final long CARD_FOCUS_ANIM_MS = 120L;
@@ -49,19 +52,44 @@ public final class TvFocusHelper {
     private TvFocusHelper() {}
 
     /**
+     * Pure JVM-testable focus border color selector.
+     * Normal surfaces use the pine brand accent; views already filled with the solid brand accent
+     * use a crisp high-contrast white (dark mode) or deep pine (light mode) border so focus never
+     * blends into an active accent chip or button.
+     */
+    public static int resolveFocusBorderColor(boolean darkMode, boolean highContrastOnAccent) {
+        if (highContrastOnAccent) {
+            return darkMode ? HIGH_CONTRAST_BORDER_DARK : HIGH_CONTRAST_BORDER_LIGHT;
+        }
+        return darkMode ? SideLanternTheme.ACCENT_PINE_DARK : SideLanternTheme.ACCENT_PINE_LIGHT;
+    }
+
+    /**
      * Builds a StateListDrawable with a 3dp pine-accent border + subtle ~12% accent tint
      * when {@code state_focused}, and transparent in the default state.
      * Insets the stroke by 1px so views using {@code setClipToOutline(true)} never clip
      * any edge of the 3dp focus ring.
      */
     public static StateListDrawable createFocusRingDrawable(Context context, float cornerRadiusDp) {
-        int accent = SideLanternTheme.accent(context);
-        int fill = SideLanternTheme.withAlpha(accent, FOCUS_FILL_ALPHA);
+        return createFocusRingDrawable(context, cornerRadiusDp, false);
+    }
+
+    /**
+     * Builds a focus ring StateListDrawable, optionally using a high-contrast border color
+     * (white in dark mode, deep pine in light mode) for views whose fill is already the solid accent.
+     */
+    public static StateListDrawable createFocusRingDrawable(Context context,
+                                                            float cornerRadiusDp,
+                                                            boolean highContrastOnAccent) {
+        boolean darkMode = SideLanternTheme.isDarkMode(context);
+        int borderColor = resolveFocusBorderColor(darkMode, highContrastOnAccent);
+        int fillAlpha = highContrastOnAccent ? 0x24 : FOCUS_FILL_ALPHA;
+        int fill = SideLanternTheme.withAlpha(borderColor, fillAlpha);
         int strokePx = Math.max(1, SideLanternTheme.dp(context, FOCUS_STROKE_DP));
         int insetPx = 1;
         float radiusPx = Math.max(0f, SideLanternTheme.dp(context, cornerRadiusDp) - insetPx);
 
-        GradientDrawable focusedShape = SideLanternTheme.roundedRectBordered(fill, accent, strokePx, radiusPx);
+        GradientDrawable focusedShape = SideLanternTheme.roundedRectBordered(fill, borderColor, strokePx, radiusPx);
         Drawable focusedDrawable = new InsetDrawable(focusedShape, insetPx);
 
         StateListDrawable states = new StateListDrawable();
@@ -98,9 +126,17 @@ public final class TvFocusHelper {
 
     /**
      * Makes {@code view} D-pad focusable (without altering phone touch-mode behavior) and attaches
-     * a crisp pine-accent focus ring foreground (or LayerDrawable background fallback on API < 23).
+     * a crisp pine-accent focus ring.
      */
     public static void applyFocusRing(View view, float cornerRadiusDp) {
+        applyFocusRing(view, cornerRadiusDp, false);
+    }
+
+    /**
+     * Makes {@code view} D-pad focusable and attaches a focus ring, optionally using a high-contrast
+     * border when {@code view} already has a solid brand-accent fill.
+     */
+    public static void applyFocusRing(View view, float cornerRadiusDp, boolean highContrastOnAccent) {
         if (view == null) {
             return;
         }
@@ -109,18 +145,29 @@ public final class TvFocusHelper {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             view.setDefaultFocusHighlightEnabled(false);
         }
-        attachFocusRingDrawable(view, cornerRadiusDp);
+        attachFocusRingDrawable(view, cornerRadiusDp, highContrastOnAccent);
     }
 
     /**
-     * Re-attaches only the focus ring drawable (used on API < 23 after a view replaces its background).
+     * Re-attaches only the focus ring drawable after a view replaces its background.
      */
     public static void attachFocusRingDrawable(View view, float cornerRadiusDp) {
+        attachFocusRingDrawable(view, cornerRadiusDp, false);
+    }
+
+    /**
+     * Attaches the focus ring drawable. For {@link TextView} instances (and all views on API < 23),
+     * layers the ring on the view background (preserving padding) instead of {@code setForeground}
+     * because AOSP {@code View.onDrawForeground()} does not translate by {@code mScrollX}, which
+     * renders foreground drawables off-screen on horizontally-scrolled centered TextViews.
+     */
+    public static void attachFocusRingDrawable(View view, float cornerRadiusDp, boolean highContrastOnAccent) {
         if (view == null) {
             return;
         }
-        Drawable ring = createFocusRingDrawable(view.getContext(), cornerRadiusDp);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        Drawable ring = createFocusRingDrawable(view.getContext(), cornerRadiusDp, highContrastOnAccent);
+        boolean useBackgroundLayer = (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) || (view instanceof TextView);
+        if (!useBackgroundLayer) {
             view.setForeground(ring);
         } else {
             int padLeft = view.getPaddingLeft();
@@ -283,6 +330,17 @@ public final class TvFocusHelper {
         }
         View first = findFirstFocusableView(root);
         return first != null && first.requestFocus();
+    }
+
+    /**
+     * Pure JVM-testable initial focus promotion policy (e.g. AppView promoting focus to
+     * {@code hero:desktop} once async app-list loading finishes, unless the user already moved focus).
+     */
+    public static boolean shouldPromoteInitialFocus(boolean manageFocus,
+                                                    boolean preferredAvailable,
+                                                    boolean hasCompletedPromotion,
+                                                    boolean userMovedFocus) {
+        return manageFocus && preferredAvailable && !hasCompletedPromotion && !userMovedFocus;
     }
 
     /**

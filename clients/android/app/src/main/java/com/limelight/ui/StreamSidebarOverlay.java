@@ -6,10 +6,10 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -232,7 +232,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         rotateButton.setTextSize(13);
         rotateButton.setTypeface(null, Typeface.BOLD);
         rotateButton.setGravity(Gravity.CENTER);
-        rotateButton.setSingleLine(true);
+        rotateButton.setMaxLines(1);
+        rotateButton.setEllipsize(TextUtils.TruncateAt.END);
         rotateButton.setPadding(dp(10), dp(10), dp(10), dp(10));
         rotateButton.setBackground(SideLanternTheme.roundedRectBordered(
                 SideLanternTheme.surface(context), SideLanternTheme.divider(context), dp(1), dp(10)));
@@ -251,7 +252,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         exitButton.setTextSize(13);
         exitButton.setTypeface(null, Typeface.BOLD);
         exitButton.setGravity(Gravity.CENTER);
-        exitButton.setSingleLine(true);
+        exitButton.setMaxLines(1);
+        exitButton.setEllipsize(TextUtils.TruncateAt.END);
         exitButton.setPadding(dp(10), dp(10), dp(10), dp(10));
         exitButton.setBackground(SideLanternTheme.roundedRectBordered(
                 SideLanternTheme.withAlpha(dangerColor, 0x22),
@@ -272,7 +274,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         quitAppButton.setTextSize(13);
         quitAppButton.setTypeface(null, Typeface.BOLD);
         quitAppButton.setGravity(Gravity.CENTER);
-        quitAppButton.setSingleLine(true);
+        quitAppButton.setMaxLines(1);
+        quitAppButton.setEllipsize(TextUtils.TruncateAt.END);
         quitAppButton.setPadding(dp(10), dp(10), dp(10), dp(10));
         quitAppButton.setBackground(SideLanternTheme.roundedRectBordered(
                 SideLanternTheme.withAlpha(dangerColor, 0x16),
@@ -293,7 +296,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         desktopButton.setTextSize(13);
         desktopButton.setTypeface(null, Typeface.BOLD);
         desktopButton.setGravity(Gravity.CENTER);
-        desktopButton.setSingleLine(true);
+        desktopButton.setMaxLines(1);
+        desktopButton.setEllipsize(TextUtils.TruncateAt.END);
         desktopButton.setPadding(dp(10), dp(10), dp(10), dp(10));
         desktopButton.setBackground(SideLanternTheme.roundedRectBordered(
                 SideLanternTheme.surface(context), SideLanternTheme.divider(context), dp(1), dp(10)));
@@ -507,7 +511,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         customizeOscButton.setTextSize(13);
         customizeOscButton.setTypeface(null, Typeface.BOLD);
         customizeOscButton.setGravity(Gravity.CENTER);
-        customizeOscButton.setSingleLine(true);
+        customizeOscButton.setMaxLines(1);
+        customizeOscButton.setEllipsize(TextUtils.TruncateAt.END);
         customizeOscButton.setPadding(dp(10), dp(10), dp(10), dp(10));
         customizeOscButton.setBackground(SideLanternTheme.roundedRectBordered(
                 SideLanternTheme.surface(context),
@@ -966,9 +971,7 @@ public class StreamSidebarOverlay extends FrameLayout {
                 : SideLanternTheme.textPrimary(ctx);
         btn.setBackground(SideLanternTheme.roundedRect(
                 active ? SideLanternTheme.accent(ctx) : Color.TRANSPARENT, dp(10)));
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-            TvFocusHelper.attachFocusRingDrawable(btn, 10f);
-        }
+        TvFocusHelper.attachFocusRingDrawable(btn, 10f, active);
         for (int i = 0; i < btn.getChildCount(); i++) {
             View child = btn.getChildAt(i);
             if (child instanceof TextView) {
@@ -1002,8 +1005,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         labelTv.setTextSize(11);
         labelTv.setGravity(Gravity.CENTER);
         labelTv.setPadding(0, dp(2), 0, 0);
-        labelTv.setSingleLine(true);
-        labelTv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        labelTv.setMaxLines(1);
+        labelTv.setEllipsize(TextUtils.TruncateAt.END);
         btn.addView(labelTv);
 
         btn.setOnClickListener(v -> onClick.run());
@@ -1237,11 +1240,12 @@ public class StreamSidebarOverlay extends FrameLayout {
         tv.setTextSize(13);
         tv.setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
         tv.setGravity(Gravity.CENTER);
-        tv.setSingleLine(true);
+        tv.setMaxLines(1);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
         tv.setPadding(dp(6), dp(10), dp(6), dp(10));
         tv.setBackground(SideLanternTheme.roundedRect(
                 selected ? SideLanternTheme.accent(ctx) : SideLanternTheme.surface(ctx), dp(8)));
-        TvFocusHelper.applyFocusRing(tv, 8f);
+        TvFocusHelper.applyFocusRing(tv, 8f, selected);
         TvFocusHelper.setFocusKey(tv, focusKey);
         return tv;
     }

@@ -4,7 +4,6 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.os.Build;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -60,7 +59,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         addBtn.setTypeface(null, Typeface.BOLD);
         addBtn.setBackground(SideLanternTheme.roundedRect(SideLanternTheme.accent(context), dp(10)));
         addBtn.setOnClickListener(v -> showEditor(null));
-        TvFocusHelper.applyFocusRing(addBtn, 10f);
+        TvFocusHelper.applyFocusRing(addBtn, 10f, true);
         TvFocusHelper.setFocusKey(addBtn, "sc:add");
         LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
@@ -351,9 +350,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
                 btn.setTextColor(active ? onAccent : SideLanternTheme.textPrimary(ctx));
                 btn.setBackground(SideLanternTheme.roundedRect(
                         active ? SideLanternTheme.accent(ctx) : SideLanternTheme.surface(ctx), dp(8)));
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-                    TvFocusHelper.attachFocusRingDrawable(btn, 8f);
-                }
+                TvFocusHelper.attachFocusRingDrawable(btn, 8f, active);
             };
             refreshMod.run();
             btn.setOnClickListener(v -> {

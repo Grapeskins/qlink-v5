@@ -242,7 +242,7 @@ public class RemoteFilesActivity extends Activity {
         downloadButton.setTypeface(null, Typeface.BOLD);
         downloadButton.setBackground(SideLanternTheme.roundedRect(blue, dp(10)));
         downloadButton.setOnClickListener(v -> downloadSelected());
-        TvFocusHelper.applyFocusRing(downloadButton, 10f);
+        TvFocusHelper.applyFocusRing(downloadButton, 10f, true);
         bottomBar.addView(downloadButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
         root.addView(bottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 

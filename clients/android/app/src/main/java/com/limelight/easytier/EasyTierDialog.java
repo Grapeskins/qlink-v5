@@ -172,7 +172,7 @@ public final class EasyTierDialog {
         pasteInviteBtn.setTypeface(null, Typeface.BOLD);
         pasteInviteBtn.setBackground(SideLanternTheme.roundedRect(blue, dp(activity, 10)));
         pasteInviteBtn.setPadding(dp(activity, 16), dp(activity, 11), dp(activity, 16), dp(activity, 11));
-        TvFocusHelper.applyFocusRing(pasteInviteBtn, 10f);
+        TvFocusHelper.applyFocusRing(pasteInviteBtn, 10f, true);
         TvFocusHelper.setFocusKey(pasteInviteBtn, "et:paste");
         LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);

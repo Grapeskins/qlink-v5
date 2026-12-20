@@ -5773,7 +5773,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8),
                 SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8));
         resumeOverlayRetryButton.setVisibility(View.GONE);
-        TvFocusHelper.applyFocusRing(resumeOverlayRetryButton, 10f);
+        TvFocusHelper.applyFocusRing(resumeOverlayRetryButton, 10f, true);
         resumeOverlayRetryButton.setOnClickListener(v -> {
             StreamBackgroundStateMachine.Action action = backgroundStateMachine.onUserRetry();
             if (action == StreamBackgroundStateMachine.Action.START_AUTO_RESUME) {

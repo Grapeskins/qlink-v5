@@ -363,9 +363,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         for (int i = 0; i < 3; i++) {
             boolean selected = historyFilter == i;
             filterButtons[i].setBackground(selected ? SideLanternTheme.roundedRect(surface, dp(8)) : null);
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-                TvFocusHelper.attachFocusRingDrawable(filterButtons[i], 8f);
-            }
+            TvFocusHelper.attachFocusRingDrawable(filterButtons[i], 8f);
             filterButtons[i].setTextColor(selected ? primary : secondary);
             filterButtons[i].setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
         }
