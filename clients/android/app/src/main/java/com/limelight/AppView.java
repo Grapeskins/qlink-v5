@@ -520,7 +520,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         TvFocusHelper.allowChildFocusOverflow(heroCard);
 
         int coverHeight = dp(Math.min(280, Math.max(170, (int) ((widthDp - 36) * 9.0f / 16.0f))));
-        FrameLayout coverArea = new FrameLayout(this);
+        FrameLayout coverArea = SideLanternTheme.createFullBleedFrameLayout(this);
         GradientDrawable coverBg = SideLanternTheme.coverPlaceholderGradient();
         float coverRadius = dp(14);
         coverBg.setCornerRadii(new float[]{coverRadius, coverRadius, coverRadius, coverRadius, 0f, 0f, 0f, 0f});
@@ -530,10 +530,11 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         Bitmap desktopArt = desktopApp != null ? artCache.get(desktopApp.getAppId()) : null;
         if (desktopArt != null) {
             ImageView coverImg = new ImageView(this);
+            coverImg.setAdjustViewBounds(false);
             coverImg.setImageBitmap(desktopArt);
             coverImg.setScaleType(ImageView.ScaleType.CENTER_CROP);
             coverArea.addView(coverImg, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.FILL));
         } else {
             ImageView computerImg = new ImageView(this);
             computerImg.setImageResource(R.drawable.ic_computer);
@@ -663,6 +664,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
             for (int i = 0; i < displayedApps.size(); i += cols) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setBaselineAligned(false);
                 TvFocusHelper.allowChildFocusOverflow(row);
                 LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -806,7 +808,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         boolean hidden = hiddenAppIds.contains(app.getAppId());
         boolean running = lastRunningAppId != 0 && lastRunningAppId == app.getAppId();
 
-        FrameLayout card = new FrameLayout(this);
+        FrameLayout card = SideLanternTheme.createFullBleedFrameLayout(this);
         card.setBackground(SideLanternTheme.roundedRect(surface, dp(12)));
         card.setClipToOutline(true);
         card.setAlpha(hidden ? 0.45f : (onlinePaired ? 1.0f : 0.6f));

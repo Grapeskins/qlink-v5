@@ -719,6 +719,7 @@ public class PcView extends Activity {
             for (int i = 0; i < groupHosts.size(); i += columns) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setBaselineAligned(false);
                 TvFocusHelper.allowChildFocusOverflow(row);
                 LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -811,21 +812,23 @@ public class PcView extends Activity {
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setBaselineAligned(false);
         card.setBackground(SideLanternTheme.roundedRect(surface, dp(14)));
         card.setClipToOutline(true);
         card.setAlpha(computer.state == ComputerDetails.State.OFFLINE ? 0.72f : 1.0f);
 
         // Left cover (35% width)
-        FrameLayout coverBox = new FrameLayout(this);
+        FrameLayout coverBox = SideLanternTheme.createFullBleedFrameLayout(this);
         coverBox.setBackground(SideLanternTheme.coverPlaceholderGradient());
 
         Bitmap coverBmp = desktopCoverCache.get(computer.uuid);
         if (coverBmp != null) {
             ImageView img = new ImageView(this);
+            img.setAdjustViewBounds(false);
             img.setImageBitmap(coverBmp);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);
             coverBox.addView(img, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.FILL));
         } else {
             ImageView icon = new ImageView(this);
             icon.setImageResource(R.drawable.ic_computer);
