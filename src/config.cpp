@@ -1144,7 +1144,9 @@ namespace config {
     while (pos < end) {
       const auto line_start = pos;
       TUPLE_2D(endl, var, parse_option(pos, end));
-      const auto next_pos = (endl != end) ? (endl + ((*endl == '\r') ? 2 : 1)) : end;
+      const auto next_pos = (endl != end) ?
+                              ((*endl == '\r' && (endl + 1) != end && *(endl + 1) == '\n') ? (endl + 2) : (endl + 1)) :
+                              end;
       if (var && var->first == name) {
         updated += std::format("{} = {}", name, value);
         updated.append(endl, next_pos);

@@ -372,7 +372,8 @@ TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
     "adaptive_streaming",  // SideLantern desktop-managed adaptive FEC/ABR toggle
     "clipboard_sync",  // SideLantern desktop-managed bidirectional clipboard sync toggle
     "encoding_quality_preset",  // SideLantern desktop-managed host encoding quality preset
-    "flags"  // Internal config flags, not user-configurable
+    "flags",  // Internal config flags, not user-configurable
+    "virtual_display_sync_resolution"  // SideLantern desktop-managed virtual display resolution sync toggle
   };
 
   std::vector<std::string> missingFromFiles;

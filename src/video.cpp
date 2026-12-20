@@ -1587,6 +1587,7 @@ namespace video {
      * @param on_rebuild Callback invoked after a full rebuild updates geometry or frame rate.
      * @param requested_idr_frame Set to true when an applied update requires an immediate IDR frame.
      * @param sync_virtual_display Optional callback synchronizing the active virtual display mode after non-bitrate-only updates.
+     * @param on_display_synced Optional callback invoked after `sync_virtual_display` succeeds to refresh display geometry and touch coordinates.
      * @return True when a pending update existed and was applied, false otherwise.
      */
     template<typename BuildReplacementFn, typename PrimeReplacementFn, typename ReleaseEncoderFn, typename OnRebuildFn>
@@ -1598,7 +1599,8 @@ namespace video {
       ReleaseEncoderFn &&release_encoder,
       OnRebuildFn &&on_rebuild,
       bool &requested_idr_frame,
-      const std::function<bool(int, int, int)> &sync_virtual_display = {}
+      const std::function<bool(int, int, int)> &sync_virtual_display = {},
+      const std::function<void(const config_t &)> &on_display_synced = {}
     ) {
       if (!config.manual_settings) {
         return false;
@@ -1642,7 +1644,9 @@ namespace video {
       config.manual_settings->finish(applied);
       release_encoder(std::move(replacement));
       if (applied && !bitrate_only && config::video.virtual_display_sync_resolution.load() && sync_virtual_display) {
-        (void) sync_virtual_display(config.width, config.height, config.framerate);
+        if (sync_virtual_display(config.width, config.height, config.framerate) && on_display_synced) {
+          on_display_synced(config);
+        }
       }
       return applied;
     }
@@ -1773,7 +1777,8 @@ namespace video {
       const std::function<void(std::unique_ptr<encode_session_t>)> &release_encoder,
       const std::function<void(const config_t &)> &on_rebuild,
       bool &requested_idr_frame,
-      const std::function<bool(int, int, int)> &sync_virtual_display
+      const std::function<bool(int, int, int)> &sync_virtual_display,
+      const std::function<void(const config_t &)> &on_display_synced
     ) {
       return manual_video_reconfigure(
         session,
@@ -1783,7 +1788,8 @@ namespace video {
         release_encoder,
         on_rebuild,
         requested_idr_frame,
-        sync_virtual_display
+        sync_virtual_display,
+        on_display_synced
       );
     }
 
@@ -2936,6 +2942,10 @@ namespace video {
           requested_idr_frame,
           [](const int width, const int height, const int fps) {
             return display_device::sync_active_virtual_display_mode(width, height, fps);
+          },
+          [&](const config_t &applied_config) {
+            disp->refresh_geometry();
+            mail->event<input::touch_port_t>(mail::touch_port)->raise(make_port(disp.get(), applied_config));
           }
         );
         if (manual_applied) {
