@@ -41,9 +41,14 @@ import android.widget.ListView;
 import android.widget.TextView;
 
 import java.lang.reflect.Method;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 public class StreamSettings extends Activity {
     public static final List<String> NON_TOUCHSCREEN_REMOVED_KEYS = Collections.unmodifiableList(Arrays.asList(
@@ -341,51 +346,89 @@ public class StreamSettings extends Activity {
             if (screen == null || key == null) {
                 return;
             }
-            // Remove any dependent preferences first (including keyless ones) so
-            // Preference.registerDependency() can never throw IllegalStateException.
-            removePreferencesDependentOn(screen, key);
+            // Two-pass collect-then-remove so we never mutate a PreferenceGroup while iterating,
+            // and so transitive dependents (including keyless ones and dependents of removed
+            // PreferenceGroup descendants) are always pruned before Preference.registerDependency().
+            final Set<String> removedKeys = new HashSet<>();
+            final ArrayDeque<String> pendingKeys = new ArrayDeque<>();
+            final Map<Preference, PreferenceGroup> toRemove = new IdentityHashMap<>();
+
             Preference target = findPreference(key);
             if (target != null) {
-                removePreferenceFromGroup(screen, target);
+                PreferenceGroup parent = findParentGroup(screen, target);
+                if (parent != null) {
+                    toRemove.put(target, parent);
+                }
+                enqueueKeysInSubtree(target, removedKeys, pendingKeys);
+            } else if (removedKeys.add(key)) {
+                pendingKeys.add(key);
+            }
+
+            while (!pendingKeys.isEmpty()) {
+                String depKey = pendingKeys.poll();
+                collectDependents(screen, depKey, removedKeys, pendingKeys, toRemove);
+            }
+
+            for (Map.Entry<Preference, PreferenceGroup> entry : toRemove.entrySet()) {
+                entry.getValue().removePreference(entry.getKey());
             }
         }
 
-        private void removePreferencesDependentOn(PreferenceGroup group, String dependencyKey) {
+        private void enqueueKeysInSubtree(Preference pref, Set<String> seenKeys, ArrayDeque<String> queue) {
+            if (pref == null) {
+                return;
+            }
+            String prefKey = pref.getKey();
+            if (prefKey != null && seenKeys.add(prefKey)) {
+                queue.add(prefKey);
+            }
+            if (pref instanceof PreferenceGroup) {
+                PreferenceGroup group = (PreferenceGroup) pref;
+                for (int i = 0; i < group.getPreferenceCount(); i++) {
+                    enqueueKeysInSubtree(group.getPreference(i), seenKeys, queue);
+                }
+            }
+        }
+
+        private void collectDependents(PreferenceGroup group,
+                                       String dependencyKey,
+                                       Set<String> seenKeys,
+                                       ArrayDeque<String> queue,
+                                       Map<Preference, PreferenceGroup> toRemove) {
             if (group == null || dependencyKey == null) {
                 return;
             }
-            for (int i = group.getPreferenceCount() - 1; i >= 0; i--) {
+            for (int i = 0; i < group.getPreferenceCount(); i++) {
                 Preference child = group.getPreference(i);
                 if (child == null) {
                     continue;
                 }
-                if (dependencyKey.equals(child.getDependency())) {
-                    String childKey = child.getKey();
-                    group.removePreference(child);
-                    if (childKey != null) {
-                        removePreferencesDependentOn(getPreferenceScreen(), childKey);
-                    }
+                if (!toRemove.containsKey(child) && dependencyKey.equals(child.getDependency())) {
+                    toRemove.put(child, group);
+                    enqueueKeysInSubtree(child, seenKeys, queue);
                 } else if (child instanceof PreferenceGroup) {
-                    removePreferencesDependentOn((PreferenceGroup) child, dependencyKey);
+                    collectDependents((PreferenceGroup) child, dependencyKey, seenKeys, queue, toRemove);
                 }
             }
         }
 
-        private boolean removePreferenceFromGroup(PreferenceGroup group, Preference target) {
+        private PreferenceGroup findParentGroup(PreferenceGroup group, Preference target) {
             if (group == null || target == null) {
-                return false;
-            }
-            if (group.removePreference(target)) {
-                return true;
+                return null;
             }
             for (int i = 0; i < group.getPreferenceCount(); i++) {
                 Preference child = group.getPreference(i);
-                if (child instanceof PreferenceGroup
-                        && removePreferenceFromGroup((PreferenceGroup) child, target)) {
-                    return true;
+                if (child == target) {
+                    return group;
+                }
+                if (child instanceof PreferenceGroup) {
+                    PreferenceGroup found = findParentGroup((PreferenceGroup) child, target);
+                    if (found != null) {
+                        return found;
+                    }
                 }
             }
-            return false;
+            return null;
         }
 
         @Override
@@ -455,7 +498,7 @@ public class StreamSettings extends Activity {
             }
 
             Display display = getActivity().getWindowManager().getDefaultDisplay();
-            float maxSupportedFps = display.getRefreshRate();
+            float maxSupportedFps = display != null ? display.getRefreshRate() : 0f;
 
             // Hide non-supported resolution/FPS combinations
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -469,14 +512,14 @@ public class StreamSettings extends Activity {
 
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         // Use the much nicer Display.getCutout() API on Android 10+
-                        cutout = display.getCutout();
+                        cutout = display != null ? display.getCutout() : null;
                     }
                     else {
                         // Android 9 only
                         cutout = displayCutoutP;
                     }
 
-                    if (cutout != null) {
+                    if (cutout != null && display != null) {
                         int widthInsets = cutout.getSafeInsetLeft() + cutout.getSafeInsetRight();
                         int heightInsets = cutout.getSafeInsetBottom() + cutout.getSafeInsetTop();
 
@@ -500,33 +543,39 @@ public class StreamSettings extends Activity {
                 // HEVC Decoder: OMX.amlogic.hevc.decoder.awesome
                 // AVC supported width range: 64 - 384
                 // HEVC supported width range: 64 - 544
-                for (Display.Mode candidate : display.getSupportedModes()) {
-                    // Some devices report their dimensions in the portrait orientation
-                    // where height > width. Normalize these to the conventional width > height
-                    // arrangement before we process them.
+                Display.Mode[] supportedModes = display != null ? display.getSupportedModes() : null;
+                if (supportedModes != null) {
+                    for (Display.Mode candidate : supportedModes) {
+                        if (candidate == null) {
+                            continue;
+                        }
+                        // Some devices report their dimensions in the portrait orientation
+                        // where height > width. Normalize these to the conventional width > height
+                        // arrangement before we process them.
 
-                    int width = Math.max(candidate.getPhysicalWidth(), candidate.getPhysicalHeight());
-                    int height = Math.min(candidate.getPhysicalWidth(), candidate.getPhysicalHeight());
+                        int width = Math.max(candidate.getPhysicalWidth(), candidate.getPhysicalHeight());
+                        int height = Math.min(candidate.getPhysicalWidth(), candidate.getPhysicalHeight());
 
-                    // Some TVs report strange values here, so let's avoid native resolutions on a TV
-                    // unless they report greater than 4K resolutions.
-                    if (!getActivity().getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
-                            (width > 3840 || height > 2160)) {
-                        addNativeResolutionEntries(width, height, hasInsets);
-                    }
+                        // Some TVs report strange values here, so let's avoid native resolutions on a TV
+                        // unless they report greater than 4K resolutions.
+                        if (!getActivity().getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
+                                (width > 3840 || height > 2160)) {
+                            addNativeResolutionEntries(width, height, hasInsets);
+                        }
 
-                    if ((width >= 3840 || height >= 2160) && maxSupportedResW < 3840) {
-                        maxSupportedResW = 3840;
-                    }
-                    else if ((width >= 2560 || height >= 1440) && maxSupportedResW < 2560) {
-                        maxSupportedResW = 2560;
-                    }
-                    else if ((width >= 1920 || height >= 1080) && maxSupportedResW < 1920) {
-                        maxSupportedResW = 1920;
-                    }
+                        if ((width >= 3840 || height >= 2160) && maxSupportedResW < 3840) {
+                            maxSupportedResW = 3840;
+                        }
+                        else if ((width >= 2560 || height >= 1440) && maxSupportedResW < 2560) {
+                            maxSupportedResW = 2560;
+                        }
+                        else if ((width >= 1920 || height >= 1080) && maxSupportedResW < 1920) {
+                            maxSupportedResW = 1920;
+                        }
 
-                    if (candidate.getRefreshRate() > maxSupportedFps) {
-                        maxSupportedFps = candidate.getRefreshRate();
+                        if (candidate.getRefreshRate() > maxSupportedFps) {
+                            maxSupportedFps = candidate.getRefreshRate();
+                        }
                     }
                 }
 
@@ -626,7 +675,7 @@ public class StreamSettings extends Activity {
                     // Never remove 720p
                 }
             }
-            else {
+            else if (display != null) {
                 // We can get the true metrics via the getRealMetrics() function (unlike the lies
                 // that getWidth() and getHeight() tell to us).
                 DisplayMetrics metrics = new DisplayMetrics();
@@ -669,7 +718,7 @@ public class StreamSettings extends Activity {
                 removePreferenceByKey(screen, "checkbox_enable_hdr");
             }
             else {
-                Display.HdrCapabilities hdrCaps = display.getHdrCapabilities();
+                Display.HdrCapabilities hdrCaps = display != null ? display.getHdrCapabilities() : null;
 
                 // We must now ensure our display is compatible with HDR10
                 boolean foundHdr10 = false;
