@@ -115,6 +115,14 @@ const host = createHostController({
     publish();
     pairingPrompt.sync(host.getState());
   },
+  onRecovered: async ({reason, attempt}) => {
+    logDesktop(`host auto-recovered (reason=${reason}, attempt=${attempt}); syncing remote access and display`);
+    await syncRemoteAccessToEngine();
+    await refreshDisplay(true).catch(() => {});
+    updateTrayMenu();
+  },
+  onLog: message => logDesktop(message),
+  canRecover: () => !quitAllowed && !quitGuard.isQuitting(),
   resolvePermissions: enrichMacPermissions
 });
 const clientStore = createClientStore({dataDirectory: dataDir, onChange: publish});
@@ -330,13 +338,30 @@ function warmupKnownOverlayHosts(reason, { force = false } = {}) {
   return anySent;
 }
 
+function onPowerSuspend() {
+  if (quitAllowed || quitGuard.isQuitting()) return;
+  logDesktop('system suspending');
+}
+
 function onPowerResume() {
   if (quitAllowed || quitGuard.isQuitting()) return;
-  logDesktop('system resumed from sleep; refreshing and warming up overlay peers');
+  logDesktop('system resumed from sleep; refreshing overlay peers and checking host recovery');
+  void host.recover({reason: 'power-resume'}).catch(error => {
+    logDesktop(`power-resume host recovery failed: ${error?.message || error}`);
+  });
   void networkRouter.refreshPeers().catch(() => {}).finally(() => {
     if (!quitAllowed && !quitGuard.isQuitting()) {
       warmupKnownOverlayHosts('power-resume', { force: true });
     }
+  });
+}
+
+function onPowerUnlockScreen() {
+  if (quitAllowed || quitGuard.isQuitting()) return;
+  if (!host.isDesiredRunning() || host.getState().phase === 'running') return;
+  logDesktop('screen unlocked; triggering host recovery');
+  void host.recover({reason: 'unlock-screen'}).catch(error => {
+    logDesktop(`unlock-screen host recovery failed: ${error?.message || error}`);
   });
 }
 
@@ -350,7 +375,9 @@ function onPowerShutdown() {
 
 function registerPowerMonitor() {
   if (powerMonitorRegistered) return;
+  powerMonitor.on('suspend', onPowerSuspend);
   powerMonitor.on('resume', onPowerResume);
+  powerMonitor.on('unlock-screen', onPowerUnlockScreen);
   powerMonitor.on('shutdown', onPowerShutdown);
   powerMonitorRegistered = true;
 }
@@ -358,7 +385,9 @@ function registerPowerMonitor() {
 function unregisterPowerMonitor() {
   if (!powerMonitorRegistered) return;
   powerMonitorRegistered = false;
+  powerMonitor.removeListener('suspend', onPowerSuspend);
   powerMonitor.removeListener('resume', onPowerResume);
+  powerMonitor.removeListener('unlock-screen', onPowerUnlockScreen);
   powerMonitor.removeListener('shutdown', onPowerShutdown);
 }
 
@@ -633,7 +662,7 @@ async function setAllowRemoteControl(enabled) {
       await refreshDisplay(true);
     }
   } else {
-    if (host.getState().phase === 'running' || host.getState().phase === 'starting') {
+    if (host.getState().phase !== 'stopped' || host.isDesiredRunning()) {
       await host.stop();
       await refreshDisplay(true);
     }
@@ -766,6 +795,7 @@ async function exportLogs() {
     nodeVersion: process.versions.node,
     packaged: installed,
     hostPhase: snapshot.phase,
+    hostRecoveryStatus: snapshot.recovery?.status || '',
     hostPort: snapshot.hostPort,
     allowRemoteControl: snapshot.allowRemoteControl,
     tailscalePhase: snapshot.remoteAccess?.phase || 'stopped',
@@ -830,6 +860,7 @@ const quitGuard = createQuitGuard({
     log: logDesktop,
     steps: [
       {name: 'powerMonitor', run: () => unregisterPowerMonitor()},
+      {name: 'hostRecovery', run: () => host.cancelRecovery('app_quit')},
       {name: 'activePairAbort', run: () => activePairAbort?.abort()},
       {name: 'lanDiscovery', run: () => lanDiscovery.stop()},
       {name: 'clipboardSync', run: () => stopClipboardSync('app_quit')},

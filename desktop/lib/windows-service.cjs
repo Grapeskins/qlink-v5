@@ -8,6 +8,7 @@ const pipeName = '\\\\.\\pipe\\SideLantern.Host.v1';
 const serviceName = 'SideLanternService';
 const unavailable = new Set(['ENOENT', 'ECONNREFUSED', 'EBUSY']);
 const disconnected = 'SIDE_LANTERN_SERVICE_DISCONNECTED';
+const serviceRejected = 'SIDE_LANTERN_SERVICE_REJECTED';
 const execute = promisify(execFile);
 
 async function startWindowsService() {
@@ -52,7 +53,16 @@ async function startSession(socket, port, timeout) {
     complete = true;
     clearTimeout(startup);
     failure = code;
-    if (!started) greeting.reject(new Error(message ?? `SideLantern service rejected the desktop (${code}).`));
+    if (!started) {
+      const error = new Error(message ?? `SideLantern service rejected the desktop (${code}).`);
+      if (typeof code === 'number') {
+        error.code = serviceRejected;
+        error.serviceErrorCode = code;
+      } else if (typeof code === 'string') {
+        error.code = code;
+      }
+      greeting.reject(error);
+    }
     exit.resolve(code);
     socket.destroy();
   }

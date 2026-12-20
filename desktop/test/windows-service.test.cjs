@@ -4,6 +4,7 @@ const path = require('node:path');
 const { Duplex } = require('node:stream');
 const test = require('node:test');
 const { launchServiceEngine } = require('../lib/windows-service.cjs');
+const { isInactiveSessionError } = require('../lib/host-controller.cjs');
 
 function desktopConnection(onCommand) {
   const socket = new Duplex({
@@ -74,7 +75,23 @@ test('rejects malformed commands and fails closed on a rejected or disconnected 
   await assert.rejects(launchServiceEngine({
     port: 47989,
     connect: () => desktopConnection((_, socket) => socket.push(Buffer.from('ERROR 5\n')))
-  }), /5/);
+  }), error => {
+    assert.match(error.message, /5/);
+    assert.equal(error.code, 'SIDE_LANTERN_SERVICE_REJECTED');
+    assert.equal(error.serviceErrorCode, 5);
+    assert.equal(isInactiveSessionError(error), true);
+    return true;
+  });
+  await assert.rejects(launchServiceEngine({
+    port: 47989,
+    connect: () => desktopConnection((_, socket) => socket.push(Buffer.from('ERROR 87\n')))
+  }), error => {
+    assert.match(error.message, /87/);
+    assert.equal(error.code, 'SIDE_LANTERN_SERVICE_REJECTED');
+    assert.equal(error.serviceErrorCode, 87);
+    assert.equal(isInactiveSessionError(error), false);
+    return true;
+  });
   const engine = await launchServiceEngine({
     port: 47989,
     connect: () => desktopConnection((line, socket) => {
@@ -92,6 +109,9 @@ test('SideLanternService enforces active session, image path, and owner SID chec
   const nativeSource = await fs.readFile(path.join(serviceDir, 'Native.cs'), 'utf8');
 
   assert.match(serviceSource, /actualSession == 0 \|\| !Native\.IsActiveSession\(actualSession\)/);
+  assert.match(serviceSource, /SessionChangeReason\.SessionLogoff/);
+  assert.match(serviceSource, /SessionChangeReason\.ConsoleDisconnect/);
+  assert.match(serviceSource, /SessionChangeReason\.RemoteDisconnect/);
   assert.match(serviceSource, /String\.Equals\(DesktopBinary,\s*Native\.ImagePath\(desktop\),\s*StringComparison\.OrdinalIgnoreCase\)/);
   assert.match(serviceSource, /!owner\.Equals\(Native\.User\(desktopToken\)\)/);
   assert.match(serviceSource, /!owner\.Equals\(Native\.User\(userToken\)\)/);
