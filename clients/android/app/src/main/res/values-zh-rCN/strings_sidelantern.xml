@@ -91,6 +91,7 @@
     <string name="sl_sidebar_desktop">显示桌面</string>
     <string name="sl_sidebar_pending">待实现</string>
     <string name="sl_sidebar_exit_stream">退出串流</string>
+    <string name="sl_sidebar_quit_app">退出并关闭应用</string>
     <string name="sl_sidebar_rotate_screen">旋转屏幕</string>
     <string name="sl_sidebar_exit_stream_hint">断开连接并返回首页，主机上的应用继续运行。</string>
     <string name="sl_stream_exit_tip">打开设置，点击“退出串流”即可断开连接。</string>

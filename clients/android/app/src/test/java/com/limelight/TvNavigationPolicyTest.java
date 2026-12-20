@@ -3,6 +3,7 @@ package com.limelight;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 
+import com.limelight.ui.StreamSidebarOverlay;
 import com.limelight.ui.TvFocusHelper;
 import com.limelight.ui.TvFocusHelper.NonTouchSeekBarCommitter;
 import com.limelight.ui.TvFocusHelper.TvKeyAction;
@@ -14,6 +15,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -232,6 +234,50 @@ public class TvNavigationPolicyTest {
         committer.onTouchStop(60000);
         assertFalse(committer.isInteractionActive());
         assertEquals(Arrays.asList("START", "COMMIT:60000"), events);
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Streamlined single-column TV sidebar presets & default focus
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void tvSidebarUsesSimplifiedResolutionPresetsWhilePhoneKeepsAllSix() {
+        String[] tvLabels = StreamSidebarOverlay.getResolutionLabels(true);
+        int[][] tvPresets = StreamSidebarOverlay.getResolutionPresets(true);
+        assertArrayEquals(new String[]{"720p", "1080p", "1440p", "4K"}, tvLabels);
+        assertEquals(4, tvPresets.length);
+        assertArrayEquals(new int[]{1280, 720}, tvPresets[0]);
+        assertArrayEquals(new int[]{3840, 2160}, tvPresets[3]);
+
+        String[] phoneLabels = StreamSidebarOverlay.getResolutionLabels(false);
+        int[][] phonePresets = StreamSidebarOverlay.getResolutionPresets(false);
+        assertArrayEquals(new String[]{"360p", "480p", "720p", "1080p", "1440p", "4K"}, phoneLabels);
+        assertEquals(6, phonePresets.length);
+        assertArrayEquals(new int[]{640, 360}, phonePresets[0]);
+        assertArrayEquals(new int[]{854, 480}, phonePresets[1]);
+
+        assertTrue("TV panel width should be compact single-column (360-380dp)",
+                StreamSidebarOverlay.TV_PANEL_WIDTH_DP >= 360
+                        && StreamSidebarOverlay.TV_PANEL_WIDTH_DP <= 380);
+    }
+
+    @Test
+    public void tvSidebarDefaultsInitialFocusToExitStream() {
+        // On TV, Back -> OK always lands on Exit Stream regardless of available video controls
+        assertEquals("sidebar:exit",
+                StreamSidebarOverlay.resolveInitialFocusKey(true, false, true, false, true));
+        assertEquals("sidebar:exit",
+                StreamSidebarOverlay.resolveInitialFocusKey(true, false, false, false, true));
+        assertEquals("sidebar:exit",
+                StreamSidebarOverlay.resolveInitialFocusKey(true, true, true, false, true));
+
+        // On non-TV, initial focus still prefers the active content controls
+        assertEquals("sidebar:res:first",
+                StreamSidebarOverlay.resolveInitialFocusKey(false, false, true, true, true));
+        assertEquals("sidebar:touch:first",
+                StreamSidebarOverlay.resolveInitialFocusKey(false, false, false, true, true));
+        assertEquals("sc:first",
+                StreamSidebarOverlay.resolveInitialFocusKey(false, true, true, true, true));
     }
 
     private static final class FakeScheduler implements NonTouchSeekBarCommitter.Scheduler {

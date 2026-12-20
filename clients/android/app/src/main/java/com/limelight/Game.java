@@ -282,6 +282,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private Button resumeOverlayRetryButton;
     private Button resumeOverlayExitButton;
     private final AtomicBoolean connectionLaunchCancelled = new AtomicBoolean(false);
+    private final AtomicBoolean quittingAppAndExiting = new AtomicBoolean(false);
     private final TailscaleFastP2pHelper.RelayBitrateSession relayBitrateSession =
             new TailscaleFastP2pHelper.RelayBitrateSession();
     private boolean networkRouteListenerRegistered = false;
@@ -1234,6 +1235,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         restoreInputGrabOnGraceResume = false;
         savedLocalClipboardHash = null;
         displayedFailureDialog = false;
+        quittingAppAndExiting.set(false);
 
         if (!applyIntentTargetMetadata(intent)) {
             return;
@@ -3839,6 +3841,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             }
 
             @Override
+            public void onQuitAppAndExit() {
+                quitAppAndExitStream();
+            }
+
+            @Override
             public void onRotateScreen() {
                 int nextOrientation = StreamOrientationHelper.nextManualOrientation(
                         getResources().getConfiguration().orientation);
@@ -5011,6 +5018,71 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         int bottomReserve = currentImeHeight + dockHeight;
         int bottom = Math.max(margin + settingsButton.getButtonSizePx(), h - margin - bottomReserve);
         settingsButton.updateMovementBounds(new Rect(margin, margin, Math.max(margin + settingsButton.getButtonSizePx(), w - margin), bottom));
+    }
+
+    private void quitAppAndExitStream() {
+        if (!quittingAppAndExiting.compareAndSet(false, true)) {
+            return;
+        }
+        // Suppress connection-terminated error dialogs while Sunshine tears down the stream for quitApp().
+        displayedFailureDialog = true;
+
+        final String address = hostAddress;
+        final int port = hostPort;
+        final int httpsPort = (conn != null && conn.getHttpsPort() > 0) ? conn.getHttpsPort() : hostHttpsPort;
+        final String uniqueId = hostUniqueId;
+        final X509Certificate serverCert = hostServerCert;
+        final boolean remote = isRemoteRoute;
+        final String activeAppName = (appName != null && !appName.isEmpty())
+                ? appName
+                : (app != null && app.getAppName() != null ? app.getAppName() : "");
+
+        if (address == null || address.isEmpty()) {
+            exitStreamSession();
+            return;
+        }
+
+        Thread quitThread = new Thread(() -> {
+            boolean quitSucceeded = false;
+            String failureMessage = null;
+            try {
+                NvHTTP quitHttp = new NvHTTP(
+                        Game.this,
+                        new ComputerDetails.AddressTuple(address, port),
+                        httpsPort,
+                        uniqueId,
+                        serverCert,
+                        PlatformBinding.getCryptoProvider(Game.this));
+                if (remote) {
+                    quitHttp.setUseRemoteTimeouts(true);
+                }
+                quitSucceeded = quitHttp.quitApp();
+                if (!quitSucceeded) {
+                    failureMessage = getString(R.string.applist_quit_fail)
+                            + (activeAppName.isEmpty() ? "" : (" " + activeAppName));
+                }
+            } catch (Exception e) {
+                LimeLog.warning("Failed to quit app before exiting stream: " + e.getMessage());
+                failureMessage = (e.getMessage() != null && !e.getMessage().isEmpty())
+                        ? e.getMessage()
+                        : (getString(R.string.applist_quit_fail)
+                                + (activeAppName.isEmpty() ? "" : (" " + activeAppName)));
+            }
+
+            final boolean ok = quitSucceeded;
+            final String toastMsg = failureMessage;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if (!ok && toastMsg != null && !toastMsg.isEmpty()) {
+                    Toast.makeText(Game.this, toastMsg, Toast.LENGTH_SHORT).show();
+                }
+                exitStreamSession();
+            });
+        }, "SideLantern-QuitApp");
+        quitThread.setDaemon(true);
+        quitThread.start();
     }
 
     private void exitStreamSession() {
