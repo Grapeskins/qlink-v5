@@ -305,6 +305,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private boolean softKeyboardVisible = false;
     private boolean isTelevision = false;
     private int swallowedBackOrMenuKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+    private int swallowedBackOrMenuDeviceId = Integer.MIN_VALUE;
     private int currentImeHeight = 0;
     private int lockedBarModifiers = 0;
 
@@ -859,6 +860,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         this.modifierFlags = 0;
 
         if (!hasFocus) {
+            clearSwallowedBackOrMenuKey();
             cancelAllTouches();
             resetLocalGestureState();
             if (virtualController != null) {
@@ -1341,6 +1343,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     protected void onPause() {
+        clearSwallowedBackOrMenuKey();
         stopDirectUpgradeObservation(false);
         if (clipboardSyncManager != null) {
             clipboardSyncManager.pause();
@@ -1728,6 +1731,27 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         return resumeOverlayContainer != null && resumeOverlayContainer.getVisibility() == View.VISIBLE;
     }
 
+    private boolean isOverlayBlockingStreamInput() {
+        return (sidebarOverlay != null && sidebarOverlay.isOpen()) || isResumeOverlayVisible();
+    }
+
+    private void clearSwallowedBackOrMenuKey() {
+        swallowedBackOrMenuKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+        swallowedBackOrMenuDeviceId = Integer.MIN_VALUE;
+    }
+
+    private boolean consumeSwallowedKeyUp(int keyCode, KeyEvent event) {
+        if (swallowedBackOrMenuKeyCode == KeyEvent.KEYCODE_UNKNOWN || keyCode != swallowedBackOrMenuKeyCode) {
+            return false;
+        }
+        int deviceId = event != null ? event.getDeviceId() : Integer.MIN_VALUE;
+        if (deviceId != swallowedBackOrMenuDeviceId) {
+            return false;
+        }
+        clearSwallowedBackOrMenuKey();
+        return true;
+    }
+
     private TvFocusHelper.TvKeyAction resolveTvKeyAction(int keyCode, int action, KeyEvent event) {
         int repeatCount = event != null ? event.getRepeatCount() : 0;
         int source = event != null ? event.getSource() : 0;
@@ -1747,20 +1771,24 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 gamepadEditorOpen);
     }
 
-    private void executeTvKeyAction(TvFocusHelper.TvKeyAction tvAction, int keyCode) {
+    private void executeTvKeyAction(TvFocusHelper.TvKeyAction tvAction, int keyCode, KeyEvent event) {
+        int deviceId = event != null ? event.getDeviceId() : Integer.MIN_VALUE;
         switch (tvAction) {
             case OPEN_SIDEBAR:
-                swallowedBackOrMenuKeyCode = keyCode;
                 openSidebarOverlay();
+                swallowedBackOrMenuKeyCode = keyCode;
+                swallowedBackOrMenuDeviceId = deviceId;
                 break;
             case DISMISS_SIDEBAR:
                 swallowedBackOrMenuKeyCode = keyCode;
+                swallowedBackOrMenuDeviceId = deviceId;
                 if (sidebarOverlay != null) {
                     sidebarOverlay.dismiss();
                 }
                 break;
             case EXIT_STREAM_FROM_RESUME_OVERLAY:
                 swallowedBackOrMenuKeyCode = keyCode;
+                swallowedBackOrMenuDeviceId = deviceId;
                 exitStreamSession();
                 break;
             default:
@@ -1778,7 +1806,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             case OPEN_SIDEBAR:
             case DISMISS_SIDEBAR:
             case EXIT_STREAM_FROM_RESUME_OVERLAY:
-                executeTvKeyAction(tvAction, keyCode);
+                executeTvKeyAction(tvAction, keyCode, event);
                 return true;
             case CONSUME_NOOP:
                 return true;
@@ -1797,7 +1825,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             case OPEN_SIDEBAR:
             case DISMISS_SIDEBAR:
             case EXIT_STREAM_FROM_RESUME_OVERLAY:
-                executeTvKeyAction(tvAction, event.getKeyCode());
+                executeTvKeyAction(tvAction, event.getKeyCode(), event);
                 return true;
             case CONSUME_NOOP:
                 return true;
@@ -1889,8 +1917,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
-        if (swallowedBackOrMenuKeyCode != KeyEvent.KEYCODE_UNKNOWN && keyCode == swallowedBackOrMenuKeyCode) {
-            swallowedBackOrMenuKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+        if (consumeSwallowedKeyUp(keyCode, event)) {
             return true;
         }
         if (shouldBypassStreamForCompose(event)) {
@@ -1910,9 +1937,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean handleKeyUp(KeyEvent event) {
-        if (swallowedBackOrMenuKeyCode != KeyEvent.KEYCODE_UNKNOWN
-                && event.getKeyCode() == swallowedBackOrMenuKeyCode) {
-            swallowedBackOrMenuKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+        if (consumeSwallowedKeyUp(event.getKeyCode(), event)) {
             return true;
         }
         TvFocusHelper.TvKeyAction tvAction = resolveTvKeyAction(event.getKeyCode(), KeyEvent.ACTION_UP, event);
@@ -1987,13 +2012,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean onKeyMultiple(int keyCode, int repeatCount, KeyEvent event) {
-        if (isComposeEditorActive()) {
+        if (isComposeEditorActive() || isOverlayBlockingStreamInput()) {
             return super.onKeyMultiple(keyCode, repeatCount, event);
         }
         return handleKeyMultiple(event) || super.onKeyMultiple(keyCode, repeatCount, event);
     }
 
     private boolean handleKeyMultiple(KeyEvent event) {
+        if (isOverlayBlockingStreamInput()) {
+            return false;
+        }
         // We can receive keys from a software keyboard that don't correspond to any existing
         // KEYCODE value. Android will give those to us as an ACTION_MULTIPLE KeyEvent.
         //
@@ -2366,6 +2394,17 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     // Returns true if the event was consumed
     // NB: View is only present if called from a view callback
     private boolean handleMotionEvent(View view, MotionEvent event) {
+        if (isOverlayBlockingStreamInput()) {
+            // Absorb background finger touches on streamView without leaking to host,
+            // while returning false for joystick/HAT/mouse/non-touch sources so Android's
+            // SyntheticJoystickHandler synthesizes D-pad navigation inside the overlay.
+            int src = event.getSource();
+            boolean isFingerTouch = (src & InputDevice.SOURCE_TOUCHSCREEN) == InputDevice.SOURCE_TOUCHSCREEN
+                    && (src & InputDevice.SOURCE_CLASS_JOYSTICK) == 0
+                    && (event.getPointerCount() == 0 || event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER);
+            return view != null && isFingerTouch;
+        }
+
         // Pass through mouse/touch/joystick input if we're not grabbing or connection is suspended
         if (!grabbedInput || conn == null) {
             return false;
@@ -2825,8 +2864,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
+        if (isOverlayBlockingStreamInput()) {
+            return super.onGenericMotionEvent(event);
+        }
         return handleMotionEvent(null, event) || super.onGenericMotionEvent(event);
-
     }
 
     private void updateMousePosition(View touchedView, MotionEvent event) {
@@ -2886,6 +2927,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean onGenericMotion(View view, MotionEvent event) {
+        if (isOverlayBlockingStreamInput()) {
+            return false;
+        }
         return handleMotionEvent(view, event);
     }
 
@@ -4168,6 +4212,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     }
 
     private void openSidebarOverlay() {
+        clearSwallowedBackOrMenuKey();
         cancelAllTouches();
         hideSoftKeyboard();
         if (manualVideoController != null && manualVideoController.canRetryRefresh()) {
@@ -5042,43 +5087,49 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             return;
         }
 
+        final Context appContext = getApplicationContext();
+        final String quitFailPrefix = appContext.getString(R.string.applist_quit_fail);
+        final Handler uiHandler = new Handler(Looper.getMainLooper());
+        final java.lang.ref.WeakReference<Game> activityRef = new java.lang.ref.WeakReference<>(this);
+
         Thread quitThread = new Thread(() -> {
             boolean quitSucceeded = false;
             String failureMessage = null;
             try {
                 NvHTTP quitHttp = new NvHTTP(
-                        Game.this,
+                        appContext,
                         new ComputerDetails.AddressTuple(address, port),
                         httpsPort,
                         uniqueId,
                         serverCert,
-                        PlatformBinding.getCryptoProvider(Game.this));
+                        PlatformBinding.getCryptoProvider(appContext));
                 if (remote) {
                     quitHttp.setUseRemoteTimeouts(true);
                 }
                 quitSucceeded = quitHttp.quitApp();
                 if (!quitSucceeded) {
-                    failureMessage = getString(R.string.applist_quit_fail)
+                    failureMessage = quitFailPrefix
                             + (activeAppName.isEmpty() ? "" : (" " + activeAppName));
                 }
             } catch (Exception e) {
                 LimeLog.warning("Failed to quit app before exiting stream: " + e.getMessage());
                 failureMessage = (e.getMessage() != null && !e.getMessage().isEmpty())
                         ? e.getMessage()
-                        : (getString(R.string.applist_quit_fail)
+                        : (quitFailPrefix
                                 + (activeAppName.isEmpty() ? "" : (" " + activeAppName)));
             }
 
             final boolean ok = quitSucceeded;
             final String toastMsg = failureMessage;
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) {
+            uiHandler.post(() -> {
+                Game activity = activityRef.get();
+                if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
                     return;
                 }
                 if (!ok && toastMsg != null && !toastMsg.isEmpty()) {
-                    Toast.makeText(Game.this, toastMsg, Toast.LENGTH_SHORT).show();
+                    Toast.makeText(activity, toastMsg, Toast.LENGTH_SHORT).show();
                 }
-                exitStreamSession();
+                activity.exitStreamSession();
             });
         }, "SideLantern-QuitApp");
         quitThread.setDaemon(true);

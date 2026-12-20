@@ -112,6 +112,33 @@ public class TvNavigationPolicyTest {
     }
 
     @Test
+    public void gamepadButtonBDismissesOpenSidebarAndNeverOpensClosedSidebar() {
+        for (boolean isTv : new boolean[]{true, false}) {
+            // While sidebar is open, BUTTON_B directly dismisses on initial down and consumes repeats/up
+            assertEquals(TvKeyAction.DISMISS_SIDEBAR, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.ACTION_DOWN, 0,
+                    InputDevice.SOURCE_GAMEPAD, true, true, false, false, false));
+            assertEquals(TvKeyAction.CONSUME_NOOP, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.ACTION_DOWN, 1,
+                    InputDevice.SOURCE_GAMEPAD, true, true, false, false, false));
+            assertEquals(TvKeyAction.CONSUME_NOOP, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.ACTION_UP, 0,
+                    InputDevice.SOURCE_GAMEPAD, true, true, false, false, false));
+
+            // While sidebar is closed, BUTTON_B always passes through to the stream (never opens sidebar)
+            assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.ACTION_DOWN, 0,
+                    InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
+            assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.ACTION_DOWN, 0,
+                    InputDevice.SOURCE_KEYBOARD, false, false, false, false, false));
+            assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.ACTION_UP, 0,
+                    InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
+        }
+    }
+
+    @Test
     public void mouseSyntheticBackAndPhysicalGamepadStayPassedToStream() {
         // USB/BT mouse right-click synthetic BACK must stay untouched
         assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(

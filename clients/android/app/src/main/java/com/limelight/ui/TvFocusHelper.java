@@ -85,7 +85,7 @@ public final class TvFocusHelper {
                 SideLanternTheme.roundedRectBordered(fill, accent, strokePx, radiusPx),
                 insetPx, insetPx, insetPx, insetPx);
         Drawable pressedDrawable = new InsetDrawable(
-                SideLanternTheme.roundedRectBordered(pressedFill, accent, strokePx, radiusPx),
+                SideLanternTheme.roundedRect(pressedFill, radiusPx),
                 insetPx, insetPx, insetPx, insetPx);
 
         StateListDrawable states = new StateListDrawable();
@@ -123,12 +123,17 @@ public final class TvFocusHelper {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
             view.setForeground(ring);
         } else {
+            int padLeft = view.getPaddingLeft();
+            int padTop = view.getPaddingTop();
+            int padRight = view.getPaddingRight();
+            int padBottom = view.getPaddingBottom();
             Drawable existing = view.getBackground();
             if (existing != null) {
                 view.setBackground(new LayerDrawable(new Drawable[]{existing, ring}));
             } else {
                 view.setBackground(ring);
             }
+            view.setPadding(padLeft, padTop, padRight, padBottom);
         }
     }
 
@@ -328,7 +333,9 @@ public final class TvFocusHelper {
                                                          boolean gamepadEditorOpen) {
         // While the in-stream sidebar is open, never forward keys to the PC or gamepad handler.
         if (sidebarOpen) {
-            if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_MENU) {
+            if (keyCode == KeyEvent.KEYCODE_BACK
+                    || keyCode == KeyEvent.KEYCODE_MENU
+                    || keyCode == KeyEvent.KEYCODE_BUTTON_B) {
                 if (action == KeyEvent.ACTION_DOWN) {
                     return repeatCount == 0 ? TvKeyAction.DISMISS_SIDEBAR : TvKeyAction.CONSUME_NOOP;
                 }
