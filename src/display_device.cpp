@@ -3089,13 +3089,46 @@ namespace display_device {
     }
 
     /**
+     * @brief Verify that the enumerated display topology satisfies the requested stream mode.
+     * @param mode Requested stream mode (`extend` or `secondary`).
+     * @param before Display topology snapshot captured before stream preparation.
+     * @param devices Current display topology snapshot to validate.
+     * @param target_device_id Stable ID of the target stream display.
+     * @return True when the topology satisfies all invariants for `mode`.
+     */
+    bool is_stream_topology_prepared(
+      const stream_mode_e mode,
+      const EnumeratedDeviceList &before,
+      const EnumeratedDeviceList &devices,
+      const std::string &target_device_id
+    ) {
+      if (mode == stream_mode_e::extend) {
+        const auto prepared = select_stream_display(mode, devices, target_device_id);
+        return prepared.reason.empty() &&
+               !prepared.needs_activation &&
+               std::ranges::all_of(before, [&](const auto &original) {
+                 if (!original.m_info || original.m_device_id == target_device_id) {
+                   return true;
+                 }
+                 const auto existing = std::ranges::find(devices, original.m_device_id, &EnumeratedDevice::m_device_id);
+                 return existing != devices.end() && existing->m_info == original.m_info;
+               });
+      }
+      return std::ranges::count_if(devices, [](const auto &device) {
+               return device.m_info.has_value();
+             }) == 1 &&
+             is_device_active(devices, target_device_id);
+    }
+
+    /**
      * @brief Apply the client's requested HDR/SDR state to a Windows MttVDD virtual display on a best-effort basis.
      * @param device_id Stable virtual display device ID.
      * @param enable_hdr Client HDR request (`true` = HDR enabled, `false` = SDR / HDR disabled).
      * @param previous_hdr Optional HDR state captured before layout changes.
      * @param restore_out Receives the restore record when the HDR state was changed or differs from `previous_hdr`.
+     * @return True when `set_virtual_hdr_state` was invoked and succeeded.
      */
-    void apply_virtual_hdr_for_stream(
+    bool apply_virtual_hdr_for_stream(
       const std::string &device_id,
       const bool enable_hdr,
       const std::optional<HdrState> &previous_hdr,
@@ -3107,7 +3140,7 @@ namespace display_device {
           BOOST_LOG(warning) << "Cannot enable HDR on virtual display " << device_id
                              << " because HDR control is unavailable; continuing in SDR.";
         }
-        return;
+        return false;
       }
 
       const auto current_hdr = DD_DATA.get_virtual_hdr_state ? DD_DATA.get_virtual_hdr_state(device_id) : std::nullopt;
@@ -3119,13 +3152,13 @@ namespace display_device {
           BOOST_LOG(warning) << "Virtual display " << device_id
                              << " does not report HDR support (check HDRPlus in vdd_settings.xml); continuing in SDR.";
         }
-        return;
+        return false;
       }
       if (*effective_current == target_hdr) {
         if (previous_hdr && *previous_hdr != target_hdr) {
           restore_out = windows_virtual_hdr_restore_t {.device_id = device_id, .state = *previous_hdr};
         }
-        return;
+        return false;
       }
       if (DD_DATA.set_virtual_hdr_state(device_id, target_hdr)) {
         BOOST_LOG(info) << "Switched virtual display HDR state for " << device_id
@@ -3135,11 +3168,12 @@ namespace display_device {
           .device_id = device_id,
           .state = previous_hdr.value_or(*effective_current),
         };
-      } else {
-        BOOST_LOG(warning) << "Could not switch virtual display HDR state for " << device_id
-                           << " to " << hdr_state_name(target_hdr)
-                           << "; continuing with existing color mode.";
+        return true;
       }
+      BOOST_LOG(warning) << "Could not switch virtual display HDR state for " << device_id
+                         << " to " << hdr_state_name(target_hdr)
+                         << "; continuing with existing color mode.";
+      return false;
     }
 
     /**
@@ -3791,19 +3825,68 @@ namespace display_device {
       using enum SingleDisplayConfiguration::DevicePreparation;
       config.m_device_prep = mode == stream_mode_e::secondary ? EnsureOnlyDisplay : EnsureActive;
 
+      const auto apply_stream_topology = [&](const std::optional<Resolution> &hint_res) {
+        struct clear_hint_guard_t {
+          const set_pending_single_display_mode_fn_t &setter;
+          bool active {false};
+          ~clear_hint_guard_t() {
+            if (active && setter) {
+              setter(std::nullopt);
+            }
+          }
+        } clear_hint_guard {DD_DATA.set_pending_single_display_mode};
+
+        if (mode == stream_mode_e::secondary && hint_res && DD_DATA.set_pending_single_display_mode) {
+          DD_DATA.set_pending_single_display_mode(std::pair {target.device_id, *hint_res});
+          clear_hint_guard.active = true;
+        }
+        return settings_iface.applySettings(config) == SettingsManagerInterface::ApplyResult::Ok;
+      };
+
       if (mode == stream_mode_e::extend && !current.needs_activation) {
+        const auto original_mode = active_mode(before, target.device_id);
+        const EnumeratedDeviceList *mode_devices = &before;
+        EnumeratedDeviceList post_hdr_devices;
+        bool topology_reapplied = false;
+        if (requested_hdr) {
+          const auto previous_hdr = (DD_DATA.get_virtual_hdr_state ? DD_DATA.get_virtual_hdr_state(target.device_id) : std::nullopt).or_else([&] {
+            return active_hdr_state(before, target.device_id);
+          });
+          if (apply_virtual_hdr_for_stream(target.device_id, *requested_hdr, previous_hdr, claim->restore_windows_virtual_display_hdr)) {
+            post_hdr_devices = settings_iface.enumAvailableDevices();
+            if (!is_device_active(post_hdr_devices, target.device_id)) {
+              BOOST_LOG(info) << "Stream display topology was reverted after virtual display HDR toggle; re-applying stream topology for "
+                              << target.device_id << ".";
+              stop_token.requestStop();
+              DD_DATA.immediate_revert_active = false;
+              DD_DATA.pending_virtual_restores_state->clear();
+              if (!apply_stream_topology(std::nullopt)) {
+                return false;
+              }
+              claim->restore_layout = true;
+              claim->restore_hdr_before_revert = true;
+              topology_reapplied = true;
+              post_hdr_devices = settings_iface.enumAvailableDevices();
+              if (!is_device_active(post_hdr_devices, target.device_id)) {
+                return false;
+              }
+            }
+            mode_devices = &post_hdr_devices;
+          }
+        }
         if (auto_match_virtual) {
           std::optional<virtual_display_mode_t> live_current;
           const auto chosen = resolve_requested_virtual_mode(target.device_id, *requested_mode, live_current);
-          const auto previous_mode = live_current.or_else([&] {
-            return active_mode(before, target.device_id);
+          const auto current_mode = live_current.or_else([&] {
+            return active_mode(*mode_devices, target.device_id);
           });
-          if (chosen && (!previous_mode || !virtual_display_modes_match(*chosen, *previous_mode))) {
+          const auto restore_mode = topology_reapplied && original_mode ? original_mode : current_mode;
+          if (chosen && (!current_mode || !virtual_display_modes_match(*chosen, *current_mode))) {
             const Resolution target_res {chosen->width, chosen->height};
             const auto target_fps = chosen->refresh_rate > 1 ? std::optional {chosen->refresh_rate} : std::nullopt;
             if (apply_direct_virtual_mode(settings_iface, config, target.device_id, target_res, target_fps)) {
-              if (previous_mode) {
-                claim->restore_windows_virtual_display_mode = make_windows_restore(target.device_id, *previous_mode);
+              if (restore_mode) {
+                claim->restore_windows_virtual_display_mode = make_windows_restore(target.device_id, *restore_mode);
               }
             } else {
               BOOST_LOG(warning) << "Could not resize active virtual display to " << target_res.m_width << "x" << target_res.m_height
@@ -3812,13 +3895,7 @@ namespace display_device {
             }
           }
         } else {
-          track_resolution(before);
-        }
-        if (requested_hdr) {
-          const auto previous_hdr = (DD_DATA.get_virtual_hdr_state ? DD_DATA.get_virtual_hdr_state(target.device_id) : std::nullopt).or_else([&] {
-            return active_hdr_state(before, target.device_id);
-          });
-          apply_virtual_hdr_for_stream(target.device_id, *requested_hdr, previous_hdr, claim->restore_windows_virtual_display_hdr);
+          track_resolution(*mode_devices);
         }
         return true;
       }
@@ -3838,31 +3915,58 @@ namespace display_device {
             DD_DATA.secondary_recovery_state->store(std::move(*synthesized));
           }
         }
-        if (auto_match_virtual) {
-          std::optional<virtual_display_mode_t> live_current;
-          const auto chosen = resolve_requested_virtual_mode(target.device_id, *requested_mode, live_current);
-          const auto previous_mode = live_current.or_else([&] {
-            return active_mode(before, target.device_id);
-          });
-          if (chosen && (!previous_mode || !virtual_display_modes_match(*chosen, *previous_mode))) {
-            const Resolution target_res {chosen->width, chosen->height};
-            const auto target_fps = chosen->refresh_rate > 1 ? std::optional {chosen->refresh_rate} : std::nullopt;
-            if (apply_direct_virtual_mode(settings_iface, config, target.device_id, target_res, target_fps) && previous_mode) {
-              claim->restore_windows_virtual_display_mode = make_windows_restore(target.device_id, *previous_mode);
-            }
-          }
-        }
+        const auto original_mode = active_mode(before, target.device_id);
+        const EnumeratedDeviceList *mode_devices = &before;
+        EnumeratedDeviceList post_hdr_devices;
+        bool topology_reapplied = false;
         if (requested_hdr) {
           const auto previous_hdr = (DD_DATA.get_virtual_hdr_state ? DD_DATA.get_virtual_hdr_state(target.device_id) : std::nullopt).or_else([&] {
             return active_hdr_state(before, target.device_id);
           });
-          apply_virtual_hdr_for_stream(target.device_id, *requested_hdr, previous_hdr, claim->restore_windows_virtual_display_hdr);
+          const bool hdr_toggled = apply_virtual_hdr_for_stream(target.device_id, *requested_hdr, previous_hdr, claim->restore_windows_virtual_display_hdr);
           if (claim->restore_windows_virtual_display_hdr.has_value() && DD_DATA.secondary_recovery_state) {
             if (const auto recovery = DD_DATA.secondary_recovery_state->get()) {
               const bool virtual_in_recovery = std::ranges::any_of(recovery->original_topology, [&](const auto &group) {
                 return std::ranges::find(group, target.device_id) != group.end();
               });
               claim->restore_hdr_before_revert = !virtual_in_recovery;
+            }
+          }
+          if (hdr_toggled) {
+            post_hdr_devices = settings_iface.enumAvailableDevices();
+            if (!is_stream_topology_prepared(mode, before, post_hdr_devices, target.device_id)) {
+              BOOST_LOG(info) << "Stream display topology was reverted after virtual display HDR toggle; re-applying stream topology for "
+                              << target.device_id << ".";
+              std::optional<Resolution> recovery_hint;
+              if (auto_match_virtual) {
+                std::optional<virtual_display_mode_t> pre_live_current;
+                const auto pre_chosen = resolve_requested_virtual_mode(target.device_id, *requested_mode, pre_live_current);
+                recovery_hint = pre_chosen ? std::optional {Resolution {pre_chosen->width, pre_chosen->height}} : requested_res;
+              }
+              if (!apply_stream_topology(recovery_hint)) {
+                return false;
+              }
+              topology_reapplied = true;
+              post_hdr_devices = settings_iface.enumAvailableDevices();
+              if (!is_stream_topology_prepared(mode, before, post_hdr_devices, target.device_id)) {
+                return false;
+              }
+            }
+            mode_devices = &post_hdr_devices;
+          }
+        }
+        if (auto_match_virtual) {
+          std::optional<virtual_display_mode_t> live_current;
+          const auto chosen = resolve_requested_virtual_mode(target.device_id, *requested_mode, live_current);
+          const auto current_mode = live_current.or_else([&] {
+            return active_mode(*mode_devices, target.device_id);
+          });
+          const auto restore_mode = topology_reapplied && original_mode ? original_mode : current_mode;
+          if (chosen && (!current_mode || !virtual_display_modes_match(*chosen, *current_mode))) {
+            const Resolution target_res {chosen->width, chosen->height};
+            const auto target_fps = chosen->refresh_rate > 1 ? std::optional {chosen->refresh_rate} : std::nullopt;
+            if (apply_direct_virtual_mode(settings_iface, config, target.device_id, target_res, target_fps) && restore_mode) {
+              claim->restore_windows_virtual_display_mode = make_windows_restore(target.device_id, *restore_mode);
             }
           }
         }
@@ -3931,31 +4035,39 @@ namespace display_device {
         hint_resolution = saved_preferred;
       }
 
-      {
-        struct clear_hint_guard_t {
-          const set_pending_single_display_mode_fn_t &setter;
-          bool active {false};
-          ~clear_hint_guard_t() {
-            if (active && setter) {
-              setter(std::nullopt);
-            }
-          }
-        } clear_hint_guard {DD_DATA.set_pending_single_display_mode};
+      const auto cleanup_recovery_if_primary_active = [&] {
+        if (created_recovery_snapshot && DD_DATA.secondary_recovery_state &&
+            is_device_active_and_primary(settings_iface.enumAvailableDevices(), saved_original_primary_id)) {
+          DD_DATA.secondary_recovery_state->clear();
+        }
+      };
 
-        if (mode == stream_mode_e::secondary && hint_resolution && DD_DATA.set_pending_single_display_mode) {
-          DD_DATA.set_pending_single_display_mode(std::pair {target.device_id, *hint_resolution});
-          clear_hint_guard.active = true;
-        }
-        if (settings_iface.applySettings(config) != SettingsManagerInterface::ApplyResult::Ok) {
-          if (created_recovery_snapshot && DD_DATA.secondary_recovery_state &&
-              is_device_active_and_primary(settings_iface.enumAvailableDevices(), saved_original_primary_id)) {
-            DD_DATA.secondary_recovery_state->clear();
-          }
-          return false;
-        }
+      if (!apply_stream_topology(hint_resolution)) {
+        cleanup_recovery_if_primary_active();
+        return false;
       }
 
       auto devices = settings_iface.enumAvailableDevices();
+      if (requested_hdr) {
+        const auto post_previous_hdr = previous_hdr.or_else([&] {
+          return active_hdr_state(devices, target.device_id);
+        });
+        const bool hdr_toggled = apply_virtual_hdr_for_stream(target.device_id, *requested_hdr, post_previous_hdr, claim->restore_windows_virtual_display_hdr);
+        claim->restore_hdr_before_revert = current.needs_activation && claim->restore_windows_virtual_display_hdr.has_value();
+        if (hdr_toggled) {
+          devices = settings_iface.enumAvailableDevices();
+          if (!is_stream_topology_prepared(mode, before, devices, target.device_id)) {
+            BOOST_LOG(info) << "Stream display topology was reverted after virtual display HDR toggle; re-applying stream topology for "
+                            << target.device_id << ".";
+            if (!apply_stream_topology(hint_resolution)) {
+              cleanup_recovery_if_primary_active();
+              return false;
+            }
+            devices = settings_iface.enumAvailableDevices();
+          }
+        }
+      }
+
       std::optional<Resolution> applied_resolution;
       if (auto_match_virtual) {
         std::optional<virtual_display_mode_t> live_current;
@@ -3999,35 +4111,12 @@ namespace display_device {
         }
         devices = settings_iface.enumAvailableDevices();
       }
-      if (mode == stream_mode_e::extend) {
-        const auto prepared = select_stream_display(mode, devices, target.device_id);
-        if (!prepared.reason.empty() || prepared.needs_activation || !std::ranges::all_of(before, [&](const auto &original) {
-              if (!original.m_info) {
-                return true;
-              }
-              const auto existing = std::ranges::find(devices, original.m_device_id, &EnumeratedDevice::m_device_id);
-              return existing != devices.end() && existing->m_info == original.m_info;
-            })) {
-          return false;
-        }
-      } else if (std::ranges::count_if(devices, [](const auto &device) {
-                   return device.m_info.has_value();
-                 }) != 1 ||
-                 !std::ranges::any_of(devices, [&](const auto &device) {
-                   return device.m_info && device.m_device_id == target.device_id;
-                 })) {
+      if (!is_stream_topology_prepared(mode, before, devices, target.device_id)) {
         return false;
       }
       // Do not overwrite virtual_display_resolutions.json when auto-adapting an already-active MttVDD.
       if (!(auto_match_virtual && !current.needs_activation)) {
         track_resolution(devices, applied_resolution);
-      }
-      if (requested_hdr) {
-        const auto post_previous_hdr = previous_hdr.or_else([&] {
-          return active_hdr_state(devices, target.device_id);
-        });
-        apply_virtual_hdr_for_stream(target.device_id, *requested_hdr, post_previous_hdr, claim->restore_windows_virtual_display_hdr);
-        claim->restore_hdr_before_revert = current.needs_activation && claim->restore_windows_virtual_display_hdr.has_value();
       }
       return true;
     });
