@@ -142,15 +142,14 @@ namespace rtsp_stream {
     /**
      * @brief Release the launch session attached to this socket if it matches the optional ID.
      * @param launch_session_id Optional session ID filter; `std::nullopt` releases unconditionally.
-     * @return True when a session reference was released.
+     * @return Detached session pointer so the caller can destroy it outside locks, or nullptr if none matched.
      */
-    bool release_session(const std::optional<uint32_t> launch_session_id = std::nullopt) {
+    [[nodiscard]] std::shared_ptr<launch_session_t> release_session(const std::optional<uint32_t> launch_session_id = std::nullopt) {
       std::lock_guard lock {session_mutex};
       if (!session || (launch_session_id && session->id != *launch_session_id)) {
-        return false;
+        return nullptr;
       }
-      session.reset();
-      return true;
+      return std::exchange(session, nullptr);
     }
 
     /**
@@ -171,7 +170,8 @@ namespace rtsp_stream {
 
         boost::system::error_code ec;
         sock.close(ec);
-        release_session();
+        auto released = release_session();
+        (void) released;
 
         return;
       }
@@ -204,7 +204,8 @@ namespace rtsp_stream {
       auto sock_close = util::fail_guard([&socket]() {
         boost::system::error_code close_ec;
         socket->sock.close(close_ec);
-        socket->release_session();
+        auto released = socket->release_session();
+        (void) released;
 
         if (close_ec) {
           BOOST_LOG(error) << "RTSP: handle_read_encrypted_header(): Couldn't close tcp socket: "sv << close_ec.message();
@@ -259,7 +260,8 @@ namespace rtsp_stream {
       auto sock_close = util::fail_guard([&socket]() {
         boost::system::error_code close_ec;
         socket->sock.close(close_ec);
-        socket->release_session();
+        auto released = socket->release_session();
+        (void) released;
 
         if (close_ec) {
           BOOST_LOG(error) << "RTSP: handle_read_encrypted_message(): Couldn't close tcp socket: "sv << close_ec.message();
@@ -336,7 +338,8 @@ namespace rtsp_stream {
 
         boost::system::error_code ec;
         sock.close(ec);
-        release_session();
+        auto released = release_session();
+        (void) released;
 
         return;
       }
@@ -364,7 +367,8 @@ namespace rtsp_stream {
       auto sock_close = util::fail_guard([&socket]() {
         boost::system::error_code close_ec;
         socket->sock.close(close_ec);
-        socket->release_session();
+        auto released = socket->release_session();
+        (void) released;
 
         if (close_ec) {
           BOOST_LOG(error) << "RTSP: handle_plaintext_payload(): Couldn't close tcp socket: "sv << close_ec.message();
@@ -442,7 +446,8 @@ namespace rtsp_stream {
 
         boost::system::error_code close_error;
         socket->sock.close(close_error);
-        socket->release_session();
+        auto released = socket->release_session();
+        (void) released;
 
         if (close_error) {
           BOOST_LOG(error) << "RTSP: handle_read_plaintext(): Couldn't close tcp socket: "sv << close_error.message();
@@ -512,7 +517,7 @@ namespace rtsp_stream {
   class rtsp_server_t {
   public:
     ~rtsp_server_t() {
-      clear();
+      clear(true, /*allow_direct_close=*/true);
     }
 
     /**
@@ -595,11 +600,18 @@ namespace rtsp_stream {
 
       auto socket = std::move(next_socket);
 
-      auto launch_session {launch_event.view(0s)};
+      std::shared_ptr<launch_session_t> launch_session;
+      {
+        std::lock_guard timer_lock {_timer_mutex};
+        launch_session = launch_event.view(0s);
+        if (launch_session) {
+          // Attach and track under `_timer_mutex` so `clear_pending_launch()` cannot pop
+          // `launch_event` and run `close_active_sockets()` before this socket is visible.
+          socket->set_session(launch_session);
+          track_socket(socket);
+        }
+      }
       if (launch_session) {
-        // Associate the current RTSP session with this socket and start reading
-        socket->set_session(launch_session);
-        track_socket(socket);
         socket->read();
       } else {
         // This can happen due to normal things like port scanning, so let's not make these visible by default
@@ -609,6 +621,7 @@ namespace rtsp_stream {
         boost::system::error_code close_error;
         socket->sock.close(close_error);
       }
+      // `launch_session` is destroyed here outside `_timer_mutex`.
 
       // Queue another asynchronous accept for the next incoming connection
       next_socket = std::make_shared<socket_t>(io_context, [this](tcp::socket &sock, launch_session_t &session, msg_t &&msg) {
@@ -642,17 +655,27 @@ namespace rtsp_stream {
         return;
       }
 
+      const uint32_t raised_id = launch_session->id;
       // Raise the new launch session to prepare for the RTSP handshake
       launch_event.raise(std::move(launch_session));
 
       // Arm the timer to expire this launch session if the client times out
       raised_timer.expires_after(config::stream.ping_timeout);
-      raised_timer.async_wait([this](const boost::system::error_code &ec) {
+      raised_timer.async_wait([this, raised_id](const boost::system::error_code &ec) {
         if (!ec) {
-          auto discarded = launch_event.pop(0s);
+          std::shared_ptr<launch_session_t> discarded;
+          {
+            std::lock_guard lock {_timer_mutex};
+            if (const auto current = launch_event.view(0s); current && current->id == raised_id) {
+              discarded = launch_event.pop(0s);
+            }
+          }
           if (discarded) {
             BOOST_LOG(debug) << "Event timeout: "sv << discarded->unique_id;
+            auto released = close_active_sockets(raised_id, /*allow_direct_close=*/false);
+            (void) released;
           }
+          // `discarded` (and any `display_claim`) is destroyed here outside `_timer_mutex`.
         }
       });
     }
@@ -662,6 +685,7 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
+      std::shared_ptr<launch_session_t> discarded;
       {
         std::lock_guard timer_lock {_timer_mutex};
         // We currently only support a single pending RTSP session,
@@ -672,11 +696,13 @@ namespace rtsp_stream {
             BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
           } else {
             raised_timer.cancel();
-            launch_event.pop(0s);
+            discarded = launch_event.pop(0s);
           }
         }
       }
-      close_active_sockets(launch_session_id);
+      auto released = close_active_sockets(launch_session_id, /*allow_direct_close=*/false);
+      (void) released;
+      // `discarded` and `released` are destroyed here outside all RTSP locks.
     }
 
     /**
@@ -749,29 +775,35 @@ namespace rtsp_stream {
 
     /**
      * @brief Clear launch sessions.
-     * @param all If true, clear all sessions. Otherwise, only clear timed out and stopped sessions.
+     * @param all If true, clear all sessions and any pending launch event. Otherwise, only clear timed out and stopped sessions.
+     * @param allow_direct_close True only when `io_context` is guaranteed not to be running on another thread.
      * @examples
      * clear(false);
      * @examples_end
      */
-    void clear(bool all = true) {
-      auto lg = _session_slots.lock();
+    void clear(bool all = true, const bool allow_direct_close = false) {
+      {
+        auto lg = _session_slots.lock();
 
-      for (auto i = _session_slots->begin(); i != _session_slots->end();) {
-        auto &slot = *(*i);
-        if (all || stream::session::state(slot) == stream::session::state_e::STOPPING) {
-          stream::session::stop(slot);
-          stream::session::join(slot);
+        for (auto i = _session_slots->begin(); i != _session_slots->end();) {
+          auto &slot = *(*i);
+          if (all || stream::session::state(slot) == stream::session::state_e::STOPPING) {
+            stream::session::stop(slot);
+            stream::session::join(slot);
 
-          i = _session_slots->erase(i);
-        } else {
-          i++;
+            i = _session_slots->erase(i);
+          } else {
+            i++;
+          }
         }
       }
 
       if (all) {
-        clear_pending_launch();
-        close_active_sockets();
+        auto discarded = clear_pending_launch();
+        auto released = close_active_sockets(std::nullopt, allow_direct_close);
+        (void) discarded;
+        (void) released;
+        // Dropped `launch_session_t` objects (and their `display_claim`s) are destroyed outside all RTSP locks.
       }
     }
 
@@ -857,22 +889,41 @@ namespace rtsp_stream {
      * @brief Stop the RTSP server.
      */
     void stop() {
+      // Cancel/release pending launch state and post socket closes before stopping `io_context`
+      // so we never call `sock.close()` concurrently with an active async read on `rtsp_thread`.
+      auto discarded = clear_pending_launch();
+      auto released = close_active_sockets(std::nullopt, /*allow_direct_close=*/false);
+      (void) discarded;
+      (void) released;
       acceptor.close();
       io_context.stop();
-      clear();
+      clear(/*all=*/true, /*allow_direct_close=*/false);
+    }
+
+    /**
+     * @brief Close any remaining tracked RTSP sockets after `rtsp_thread` has joined.
+     */
+    void finalize_shutdown() {
+      auto released = close_active_sockets(std::nullopt, /*allow_direct_close=*/true);
+      (void) released;
     }
 
   private:
     /**
-     * @brief Cancel the pending launch expiration timer and drop any unstarted launch event.
+     * @brief Cancel the pending launch expiration timer and detach any unstarted launch event.
+     * @return Detached launch session so the caller can destroy it outside `_timer_mutex`.
      */
-    void clear_pending_launch() {
-      std::lock_guard timer_lock {_timer_mutex};
-      raised_timer.cancel();
-      auto discarded = launch_event.pop(0s);
+    [[nodiscard]] std::shared_ptr<launch_session_t> clear_pending_launch() {
+      std::shared_ptr<launch_session_t> discarded;
+      {
+        std::lock_guard timer_lock {_timer_mutex};
+        raised_timer.cancel();
+        discarded = launch_event.pop(0s);
+      }
       if (discarded) {
         BOOST_LOG(debug) << "Cleared pending RTSP launch session: "sv << discarded->unique_id;
       }
+      return discarded;
     }
 
     /**
@@ -890,14 +941,22 @@ namespace rtsp_stream {
     /**
      * @brief Release launch session claims and close lingering RTSP sockets.
      * @param launch_session_id Optional session ID filter; `std::nullopt` releases and closes all tracked sockets.
+     * @param allow_direct_close True only when `io_context` is guaranteed not to be running on another thread.
+     * @return Detached launch session references so the caller destroys them outside all RTSP locks.
      */
-    void close_active_sockets(const std::optional<uint32_t> launch_session_id = std::nullopt) {
+    [[nodiscard]] std::vector<std::shared_ptr<launch_session_t>> close_active_sockets(
+      const std::optional<uint32_t> launch_session_id = std::nullopt,
+      const bool allow_direct_close = false
+    ) {
       std::vector<std::weak_ptr<socket_t>> sockets_to_close;
+      const bool defer_fd_close = !allow_direct_close && io_context.stopped();
       {
         std::lock_guard lock {_sockets_mutex};
         if (!launch_session_id) {
-          sockets_to_close = std::move(_active_sockets);
-          _active_sockets.clear();
+          sockets_to_close = _active_sockets;
+          if (!defer_fd_close) {
+            _active_sockets.clear();
+          }
         } else {
           for (auto it = _active_sockets.begin(); it != _active_sockets.end();) {
             auto socket = it->lock();
@@ -908,7 +967,11 @@ namespace rtsp_stream {
             const auto current = socket->peek_session();
             if (!current || current->id == *launch_session_id) {
               sockets_to_close.push_back(*it);
-              it = _active_sockets.erase(it);
+              if (!defer_fd_close) {
+                it = _active_sockets.erase(it);
+              } else {
+                ++it;
+              }
             } else {
               ++it;
             }
@@ -916,17 +979,20 @@ namespace rtsp_stream {
         }
       }
 
-      const bool stopped = io_context.stopped();
+      std::vector<std::shared_ptr<launch_session_t>> released_sessions;
+      released_sessions.reserve(sockets_to_close.size());
       for (const auto &weak : sockets_to_close) {
         auto socket = weak.lock();
         if (!socket) {
           continue;
         }
-        socket->release_session(launch_session_id);
-        if (stopped) {
+        if (auto released = socket->release_session(launch_session_id)) {
+          released_sessions.push_back(std::move(released));
+        }
+        if (allow_direct_close) {
           boost::system::error_code ec;
           socket->sock.close(ec);
-        } else {
+        } else if (!io_context.stopped()) {
           boost::asio::post(io_context, [weak]() {
             if (auto live = weak.lock()) {
               boost::system::error_code ec;
@@ -935,6 +1001,7 @@ namespace rtsp_stream {
           });
         }
       }
+      return released_sessions;
     }
 
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
@@ -1708,6 +1775,7 @@ namespace rtsp_stream {
     // Stop the server and join the server thread
     server.stop();
     rtsp_thread.join();
+    server.finalize_shutdown();
   }
 
   /**

@@ -492,6 +492,12 @@ namespace display_device {
   void test_set_retry_interval(std::chrono::milliseconds interval);
 
   /**
+   * @brief Override the delayed revert wait duration used by `revert_configuration()`.
+   * @param delay Delay applied before the first scheduled attempt of a delayed revert.
+   */
+  void test_set_config_revert_delay(std::chrono::milliseconds delay);
+
+  /**
    * @brief Report whether another revert attempt is still scheduled.
    * @return True when the revert scheduler will run again.
    */
