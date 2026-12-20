@@ -248,26 +248,52 @@ get_macho_rpaths() {
     in_rpath && $1 == "path" {
       sub(/^[[:space:]]*path[[:space:]]+/, "")
       sub(/[[:space:]]+\(offset [0-9]+\)$/, "")
-      print
+      if ($0 != "" && !seen[$0]++) print
       in_rpath = 0
     }
   '
 }
 
-get_macho_id() {
+get_macho_ids() {
   local target="$1"
   [[ -e "$target" ]] || return 0
-  otool -D "$target" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | head -n 1 || true
+  otool -D "$target" | awk '
+    /:$/ { next }
+    {
+      sub(/^[[:space:]]+/, "")
+      sub(/[[:space:]]+$/, "")
+      if ($0 != "" && !seen[$0]++) print
+    }
+  '
 }
 
 get_macho_deps() {
   local target="$1"
   [[ -e "$target" ]] || return 0
-  local own_id=""
-  own_id="$(get_macho_id "$target")"
-  otool -L "$target" | tail -n +2 | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\(compatibility version .*$//' | awk -v own_id="$own_id" '
-    NR == 1 && own_id != "" && $0 == own_id { next }
-    NF > 0 { print }
+  {
+    otool -D "$target"
+    printf '%s\n' "__OTOOL_DEPS_SECTION__"
+    otool -L "$target"
+  } | awk '
+    $0 == "__OTOOL_DEPS_SECTION__" { in_deps = 1; slice_key = ""; entry = 0; next }
+    !in_deps {
+      if ($0 ~ /:$/) { slice_key = $0; next }
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line != "" && slice_key != "") slice_id[slice_key] = line
+      next
+    }
+    {
+      if ($0 ~ /:$/) { slice_key = $0; entry = 0; next }
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+\(compatibility version .*$/, "", line)
+      if (line == "") next
+      entry++
+      if (entry == 1 && (slice_key in slice_id) && line == slice_id[slice_key]) next
+      if (!seen[line]++) print line
+    }
   '
 }
 
@@ -275,13 +301,16 @@ normalize_path() {
   /usr/bin/python3 -c 'import os, sys; print(os.path.normpath(sys.argv[1]))' "$1"
 }
 
+realpath_file() {
+  /usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
 canonical_existing_path() {
   local p="$1"
-  local dir base
-  dir="$(dirname "$p")"
-  base="$(basename "$p")"
-  if [[ -d "$dir" && -f "$dir/$base" ]]; then
-    printf '%s/%s\n' "$(cd "$dir" && pwd -P)" "$base"
+  local resolved
+  resolved="$(realpath_file "$p")"
+  if [[ -f "$resolved" ]]; then
+    printf '%s\n' "$resolved"
     return 0
   fi
   return 1
@@ -335,7 +364,7 @@ resolve_dep_source() {
   local inherited_rpaths="${4:-}"
   local source_dir source_real_dir
   source_dir="$(cd "$(dirname "$source_target")" && pwd)"
-  source_real_dir="$(cd "$(dirname "$source_target")" && pwd -P)"
+  source_real_dir="$(dirname "$(realpath_file "$source_target")")"
 
   local resolved=""
   case "$dep" in
@@ -445,7 +474,7 @@ relocate_target() {
 
   local source_dir source_real_dir
   source_dir="$(cd "$(dirname "$source_target")" && pwd)"
-  source_real_dir="$(cd "$(dirname "$source_target")" && pwd -P)"
+  source_real_dir="$(dirname "$(realpath_file "$source_target")")"
 
   local next_inherited_rpaths="$inherited_rpaths"
   local rpath expanded_rp
@@ -453,7 +482,7 @@ relocate_target() {
     [[ -z "$rpath" ]] && continue
     expanded_rp="$(expand_rpath_dir "$rpath" "$source_dir" "$source_exec_dir")"
     if [[ -n "$next_inherited_rpaths" ]]; then
-      if ! printf '%s\n' "$next_inherited_rpaths" | grep -Fxq "$expanded_rp"; then
+      if ! printf '%s\n' "$next_inherited_rpaths" | grep -Fxq -- "$expanded_rp"; then
         next_inherited_rpaths+=$'\n'"$expanded_rp"
       fi
     else
@@ -461,7 +490,7 @@ relocate_target() {
     fi
     if [[ "$source_real_dir" != "$source_dir" ]]; then
       expanded_rp="$(expand_rpath_dir "$rpath" "$source_real_dir" "$source_exec_dir")"
-      if ! printf '%s\n' "$next_inherited_rpaths" | grep -Fxq "$expanded_rp"; then
+      if ! printf '%s\n' "$next_inherited_rpaths" | grep -Fxq -- "$expanded_rp"; then
         next_inherited_rpaths+=$'\n'"$expanded_rp"
       fi
     fi
@@ -563,11 +592,7 @@ strip_stale_rpaths() {
         fi
         ;;
       /*)
-        local normalized_abs
-        normalized_abs="$(normalize_path "$rpath")"
-        if ! path_is_within "$normalized_abs" "$bundle_real"; then
-          should_delete=1
-        fi
+        should_delete=1
         ;;
     esac
     if [[ "$should_delete" -eq 1 ]]; then
@@ -594,11 +619,18 @@ verify_bundle_macho() {
     binary_dir="$(cd "$(dirname "$binary")" && pwd -P)"
 
     if [[ "$binary" == *.dylib ]]; then
-      local own_id expected_id
-      own_id="$(get_macho_id "$binary")"
+      local expected_id id_count=0 own_id
       expected_id="@loader_path/$(basename "$binary")"
-      if [[ "$own_id" != "$expected_id" ]]; then
-        echo "Error: [$bundle_label] $binary has unexpected LC_ID_DYLIB '$own_id' (expected '$expected_id')" >&2
+      while IFS= read -r own_id; do
+        [[ -z "$own_id" ]] && continue
+        id_count=$((id_count + 1))
+        if [[ "$own_id" != "$expected_id" ]]; then
+          echo "Error: [$bundle_label] $binary has unexpected LC_ID_DYLIB '$own_id' (expected '$expected_id')" >&2
+          failures=$((failures + 1))
+        fi
+      done < <(get_macho_ids "$binary")
+      if (( id_count == 0 )); then
+        echo "Error: [$bundle_label] $binary is missing LC_ID_DYLIB (expected '$expected_id')" >&2
         failures=$((failures + 1))
       fi
     fi
@@ -627,12 +659,8 @@ verify_bundle_macho() {
           fi
           ;;
         /*)
-          local normalized_abs
-          normalized_abs="$(normalize_path "$rpath")"
-          if ! path_is_within "$normalized_abs" "$bundle_real"; then
-            echo "Error: [$bundle_label] $binary has absolute LC_RPATH outside bundle root: $rpath" >&2
-            failures=$((failures + 1))
-          fi
+          echo "Error: [$bundle_label] $binary carries absolute LC_RPATH: $rpath" >&2
+          failures=$((failures + 1))
           ;;
         *)
           echo "Error: [$bundle_label] $binary has unsupported LC_RPATH: $rpath" >&2
@@ -660,7 +688,7 @@ verify_bundle_macho() {
             failures=$((failures + 1))
           fi
           ;;
-        @executable_path/../Frameworks/*)
+        @executable_path/*)
           local rel="${dep#@executable_path/}"
           local candidate resolved_real=""
           candidate="$(normalize_path "$exec_real/$rel")"
