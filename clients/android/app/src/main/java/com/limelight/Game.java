@@ -2065,7 +2065,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     @Override
     public void openSidebarFromGamepad() {
         runOnUiThread(() -> {
-            if (isFinishing() || isDestroyed()) {
+            if (isFinishing() || isDestroyed() || isHidingOverlays) {
                 return;
             }
             if (sidebarOverlay == null
@@ -3891,9 +3891,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         sidebarOverlay.setCallbacks(new StreamSidebarOverlay.Callbacks() {
             @Override
             public void onDismissed() {
-                if (controllerHandler != null) {
-                    controllerHandler.clearInputState();
-                }
+                syncControllerOverlayBlocking(true);
                 restoreStreamViewFocus();
                 hideSystemUi(300);
             }
@@ -4230,6 +4228,24 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
+    private void syncControllerOverlayBlocking(boolean clearState) {
+        if (controllerHandler == null) {
+            return;
+        }
+        boolean blocking = isOverlayBlockingStreamInput();
+        if (blocking) {
+            controllerHandler.setOverlayBlockingInput(true);
+            if (clearState) {
+                controllerHandler.clearInputState();
+            }
+        } else {
+            if (clearState) {
+                controllerHandler.clearInputState();
+            }
+            controllerHandler.setOverlayBlockingInput(false);
+        }
+    }
+
     private void openSidebarOverlay() {
         clearSwallowedBackOrMenuKey();
         cancelAllTouches();
@@ -4238,6 +4254,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             manualVideoController.refresh();
         }
         if (sidebarOverlay != null) {
+            if (controllerHandler != null) {
+                controllerHandler.setOverlayBlockingInput(true);
+                controllerHandler.clearInputState();
+            }
             sidebarOverlay.updateControlState(
                     prefConfig.touchMode,
                     prefConfig.onscreenController,
@@ -5845,6 +5865,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (resumeOverlayContainer == null) {
             return;
         }
+        if (controllerHandler != null) {
+            controllerHandler.setOverlayBlockingInput(true);
+            controllerHandler.clearInputState();
+        }
         if (streamView != null) {
             streamView.setFocusable(false);
             streamView.setFocusableInTouchMode(false);
@@ -5862,6 +5886,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (resumeOverlayContainer == null) {
             return;
         }
+        if (controllerHandler != null) {
+            controllerHandler.setOverlayBlockingInput(true);
+            controllerHandler.clearInputState();
+        }
         if (streamView != null) {
             streamView.setFocusable(false);
             streamView.setFocusableInTouchMode(false);
@@ -5878,6 +5906,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private void hideResumeOverlay() {
         if (resumeOverlayContainer != null) {
             resumeOverlayContainer.setVisibility(View.GONE);
+            syncControllerOverlayBlocking(true);
             restoreStreamViewFocus();
         }
     }

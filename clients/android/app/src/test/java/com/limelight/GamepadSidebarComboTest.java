@@ -149,6 +149,96 @@ public class GamepadSidebarComboTest {
     }
 
     @Test
+    public void emulatedSpecialFromStartSelectPromotesForSidebarComboOnlyWhenTriggersMeetThreshold() {
+        int promotedSpecial = ControllerPacket.SPECIAL_BUTTON_FLAG;
+
+        // Without Mode button, Start+Select becomes SPECIAL_BUTTON_FLAG + EMULATING_SPECIAL.
+        int effective = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                promotedSpecial, true, ControllerHandler.EMULATING_SPECIAL,
+                THRESHOLD_TRIGGER, THRESHOLD_TRIGGER);
+        assertEquals(START_AND_SELECT, effective);
+        assertTrue(ControllerHandler.isSidebarShortcutComboActive(
+                effective, THRESHOLD_TRIGGER, THRESHOLD_TRIGGER));
+
+        // Works end-to-end with the edge-triggered latch: fires once, stays latched while held.
+        SidebarComboLatch latch = new SidebarComboLatch();
+        assertTrue(latch.update(effective, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertFalse(latch.update(effective, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertTrue(latch.isLatched());
+
+        // Below threshold must NOT promote (keeps Start+Select special-button behavior intact).
+        int belowThreshold = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                promotedSpecial, true, ControllerHandler.EMULATING_SPECIAL,
+                BELOW_THRESHOLD_TRIGGER, FULL_TRIGGER);
+        assertEquals(promotedSpecial, belowThreshold);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
+                belowThreshold, BELOW_THRESHOLD_TRIGGER, FULL_TRIGGER));
+
+        // Physical Mode/Home button (EMULATING_SPECIAL not set) must NOT promote.
+        int realMode = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                promotedSpecial, true, 0, FULL_TRIGGER, FULL_TRIGGER);
+        assertEquals(promotedSpecial, realMode);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
+                realMode, FULL_TRIGGER, FULL_TRIGGER));
+
+        // Without physical Select button, EMULATING_SPECIAL came from Start+RB, not Start+Select.
+        int noSelect = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                promotedSpecial, false, ControllerHandler.EMULATING_SPECIAL,
+                FULL_TRIGGER, FULL_TRIGGER);
+        assertEquals(promotedSpecial, noSelect);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
+                noSelect, FULL_TRIGGER, FULL_TRIGGER));
+
+        // If LB+RB are also held with promoted Start+Select, quit combo still takes precedence.
+        int promotedWithBumpers = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                promotedSpecial | ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG,
+                true, ControllerHandler.EMULATING_SPECIAL, FULL_TRIGGER, FULL_TRIGGER);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
+                promotedWithBumpers, FULL_TRIGGER, FULL_TRIGGER));
+    }
+
+    @Test
+    public void startUpMouseEmulationGuardBlocksZeroedStartDownTimeAndSuppressedRelease() {
+        long start = 1_000L;
+        long afterThreshold = 2_000L;
+
+        // Normal long press toggles mouse emulation.
+        assertTrue(ControllerHandler.shouldToggleMouseEmulationOnStartUp(
+                false, ControllerPacket.PLAY_FLAG, start, afterThreshold, true));
+
+        // Zeroed startDownTime (after clearInputState()) must NEVER toggle even for huge eventTime.
+        assertFalse(ControllerHandler.shouldToggleMouseEmulationOnStartUp(
+                false, ControllerPacket.PLAY_FLAG, 0L, 100_000L, true));
+
+        // Suppressed release (after sidebar combo) must NOT toggle.
+        assertFalse(ControllerHandler.shouldToggleMouseEmulationOnStartUp(
+                true, ControllerPacket.PLAY_FLAG, start, afterThreshold, true));
+
+        // Missing PLAY_FLAG, short press, or disabled preference must NOT toggle.
+        assertFalse(ControllerHandler.shouldToggleMouseEmulationOnStartUp(
+                false, 0, start, afterThreshold, true));
+        assertFalse(ControllerHandler.shouldToggleMouseEmulationOnStartUp(
+                false, ControllerPacket.PLAY_FLAG, start, start + 750L, true));
+        assertFalse(ControllerHandler.shouldToggleMouseEmulationOnStartUp(
+                false, ControllerPacket.PLAY_FLAG, start, afterThreshold, false));
+    }
+
+    @Test
+    public void latchDoesNotReTriggerAfterResetWhileBlockedThenReArms() {
+        SidebarComboLatch latch = new SidebarComboLatch();
+        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertTrue(latch.isLatched());
+
+        // Simulates clearInputState() on overlay open/dismiss resetting latch.
+        latch.reset();
+        assertFalse(latch.isLatched());
+
+        // Next full press triggers once again.
+        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertTrue(latch.isLatched());
+    }
+
+    @Test
     public void physicalGamepadButtonsReachControllerHandlerOnBothTvAndNonTv() {
         for (boolean isTv : new boolean[]{true, false}) {
             assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
