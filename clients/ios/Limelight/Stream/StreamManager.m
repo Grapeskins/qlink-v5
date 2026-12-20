@@ -358,6 +358,16 @@
     [connection resumeAudioFromBackground];
 }
 
+- (void)updateVideoWidth:(int)width height:(int)height {
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+    @synchronized(self) {
+        _config.width = width;
+        _config.height = height;
+    }
+}
+
 - (void)updateVideoFrameRate:(int)frameRate bitrate:(int)bitrate {
     Connection *connection = nil;
     @synchronized(self) {

@@ -44,6 +44,52 @@ int main(void) {
         assert([response isModeAvailable:@"extend"]);
         assert([[response reasonForMode:@"secondary"] isEqualToString:@"other_displays_active"]);
         assert(![response isModeAvailable:@"unknown"]);
+        assert(![response isModeVirtual:@"primary"]);
+        assert(![response isModeVirtual:@"extend"]);
+        assert([response widthForMode:@"primary"] == 0);
+        assert([response heightForMode:@"primary"] == 0);
+
+        NSString *withVirtualMeta = @"<root status_code=\"200\" version=\"1\" manual_video_version=\"1\">"
+            "<mode id=\"primary\" available=\"1\" reason=\"\" is_virtual=\"0\" width=\"2560\" height=\"1440\"/>"
+            "<mode id=\"secondary\" available=\"0\" reason=\"secondary_display_unavailable\" is_virtual=\"0\"/>"
+            "<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"1\" width=\"2388\" height=\"1668\"/></root>";
+        StreamModesResponse *virtualResp = Modes(withVirtualMeta);
+        assert(virtualResp.supportsDisplayModes);
+        assert(virtualResp.supportsManualVideo);
+        assert(![virtualResp isModeVirtual:@"primary"]);
+        assert([virtualResp widthForMode:@"primary"] == 2560);
+        assert([virtualResp heightForMode:@"primary"] == 1440);
+        assert(![virtualResp isModeVirtual:@"secondary"]);
+        assert([virtualResp widthForMode:@"secondary"] == 0);
+        assert([virtualResp heightForMode:@"secondary"] == 0);
+        assert([virtualResp isModeVirtual:@"extend"]);
+        assert([virtualResp widthForMode:@"extend"] == 2388);
+        assert([virtualResp heightForMode:@"extend"] == 1668);
+        assert(![virtualResp isModeVirtual:@"unknown"]);
+        assert([virtualResp widthForMode:@"unknown"] == 0);
+        assert([virtualResp heightForMode:@"unknown"] == 0);
+
+        NSString *badOptionalAttrs = @"<root status_code=\"200\" version=\"1\">"
+            "<mode id=\"primary\" available=\"1\" reason=\"\" is_virtual=\"2\" width=\"0\" height=\"-5\"/>"
+            "<mode id=\"secondary\" available=\"1\" reason=\"\" is_virtual=\"yes\" width=\"1920px\" height=\"4294967296\"/>"
+            "<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"1\" width=\"1920\" height=\"1080\"/></root>";
+        StreamModesResponse *badOptionalResp = Modes(badOptionalAttrs);
+        assert(badOptionalResp.supportsDisplayModes);
+        assert(![badOptionalResp isModeVirtual:@"primary"]);
+        assert([badOptionalResp widthForMode:@"primary"] == 0);
+        assert([badOptionalResp heightForMode:@"primary"] == 0);
+        assert(![badOptionalResp isModeVirtual:@"secondary"]);
+        assert([badOptionalResp widthForMode:@"secondary"] == 0);
+        assert([badOptionalResp heightForMode:@"secondary"] == 0);
+        assert([badOptionalResp isModeVirtual:@"extend"]);
+        assert([badOptionalResp widthForMode:@"extend"] == 1920);
+        assert([badOptionalResp heightForMode:@"extend"] == 1080);
+
+        StreamModesResponse *wrongVersionVirtual = Modes([withVirtualMeta stringByReplacingOccurrencesOfString:@"version=\"1\"" withString:@"version=\"2\""]);
+        assert(!wrongVersionVirtual.supportsDisplayModes);
+        assert(![wrongVersionVirtual isModeVirtual:@"extend"]);
+        assert([wrongVersionVirtual widthForMode:@"extend"] == 0);
+        assert([wrongVersionVirtual heightForMode:@"extend"] == 0);
 
         assert(!Modes([available stringByReplacingOccurrencesOfString:@"version=\"1\"" withString:@"version=\"2\""]).supportsDisplayModes);
         assert(!Modes([available stringByReplacingOccurrencesOfString:@"status_code=\"200\"" withString:@"status_code=\"200bad\""]).supportsDisplayModes);

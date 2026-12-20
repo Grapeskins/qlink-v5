@@ -1,4 +1,5 @@
 #import "ManualVideoSettings.h"
+#include <math.h>
 
 @implementation ManualVideoSettings
 - (instancetype)initWithWidth:(NSInteger)width height:(NSInteger)height frameRate:(NSInteger)frameRate bitrate:(NSInteger)bitrate {
@@ -168,4 +169,87 @@ NSString *ManualVideoErrorText(NSString *reason) {
     NSSet *known = [NSSet setWithArray:@[@"invalid_video_settings", @"host_video_limit", @"stale_session", @"video_change_pending", @"encoder_rejected", @"unconfirmed", @"unavailable"]];
     NSString *key = [known containsObject:reason] ? [@"manual.error." stringByAppendingString:reason] : @"manual.error.connection";
     return NSLocalizedStringFromTable(key, @"StreamTarget", nil);
+}
+
+BOOL ManualVideoNormalizeResolution(double rawWidth,
+                                    double rawHeight,
+                                    NSInteger minDimension,
+                                    NSInteger maxDimension,
+                                    BOOL forceLandscape,
+                                    NSInteger *outWidth,
+                                    NSInteger *outHeight) {
+    if (outWidth) *outWidth = 0;
+    if (outHeight) *outHeight = 0;
+    if (!isfinite(rawWidth) || !isfinite(rawHeight) || rawWidth <= 0.0 || rawHeight <= 0.0) {
+        return NO;
+    }
+
+    NSInteger minDim = MAX(64, (minDimension + 1) & ~1L);
+    NSInteger maxDim = MIN(7680, maxDimension) & ~1L;
+    if (maxDim < minDim) {
+        return NO;
+    }
+
+    long long width = llround(rawWidth);
+    long long height = llround(rawHeight);
+    if (forceLandscape && height > width) {
+        long long temp = width;
+        width = height;
+        height = temp;
+    }
+
+    width &= ~1LL;
+    height &= ~1LL;
+    width = MAX((long long)minDim, MIN((long long)maxDim, width)) & ~1LL;
+    height = MAX((long long)minDim, MIN((long long)maxDim, height)) & ~1LL;
+
+    static const long long kMaxPixels = 7680LL * 4320LL;
+    if (width * height > kMaxPixels) {
+        double scale = sqrt((double)kMaxPixels / (double)(width * height));
+        width = ((long long)floor((double)width * scale)) & ~1LL;
+        height = ((long long)floor((double)height * scale)) & ~1LL;
+        width = MAX((long long)minDim, width) & ~1LL;
+        height = MAX((long long)minDim, height) & ~1LL;
+    }
+
+    if (outWidth) *outWidth = (NSInteger)width;
+    if (outHeight) *outHeight = (NSInteger)height;
+    return YES;
+}
+
+BOOL ManualVideoSafeAreaResolution(double width,
+                                   double height,
+                                   double insetLeft,
+                                   double insetRight,
+                                   double insetTop,
+                                   double insetBottom,
+                                   double scale,
+                                   NSInteger maxDimension,
+                                   BOOL forceLandscape,
+                                   NSInteger *outWidth,
+                                   NSInteger *outHeight) {
+    if (!isfinite(width) || !isfinite(height) || !isfinite(scale) ||
+        width <= 0.0 || height <= 0.0 || scale <= 0.0) {
+        if (outWidth) *outWidth = 0;
+        if (outHeight) *outHeight = 0;
+        return NO;
+    }
+    double left = isfinite(insetLeft) && insetLeft > 0.0 ? insetLeft : 0.0;
+    double right = isfinite(insetRight) && insetRight > 0.0 ? insetRight : 0.0;
+    double top = isfinite(insetTop) && insetTop > 0.0 ? insetTop : 0.0;
+    double bottom = isfinite(insetBottom) && insetBottom > 0.0 ? insetBottom : 0.0;
+    double safeWidth = width;
+    double safeHeight = height;
+    if (width >= height) {
+        safeWidth = MAX(0.0, width - left - right);
+    } else {
+        safeHeight = MAX(0.0, height - top - bottom);
+    }
+    return ManualVideoNormalizeResolution(safeWidth * scale,
+                                          safeHeight * scale,
+                                          256,
+                                          maxDimension,
+                                          forceLandscape,
+                                          outWidth,
+                                          outHeight);
 }

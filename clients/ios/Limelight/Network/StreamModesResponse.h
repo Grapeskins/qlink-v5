@@ -14,5 +14,8 @@ NSString *StreamModeFailureMessage(NSString *reason);
 
 - (BOOL)isModeAvailable:(NSString *)mode;
 - (NSString *)reasonForMode:(NSString *)mode;
+- (BOOL)isModeVirtual:(NSString *)mode;
+- (NSInteger)widthForMode:(NSString *)mode;
+- (NSInteger)heightForMode:(NSString *)mode;
 
 @end

@@ -34,3 +34,21 @@ typedef NS_OPTIONS(NSUInteger, ManualVideoFields) {
 NSURLRequest *ManualVideoRequest(NSURL *baseURL, NSString *sessionIdentifier, ManualVideoSettings *settings);
 NSURLRequest *ManualVideoRequestWithTimeout(NSURL *baseURL, NSString *sessionIdentifier, ManualVideoSettings *settings, NSTimeInterval timeout);
 NSString *ManualVideoErrorText(NSString *reason);
+BOOL ManualVideoNormalizeResolution(double rawWidth,
+                                    double rawHeight,
+                                    NSInteger minDimension,
+                                    NSInteger maxDimension,
+                                    BOOL forceLandscape,
+                                    NSInteger *outWidth,
+                                    NSInteger *outHeight);
+BOOL ManualVideoSafeAreaResolution(double width,
+                                   double height,
+                                   double insetLeft,
+                                   double insetRight,
+                                   double insetTop,
+                                   double insetBottom,
+                                   double scale,
+                                   NSInteger maxDimension,
+                                   BOOL forceLandscape,
+                                   NSInteger *outWidth,
+                                   NSInteger *outHeight);

@@ -1078,6 +1078,12 @@ static BOOL StreamHasTextResponder(UIView *view) {
                                                   forRemoteRoute:stream.streamConfig.remoteRoute];
                 }
             }
+            if (controller.appliedFields & ManualVideoResolution) {
+                stream.streamConfig.width = (int)settings.width;
+                stream.streamConfig.height = (int)settings.height;
+                [stream->_streamMan updateVideoWidth:(int)settings.width height:(int)settings.height];
+            }
+            stream.streamConfig.frameRate = (int)settings.frameRate;
             [stream->_streamMan updateVideoFrameRate:(int)settings.frameRate bitrate:stream.streamConfig.bitRate];
             ManualVideoFields fields = controller.appliedFields & ~ManualVideoBitrate;
             if (fields) [[[DataManager alloc] init] saveVideoWidth:fields & ManualVideoResolution ? @(settings.width) : nil
@@ -2780,7 +2786,8 @@ static BOOL StreamHasTextResponder(UIView *view) {
                 dynamicRange = 0; // SDR
             }
 
-            AVDisplayCriteria* displayCriteria = [[AVDisplayCriteria alloc] initWithRefreshRate:[_settings.framerate floatValue]
+            float refreshRate = self.streamConfig.frameRate > 0 ? (float)self.streamConfig.frameRate : [_settings.framerate floatValue];
+            AVDisplayCriteria* displayCriteria = [[AVDisplayCriteria alloc] initWithRefreshRate:refreshRate
                                                                               videoDynamicRange:dynamicRange];
             displayManager.preferredDisplayCriteria = displayCriteria;
         }
@@ -2836,6 +2843,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     }
     self.streamConfig.width = width;
     self.streamConfig.height = height;
+    [_streamMan updateVideoWidth:width height:height];
     [_streamView updateVideoWidth:width height:height];
 #if !TARGET_OS_TV
     [_streamView cancelControlTouches];

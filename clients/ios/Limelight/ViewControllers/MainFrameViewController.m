@@ -36,6 +36,7 @@
 #import "SLAppSettingsViewController.h"
 #import "SLLanguageManager.h"
 #import "StreamModesResponse.h"
+#import "ManualVideoSettings.h"
 #import "SideLanternNavigationController.h"
 #import "SettingsViewController.h"
 #import "FileTransferViewController.h"
@@ -1393,6 +1394,20 @@ static NSMutableSet* hostList;
     
     _streamConfig.height = [streamSettings.height intValue];
     _streamConfig.width = [streamSettings.width intValue];
+#if !TARGET_OS_TV
+    NSInteger normalizedLaunchW = 0, normalizedLaunchH = 0;
+    NSInteger maxLaunchDim = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? 7680 : 4096;
+    if (ManualVideoNormalizeResolution(_streamConfig.width,
+                                       _streamConfig.height,
+                                       256,
+                                       maxLaunchDim,
+                                       NO,
+                                       &normalizedLaunchW,
+                                       &normalizedLaunchH)) {
+        _streamConfig.width = (int)normalizedLaunchW;
+        _streamConfig.height = (int)normalizedLaunchH;
+    }
+#endif
 #if TARGET_OS_TV
     // Don't allow streaming 4K on the Apple TV HD
     struct utsname systemInfo;

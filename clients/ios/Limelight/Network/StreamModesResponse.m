@@ -95,12 +95,39 @@ NSString *StreamModeFailureMessage(NSString *reason) {
 
 - (BOOL)clipboardEnabled { return self.supportsClipboard && _clipboardEnabled; }
 
+static NSInteger StreamModeDimension(NSString *text) {
+    if (text.length == 0 || text.length > 10) {
+        return 0;
+    }
+    NSCharacterSet *digits = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"];
+    if ([text rangeOfCharacterFromSet:digits.invertedSet].location != NSNotFound) {
+        return 0;
+    }
+    unsigned long long value = (unsigned long long)text.longLongValue;
+    if (value == 0 || value > UINT32_MAX || value > (unsigned long long)NSIntegerMax) {
+        return 0;
+    }
+    return (NSInteger)value;
+}
+
 - (BOOL)isModeAvailable:(NSString *)mode {
     return self.supportsDisplayModes && [_modes[mode][@"available"] isEqualToString:@"1"];
 }
 
 - (NSString *)reasonForMode:(NSString *)mode {
     return self.supportsDisplayModes ? _modes[mode][@"reason"] : nil;
+}
+
+- (BOOL)isModeVirtual:(NSString *)mode {
+    return self.supportsDisplayModes && [_modes[mode][@"is_virtual"] isEqualToString:@"1"];
+}
+
+- (NSInteger)widthForMode:(NSString *)mode {
+    return self.supportsDisplayModes ? StreamModeDimension(_modes[mode][@"width"]) : 0;
+}
+
+- (NSInteger)heightForMode:(NSString *)mode {
+    return self.supportsDisplayModes ? StreamModeDimension(_modes[mode][@"height"]) : 0;
 }
 
 @end

@@ -14,6 +14,8 @@
 #include <libavcodec/cbs_av1.h>
 #include <libavformat/avio.h>
 #include <libavutil/mem.h>
+#include <math.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 
 // Private libavformat API for writing the AV1 Codec Configuration Box
@@ -27,11 +29,13 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 
     AVSampleBufferDisplayLayer* displayLayer;
     int videoFormat;
-    int frameRate;
+    _Atomic int frameRate;
     int _videoWidth;
     int _videoHeight;
 
     NSMutableArray *parameterSetBuffers;
+    os_unfair_lock _hdrLock;
+    BOOL _hdrModeEnabled;
     NSData *masteringDisplayColorVolume;
     NSData *contentLightLevelInfo;
     CMVideoFormatDescriptionRef formatDesc;
@@ -108,6 +112,8 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     _callbacks = callbacks;
     _streamAspectRatio = aspectRatio;
     framePacing = useFramePacing;
+    _hdrLock = OS_UNFAIR_LOCK_INIT;
+    atomic_init(&frameRate, 0);
     atomic_init(&_backgroundPaused, NO);
     atomic_init(&_needsIdrAfterResume, NO);
     atomic_init(&_stopped, NO);
@@ -166,22 +172,43 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 - (void)setupWithVideoFormat:(int)videoFormat width:(int)videoWidth height:(int)videoHeight frameRate:(int)frameRate
 {
     self->videoFormat = videoFormat;
-    self->frameRate = frameRate;
+    atomic_store(&self->frameRate, frameRate);
     _videoWidth = videoWidth;
     _videoHeight = videoHeight;
 }
 
 - (void)updateFrameRate:(int)newFrameRate {
-    if (newFrameRate <= 0 || self->frameRate == newFrameRate) return;
-    self->frameRate = newFrameRate;
-    [self updateDisplayFrameRate];
+    if (newFrameRate <= 0 || atomic_load(&self->frameRate) == newFrameRate) return;
+    atomic_store(&self->frameRate, newFrameRate);
+    if ([NSThread isMainThread]) {
+        [self updateDisplayFrameRate];
+    } else {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf updateDisplayFrameRate];
+        });
+    }
 }
 
 - (void)updateDisplayFrameRate {
+    if (_displayLink == nil) return;
+    int targetRate = atomic_load(&self->frameRate);
+    if (targetRate <= 0) return;
     NSInteger maximum = _view.window.windowScene.screen.maximumFramesPerSecond;
-    float displayRate = maximum > 0 ? MIN(self->frameRate, maximum) : self->frameRate;
-    if (@available(iOS 15.0, tvOS 15.0, *)) _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(displayRate, displayRate, displayRate);
-    else _displayLink.preferredFramesPerSecond = displayRate;
+    float displayRate = maximum > 0 ? MIN(targetRate, maximum) : targetRate;
+    if (@available(iOS 15.0, tvOS 15.0, *)) {
+        // Use an exact rate when it evenly divides the display maximum (30/60/120 on 120Hz ProMotion).
+        // For non-divisors such as 90 FPS on 120Hz, allow up to the display maximum so CoreAnimation
+        // does not lock down to 60Hz.
+        NSInteger roundedRate = (NSInteger)llroundf(displayRate);
+        float maxRangeRate = (maximum > roundedRate && roundedRate > 0 && (maximum % roundedRate) != 0)
+            ? (float)maximum
+            : displayRate;
+        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(displayRate, maxRangeRate, displayRate);
+    }
+    else {
+        _displayLink.preferredFramesPerSecond = displayRate;
+    }
 }
 
 - (void)start
@@ -189,13 +216,25 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     if (atomic_load(&_stopped)) {
         return;
     }
-    if (@available(iOS 27.0, tvOS 27.0, *)) {
-        _displayLink = [_view.window.windowScene displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
+    void (^startMain)(void) = ^{
+        if (atomic_load(&self->_stopped) || self->_displayLink != nil) {
+            return;
+        }
+        if (@available(iOS 27.0, tvOS 27.0, *)) {
+            self->_displayLink = [self->_view.window.windowScene displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
+        }
+        if (self->_displayLink == nil) {
+            self->_displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
+        }
+        [self updateDisplayFrameRate];
+        self->_displayLink.paused = atomic_load(&self->_backgroundPaused);
+        [self->_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+    };
+    if ([NSThread isMainThread]) {
+        startMain();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), startMain);
     }
-    if (_displayLink == nil) _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
-    [self updateDisplayFrameRate];
-    _displayLink.paused = atomic_load(&_backgroundPaused);
-    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
 }
 
 // TODO: Refactor this
@@ -216,7 +255,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             // Only pace frames if the display refresh rate is >= 90% of our stream frame rate.
             // Battery saver, accessibility settings, or device thermals can cause the actual
             // refresh rate of the display to drop below the physical maximum.
-            if (displayRefreshRate >= frameRate * 0.9f) {
+            if (displayRefreshRate >= atomic_load(&frameRate) * 0.9f) {
                 // Keep one pending frame to smooth out gaps due to
                 // network jitter at the cost of 1 frame of latency
                 if (LiGetPendingVideoFrames() == 1) {
@@ -500,12 +539,17 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             break;
     }
     
-    if (contentLightLevelInfo) {
-        SET_EXTENSION(kCMFormatDescriptionExtension_ContentLightLevelInfo, contentLightLevelInfo);
+    os_unfair_lock_lock(&_hdrLock);
+    NSData *localCll = contentLightLevelInfo;
+    NSData *localMdcv = masteringDisplayColorVolume;
+    os_unfair_lock_unlock(&_hdrLock);
+
+    if (localCll) {
+        SET_EXTENSION(kCMFormatDescriptionExtension_ContentLightLevelInfo, localCll);
     }
     
-    if (masteringDisplayColorVolume) {
-        SET_EXTENSION(kCMFormatDescriptionExtension_MasteringDisplayColorVolume, masteringDisplayColorVolume);
+    if (localMdcv) {
+        SET_EXTENSION(kCMFormatDescriptionExtension_MasteringDisplayColorVolume, localMdcv);
     }
     
     // Referenced the VP9 code in Chrome that performs a similar function
@@ -626,13 +670,18 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             Log(LOG_I, @"Constructing new HEVC format description");
             
             NSMutableDictionary* videoFormatParams = [[NSMutableDictionary alloc] init];
-            
-            if (contentLightLevelInfo) {
-                [videoFormatParams setObject:contentLightLevelInfo forKey:(__bridge NSString*)kCMFormatDescriptionExtension_ContentLightLevelInfo];
+
+            os_unfair_lock_lock(&_hdrLock);
+            NSData *localCll = contentLightLevelInfo;
+            NSData *localMdcv = masteringDisplayColorVolume;
+            os_unfair_lock_unlock(&_hdrLock);
+
+            if (localCll) {
+                [videoFormatParams setObject:localCll forKey:(__bridge NSString*)kCMFormatDescriptionExtension_ContentLightLevelInfo];
             }
             
-            if (masteringDisplayColorVolume) {
-                [videoFormatParams setObject:masteringDisplayColorVolume forKey:(__bridge NSString*)kCMFormatDescriptionExtension_MasteringDisplayColorVolume];
+            if (localMdcv) {
+                [videoFormatParams setObject:localMdcv forKey:(__bridge NSString*)kCMFormatDescriptionExtension_MasteringDisplayColorVolume];
             }
             
             status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(kCFAllocatorDefault,
@@ -782,10 +831,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
 - (void)setHdrMode:(BOOL)enabled {
     SS_HDR_METADATA hdrMetadata;
-    
+
     BOOL hasMetadata = enabled && LiGetHdrMetadata(&hdrMetadata);
-    BOOL metadataChanged = NO;
-    
+    NSData *newMdcv = nil;
+    NSData *newCll = nil;
+
     if (hasMetadata && hdrMetadata.displayPrimaries[0].x != 0 && hdrMetadata.maxDisplayLuminance != 0) {
         // This data is all in big-endian
         struct {
@@ -810,17 +860,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         mdcv.luminance_max = __builtin_bswap32((uint32_t)hdrMetadata.maxDisplayLuminance * 10000);
         mdcv.luminance_min = __builtin_bswap32(hdrMetadata.minDisplayLuminance);
 
-        NSData* newMdcv = [NSData dataWithBytes:&mdcv length:sizeof(mdcv)];
-        if (masteringDisplayColorVolume == nil || ![newMdcv isEqualToData:masteringDisplayColorVolume]) {
-            masteringDisplayColorVolume = newMdcv;
-            metadataChanged = YES;
-        }
+        newMdcv = [NSData dataWithBytes:&mdcv length:sizeof(mdcv)];
     }
-    else if (masteringDisplayColorVolume != nil) {
-        masteringDisplayColorVolume = nil;
-        metadataChanged = YES;
-    }
-    
+
     if (hasMetadata && hdrMetadata.maxContentLightLevel != 0 && hdrMetadata.maxFrameAverageLightLevel != 0) {
         // This data is all in big-endian
         struct {
@@ -831,19 +873,29 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         cll.max_content_light_level = __builtin_bswap16(hdrMetadata.maxContentLightLevel);
         cll.max_frame_average_light_level = __builtin_bswap16(hdrMetadata.maxFrameAverageLightLevel);
 
-        NSData* newCll = [NSData dataWithBytes:&cll length:sizeof(cll)];
-        if (contentLightLevelInfo == nil || ![newCll isEqualToData:contentLightLevelInfo]) {
-            contentLightLevelInfo = newCll;
-            metadataChanged = YES;
-        }
+        newCll = [NSData dataWithBytes:&cll length:sizeof(cll)];
     }
-    else if (contentLightLevelInfo != nil) {
-        contentLightLevelInfo = nil;
-        metadataChanged = YES;
+
+    BOOL hdrChanged = NO;
+    os_unfair_lock_lock(&_hdrLock);
+    if (_hdrModeEnabled != enabled) {
+        _hdrModeEnabled = enabled;
+        hdrChanged = YES;
     }
-    
-    // If the metadata changed, request an IDR frame to re-create the CMVideoFormatDescription
-    if (metadataChanged) {
+    if ((newMdcv == nil) != (masteringDisplayColorVolume == nil) ||
+        (newMdcv != nil && ![newMdcv isEqualToData:masteringDisplayColorVolume])) {
+        masteringDisplayColorVolume = newMdcv;
+        hdrChanged = YES;
+    }
+    if ((newCll == nil) != (contentLightLevelInfo == nil) ||
+        (newCll != nil && ![newCll isEqualToData:contentLightLevelInfo])) {
+        contentLightLevelInfo = newCll;
+        hdrChanged = YES;
+    }
+    os_unfair_lock_unlock(&_hdrLock);
+
+    // If HDR state or metadata changed, request an IDR frame to re-create the CMVideoFormatDescription
+    if (hdrChanged) {
         LiRequestIdrFrame();
     }
 }

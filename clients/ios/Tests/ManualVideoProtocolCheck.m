@@ -104,9 +104,73 @@ static void CheckOfficialBitrateBudget(void) {
     queryReply = nil;
 }
 
+static void CheckResolutionNormalization(void) {
+    NSInteger w = 0, h = 0;
+
+    // Odd dimensions normalize down to even pixels so ManualVideoSettings.valid accepts them.
+    assert(ManualVideoNormalizeResolution(2556, 1179, 256, 7680, YES, &w, &h));
+    assert(w == 2556 && h == 1178);
+    assert(Settings(w, h, 120, 20000).valid);
+
+    // Portrait window dimensions normalize to landscape when forceLandscape is YES.
+    assert(ManualVideoNormalizeResolution(1668, 2388, 256, 7680, YES, &w, &h));
+    assert(w == 2388 && h == 1668);
+    assert(Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoNormalizeResolution(1179, 2556, 256, 7680, YES, &w, &h));
+    assert(w == 2556 && h == 1178);
+
+    // Custom resolutions keep portrait orientation when requested, while still enforcing even pixels.
+    assert(ManualVideoNormalizeResolution(1081, 1921, 256, 7680, NO, &w, &h));
+    assert(w == 1080 && h == 1920);
+    assert(Settings(w, h, 60, 10000).valid);
+
+    // Clamping to min/max codec bounds and total 8K pixel cap.
+    assert(ManualVideoNormalizeResolution(100, 150, 256, 7680, YES, &w, &h));
+    assert(w == 256 && h == 256 && Settings(w, h, 60, 5000).valid);
+
+    assert(ManualVideoNormalizeResolution(9999, 2160, 256, 7680, YES, &w, &h));
+    assert(w == 7680 && h == 2160 && Settings(w, h, 60, 50000).valid);
+
+    assert(ManualVideoNormalizeResolution(9999, 2160, 256, 4096, YES, &w, &h));
+    assert(w == 4096 && h == 2160 && Settings(w, h, 60, 40000).valid);
+
+    assert(ManualVideoNormalizeResolution(7680, 7680, 256, 7680, YES, &w, &h));
+    assert(w == 5760 && h == 5760 && Settings(w, h, 60, 50000).valid);
+
+    assert(ManualVideoNormalizeResolution(6500, 5200, 256, 7680, YES, &w, &h));
+    assert((w % 2) == 0 && (h % 2) == 0 && Settings(w, h, 60, 50000).valid);
+
+    // Invalid inputs fail cleanly with zero outputs.
+    assert(!ManualVideoNormalizeResolution(0, 1080, 256, 7680, YES, &w, &h) && w == 0 && h == 0);
+    assert(!ManualVideoNormalizeResolution(-1920, 1080, 256, 7680, YES, &w, &h) && w == 0 && h == 0);
+    assert(!ManualVideoNormalizeResolution(NAN, 1080, 256, 7680, YES, &w, &h) && w == 0 && h == 0);
+    assert(!ManualVideoNormalizeResolution(INFINITY, 1080, 256, 7680, YES, &w, &h) && w == 0 && h == 0);
+
+    // Safe area normalization on iPhone 15 Pro (landscape & portrait) and iPad Pro 11" (landscape & portrait).
+    assert(ManualVideoSafeAreaResolution(852, 393, 59, 59, 0, 21, 3.0, 7680, YES, &w, &h));
+    assert(w == 2202 && h == 1178 && Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoSafeAreaResolution(393, 852, 0, 0, 59, 34, 3.0, 7680, YES, &w, &h));
+    assert(w == 2276 && h == 1178 && Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoSafeAreaResolution(1194, 834, 0, 0, 0, 20, 2.0, 7680, YES, &w, &h));
+    assert(w == 2388 && h == 1668 && Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoSafeAreaResolution(834, 1194, 0, 0, 24, 20, 2.0, 7680, YES, &w, &h));
+    assert(w == 2300 && h == 1668 && Settings(w, h, 120, 20000).valid);
+
+    assert(ManualVideoSafeAreaResolution(834, 1194, 0, 0, 24, 20, 2.0, 7680, NO, &w, &h));
+    assert(w == 1668 && h == 2300 && Settings(w, h, 120, 20000).valid);
+
+    assert(!ManualVideoSafeAreaResolution(300, 300, 200, 200, 0, 0, 2.0, 7680, YES, &w, &h) && w == 0 && h == 0);
+    assert(!ManualVideoSafeAreaResolution(1194, 834, 0, 0, 0, 0, 0.0, 7680, YES, &w, &h) && w == 0 && h == 0);
+}
+
 int main(void) {
     @autoreleasepool {
         CheckOfficialBitrateBudget();
+        CheckResolutionNormalization();
         ManualVideoSettings *original = Settings(1920, 1080, 60, 9000);
         NSString *xml = @"<root version=\"1\" status_code=\"200\"><session_id>42</session_id><width>1920</width><height>1080</height><fps>60</fps><bitrate_kbps>9000</bitrate_kbps><status>idle</status></root>";
         assert(Parse(xml).validSession);
