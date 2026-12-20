@@ -554,12 +554,14 @@ public class PcView extends Activity {
         heading.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         LinearLayout remoteBtn = new LinearLayout(this);
+        remoteBtn.setId(R.id.sl_pcview_remote_btn);
         remoteBtn.setOrientation(LinearLayout.HORIZONTAL);
         remoteBtn.setGravity(Gravity.CENTER_VERTICAL);
         remoteBtn.setBackground(SideLanternTheme.pillButtonBg(this));
         remoteBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
         TvFocusHelper.applyFocusRing(remoteBtn, 999f);
         TvFocusHelper.setFocusKey(remoteBtn, "btn:remote");
+        remoteBtn.setNextFocusRightId(R.id.sl_pcview_more_btn);
         availableFocusKeys.add("btn:remote");
         boolean anyRemoteConnected = tailscaleState.isRunning() || easyTierState.isConnected();
         boolean anyRemoteConnecting = tailscaleState.isStartingOrRecovering()
@@ -598,15 +600,17 @@ public class PcView extends Activity {
         heading.addView(remoteBtn, remoteLp);
 
         ImageButton moreBtn = new ImageButton(this);
+        moreBtn.setId(R.id.sl_pcview_more_btn);
         moreBtn.setImageResource(R.drawable.ic_sl_more);
         moreBtn.setColorFilter(primary);
         moreBtn.setBackgroundColor(Color.TRANSPARENT);
         moreBtn.setContentDescription(getString(R.string.sl_more));
         TvFocusHelper.applyFocusRing(moreBtn, 20f);
         TvFocusHelper.setFocusKey(moreBtn, "btn:more");
+        moreBtn.setNextFocusLeftId(R.id.sl_pcview_remote_btn);
         availableFocusKeys.add("btn:more");
         moreBtn.setOnClickListener(v -> {
-            if (UiHelper.isTelevision(PcView.this)) {
+            if (UiHelper.isTelevision(PcView.this) || !v.isInTouchMode()) {
                 String[] options = new String[]{
                         getString(R.string.sl_devices_add),
                         getString(R.string.sl_app_settings_title)

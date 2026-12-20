@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <item name="sl_tv_focus_key" type="id" />
+    <item name="sl_appview_back_btn" type="id" />
+    <item name="sl_appview_settings_btn" type="id" />
+    <item name="sl_appview_more_btn" type="id" />
+    <item name="sl_pcview_remote_btn" type="id" />
+    <item name="sl_pcview_more_btn" type="id" />
 </resources>

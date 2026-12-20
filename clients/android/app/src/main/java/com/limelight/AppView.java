@@ -452,6 +452,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         topLp.bottomMargin = dp(16);
 
         TextView backBtn = new TextView(this);
+        backBtn.setId(R.id.sl_appview_back_btn);
         backBtn.setText("‹");
         backBtn.setTextColor(primary);
         backBtn.setTextSize(30);
@@ -459,6 +460,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         backBtn.setOnClickListener(v -> finish());
         TvFocusHelper.applyFocusRing(backBtn, 10f);
         TvFocusHelper.setFocusKey(backBtn, "btn:back");
+        backBtn.setNextFocusRightId(R.id.sl_appview_settings_btn);
         availableFocusKeys.add("btn:back");
         topBar.addView(backBtn, new LinearLayout.LayoutParams(dp(40), dp(44)));
 
@@ -478,19 +480,26 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         topBar.addView(nameTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         ImageButton settingsBtn = new ImageButton(this);
+        settingsBtn.setId(R.id.sl_appview_settings_btn);
         settingsBtn.setImageResource(R.drawable.ic_settings);
         settingsBtn.setScaleType(ImageView.ScaleType.FIT_CENTER);
         settingsBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
         settingsBtn.setColorFilter(primary);
         settingsBtn.setBackgroundColor(Color.TRANSPARENT);
         settingsBtn.setContentDescription(getString(R.string.sl_settings));
-        settingsBtn.setOnClickListener(v -> startActivity(new Intent(AppView.this, StreamSettings.class)));
+        settingsBtn.setOnClickListener(v -> {
+            LimeLog.info("AppView: opening StreamSettings");
+            startActivity(new Intent(AppView.this, StreamSettings.class));
+        });
         TvFocusHelper.applyFocusRing(settingsBtn, 10f);
         TvFocusHelper.setFocusKey(settingsBtn, "btn:settings");
+        settingsBtn.setNextFocusLeftId(R.id.sl_appview_back_btn);
+        settingsBtn.setNextFocusRightId(R.id.sl_appview_more_btn);
         availableFocusKeys.add("btn:settings");
         topBar.addView(settingsBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         ImageButton moreBtn = new ImageButton(this);
+        moreBtn.setId(R.id.sl_appview_more_btn);
         moreBtn.setImageResource(R.drawable.ic_sl_more);
         moreBtn.setColorFilter(primary);
         moreBtn.setBackgroundColor(Color.TRANSPARENT);
@@ -498,6 +507,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         moreBtn.setOnClickListener(v -> showHostMoreMenu());
         TvFocusHelper.applyFocusRing(moreBtn, 10f);
         TvFocusHelper.setFocusKey(moreBtn, "btn:more");
+        moreBtn.setNextFocusLeftId(R.id.sl_appview_settings_btn);
         availableFocusKeys.add("btn:more");
         topBar.addView(moreBtn, new LinearLayout.LayoutParams(dp(40), dp(44)));
 
@@ -555,6 +565,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         coverArea.setOnClickListener(v -> launchDesktopEntry(StreamModesResponse.MODE_PRIMARY));
         TvFocusHelper.applyFocusRing(coverArea, 14f);
         TvFocusHelper.setFocusKey(coverArea, "hero:desktop");
+        coverArea.setNextFocusUpId(R.id.sl_appview_settings_btn);
         if (canStreamDesktop) {
             availableFocusKeys.add("hero:desktop");
             fallbackFocusKeys.add("hero:desktop");

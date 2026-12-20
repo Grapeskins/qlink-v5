@@ -188,11 +188,15 @@ public class StreamSettings extends Activity {
 
         private void setValue(String preferenceKey, String value) {
             ListPreference pref = (ListPreference) findPreference(preferenceKey);
-
-            pref.setValue(value);
+            if (pref != null) {
+                pref.setValue(value);
+            }
         }
 
         private void appendPreferenceEntry(ListPreference pref, String newEntryName, String newEntryValue) {
+            if (pref == null || pref.getEntries() == null || pref.getEntryValues() == null) {
+                return;
+            }
             CharSequence[] newEntries = Arrays.copyOf(pref.getEntries(), pref.getEntries().length + 1);
             CharSequence[] newValues = Arrays.copyOf(pref.getEntryValues(), pref.getEntryValues().length + 1);
 
@@ -206,6 +210,9 @@ public class StreamSettings extends Activity {
 
         private void addNativeResolutionEntry(int nativeWidth, int nativeHeight, boolean insetsRemoved, boolean portrait) {
             ListPreference pref = (ListPreference) findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING);
+            if (pref == null || pref.getEntryValues() == null || pref.getEntries() == null) {
+                return;
+            }
 
             String newName;
 
@@ -257,6 +264,9 @@ public class StreamSettings extends Activity {
             }
 
             ListPreference pref = (ListPreference) findPreference(PreferenceConfiguration.FPS_PREF_STRING);
+            if (pref == null || pref.getEntryValues() == null || pref.getEntries() == null) {
+                return;
+            }
             String fpsValue = Integer.toString(frameRateRounded);
             String fpsName = getResources().getString(R.string.resolution_prefix_native) +
                     " (" + fpsValue + " " + getResources().getString(R.string.fps_suffix_fps) + ")";
@@ -275,33 +285,44 @@ public class StreamSettings extends Activity {
         }
 
         private void removeValue(String preferenceKey, String value, Runnable onMatched) {
+            ListPreference pref = (ListPreference) findPreference(preferenceKey);
+            if (pref == null || value == null) {
+                return;
+            }
+            CharSequence[] oldEntries = pref.getEntries();
+            CharSequence[] oldValues = pref.getEntryValues();
+            if (oldEntries == null || oldValues == null || oldEntries.length != oldValues.length) {
+                return;
+            }
+
             int matchingCount = 0;
 
-            ListPreference pref = (ListPreference) findPreference(preferenceKey);
-
             // Count the number of matching entries we'll be removing
-            for (CharSequence seq : pref.getEntryValues()) {
-                if (seq.toString().equalsIgnoreCase(value)) {
+            for (CharSequence seq : oldValues) {
+                if (seq != null && seq.toString().equalsIgnoreCase(value)) {
                     matchingCount++;
                 }
             }
+            if (matchingCount == 0) {
+                return;
+            }
 
             // Create the new arrays
-            CharSequence[] entries = new CharSequence[pref.getEntries().length-matchingCount];
-            CharSequence[] entryValues = new CharSequence[pref.getEntryValues().length-matchingCount];
+            CharSequence[] entries = new CharSequence[oldEntries.length - matchingCount];
+            CharSequence[] entryValues = new CharSequence[oldValues.length - matchingCount];
             int outIndex = 0;
-            for (int i = 0; i < pref.getEntryValues().length; i++) {
-                if (pref.getEntryValues()[i].toString().equalsIgnoreCase(value)) {
+            for (int i = 0; i < oldValues.length; i++) {
+                if (oldValues[i] != null && oldValues[i].toString().equalsIgnoreCase(value)) {
                     // Skip matching values
                     continue;
                 }
 
-                entries[outIndex] = pref.getEntries()[i];
-                entryValues[outIndex] = pref.getEntryValues()[i];
+                entries[outIndex] = oldEntries[i];
+                entryValues[outIndex] = oldValues[i];
                 outIndex++;
             }
 
-            if (pref.getValue().equalsIgnoreCase(value)) {
+            if (value.equalsIgnoreCase(pref.getValue()) && onMatched != null) {
                 onMatched.run();
             }
 
@@ -327,7 +348,9 @@ public class StreamSettings extends Activity {
         @Override
         public View onCreateView(LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
             View view = super.onCreateView(inflater, container, savedInstanceState);
-            UiHelper.applyStatusBarPadding(view);
+            if (view != null) {
+                UiHelper.applyStatusBarPadding(view);
+            }
             if (view != null && getActivity() != null) {
                 View list = view.findViewById(android.R.id.list);
                 if (list instanceof ListView) {
@@ -581,10 +604,19 @@ public class StreamSettings extends Activity {
 
                 // This must be called to do runtime initialization before calling functions that evaluate
                 // decoder lists.
-                MediaCodecHelper.initialize(getContext(), GlPreferences.readPreferences(getContext()).glRenderer);
-
-                MediaCodecInfo avcDecoder = MediaCodecHelper.findProbableSafeDecoder("video/avc", -1);
-                MediaCodecInfo hevcDecoder = MediaCodecHelper.findProbableSafeDecoder("video/hevc", -1);
+                MediaCodecInfo avcDecoder = null;
+                MediaCodecInfo hevcDecoder = null;
+                try {
+                    Context codecCtx = getActivity() != null ? getActivity() : getContext();
+                    if (codecCtx != null) {
+                        String glRenderer = GlPreferences.readPreferences(codecCtx).glRenderer;
+                        MediaCodecHelper.initialize(codecCtx, glRenderer != null ? glRenderer : "");
+                        avcDecoder = MediaCodecHelper.findProbableSafeDecoder("video/avc", -1);
+                        hevcDecoder = MediaCodecHelper.findProbableSafeDecoder("video/hevc", -1);
+                    }
+                } catch (Throwable t) {
+                    LimeLog.warning("Failed to probe MediaCodec decoders in StreamSettings: " + t.getMessage());
+                }
 
                 if (avcDecoder != null) {
                     try {
@@ -690,27 +722,30 @@ public class StreamSettings extends Activity {
 
             // Android L introduces the drop duplicate behavior of releaseOutputBuffer()
             // that the unlock FPS option relies on to not massively increase latency.
-            findPreference(PreferenceConfiguration.UNLOCK_FPS_STRING).setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
-                @Override
-                public boolean onPreferenceChange(Preference preference, Object newValue) {
-                    // HACK: We need to let the preference change succeed before reinitializing to ensure
-                    // it's reflected in the new layout.
-                    final Handler h = new Handler();
-                    h.postDelayed(new Runnable() {
-                        @Override
-                        public void run() {
-                            // Ensure the activity is still open when this timeout expires
-                            StreamSettings settingsActivity = (StreamSettings) SettingsFragment.this.getActivity();
-                            if (settingsActivity != null) {
-                                settingsActivity.reloadSettings();
+            Preference unlockFpsPref = findPreference(PreferenceConfiguration.UNLOCK_FPS_STRING);
+            if (unlockFpsPref != null) {
+                unlockFpsPref.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
+                    @Override
+                    public boolean onPreferenceChange(Preference preference, Object newValue) {
+                        // HACK: We need to let the preference change succeed before reinitializing to ensure
+                        // it's reflected in the new layout.
+                        final Handler h = new Handler();
+                        h.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                // Ensure the activity is still open when this timeout expires
+                                StreamSettings settingsActivity = (StreamSettings) SettingsFragment.this.getActivity();
+                                if (settingsActivity != null) {
+                                    settingsActivity.reloadSettings();
+                                }
                             }
-                        }
-                    }, 500);
+                        }, 500);
 
-                    // Allow the original preference change to take place
-                    return true;
-                }
-            });
+                        // Allow the original preference change to take place
+                        return true;
+                    }
+                });
+            }
 
             // Remove HDR preference for devices below Nougat
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
@@ -749,60 +784,66 @@ public class StreamSettings extends Activity {
 
             // Add a listener to the FPS and resolution preference
             // so the bitrate can be auto-adjusted
-            findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING).setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
-                @Override
-                public boolean onPreferenceChange(Preference preference, Object newValue) {
-                    SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(SettingsFragment.this.getActivity());
-                    String valueStr = (String) newValue;
+            Preference resPref = findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING);
+            if (resPref != null) {
+                resPref.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
+                    @Override
+                    public boolean onPreferenceChange(Preference preference, Object newValue) {
+                        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(SettingsFragment.this.getActivity());
+                        String valueStr = (String) newValue;
 
-                    // Detect if this value is the native resolution option
-                    CharSequence[] values = ((ListPreference)preference).getEntryValues();
-                    boolean isNativeRes = true;
-                    for (int i = 0; i < values.length; i++) {
-                        // Look for a match prior to the start of the native resolution entries
-                        if (valueStr.equals(values[i].toString()) && i < nativeResolutionStartIndex) {
-                            isNativeRes = false;
-                            break;
+                        // Detect if this value is the native resolution option
+                        CharSequence[] values = ((ListPreference)preference).getEntryValues();
+                        boolean isNativeRes = true;
+                        for (int i = 0; i < values.length; i++) {
+                            // Look for a match prior to the start of the native resolution entries
+                            if (valueStr.equals(values[i].toString()) && i < nativeResolutionStartIndex) {
+                                isNativeRes = false;
+                                break;
+                            }
                         }
+
+                        // If this is native resolution, show the warning dialog
+                        if (isNativeRes) {
+                            Dialog.displayDialog(getActivity(),
+                                    getResources().getString(R.string.title_native_res_dialog),
+                                    getResources().getString(R.string.text_native_res_dialog),
+                                    false);
+                        }
+
+                        // Write the new bitrate value
+                        resetBitrateToDefault(prefs, valueStr, null);
+
+                        // Allow the original preference change to take place
+                        return true;
                     }
+                });
+            }
+            Preference fpsPref = findPreference(PreferenceConfiguration.FPS_PREF_STRING);
+            if (fpsPref != null) {
+                fpsPref.setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
+                    @Override
+                    public boolean onPreferenceChange(Preference preference, Object newValue) {
+                        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(SettingsFragment.this.getActivity());
+                        String valueStr = (String) newValue;
 
-                    // If this is native resolution, show the warning dialog
-                    if (isNativeRes) {
-                        Dialog.displayDialog(getActivity(),
-                                getResources().getString(R.string.title_native_res_dialog),
-                                getResources().getString(R.string.text_native_res_dialog),
-                                false);
+                        // If this is native frame rate, show the warning dialog
+                        CharSequence[] values = ((ListPreference)preference).getEntryValues();
+                        if (nativeFramerateShown && values[values.length - 1].toString().equals(newValue.toString())) {
+                            Dialog.displayDialog(getActivity(),
+                                    getResources().getString(R.string.title_native_fps_dialog),
+                                    getResources().getString(R.string.text_native_res_dialog),
+                                    false);
+                        }
+
+                        // Write the new bitrate value
+                        resetBitrateToDefault(prefs, null, valueStr);
+
+                        // Allow the original preference change to take place
+                        return true;
                     }
-
-                    // Write the new bitrate value
-                    resetBitrateToDefault(prefs, valueStr, null);
-
-                    // Allow the original preference change to take place
-                    return true;
-                }
-            });
-            findPreference(PreferenceConfiguration.FPS_PREF_STRING).setOnPreferenceChangeListener(new Preference.OnPreferenceChangeListener() {
-                @Override
-                public boolean onPreferenceChange(Preference preference, Object newValue) {
-                    SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(SettingsFragment.this.getActivity());
-                    String valueStr = (String) newValue;
-
-                    // If this is native frame rate, show the warning dialog
-                    CharSequence[] values = ((ListPreference)preference).getEntryValues();
-                    if (nativeFramerateShown && values[values.length - 1].toString().equals(newValue.toString())) {
-                        Dialog.displayDialog(getActivity(),
-                                getResources().getString(R.string.title_native_fps_dialog),
-                                getResources().getString(R.string.text_native_res_dialog),
-                                false);
-                    }
-
-                    // Write the new bitrate value
-                    resetBitrateToDefault(prefs, null, valueStr);
-
-                    // Allow the original preference change to take place
-                    return true;
-                }
-            });
+                });
+            }
         }
     }
 }
