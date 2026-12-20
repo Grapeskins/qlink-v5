@@ -3854,20 +3854,20 @@ namespace display_device {
           });
           if (apply_virtual_hdr_for_stream(target.device_id, *requested_hdr, previous_hdr, claim->restore_windows_virtual_display_hdr)) {
             post_hdr_devices = settings_iface.enumAvailableDevices();
-            if (!is_device_active(post_hdr_devices, target.device_id)) {
+            if (!is_stream_topology_prepared(mode, before, post_hdr_devices, target.device_id)) {
               BOOST_LOG(info) << "Stream display topology was reverted after virtual display HDR toggle; re-applying stream topology for "
                               << target.device_id << ".";
               stop_token.requestStop();
               DD_DATA.immediate_revert_active = false;
               DD_DATA.pending_virtual_restores_state->clear();
+              claim->restore_layout = true;
+              claim->restore_hdr_before_revert = true;
               if (!apply_stream_topology(std::nullopt)) {
                 return false;
               }
-              claim->restore_layout = true;
-              claim->restore_hdr_before_revert = true;
               topology_reapplied = true;
               post_hdr_devices = settings_iface.enumAvailableDevices();
-              if (!is_device_active(post_hdr_devices, target.device_id)) {
+              if (!is_stream_topology_prepared(mode, before, post_hdr_devices, target.device_id)) {
                 return false;
               }
             }

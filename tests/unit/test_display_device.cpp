@@ -2865,6 +2865,63 @@ TEST(DisplayStreamMode, VirtualDisplayHdrSnapbackReappliesTopologyBeforeMode) {
     EXPECT_TRUE(is_active(reverted, "phys"));
   }
 
+  // Early-return active extend branch: if re-apply fails, claim destructor must still trigger revert and restore HDR.
+  {
+    auto phys = active_display("phys", true, 0);
+    phys.m_info->m_resolution = {2560, 1440};
+    auto vdd = active_display("virtual", false, 2560);
+    vdd.m_info->m_resolution = {1920, 1080};
+    vdd.m_info->m_refresh_rate = rational_t {60, 1};
+    vdd.m_info->m_hdr_state = hdr_state_e::Disabled;
+    const display_device::EnumeratedDeviceList initial {phys, vdd};
+    const display_device::EnumeratedDeviceList snapped {phys, {.m_device_id = "virtual", .m_friendly_name = "Virtual"}};
+    auto state = install(initial, hdr_state_e::Disabled, mode_t {1920, 1080, 60}, true, snapped);
+    state->manager->set_on_apply([state](const int call_number, const display_device::SingleDisplayConfiguration &) -> std::optional<display_device::SettingsManagerInterface::ApplyResult> {
+      state->events.push_back(std::format("apply:{}", call_number));
+      return display_device::SettingsManagerInterface::ApplyResult::DevicePrepFailed;
+    });
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {2560, 1440, 120, true});
+    EXPECT_FALSE(claim);
+    EXPECT_EQ(state->manager->apply_count(), 1);
+    EXPECT_EQ(state->manager->progress().revert_calls, 1);
+    EXPECT_EQ(state->hdr_state, hdr_state_e::Disabled);
+    EXPECT_EQ(state->events, (std::vector<std::string> {"hdr:on:active=1:count=2", "apply:1", "hdr:off:active=0:count=1"}));
+  }
+
+  // Early-return active extend branch: HDR toggle keeps MttVDD active but drops the physical monitor; detect broken topology and re-apply.
+  {
+    auto phys = active_display("phys", true, 0);
+    phys.m_info->m_resolution = {2560, 1440};
+    auto vdd = active_display("virtual", false, 2560);
+    vdd.m_info->m_resolution = {1920, 1080};
+    vdd.m_info->m_refresh_rate = rational_t {60, 1};
+    vdd.m_info->m_hdr_state = hdr_state_e::Disabled;
+    const display_device::EnumeratedDeviceList initial {phys, vdd};
+    const display_device::EnumeratedDeviceList snapped {{.m_device_id = "phys", .m_friendly_name = "Physical"}, vdd};
+    auto state = install(initial, hdr_state_e::Disabled, mode_t {1920, 1080, 60}, true, snapped);
+    state->manager->set_on_apply([state, initial](const int call_number, const display_device::SingleDisplayConfiguration &) -> std::optional<display_device::SettingsManagerInterface::ApplyResult> {
+      state->events.push_back(std::format("apply:{}", call_number));
+      state->manager->set_devices(initial);
+      return display_device::SettingsManagerInterface::ApplyResult::Ok;
+    });
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {2560, 1440, 120, true});
+    ASSERT_TRUE(claim);
+    EXPECT_EQ(state->manager->apply_count(), 1);
+    EXPECT_EQ(state->events, (std::vector<std::string> {"hdr:on:active=1:count=2", "apply:1", "mode:2560x1440@120:active=1"}));
+    const auto active = display_device::enumerate_devices();
+    EXPECT_EQ(make_active_count(active), 2);
+    EXPECT_TRUE(is_active(active, "phys"));
+    EXPECT_TRUE(is_active(active, "virtual"));
+
+    claim.reset();
+    EXPECT_EQ(state->hdr_state, hdr_state_e::Disabled);
+    EXPECT_EQ(state->manager->progress().revert_calls, 1);
+  }
+
   // Early-return already-sole secondary branch: HDR toggle snaps back to [phys, virtual]; re-apply once with hint, then apply mode.
   {
     const auto recovery_file = std::filesystem::current_path() / std::format("hdr-snapback-sole-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
