@@ -7,6 +7,7 @@
 //
 
 #import "VideoDecoderRenderer.h"
+#import "SLVideoDecoderHelpers.h"
 #import "StreamView.h"
 
 #include <libavcodec/avcodec.h>
@@ -34,6 +35,8 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     int _videoHeight;
 
     NSMutableArray *parameterSetBuffers;
+    BOOL _hasParamSetFrameNumber;
+    int _paramSetFrameNumber;
     os_unfair_lock _hdrLock;
     BOOL _hdrModeEnabled;
     NSData *masteringDisplayColorVolume;
@@ -70,29 +73,42 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     [CATransaction commit];
 }
 
+- (void)clearParameterSetBuffers
+{
+    [parameterSetBuffers removeAllObjects];
+    _hasParamSetFrameNumber = NO;
+    _paramSetFrameNumber = 0;
+}
+
 - (void)reinitializeDisplayLayer
 {
-    CALayer *oldLayer = displayLayer;
+    [self reinitializeDisplayLayerKeepingFormatDesc:NO];
+}
 
-    displayLayer = [[AVSampleBufferDisplayLayer alloc] init];
-    displayLayer.backgroundColor = [UIColor blackColor].CGColor;
+- (void)reinitializeDisplayLayerKeepingFormatDesc:(BOOL)keepFormatDesc
+{
+    AVSampleBufferDisplayLayer *oldLayer = displayLayer;
+    AVSampleBufferDisplayLayer *newLayer = [[AVSampleBufferDisplayLayer alloc] init];
+    newLayer.backgroundColor = [UIColor blackColor].CGColor;
+    newLayer.videoGravity = AVLayerVideoGravityResize;
 
-    [self layoutVideoLayer];
-    displayLayer.videoGravity = AVLayerVideoGravityResize;
-
-    // Hide the layer until we get an IDR frame. This ensures we
+    // Hide the layer until we successfully enqueue an IDR frame. This ensures we
     // can see the loading progress label as the stream is starting.
-    displayLayer.hidden = YES;
-    
+    newLayer.hidden = YES;
+
+    displayLayer = newLayer;
+    [self layoutVideoLayer];
+
     if (oldLayer != nil) {
-        // Switch out the old display layer with the new one
-        [_view.layer replaceSublayer:oldLayer with:displayLayer];
+        // Replace first, then immediately release queued frames and the old decoder session.
+        [_view.layer replaceSublayer:oldLayer with:newLayer];
+        [oldLayer flushAndRemoveImage];
     }
     else {
-        [_view.layer addSublayer:displayLayer];
+        [_view.layer addSublayer:newLayer];
     }
-    
-    if (formatDesc != nil) {
+
+    if (!keepFormatDesc && formatDesc != nil) {
         CFRelease(formatDesc);
         formatDesc = nil;
     }
@@ -136,7 +152,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     atomic_store(&_needsIdrAfterResume, YES);
     void (^pauseMain)(void) = ^{
         self->_displayLink.paused = YES;
-        [self->parameterSetBuffers removeAllObjects];
+        [self clearParameterSetBuffers];
     };
     if ([NSThread isMainThread]) {
         pauseMain();
@@ -156,7 +172,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         } else {
             [self->displayLayer flush];
         }
-        [self->parameterSetBuffers removeAllObjects];
+        [self clearParameterSetBuffers];
         atomic_store(&self->_needsIdrAfterResume, YES);
         atomic_store(&self->_backgroundPaused, NO);
         self->_displayLink.paused = NO;
@@ -228,7 +244,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         }
         [self updateDisplayFrameRate];
         self->_displayLink.paused = atomic_load(&self->_backgroundPaused);
-        [self->_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+        [self->_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     };
     if ([NSThread isMainThread]) {
         startMain();
@@ -284,7 +300,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             [self->displayLayer removeFromSuperlayer];
             self->displayLayer = nil;
         }
-        [self->parameterSetBuffers removeAllObjects];
+        [self clearParameterSetBuffers];
         if (self->formatDesc != NULL) {
             CFRelease(self->formatDesc);
             self->formatDesc = NULL;
@@ -585,6 +601,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     OSStatus status;
 
     if (atomic_load(&_stopped) || atomic_load(&_backgroundPaused)) {
+        [self clearParameterSetBuffers];
         if (bufferType == BUFFER_TYPE_PICDATA && data != NULL) {
             free(data);
         }
@@ -597,6 +614,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                 atomic_store(&_needsIdrAfterResume, NO);
             }
         } else {
+            [self clearParameterSetBuffers];
             if (bufferType == BUFFER_TYPE_PICDATA && data != NULL) {
                 free(data);
             }
@@ -604,13 +622,37 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         }
     }
 
+    // Check for previous decoder errors on non-IDR frames immediately.
+    // For IDR picture data, we rebuild formatDesc first so we can immediately
+    // feed the new IDR into a freshly replaced display layer without dropping it.
+    if (du->frameType != FRAME_TYPE_IDR &&
+        (displayLayer == nil || displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed)) {
+        Log(LOG_E, @"Display layer rendering failed on frame %d: %@", du->frameNumber, displayLayer.error);
+        [self reinitializeDisplayLayerKeepingFormatDesc:NO];
+        [self clearParameterSetBuffers];
+        if (bufferType == BUFFER_TYPE_PICDATA && data != NULL) {
+            free(data);
+        }
+        return DR_NEED_IDR;
+    }
+
     // Construct a new format description object each time we receive an IDR frame
     if (du->frameType == FRAME_TYPE_IDR) {
         if (bufferType != BUFFER_TYPE_PICDATA) {
             if (bufferType == BUFFER_TYPE_VPS || bufferType == BUFFER_TYPE_SPS || bufferType == BUFFER_TYPE_PPS) {
-                // Add new parameter set into the parameter set array
-                int startLen = data[2] == 0x01 ? 3 : 4;
-                [parameterSetBuffers addObject:[NSData dataWithBytes:&data[startLen] length:length - startLen]];
+                if (SLVideoShouldResetParameterSets(_hasParamSetFrameNumber, _paramSetFrameNumber, du->frameNumber)) {
+                    Log(LOG_W, @"Clearing stale parameter sets from frame %d before frame %d",
+                        _paramSetFrameNumber, du->frameNumber);
+                    [self clearParameterSetBuffers];
+                }
+                int startLen = SLVideoParameterSetStartCodeLength(data, length);
+                if (startLen > 0) {
+                    _hasParamSetFrameNumber = YES;
+                    _paramSetFrameNumber = du->frameNumber;
+                    [parameterSetBuffers addObject:[NSData dataWithBytes:&data[startLen] length:length - startLen]];
+                } else {
+                    Log(LOG_W, @"Ignoring malformed parameter set NALU (type=%d, len=%d)", bufferType, length);
+                }
             }
             
             // Data is NOT to be freed here. It's a direct usage of the caller's buffer.
@@ -623,51 +665,53 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         // This is the only way we know that there is no more CSD for this frame.
         //
         // NB: This logic depends on the fact that we submit all picture data in one buffer!
-        
-        // Free the old format description
-        if (formatDesc != NULL) {
-            CFRelease(formatDesc);
-            formatDesc = NULL;
+        if ((videoFormat & (VIDEO_FORMAT_MASK_H264 | VIDEO_FORMAT_MASK_H265)) &&
+            !SLVideoHasParameterSets([parameterSetBuffers count])) {
+            Log(LOG_W, @"Received IDR frame %d without parameter sets; requesting new IDR", du->frameNumber);
+            [self clearParameterSetBuffers];
+            free(data);
+            return DR_NEED_IDR;
         }
-        
+
+        CMVideoFormatDescriptionRef newFormatDesc = NULL;
         if (videoFormat & VIDEO_FORMAT_MASK_H264) {
             // Construct parameter set arrays for the format description
             size_t parameterSetCount = [parameterSetBuffers count];
             const uint8_t* parameterSetPointers[parameterSetCount];
             size_t parameterSetSizes[parameterSetCount];
-            for (int i = 0; i < parameterSetCount; i++) {
+            for (size_t i = 0; i < parameterSetCount; i++) {
                 NSData* parameterSet = parameterSetBuffers[i];
                 parameterSetPointers[i] = parameterSet.bytes;
                 parameterSetSizes[i] = parameterSet.length;
             }
             
-            Log(LOG_I, @"Constructing new H264 format description");
             status = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault,
                                                                          parameterSetCount,
                                                                          parameterSetPointers,
                                                                          parameterSetSizes,
                                                                          NAL_LENGTH_PREFIX_SIZE,
-                                                                         &formatDesc);
+                                                                         &newFormatDesc);
             if (status != noErr) {
-                Log(LOG_E, @"Failed to create H264 format description: %d", (int)status);
-                formatDesc = NULL;
+                Log(LOG_E, @"Failed to create H264 format description (params=%zu): %d", parameterSetCount, (int)status);
+                newFormatDesc = NULL;
+            } else {
+                CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(newFormatDesc);
+                Log(LOG_I, @"Constructing new H264 format description (%dx%d, params=%zu)", dims.width, dims.height, parameterSetCount);
             }
             
             // Free parameter set buffers after submission
-            [parameterSetBuffers removeAllObjects];
+            [self clearParameterSetBuffers];
         }
         else if (videoFormat & VIDEO_FORMAT_MASK_H265) {
             // Construct parameter set arrays for the format description
             size_t parameterSetCount = [parameterSetBuffers count];
             const uint8_t* parameterSetPointers[parameterSetCount];
             size_t parameterSetSizes[parameterSetCount];
-            for (int i = 0; i < parameterSetCount; i++) {
+            for (size_t i = 0; i < parameterSetCount; i++) {
                 NSData* parameterSet = parameterSetBuffers[i];
                 parameterSetPointers[i] = parameterSet.bytes;
                 parameterSetSizes[i] = parameterSet.length;
             }
-            
-            Log(LOG_I, @"Constructing new HEVC format description");
             
             NSMutableDictionary* videoFormatParams = [[NSMutableDictionary alloc] init];
 
@@ -690,26 +734,36 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
                                                                          parameterSetSizes,
                                                                          NAL_LENGTH_PREFIX_SIZE,
                                                                          (__bridge CFDictionaryRef)videoFormatParams,
-                                                                         &formatDesc);
+                                                                         &newFormatDesc);
             
             if (status != noErr) {
-                Log(LOG_E, @"Failed to create HEVC format description: %d", (int)status);
-                formatDesc = NULL;
+                Log(LOG_E, @"Failed to create HEVC format description (params=%zu): %d", parameterSetCount, (int)status);
+                newFormatDesc = NULL;
+            } else {
+                CMVideoDimensions dims = CMVideoFormatDescriptionGetDimensions(newFormatDesc);
+                Log(LOG_I, @"Constructing new HEVC format description (%dx%d, params=%zu)", dims.width, dims.height, parameterSetCount);
             }
             
             // Free parameter set buffers after submission
-            [parameterSetBuffers removeAllObjects];
+            [self clearParameterSetBuffers];
         }
         else if (videoFormat & VIDEO_FORMAT_MASK_AV1) {
             NSData* fullFrameData = [NSData dataWithBytesNoCopy:data length:length freeWhenDone:NO];
             
             Log(LOG_I, @"Constructing new AV1 format description");
-            formatDesc = [self createAV1FormatDescriptionForIDRFrame:fullFrameData];
+            newFormatDesc = [self createAV1FormatDescriptionForIDRFrame:fullFrameData];
+            [self clearParameterSetBuffers];
         }
         else {
             // Unsupported codec!
             abort();
         }
+
+        // Replace the old format description only after successfully creating the new one.
+        if (formatDesc != NULL) {
+            CFRelease(formatDesc);
+        }
+        formatDesc = newFormatDesc;
     }
     
     if (formatDesc == NULL) {
@@ -720,28 +774,28 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
     if (du->frameType == FRAME_TYPE_IDR) {
         CMVideoDimensions dimensions = CMVideoFormatDescriptionGetDimensions(formatDesc);
-        if (dimensions.width > 0 && dimensions.height > 0 &&
-            (dimensions.width != _videoWidth || dimensions.height != _videoHeight)) {
-            _videoWidth = dimensions.width; _videoHeight = dimensions.height;
-            _streamAspectRatio = (float)dimensions.width / dimensions.height;
-            [displayLayer flush];
-            [self layoutVideoLayer];
-            if ([_callbacks respondsToSelector:@selector(videoSizeChangedWithWidth:height:)])
+        BOOL layerFailed = (displayLayer == nil || displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed);
+        BOOL sizeChanged = (dimensions.width > 0 && dimensions.height > 0 &&
+                            (dimensions.width != _videoWidth || dimensions.height != _videoHeight));
+        if (SLVideoShouldReinitializeDisplayLayer(_videoWidth, _videoHeight, dimensions.width, dimensions.height, layerFailed)) {
+            Log(LOG_I, @"Reinitializing display layer: %dx%d -> %dx%d (failed=%d, error=%@)",
+                _videoWidth, _videoHeight, dimensions.width, dimensions.height,
+                (int)layerFailed, displayLayer.error);
+            if (dimensions.width > 0 && dimensions.height > 0) {
+                _videoWidth = dimensions.width;
+                _videoHeight = dimensions.height;
+                _streamAspectRatio = (float)dimensions.width / dimensions.height;
+            }
+            [self reinitializeDisplayLayerKeepingFormatDesc:YES];
+            if (sizeChanged && [_callbacks respondsToSelector:@selector(videoSizeChangedWithWidth:height:)]) {
                 [_callbacks videoSizeChangedWithWidth:dimensions.width height:dimensions.height];
+            }
         }
     }
-    
-    // Check for previous decoder errors before doing anything
-    if (displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
-        Log(LOG_E, @"Display layer rendering failed: %@", displayLayer.error);
-        
-        // Recreate the display layer. We are already on the main thread,
-        // so this is safe to do right here.
-        [self reinitializeDisplayLayer];
-        
-        // Request an IDR frame to initialize the new decoder
-        free(data);
-        return DR_NEED_IDR;
+
+    if (displayLayer.requiresFlushToResumeDecoding) {
+        Log(LOG_I, @"Flushing display layer to resume decoding (requiresFlush=1)");
+        [displayLayer flush];
     }
     
     // Now we're decoding actual frame data here
@@ -810,8 +864,25 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         return DR_NEED_IDR;
     }
 
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, true);
+    if (attachments != NULL && CFArrayGetCount(attachments) > 0) {
+        CFMutableDictionaryRef dict = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+        CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+    }
+
     // Enqueue the next frame
     [self->displayLayer enqueueSampleBuffer:sampleBuffer];
+
+    if (self->displayLayer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        Log(LOG_E, @"Display layer failed after enqueue (frame=%d, idr=%d, %dx%d): %@",
+            du->frameNumber, du->frameType == FRAME_TYPE_IDR, _videoWidth, _videoHeight, self->displayLayer.error);
+        [self reinitializeDisplayLayerKeepingFormatDesc:NO];
+        [self clearParameterSetBuffers];
+        CFRelease(dataBlockBuffer);
+        CFRelease(frameBlockBuffer);
+        CFRelease(sampleBuffer);
+        return DR_NEED_IDR;
+    }
     
     if (du->frameType == FRAME_TYPE_IDR) {
         // Ensure the layer is visible now

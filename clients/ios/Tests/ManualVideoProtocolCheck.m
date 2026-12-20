@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import "ManualVideoController.h"
+#import "SLVideoDecoderHelpers.h"
 #import "StreamModesResponse.h"
 #include <assert.h>
 
@@ -167,10 +168,45 @@ static void CheckResolutionNormalization(void) {
     assert(!ManualVideoSafeAreaResolution(1194, 834, 0, 0, 0, 0, 0.0, 7680, YES, &w, &h) && w == 0 && h == 0);
 }
 
+static void CheckVideoDecoderHelpers(void) {
+    // Stale parameter sets from an earlier IDR frame must be cleared before appending new ones.
+    assert(!SLVideoShouldResetParameterSets(false, 0, 10));
+    assert(!SLVideoShouldResetParameterSets(true, 10, 10));
+    assert(SLVideoShouldResetParameterSets(true, 10, 11));
+    assert(SLVideoShouldResetParameterSets(true, 100, 1));
+
+    // Display layer must be recreated on failure OR resolution change, never on identical healthy IDR.
+    assert(!SLVideoShouldReinitializeDisplayLayer(3840, 2160, 3840, 2160, false));
+    assert(SLVideoShouldReinitializeDisplayLayer(3840, 2160, 3840, 2160, true));
+    assert(SLVideoShouldReinitializeDisplayLayer(3840, 2160, 1920, 1080, false));
+    assert(SLVideoShouldReinitializeDisplayLayer(1920, 1080, 2388, 1668, false));
+    assert(!SLVideoShouldReinitializeDisplayLayer(1920, 1080, 0, 0, false));
+    assert(SLVideoShouldReinitializeDisplayLayer(1920, 1080, 0, 0, true));
+
+    // Start code validation prevents out-of-bounds reads on malformed parameter set NALUs.
+    const uint8_t start3[] = {0x00, 0x00, 0x01, 0x67, 0x42};
+    const uint8_t start4[] = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42};
+    const uint8_t badShort[] = {0x00, 0x00, 0x01};
+    const uint8_t badShort4[] = {0x00, 0x00, 0x00, 0x01};
+    const uint8_t badPrefix[] = {0x01, 0x02, 0x03, 0x04, 0x05};
+    assert(SLVideoParameterSetStartCodeLength(NULL, 10) == 0);
+    assert(SLVideoParameterSetStartCodeLength(start3, sizeof(start3)) == 3);
+    assert(SLVideoParameterSetStartCodeLength(start4, sizeof(start4)) == 4);
+    assert(SLVideoParameterSetStartCodeLength(badShort, sizeof(badShort)) == 0);
+    assert(SLVideoParameterSetStartCodeLength(badShort4, sizeof(badShort4)) == 0);
+    assert(SLVideoParameterSetStartCodeLength(badPrefix, sizeof(badPrefix)) == 0);
+
+    // Zero-length parameter set guard avoids UB VLA construction on incomplete IDR frames.
+    assert(!SLVideoHasParameterSets(0));
+    assert(SLVideoHasParameterSets(2));
+    assert(SLVideoHasParameterSets(3));
+}
+
 int main(void) {
     @autoreleasepool {
         CheckOfficialBitrateBudget();
         CheckResolutionNormalization();
+        CheckVideoDecoderHelpers();
         ManualVideoSettings *original = Settings(1920, 1080, 60, 9000);
         NSString *xml = @"<root version=\"1\" status_code=\"200\"><session_id>42</session_id><width>1920</width><height>1080</height><fps>60</fps><bitrate_kbps>9000</bitrate_kbps><status>idle</status></root>";
         assert(Parse(xml).validSession);
