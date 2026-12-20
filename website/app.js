@@ -18,10 +18,10 @@
       heroTitlePrefix: "把每一块屏幕，连成你的",
       heroTitleAccent: "低延迟工作台",
       heroSubtitle:
-        "面向 Windows、macOS、iOS / iPadOS 与 Android 的一体化远程桌面、游戏串流与无线扩展副屏套件。单应用双角色，内置远程组网，开箱即连。",
+        "面向 Windows、macOS、iOS / iPadOS 与 Android / Android TV 的一体化远程桌面、游戏串流与无线扩展副屏套件。单应用双角色，内置远程组网，开箱即连。",
       heroPrimaryFallback: "立即下载 SideLantern",
       heroPrimaryDetected: "下载 {platform} 版",
-      heroSecondary: "查看四端下载",
+      heroSecondary: "查看全端下载",
       heroMeta1: "兼容原版 Moonlight",
       heroMeta2: "4K 高刷 · 10-bit HDR10 · AV1 硬解",
       heroMeta3: "内置用户态 Tailscale 远程直连",
@@ -29,13 +29,13 @@
       topoHostSub: "原生硬编 · 虚拟扩展屏 · 锁屏唤醒",
       topoBadge: "LAN / P2P 加密直连",
       topoClientTitle: "全端低延迟接收",
-      topoClientSub: "macOS · Windows · iOS / iPadOS · Android",
+      topoClientSub: "macOS · Windows · iOS / iPadOS · Android\u00a0/\u00a0TV",
       sc1Route: "外出 / 5G 远程",
       sc1Title: "电脑留家里，随时远程连回去",
-      sc1Desc: "四端内置用户态 Tailscale，免公网 IPv4 即可优先尝试 P2P 直连，自动按局域网/远程切换两套码率。",
+      sc1Desc: "全端内置用户态 Tailscale，免公网 IPv4 即可优先尝试 P2P 直连，自动按局域网/远程切换两套码率。",
       sc2Route: "iPad / 平板 / 笔记本",
       sc2Title: "一键开启无线扩展副屏",
-      sc2Desc: "Windows 内置 MttVDD 虚拟屏，macOS 支持原生虚拟屏；按需扩展独立桌面，断开后自动还原原有显示器布局。",
+      sc2Desc: "Windows 内置 MttVDD 虚拟屏，macOS 支持原生虚拟屏；按需扩展独立桌面并自动匹配分辨率、帧率与 HDR，断开后还原原有布局。",
       sc3Route: "Windows ↔ macOS 互连",
       sc3Title: "单应用主控 + 被控双角色",
       sc3Desc: "一个桌面安装包同时充当被控主机与 SDL3 原生客户端，支持休眠唤醒与锁屏界面直接串流解锁。",
@@ -46,10 +46,10 @@
       f1Title: "内置远程直连，免公网 IP",
       f1Desc:
         "桌面端与移动端均内置用户态 Tailscale，无需额外装系统客户端；支持 IPv4 打洞与原生 IPv6 P2P 直连，局域网/远程双码率自动切换。",
-      f1Scope: "适用：Windows / macOS / iOS / Android",
+      f1Scope: "适用：Windows / macOS / iOS / Android / TV",
       f2Title: "开箱即用的无线扩展副屏",
       f2Desc:
-        "Windows 安装器可选无损内置 MttVDD 虚拟显示器，macOS 支持原生虚拟屏；一键把 iPad、平板或闲置电脑变成无线副屏。",
+        "Windows 安装器可选无损内置 MttVDD 虚拟显示器，macOS 支持原生虚拟屏，支持自动匹配客户端分辨率、刷新率与 HDR；一键把 iPad、平板或闲置电脑变成无线副屏。",
       f2Scope: "适用：Windows / macOS 主机",
       f3Title: "纯 C++ SDL3 硬解播放器",
       f3Desc:
@@ -67,9 +67,17 @@
       f6Desc:
         "主机端完全兼容原版 Moonlight 客户端配对与串流；支持在设置中自定义主机基准端口，与原版 Sunshine 同机共存。",
       f6Scope: "适用：Windows / macOS 主机",
-      eyebrowDownload: "四端下载",
+      tvBadge: "全新适配",
+      tvTitle: "Android TV 客厅大屏体验",
+      tvDesc:
+        "同一安装包即可部署到电视与盒子：配备原生 Android TV 桌面横幅、高对比度方向键焦点环与卡片抬升反馈，并保留返回页面后的焦点位置；串流中可通过遥控器返回 / 菜单键或手柄 L1+R1+Start+Select 唤出精简单列侧栏。",
+      tvScope: "Android / Android TV 共用 APK",
+      eyebrowDownload: "全端下载",
       downloadTitle: "选择你的设备，几分钟开始串流",
-      downloadDesc: "当前最新预发布版本：{version}（{date}）。开源免费，四端互通。",
+      downloadDesc: "当前最新预发布版本：{version}（{date}）。开源免费，全端互通，Android 与 Android TV 共用同一 APK。",
+      dlAndroidName: "Android / TV",
+      dlAndroidTvBadge: "手机与电视通用",
+      dlAndroidTvNote: "适配 Android TV：原生桌面横幅、高对比度遥控器焦点，支持返回 / 菜单键或手柄 L1+R1+Start+Select 唤出精简侧栏",
       recTag: "当前推荐",
       btnDownload: "下载安装包",
       btnTestflight: "通过 TestFlight 安装",
@@ -105,12 +113,12 @@
       q3: "文件传输目前支持哪些设备？",
       a3: "当前仅支持 <strong>iOS / iPadOS 或 Android 客户端连接 Windows 主机</strong> 进行双向文件浏览与收发；macOS 主机端与桌面客户端暂未开放文件传输功能。",
       q4: "各端最低系统版本要求是什么？",
-      a4: "Windows 需 <code>Windows 10 / 11 (x64)</code>；macOS 需 <code>macOS 15.0+ (Apple Silicon)</code>；iOS / iPadOS 需 <code>15.0+</code>；Android 需 <code>5.0+</code>。",
+      a4: "Windows 需 <code>Windows 10 / 11 (x64)</code>；macOS 需 <code>macOS 15.0+ (Apple Silicon)</code>；iOS / iPadOS 需 <code>15.0+</code>；Android / Android TV 需 <code>5.0+</code>。",
       q5: "画面会经过第三方服务器中转吗？",
       a5: "不会。局域网与 P2P 远程直连场景下，音视频流与文件传输完全在你的设备之间点对点加密直连；仅在两端均被严格防火墙拦截无法打洞时，才会经 Tailscale DERP 加密中继转发。",
       eyebrowSponsor: "赞赏支持",
       sponsorTitle: "如果 SideLantern 帮到了你，欢迎请作者喝杯咖啡",
-      sponsorDesc: "SideLantern 坚持开源免费，覆盖 Windows、macOS、iOS 与 Android 全四端持续打磨。你的每一份鼓励都会化作继续折腾低延迟串流与贡献 Token 的动力。",
+      sponsorDesc: "SideLantern 坚持开源免费，覆盖 Windows、macOS、iOS / iPadOS 与 Android / TV 全端持续打磨。你的每一份鼓励都会化作继续折腾低延迟串流与贡献 Token 的动力。",
       sponsorNote: "说明：赞赏完全出于自愿无偿鼓励，不附带任何付费功能、授权许可或额外服务承诺；所有功能对全部用户永久开放。",
       sponsorQrLabel: "微信扫一扫 · 赞赏码",
       sponsorQrSub: "“感谢老板贡献 token”",
@@ -132,10 +140,10 @@
       heroTitlePrefix: "Turn every screen into your ",
       heroTitleAccent: "low-latency workspace",
       heroSubtitle:
-        "An all-in-one remote desktop, game streaming, and wireless extended display suite for Windows, macOS, iOS / iPadOS, and Android — with built-in remote mesh networking.",
+        "An all-in-one remote desktop, game streaming, and wireless extended display suite for Windows, macOS, iOS / iPadOS, and Android / Android TV — with built-in remote mesh networking.",
       heroPrimaryFallback: "Download SideLantern",
       heroPrimaryDetected: "Download for {platform}",
-      heroSecondary: "All 4 Platforms",
+      heroSecondary: "All Platforms",
       heroMeta1: "Moonlight-compatible",
       heroMeta2: "4K High-Refresh · 10-bit HDR10 · AV1",
       heroMeta3: "Built-in user-space Tailscale P2P",
@@ -143,13 +151,13 @@
       topoHostSub: "Hardware Encode · Virtual Display · Wake & Unlock",
       topoBadge: "Encrypted LAN / P2P",
       topoClientTitle: "Low-Latency Clients",
-      topoClientSub: "macOS · Windows · iOS / iPadOS · Android",
+      topoClientSub: "macOS · Windows · iOS / iPadOS · Android\u00a0/\u00a0TV",
       sc1Route: "Remote / 5G",
       sc1Title: "Leave your workstation at home, stream anywhere",
-      sc1Desc: "Built-in user-space Tailscale across all four platforms establishes P2P links without public IPv4 and switches LAN/remote bitrates automatically.",
+      sc1Desc: "Built-in user-space Tailscale across all platforms establishes P2P links without public IPv4 and switches LAN/remote bitrates automatically.",
       sc2Route: "iPad / Tablet / Laptop",
       sc2Title: "One-tap wireless extended display",
-      sc2Desc: "Bundled MttVDD virtual display on Windows and native virtual display on macOS — extend your desktop on demand and restore cleanly on exit.",
+      sc2Desc: "Bundled MttVDD virtual display on Windows and native virtual display on macOS — auto-match resolution, FPS, and HDR on demand and restore cleanly on exit.",
       sc3Route: "Windows ↔ macOS",
       sc3Title: "One desktop app for both Host & Client",
       sc3Desc: "A single installer runs both the streaming host engine and the pure C++ SDL3 player, with display wake and direct lock-screen unlock.",
@@ -160,10 +168,10 @@
       f1Title: "Built-in Remote P2P, No Public IP Needed",
       f1Desc:
         "Embedded user-space Tailscale across desktop and mobile — no separate VPN client required. Supports IPv4 hole-punching, native IPv6 direct P2P, and automatic LAN/remote dual bitrates.",
-      f1Scope: "Platforms: Windows / macOS / iOS / Android",
+      f1Scope: "Platforms: Windows / macOS / iOS / Android / TV",
       f2Title: "Out-of-the-Box Wireless Extended Display",
       f2Desc:
-        "Optional bundled MttVDD virtual display on Windows and native virtual display on macOS — turn your iPad, tablet, or spare laptop into a wireless second monitor.",
+        "Optional bundled MttVDD virtual display on Windows and native virtual display on macOS with automatic client resolution, refresh rate, and HDR matching — turn your iPad, tablet, or spare laptop into a wireless second monitor.",
       f2Scope: "Platforms: Windows / macOS Host",
       f3Title: "Pure C++ SDL3 Hardware Player",
       f3Desc:
@@ -181,9 +189,17 @@
       f6Desc:
         "Standard Moonlight clients pair and stream seamlessly. Customize the host base port in settings to coexist side-by-side with upstream Sunshine.",
       f6Scope: "Platforms: Windows / macOS Host",
+      tvBadge: "New",
+      tvTitle: "Built for Android TV & Living Rooms",
+      tvDesc:
+        "Install the same APK on Android TV devices for a native Leanback launcher banner, high-contrast D-pad focus rings with card elevation and preserved focus, plus a streamlined single-column sidebar via TV remote Back/Menu or gamepad L1+R1+Start+Select.",
+      tvScope: "Single APK for Phone, Tablet & TV",
       eyebrowDownload: "Download",
       downloadTitle: "Pick your platform and start streaming in minutes",
-      downloadDesc: "Latest pre-release: {version} ({date}). Free, open source, and synced across all four platforms.",
+      downloadDesc: "Latest pre-release: {version} ({date}). Free, open source, and synced across all platforms — one APK covers Android & Android TV.",
+      dlAndroidName: "Android / TV",
+      dlAndroidTvBadge: "Phone & TV",
+      dlAndroidTvNote: "Android TV ready: Leanback banner, high-contrast D-pad focus, and quick sidebar via remote Back/Menu or gamepad L1+R1+Start+Select",
       recTag: "Recommended",
       btnDownload: "Download",
       btnTestflight: "Install via TestFlight",
@@ -219,12 +235,12 @@
       q3: "Which platforms support file transfer?",
       a3: "File transfer currently works between <strong>iOS / iPadOS or Android clients and a Windows host</strong>. macOS hosts and desktop clients do not include file transfer yet.",
       q4: "What are the minimum OS requirements?",
-      a4: "Windows: <code>Windows 10 / 11 (x64)</code>; macOS: <code>macOS 15.0+ (Apple Silicon)</code>; iOS / iPadOS: <code>15.0+</code>; Android: <code>5.0+</code>.",
+      a4: "Windows: <code>Windows 10 / 11 (x64)</code>; macOS: <code>macOS 15.0+ (Apple Silicon)</code>; iOS / iPadOS: <code>15.0+</code>; Android / Android TV: <code>5.0+</code>.",
       q5: "Does my video stream go through a central server?",
       a5: "No. LAN and direct P2P streams stay encrypted end-to-end between your own devices. Encrypted Tailscale DERP relays are used only as a fallback when strict firewalls block direct UDP.",
       eyebrowSponsor: "Sponsor",
       sponsorTitle: "Enjoying SideLantern? Buy the author a coffee",
-      sponsorDesc: "SideLantern is free and open source across Windows, macOS, iOS, and Android. Voluntary support helps keep development moving and fuels more low-latency improvements.",
+      sponsorDesc: "SideLantern is free and open source across Windows, macOS, iOS / iPadOS, and Android / TV. Voluntary support helps keep development moving and fuels more low-latency improvements.",
       sponsorNote: "Note: Sponsorship is purely voluntary and carries no paid tiers, exclusive features, or service obligations — every feature remains free and open to everyone.",
       sponsorQrLabel: "WeChat Appreciation Code",
       sponsorQrSub: "Scan with WeChat to support",
@@ -328,6 +344,11 @@
     items.forEach((el) => revealObserver.observe(el));
   }
 
+  function platformLabel(key) {
+    if (key === "android") return t("dlAndroidName");
+    return (release.platforms[key] && release.platforms[key].name) || key;
+  }
+
   function renderDownloads() {
     const order = ["macos", "windows", "ios", "android"];
     const iconMap = {
@@ -341,9 +362,19 @@
       .map((key, idx) => {
         const p = release.platforms[key];
         const isRec = detectedPlatform === key;
-        const badge = currentLang === "zh" ? p.badgeZh : p.badgeEn;
+        const displayName = platformLabel(key);
+        const rawBadge = currentLang === "zh" ? p.badgeZh : p.badgeEn;
+        const badge =
+          key === "android" && !/\bTV\b/i.test(rawBadge)
+            ? `${rawBadge} · ${t("dlAndroidTvBadge")}`
+            : rawBadge;
         const req = currentLang === "zh" ? p.requirementZh : p.requirementEn;
-        const note = currentLang === "zh" ? p.noteZh : p.noteEn;
+        const rawNote = currentLang === "zh" ? p.noteZh : p.noteEn;
+        const trimmedNote = rawNote.replace(/[。.]+$/, "");
+        const note =
+          key === "android" && !/\bTV\b/i.test(rawNote)
+            ? `${trimmedNote}${currentLang === "zh" ? "。" : ". "}${t("dlAndroidTvNote")}`
+            : rawNote;
         const btnLabel = key === "ios" ? t("btnTestflight") : t("btnDownload");
         const secondary = p.secondaryUrl
           ? `<a class="dl-secondary-link" href="${p.secondaryUrl}" target="_blank" rel="noopener">${
@@ -356,7 +387,7 @@
         <div class="dl-head">
           <div class="dl-icon"><svg class="icon" aria-hidden="true"><use href="${iconMap[key]}"/></svg></div>
           <div>
-            <div class="dl-name">${p.name}</div>
+            <div class="dl-name">${displayName}</div>
             <div class="dl-badge">${badge}</div>
           </div>
         </div>
@@ -423,7 +454,7 @@
       primaryBtn.href = p.url;
       primaryBtn.target = "_blank";
       primaryBtn.rel = "noopener";
-      primaryLabel.textContent = t("heroPrimaryDetected", { platform: p.name });
+      primaryLabel.textContent = t("heroPrimaryDetected", { platform: platformLabel(detectedPlatform) });
     } else {
       primaryBtn.href = "#download";
       primaryBtn.removeAttribute("target");
