@@ -35,6 +35,7 @@
 
 // local includes
 #include "audio.h"
+#include "config.h"
 #include "platform/common.h"
 #include "rtsp.h"
 
@@ -560,6 +561,8 @@ namespace display_device {
     using set_as_primary_fn_t = std::function<bool(const std::string &)>;
     using set_reverting_topology_fn_t = std::function<void(bool)>;
 
+    class stream_display_claim_t;
+
     /**
      * @brief A global for the settings manager interface and other settings whose lifetime is managed by `display_device::init(...)`.
      */
@@ -583,6 +586,7 @@ namespace display_device {
       try_restore_supplied_topology_fn_t try_restore_supplied_topology {};  ///< Restores a saved topology using the CCD DB first, falling back to temporary supplied config.
       set_as_primary_fn_t set_as_primary {};  ///< Promotes an active display to primary during secondary recovery.
       set_reverting_topology_fn_t set_reverting_topology {};  ///< Marks the display device wrapper as reverting so `SDC_TOPOLOGY_SUPPLIED` is attempted first.
+      std::weak_ptr<stream_display_claim_t> active_stream_claim {};  ///< Active stream display claim for mid-stream virtual display mode sync.
 #ifdef SUNSHINE_TESTS
       std::optional<std::chrono::milliseconds> test_retry_interval {};  ///< Override for the revert retry delay.
 #endif
@@ -2832,6 +2836,10 @@ namespace display_device {
     /** @brief Release the capture claim and restore the layout if this request had changed it. */
     class stream_display_claim_t final: public platf::deinit_t {
     public:
+      std::string device_id;  ///< Stable display device ID owned by this claim.
+      stream_mode_e stream_mode {stream_mode_e::primary};  ///< Requested SideLantern stream mode.
+      bool is_virtual {false};  ///< True when this claim targets a managed virtual display.
+      bool virtual_display_was_active {false};  ///< True when the virtual display was already active before launch.
       bool restore_layout {false};  ///< Whether applying the temporary layout was attempted.
       bool remember_resolution {false};  ///< Whether a virtual desktop resolution is tracked for this capture.
       bool destroy_macos_virtual_display {false};  ///< Whether a temporary macOS virtual display should be removed on release.
@@ -3645,20 +3653,25 @@ namespace display_device {
       return {};
     }
     auto claim = std::make_shared<stream_display_claim_t>();
+    claim->device_id = target.device_id;
+    claim->stream_mode = mode;
     if (mode == stream_mode_e::primary) {
       return claim;
     }
 
+    const bool sync_resolution = config::video.virtual_display_sync_resolution.load();
     std::lock_guard lock {DD_DATA.mutex};
 #ifdef __APPLE__
     if (target.device_id == platf::macos::virtual_display::VIRTUAL_DISPLAY_ID) {
       if (mode != stream_mode_e::extend) {
         return {};
       }
-      const auto client_mode = requested_mode ?
+      claim->is_virtual = true;
+      const auto client_mode = (sync_resolution && requested_mode) ?
                                  platf::macos::virtual_display::sanitize_requested_mode(requested_mode->width, requested_mode->height, requested_mode->fps) :
                                  std::nullopt;
       auto active_id = platf::macos::virtual_display::active_display_id();
+      claim->virtual_display_was_active = active_id.has_value();
       if (!active_id) {
         std::optional<platf::macos::virtual_display::mode_t> preferred_mode;
         if (!DD_DATA.virtual_resolution_file.empty()) {
@@ -3671,9 +3684,9 @@ namespace display_device {
           }
         }
         const auto target_mode = platf::macos::virtual_display::resolve_extend_mode(
-          requested_mode ? requested_mode->width : 0,
-          requested_mode ? requested_mode->height : 0,
-          requested_mode ? requested_mode->fps : 0,
+          (sync_resolution && requested_mode) ? requested_mode->width : 0,
+          (sync_resolution && requested_mode) ? requested_mode->height : 0,
+          (sync_resolution && requested_mode) ? requested_mode->fps : 0,
           preferred_mode
         );
         bool enabled = platf::macos::virtual_display::enable(target_mode);
@@ -3732,6 +3745,7 @@ namespace display_device {
           claim->remember_resolution = true;
         }
       }
+      DD_DATA.active_stream_claim = claim;
       return claim;
     }
 #endif
@@ -3758,7 +3772,9 @@ namespace display_device {
       const bool virtual_resolution_enabled = target.is_mttvdd && !DD_DATA.virtual_resolution_file.empty();
       const auto requested_res = target.is_mttvdd ? normalized_requested_resolution(requested_mode) : std::nullopt;
       const auto requested_hdr = (target.is_mttvdd && requested_mode) ? requested_mode->enable_hdr : std::nullopt;
-      const bool auto_match_virtual = target.is_mttvdd && requested_res.has_value();
+      const bool auto_match_virtual = sync_resolution && target.is_mttvdd && requested_res.has_value();
+      claim->is_virtual = target.is_mttvdd;
+      claim->virtual_display_was_active = target.is_mttvdd && !current.needs_activation;
       const auto track_resolution = [&](const EnumeratedDeviceList &devices, const std::optional<Resolution> &override_initial = std::nullopt) {
         if (virtual_resolution_enabled) {
           if (const auto resolution = override_initial.or_else([&] {
@@ -4018,7 +4034,105 @@ namespace display_device {
     if (!applied) {
       return {};
     }
+    DD_DATA.active_stream_claim = claim;
     return claim;
+  }
+
+  bool sync_active_virtual_display_mode(const int width, const int height, const int fps) {
+    if (!config::video.virtual_display_sync_resolution.load() || width <= 0 || height <= 0) {
+      return false;
+    }
+
+    // Hold the promoted claim outside the mutex scope so destruction never re-enters DD_DATA.mutex while held.
+    std::shared_ptr<stream_display_claim_t> claim;
+    std::lock_guard lock {DD_DATA.mutex};
+    claim = DD_DATA.active_stream_claim.lock();
+    if (!claim || !claim->is_virtual || claim->device_id.empty()) {
+      return false;
+    }
+
+#ifdef __APPLE__
+    if (claim->device_id == platf::macos::virtual_display::VIRTUAL_DISPLAY_ID) {
+      if (!platf::macos::virtual_display::active_display_id()) {
+        return false;
+      }
+      const auto client_mode = platf::macos::virtual_display::sanitize_requested_mode(width, height, fps);
+      if (!client_mode) {
+        BOOST_LOG(warning) << "Skipping mid-stream macOS virtual display sync for invalid mode "
+                           << width << 'x' << height << '@' << fps << "Hz.";
+        return false;
+      }
+      const auto previous_mode = platf::macos::virtual_display::status().current_mode;
+      if (previous_mode && *previous_mode == *client_mode) {
+        return true;
+      }
+      if (!platf::macos::virtual_display::update_mode(*client_mode)) {
+        BOOST_LOG(warning) << "Could not sync active macOS virtual display to "
+                           << client_mode->width << 'x' << client_mode->height << '@'
+                           << client_mode->refresh_rate << "Hz; keeping existing mode.";
+        return false;
+      }
+      if (!claim->destroy_macos_virtual_display && !claim->restore_macos_virtual_display_mode && previous_mode) {
+        claim->restore_macos_virtual_display_mode = previous_mode;
+      }
+      if (DD_DATA.virtual_resolution && DD_DATA.virtual_resolution->device_id == claim->device_id) {
+        DD_DATA.virtual_resolution->initial = Resolution {client_mode->width, client_mode->height};
+      }
+      BOOST_LOG(info) << "Synced active macOS virtual display to "
+                      << client_mode->width << 'x' << client_mode->height << '@'
+                      << client_mode->refresh_rate << "Hz.";
+      return true;
+    }
+#endif
+
+    if (!DD_DATA.sm_instance) {
+      return false;
+    }
+    const stream_request_mode_t req_mode {
+      .width = width,
+      .height = height,
+      .fps = fps,
+      .enable_hdr = std::nullopt,
+    };
+    return DD_DATA.sm_instance->execute([&](auto &settings_iface) {
+      std::optional<virtual_display_mode_t> live_current;
+      const auto chosen = resolve_requested_virtual_mode(claim->device_id, req_mode, live_current);
+      if (!chosen) {
+        BOOST_LOG(warning) << "Could not resolve a matching virtual display mode for mid-stream sync "
+                           << width << 'x' << height << '@' << fps << "Hz; keeping existing mode.";
+        return false;
+      }
+      const auto previous_mode = live_current.or_else([&] {
+        return active_mode(settings_iface.enumAvailableDevices(), claim->device_id);
+      });
+      if (previous_mode && virtual_display_modes_match(*chosen, *previous_mode)) {
+        return true;
+      }
+
+      SingleDisplayConfiguration config;
+      config.m_device_id = claim->device_id;
+      using enum SingleDisplayConfiguration::DevicePreparation;
+      config.m_device_prep = claim->stream_mode == stream_mode_e::secondary ? EnsureOnlyDisplay : EnsureActive;
+      const Resolution target_res {chosen->width, chosen->height};
+      const auto target_fps = chosen->refresh_rate > 1 ? std::optional {chosen->refresh_rate} : std::nullopt;
+      if (!apply_direct_virtual_mode(settings_iface, config, claim->device_id, target_res, target_fps)) {
+        BOOST_LOG(warning) << "Could not sync active virtual display to "
+                           << target_res.m_width << 'x' << target_res.m_height
+                           << (target_fps ? std::format("@{}Hz", *target_fps) : std::string {})
+                           << "; keeping existing mode.";
+        return false;
+      }
+      if (claim->virtual_display_was_active && !claim->restore_windows_virtual_display_mode && previous_mode) {
+        claim->restore_windows_virtual_display_mode = make_windows_restore(claim->device_id, *previous_mode);
+      }
+      if (DD_DATA.virtual_resolution && DD_DATA.virtual_resolution->device_id == claim->device_id) {
+        DD_DATA.virtual_resolution->initial = target_res;
+      }
+      BOOST_LOG(info) << "Synced active virtual display to "
+                      << target_res.m_width << 'x' << target_res.m_height
+                      << (target_fps ? std::format("@{}Hz", *target_fps) : std::string {}) << '.';
+      return true;
+    });
   }
 
   std::variant<failed_to_parse_tag_t, configuration_disabled_tag_t, SingleDisplayConfiguration> parse_configuration(const config::video_t &video_config, const rtsp_stream::launch_session_t &session) {
@@ -4193,6 +4307,7 @@ namespace display_device {
     DD_DATA.persistence_watch.reset();
     DD_DATA.secondary_recovery_state->set_file({}, false);
     DD_DATA.pending_virtual_restores_state->clear();
+    DD_DATA.active_stream_claim.reset();
     DD_DATA.immediate_revert_active = false;
     DD_DATA.config_revert_delay = std::chrono::milliseconds {0};
     DD_DATA.virtual_resolution_file.clear();

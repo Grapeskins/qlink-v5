@@ -234,6 +234,20 @@ namespace display_device {
    */
   [[nodiscard]] bool stream_display_claimed();
 
+  /** @brief Synchronize the active stream's virtual display mode to a mid-stream encoding change.
+   *
+   * No-op returning `false` when `config::video.virtual_display_sync_resolution` is disabled,
+   * no virtual display claim is active (physical displays are never modified), or the OS mode
+   * update fails. Preserves the original pre-stream restore mode saved at launch and updates
+   * the initial virtual resolution baseline so `virtual_display_resolutions.json` is not dirtied.
+   *
+   * @param width Target encoding width in pixels.
+   * @param height Target encoding height in pixels.
+   * @param fps Target encoding frame rate in Hz.
+   * @return True when the active virtual display already matched or was updated to the target mode.
+   */
+  [[nodiscard]] bool sync_active_virtual_display_mode(int width, int height, int fps);
+
   /** @brief Discrete resolution and refresh-rate mode for a virtual display. */
   struct virtual_display_mode_t {
     unsigned int width {0};  ///< Pixel width of the display mode.

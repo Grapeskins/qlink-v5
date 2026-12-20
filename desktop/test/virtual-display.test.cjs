@@ -294,3 +294,37 @@ test('Windows falls back to probe when engine is stopped or runs a legacy versio
   assert.equal(legacyStatus.outputId, displayId);
   assert.match(legacyStatus.reason, /请在 Windows 或驱动控制面板中启停/);
 });
+
+test('passes syncResolution through for macOS and Windows and delegates sync-only updates', async () => {
+  const calls = [];
+  let syncResolution = true;
+  for (const platform of ['darwin', 'win32']) {
+    const adapter = createVirtualDisplay({
+      platform,
+      getManagedDisplay: async () => ({
+        available: true,
+        controllable: false,
+        detected: true,
+        enabled: false,
+        syncResolution,
+        state: 'ready',
+        outputId: platform === 'darwin' ? 'macos-virtual-sidelantern' : displayId,
+        displayName: '',
+        mode: null,
+        modes: [],
+      }),
+      setManagedDisplay: async payload => {
+        calls.push([platform, payload]);
+        if (typeof payload.syncResolution === 'boolean') syncResolution = payload.syncResolution;
+        return {available: true, controllable: false, detected: true, enabled: false, syncResolution};
+      },
+    });
+    const status = await adapter.getStatus();
+    assert.equal(status.syncResolution, syncResolution);
+    await adapter.apply({syncResolution: !syncResolution});
+  }
+  assert.deepEqual(calls, [
+    ['darwin', {syncResolution: false}],
+    ['win32', {syncResolution: true}],
+  ]);
+});

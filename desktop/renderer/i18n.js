@@ -386,6 +386,8 @@
     disableDisplayDetail: ['Streams using the virtual display may be interrupted.', '正在使用虚拟副屏的连接可能会中断。'],
     virtualDisplayResolution: ['Resolution & refresh rate', '分辨率与刷新率'],
     virtualDisplayResolutionHelp: ['Choose the desktop mode used by the extended virtual display.', '选择扩展屏的桌面分辨率和刷新率。'],
+    virtualDisplaySyncResolution: ['Sync virtual display with stream resolution', '同步虚拟屏与编码分辨率'],
+    virtualDisplaySyncResolutionHelp: ['When enabled, starting a stream or changing resolution/FPS mid-stream also updates the virtual display. When disabled, only the stream encoder resolution changes.', '开启后，启动串流或串流中热切分辨率/帧率时，虚拟显示器将同步切换；关闭后仅修改编码分辨率，不改变虚拟显示器分辨率。'],
     applyDisplayMode: ['Apply mode', '应用模式'],
     systemPermissions: ['System permissions', '系统权限'],
     systemPermissionsHelp: ['Grant Screen Recording and Accessibility so remote clients can view your screen, hear audio, and control keyboard/mouse.', '开启录屏与辅助功能权限后，远端客户端即可正常观看画面、收听系统声音并操作键鼠。'],

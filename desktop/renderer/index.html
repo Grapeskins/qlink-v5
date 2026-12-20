@@ -384,7 +384,7 @@
               </div>
             </div>
             <div class="card" id="display-controls" hidden>
-              <div class="setting-row">
+              <div class="setting-row" id="display-power-row">
                 <div>
                   <span class="setting-label" data-i18n="virtualDisplayPower">虚拟副屏开关</span>
                   <p data-i18n="virtualDisplayPowerHelp">启用后可作为主机扩展屏使用，支持普通 Moonlight 与无线副屏。</p>
@@ -400,6 +400,13 @@
                   <select id="display-mode-select"></select>
                   <button type="button" class="button" id="display-mode-apply" data-i18n="applyDisplayMode">应用模式</button>
                 </div>
+              </div>
+              <div class="setting-row" id="display-sync-row" hidden>
+                <div>
+                  <span class="setting-label" id="display-sync-label" data-i18n="virtualDisplaySyncResolution">同步虚拟屏与编码分辨率</span>
+                  <p data-i18n="virtualDisplaySyncResolutionHelp">开启后，启动串流或串流中热切分辨率/帧率时，虚拟显示器将同步切换；关闭后仅修改编码分辨率，不改变虚拟显示器分辨率。</p>
+                </div>
+                <button type="button" class="switch" role="switch" id="display-sync-switch" aria-checked="true" aria-labelledby="display-sync-label"></button>
               </div>
             </div>
           </div>

@@ -112,6 +112,7 @@ function createVirtualDisplay({
         ...(managed.outputId ? {outputId: managed.outputId} : {})
       }] : [],
       ...(enabled && managed.outputId ? {outputId: managed.outputId} : {}),
+      ...(typeof managed.syncResolution === 'boolean' ? {syncResolution: managed.syncResolution} : {}),
       reason: enabled
         ? 'SideLantern 虚拟副屏已启用，可在串流设置或支持无线副屏的客户端中选择。'
         : 'macOS 虚拟显示器已就绪，可在此手动启用，或由支持无线副屏的客户端按需自动启用。'
@@ -172,6 +173,7 @@ function createVirtualDisplay({
         ...(outputId ? {outputId} : {})
       }] : [],
       ...(hasIdentifiedOutput && outputId ? {outputId} : {}),
+      ...(typeof managed.syncResolution === 'boolean' ? {syncResolution: managed.syncResolution} : {}),
       reason: windowsManagedReason(managed, enabled, controllable)
     };
   }

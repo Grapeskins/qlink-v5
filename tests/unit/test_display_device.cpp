@@ -2371,3 +2371,217 @@ TEST(DisplayDeviceRevert, DelayedRevertWithNothingPendingStopsRetryingScheduler)
   display_device::revert_configuration();
   EXPECT_FALSE(display_device::test_revert_retry_is_scheduled());
 }
+
+TEST(DisplayStreamMode, ResolutionSyncToggleControlsLaunchAndMidStreamVirtualDisplayUpdates) {
+  using enum display_device::stream_mode_e;
+  using mode_t = display_device::virtual_display_mode_t;
+  using hdr_state_e = display_device::HdrState;
+
+  const auto original_sync = config::video.virtual_display_sync_resolution.load();
+  const auto settings_file = std::filesystem::current_path() / std::format("virtual-display-sync-toggle-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::string saved_pref = "{\n  \"virtual\": [2560, 1600]\n}\n";
+  auto write_pref = [&](const std::string &content) {
+    std::ofstream out {settings_file, std::ios::binary | std::ios::trunc};
+    out << content;
+  };
+  auto read_pref = [&] {
+    std::ifstream in {settings_file, std::ios::binary};
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    return buf.str();
+  };
+  auto cleanup = util::fail_guard([&] {
+    config::video.virtual_display_sync_resolution.store(original_sync);
+    std::error_code ec;
+    std::filesystem::remove(settings_file, ec);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+
+  const std::vector<mode_t> live_modes {
+    {1280, 720, 60},
+    {1920, 1080, 60},
+    {1920, 1080, 120},
+    {2560, 1440, 60},
+    {2560, 1440, 120},
+    {2560, 1600, 60},
+    {3840, 2160, 60},
+  };
+
+  auto install = [&](const display_device::EnumeratedDeviceList &initial, mode_t &live_current, std::vector<std::pair<resolution_t, std::optional<unsigned int>>> &applied_modes, std::optional<hdr_state_e> &hdr_state, bool &fail_apply) {
+    display_device::test_reset_display_device();
+    const auto persistence = display_device::test_make_watched_persistence();
+    auto manager = std::make_unique<redock_settings_manager_t>(persistence);
+    auto *manager_ptr = manager.get();
+    manager_ptr->set_devices(initial);
+    manager_ptr->set_keep_pending(false);
+    display_device::test_install_settings_manager(std::move(manager), persistence, settings_file);
+    display_device::test_set_virtual_display_hooks(
+      [&live_current, &live_modes](const std::string &, std::optional<mode_t> &current_out) {
+        current_out = live_current;
+        return live_modes;
+      },
+      [manager_ptr, &live_current, &applied_modes, &fail_apply](const std::string &device_id, const resolution_t &res, std::optional<unsigned int> fps) {
+        if (fail_apply) {
+          return false;
+        }
+        applied_modes.emplace_back(res, fps);
+        live_current = {res.m_width, res.m_height, fps.value_or(live_current.refresh_rate)};
+        return manager_ptr->apply_virtual_resolution_direct(device_id, res);
+      }
+    );
+    display_device::test_set_virtual_display_hdr_hooks(
+      [&hdr_state](const std::string &) {
+        return hdr_state;
+      },
+      [&hdr_state](const std::string &, const hdr_state_e next) {
+        hdr_state = next;
+        return true;
+      }
+    );
+    return manager_ptr;
+  };
+
+  // Toggle OFF on active extend: leaves virtual display resolution untouched while HDR still applies.
+  {
+    write_pref(saved_pref);
+    config::video.virtual_display_sync_resolution.store(false);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto virt = active_display("virtual", false, 1920);
+    virt.m_info->m_resolution = {1920, 1080};
+    virt.m_info->m_refresh_rate = rational_t {60, 1};
+    virt.m_info->m_hdr_state = hdr_state_e::Disabled;
+    const display_device::EnumeratedDeviceList initial {main, virt};
+    mode_t live_current {1920, 1080, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::optional<hdr_state_e> hdr_state = hdr_state_e::Disabled;
+    bool fail_apply = false;
+    install(initial, live_current, applied_modes, hdr_state, fail_apply);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {3840, 2160, 60, true});
+    ASSERT_TRUE(claim);
+    EXPECT_TRUE(applied_modes.empty());
+    EXPECT_EQ(hdr_state, hdr_state_e::Enabled);
+    EXPECT_FALSE(display_device::sync_active_virtual_display_mode(2560, 1440, 120));
+    EXPECT_TRUE(applied_modes.empty());
+
+    claim.reset();
+    EXPECT_EQ(hdr_state, hdr_state_e::Disabled);
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Toggle OFF on inactive secondary: activates saved preference (2560x1600), not requested 3840x2160.
+  {
+    write_pref(saved_pref);
+    config::video.virtual_display_sync_resolution.store(false);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    const display_device::EnumeratedDeviceList initial {main, {.m_device_id = "virtual"}};
+    mode_t live_current {1366, 768, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::optional<hdr_state_e> hdr_state = hdr_state_e::Disabled;
+    bool fail_apply = false;
+    install(initial, live_current, applied_modes, hdr_state, fail_apply);
+
+    const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {3840, 2160, 60, std::nullopt});
+    ASSERT_TRUE(claim);
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {2560, 1600}));
+
+    claim.reset();
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Toggle ON: multiple mid-stream switches preserve original launch restore mode and never dirty virtual_display_resolutions.json.
+  {
+    write_pref(saved_pref);
+    config::video.virtual_display_sync_resolution.store(true);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto virt = active_display("virtual", false, 1920);
+    virt.m_info->m_resolution = {1920, 1080};
+    virt.m_info->m_refresh_rate = rational_t {60, 1};
+    const display_device::EnumeratedDeviceList initial {main, virt};
+    mode_t live_current {1920, 1080, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::optional<hdr_state_e> hdr_state;
+    bool fail_apply = false;
+    install(initial, live_current, applied_modes, hdr_state, fail_apply);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {2560, 1440, 60, std::nullopt});
+    ASSERT_TRUE(claim);
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes.back(), (std::pair {resolution_t {2560, 1440}, std::optional<unsigned int> {60}}));
+
+    EXPECT_TRUE(display_device::sync_active_virtual_display_mode(1280, 720, 60));
+    EXPECT_EQ(applied_modes.back(), (std::pair {resolution_t {1280, 720}, std::optional<unsigned int> {60}}));
+
+    // Transient apply failure returns false without tearing down the claim or corrupting restore state.
+    fail_apply = true;
+    EXPECT_FALSE(display_device::sync_active_virtual_display_mode(3840, 2160, 60));
+    fail_apply = false;
+
+    EXPECT_TRUE(display_device::sync_active_virtual_display_mode(2560, 1440, 120));
+    EXPECT_EQ(applied_modes.back(), (std::pair {resolution_t {2560, 1440}, std::optional<unsigned int> {120}}));
+
+    claim.reset();
+    // Must restore original pre-stream 1920x1080@60, not any intermediate mid-stream mode.
+    EXPECT_EQ(applied_modes.back(), (std::pair {resolution_t {1920, 1080}, std::optional<unsigned int> {60}}));
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Launched with toggle OFF, flipped ON mid-stream: first resize captures original mode and keeps virtual_display_resolutions.json clean.
+  {
+    write_pref(saved_pref);
+    config::video.virtual_display_sync_resolution.store(false);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto virt = active_display("virtual", false, 1920);
+    virt.m_info->m_resolution = {1920, 1080};
+    virt.m_info->m_refresh_rate = rational_t {60, 1};
+    const display_device::EnumeratedDeviceList initial {main, virt};
+    mode_t live_current {1920, 1080, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::optional<hdr_state_e> hdr_state;
+    bool fail_apply = false;
+    install(initial, live_current, applied_modes, hdr_state, fail_apply);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {3840, 2160, 60, std::nullopt});
+    ASSERT_TRUE(claim);
+    EXPECT_TRUE(applied_modes.empty());
+
+    config::video.virtual_display_sync_resolution.store(true);
+    EXPECT_TRUE(display_device::sync_active_virtual_display_mode(2560, 1440, 120));
+    EXPECT_TRUE(display_device::sync_active_virtual_display_mode(1280, 720, 60));
+
+    claim.reset();
+    ASSERT_EQ(applied_modes.size(), 3U);
+    EXPECT_EQ(applied_modes.back(), (std::pair {resolution_t {1920, 1080}, std::optional<unsigned int> {60}}));
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Physical display (!is_mttvdd) is never modified by mid-stream sync.
+  {
+    config::video.virtual_display_sync_resolution.store(true);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto phys = active_display("physical-2", false, 1920);
+    phys.m_info->m_resolution = {1920, 1080};
+    const display_device::EnumeratedDeviceList initial {main, phys};
+    mode_t live_current {1920, 1080, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::optional<hdr_state_e> hdr_state;
+    bool fail_apply = false;
+    install(initial, live_current, applied_modes, hdr_state, fail_apply);
+
+    const auto target = display_device::select_stream_display(extend, initial, "physical-2", {});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {2560, 1440, 120, std::nullopt});
+    ASSERT_TRUE(claim);
+    EXPECT_FALSE(display_device::sync_active_virtual_display_mode(2560, 1440, 120));
+    EXPECT_TRUE(applied_modes.empty());
+  }
+}

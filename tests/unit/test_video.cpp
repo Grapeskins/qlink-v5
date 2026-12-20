@@ -1085,6 +1085,64 @@ TEST(ManualVideoReconfigureTest, ReturnsFalseWhenNoPendingChange) {
   EXPECT_FALSE(requested_idr);
 }
 
+TEST(ManualVideoReconfigureTest, SyncsVirtualDisplayOnlyForNonBitrateChangesWhenToggleEnabled) {
+  const bool original_sync = config::video.virtual_display_sync_resolution.load();
+  auto cleanup = util::fail_guard([&] {
+    config::video.virtual_display_sync_resolution.store(original_sync);
+  });
+
+  std::vector<std::tuple<int, int, int>> synced_modes;
+  bool sync_should_fail = false;
+  auto sync_cb = [&](int w, int h, int fps) {
+    synced_modes.emplace_back(w, h, fps);
+    return !sync_should_fail;
+  };
+  auto build_ok = [](const video::config_t &) -> std::unique_ptr<video::encode_session_t> {
+    return std::make_unique<fake_encode_session_t>(false);
+  };
+  auto prime_ok = [](video::encode_session_t &) {
+    return true;
+  };
+  auto release_noop = [](std::unique_ptr<video::encode_session_t>) {};
+  auto rebuild_noop = [](const video::config_t &) {};
+
+  video::config_t config {};
+  config.width = 1920;
+  config.height = 1080;
+  config.framerate = 60;
+  config.bitrate = 20000;
+  config.manual_settings = std::make_shared<video::manual_video_settings_t>(video::video_settings_t {1920, 1080, 60, 20000});
+  std::unique_ptr<video::encode_session_t> session = std::make_unique<fake_encode_session_t>(false);
+  bool requested_idr = false;
+
+  // 1. Toggle ON + bitrate-only change falling back to full rebuild -> must NOT sync virtual display.
+  config::video.virtual_display_sync_resolution.store(true);
+  ASSERT_TRUE(config.manual_settings->request({1920, 1080, 60, 15000}));
+  EXPECT_TRUE(video::test_support::apply_manual_video_change(session, config, build_ok, prime_ok, release_noop, rebuild_noop, requested_idr, sync_cb));
+  EXPECT_TRUE(synced_modes.empty());
+
+  // 2. Toggle OFF + resolution change -> must NOT sync virtual display.
+  config::video.virtual_display_sync_resolution.store(false);
+  ASSERT_TRUE(config.manual_settings->request({1280, 720, 60, 15000}));
+  EXPECT_TRUE(video::test_support::apply_manual_video_change(session, config, build_ok, prime_ok, release_noop, rebuild_noop, requested_idr, sync_cb));
+  EXPECT_TRUE(synced_modes.empty());
+
+  // 3. Toggle ON + resolution change -> syncs virtual display.
+  config::video.virtual_display_sync_resolution.store(true);
+  ASSERT_TRUE(config.manual_settings->request({2560, 1440, 60, 15000}));
+  EXPECT_TRUE(video::test_support::apply_manual_video_change(session, config, build_ok, prime_ok, release_noop, rebuild_noop, requested_idr, sync_cb));
+  ASSERT_EQ(synced_modes.size(), 1U);
+  EXPECT_EQ(synced_modes.back(), (std::tuple {2560, 1440, 60}));
+
+  // 4. Toggle ON + FPS-only change where sync fails transiently -> still succeeds encoder rebuild.
+  sync_should_fail = true;
+  ASSERT_TRUE(config.manual_settings->request({2560, 1440, 120, 15000}));
+  EXPECT_TRUE(video::test_support::apply_manual_video_change(session, config, build_ok, prime_ok, release_noop, rebuild_noop, requested_idr, sync_cb));
+  ASSERT_EQ(synced_modes.size(), 2U);
+  EXPECT_EQ(synced_modes.back(), (std::tuple {2560, 1440, 120}));
+  EXPECT_EQ(config.manual_settings->snapshot().status, "applied");
+}
+
 namespace {
   /**
    * @brief Minimal image fixture tracking whether an image is a real capture or dummy frame.

@@ -1498,11 +1498,22 @@ function renderDisplay(snapshot) {
   const controls = byId('display-controls');
   if (!controls) return;
   const controllable = display?.controllable === true && snapshot.phase === 'running';
-  controls.hidden = !controllable;
+  const showSync = snapshot.phase === 'running' && display?.available === true && typeof display?.syncResolution === 'boolean';
+  controls.hidden = !controllable && !showSync;
+  const powerRow = byId('display-power-row');
+  if (powerRow) powerRow.hidden = !controllable;
   const toggleButton = byId('display-toggle');
   if (toggleButton) {
     toggleButton.textContent = t(display?.enabled ? 'disableVirtualDisplay' : 'enableVirtualDisplay');
     toggleButton.disabled = busy || !controllable;
+  }
+
+  const syncRow = byId('display-sync-row');
+  if (syncRow) syncRow.hidden = !showSync;
+  const syncSwitch = byId('display-sync-switch');
+  if (syncSwitch) {
+    syncSwitch.setAttribute('aria-checked', String(display?.syncResolution === true));
+    syncSwitch.disabled = busy || !showSync;
   }
 
   const modes = Array.isArray(display?.modes) ? display.modes : [];
@@ -2607,6 +2618,12 @@ byId('display-mode-apply')?.addEventListener('click', () => {
   const parsed = parseModeKey(byId('display-mode-select')?.value);
   if (!parsed) return;
   void run(() => api.applyVirtualDisplay({ enabled: true, ...parsed }));
+});
+
+byId('display-sync-switch')?.addEventListener('click', () => {
+  if (!state || busy || state.phase !== 'running' || state.display?.available !== true || typeof state.display?.syncResolution !== 'boolean') return;
+  const nextSync = state.display.syncResolution !== true;
+  void run(() => api.applyVirtualDisplay({ syncResolution: nextSync }));
 });
 
 byId('remote-access-toggle')?.addEventListener('click', () => {

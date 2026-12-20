@@ -488,6 +488,7 @@ test('controls a controllable macOS virtual display and applies mode changes', a
   assert.equal(renderer.element('display-mode-row').hidden, false);
   assert.equal(renderer.element('display-mode-select').children.length, 2);
   assert.equal(renderer.element('display-mode-select').value, '1920x1080@60');
+  assert.equal(renderer.element('display-sync-row').hidden, true);
 
   renderer.element('display-mode-select').value = '2560x1440@120';
   renderer.element('display-mode-apply').handlers.get('click')();
@@ -590,6 +591,52 @@ test('controls a controllable Windows virtual display, handles empty modes when 
     assert.equal(renderer.element('display-controls').hidden, true);
     assert.match(renderer.element('display-reason').textContent, enPattern);
   }
+});
+
+test('toggles virtual display resolution sync independently when disabled or non-controllable', async () => {
+  const calls = [];
+  let syncResolution = true;
+  const makeState = (language = 'en', controllable = false) => getState({
+    platform: 'win32',
+    preferences: { theme: 'system', launchAtLogin: false, language },
+    display: {
+      available: true,
+      controllable,
+      detected: true,
+      enabled: false,
+      syncResolution,
+      modes: [],
+      outputs: [],
+      reason: 'Windows 虚拟显示器已就绪，可在此手动启用，或由支持无线副屏的客户端按需自动启用。',
+    },
+  });
+  const renderer = mount(makeState('en', false), undefined, undefined, {
+    async applyVirtualDisplay(payload) {
+      calls.push(payload);
+      if (typeof payload.syncResolution === 'boolean') syncResolution = payload.syncResolution;
+      return makeState('en', false);
+    },
+  });
+  await nextTurn();
+  assert.equal(renderer.element('display-controls').hidden, false);
+  assert.equal(renderer.element('display-power-row').hidden, true);
+  assert.equal(renderer.element('display-sync-row').hidden, false);
+  assert.equal(renderer.element('display-sync-switch').attributes.get('aria-checked'), 'true');
+
+  renderer.element('display-sync-switch').handlers.get('click')();
+  await nextTurn();
+  assert.equal(renderer.element('display-sync-switch').attributes.get('aria-checked'), 'false');
+
+  renderer.publish(makeState('zh-CN', true));
+  assert.equal(renderer.element('display-power-row').hidden, false);
+  renderer.element('display-sync-switch').handlers.get('click')();
+  await nextTurn();
+  assert.equal(renderer.element('display-sync-switch').attributes.get('aria-checked'), 'true');
+
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    { syncResolution: false },
+    { syncResolution: true },
+  ]);
 });
 
 test('renders macOS and Windows remote access cards and Tailscale summary controls', async () => {

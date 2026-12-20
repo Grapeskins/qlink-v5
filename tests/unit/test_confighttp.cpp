@@ -31,6 +31,7 @@
 #include <src/config.h>
 #include <src/confighttp.h>
 #include <src/crypto.h>
+#include <src/file_handler.h>
 #include <src/httpcommon.h>
 #include <src/network.h>
 #include <src/nvhttp.h>
@@ -2342,6 +2343,22 @@ TEST_F(ConfigHttpTest, SaveAppOmitsNullOptionalFieldsAndPreservesConfiguredValue
 }
 
 TEST_F(ConfigHttpTest, VirtualDisplayEndpointsRequireAuthenticationAndHandleRequests) {
+  const auto original_config_file = config::sunshine.config_file;
+  const auto original_sync = config::video.virtual_display_sync_resolution.load();
+  const auto temp_config_file = std::filesystem::temp_directory_path() / "sunshine_test_vd_sync_config.conf";
+  auto cleanup = util::fail_guard([&] {
+    config::sunshine.config_file = original_config_file;
+    config::video.virtual_display_sync_resolution.store(original_sync);
+    std::error_code ec;
+    std::filesystem::remove(temp_config_file, ec);
+  });
+  {
+    std::ofstream out(temp_config_file);
+    out << "output_name = test-display\n";
+  }
+  config::sunshine.config_file = temp_config_file.string();
+  config::video.virtual_display_sync_resolution.store(true);
+
   auto unauthenticated = client->request("GET", "/api/virtual-display");
   EXPECT_EQ(unauthenticated->status_code, "401 Unauthorized");
 
@@ -2350,10 +2367,34 @@ TEST_F(ConfigHttpTest, VirtualDisplayEndpointsRequireAuthenticationAndHandleRequ
   ASSERT_EQ(status_response->status_code, "200 OK");
   const auto status_json = nlohmann::json::parse(status_response->content.string());
   EXPECT_EQ(status_json.at("status"), true);
+  EXPECT_EQ(status_json.at("sync_resolution"), true);
   EXPECT_TRUE(status_json.at("modes").is_array());
 
   auto invalid_post = client->request("POST", "/api/virtual-display", "{}", headers);
   EXPECT_EQ(invalid_post->status_code, "400 Bad Request");
+
+  auto invalid_sync = client->request("POST", "/api/virtual-display", R"({"sync_resolution":"yes"})", headers);
+  EXPECT_EQ(invalid_sync->status_code, "400 Bad Request");
+
+  // Can toggle sync_resolution independently without sending enabled.
+  auto disable_sync = client->request("POST", "/api/virtual-display", R"({"sync_resolution":false})", headers);
+  ASSERT_EQ(disable_sync->status_code, "200 OK");
+  const auto disabled_json = nlohmann::json::parse(disable_sync->content.string());
+  EXPECT_EQ(disabled_json.at("sync_resolution"), false);
+  EXPECT_FALSE(config::video.virtual_display_sync_resolution.load());
+  const auto persisted = file_handler::read_file(temp_config_file.string().c_str());
+  EXPECT_NE(persisted.find("output_name = test-display"), std::string::npos);
+  EXPECT_NE(persisted.find("virtual_display_sync_resolution = false"), std::string::npos);
+
+  auto enable_sync = client->request("POST", "/api/virtual-display", R"({"sync_resolution":true})", headers);
+  ASSERT_EQ(enable_sync->status_code, "200 OK");
+  EXPECT_EQ(nlohmann::json::parse(enable_sync->content.string()).at("sync_resolution"), true);
+  EXPECT_TRUE(config::video.virtual_display_sync_resolution.load());
+
+  // Saving full config via POST /api/config updates runtime virtual_display_sync_resolution immediately.
+  auto save_cfg = client->request("POST", "/api/config", R"({"virtual_display_sync_resolution":"false"})", headers);
+  ASSERT_EQ(save_cfg->status_code, "200 OK");
+  EXPECT_FALSE(config::video.virtual_display_sync_resolution.load());
 }
 
 TEST_F(ConfigHttpTest, RemoteAccessEndpointsValidateAndUpdateState) {
