@@ -2062,6 +2062,22 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
     }
 
+    @Override
+    public void openSidebarFromGamepad() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (sidebarOverlay == null
+                    || sidebarOverlay.isOpen()
+                    || isResumeOverlayVisible()
+                    || (gamepadLayoutEditorOverlay != null && gamepadLayoutEditorOverlay.isOpen())) {
+                return;
+            }
+            openSidebarOverlay();
+        });
+    }
+
     private byte getLiTouchTypeFromEvent(MotionEvent event) {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
@@ -3875,6 +3891,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         sidebarOverlay.setCallbacks(new StreamSidebarOverlay.Callbacks() {
             @Override
             public void onDismissed() {
+                if (controllerHandler != null) {
+                    controllerHandler.clearInputState();
+                }
                 restoreStreamViewFocus();
                 hideSystemUi(300);
             }
