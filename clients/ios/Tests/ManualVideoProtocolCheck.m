@@ -185,13 +185,19 @@ static void CheckVideoDecoderHelpers(void) {
 
     // Start code validation prevents out-of-bounds reads on malformed parameter set NALUs.
     const uint8_t start3[] = {0x00, 0x00, 0x01, 0x67, 0x42};
+    const uint8_t start3Exact4[] = {0x00, 0x00, 0x01, 0x67};
     const uint8_t start4[] = {0x00, 0x00, 0x00, 0x01, 0x67, 0x42};
+    const uint8_t start4Exact5[] = {0x00, 0x00, 0x00, 0x01, 0x67};
     const uint8_t badShort[] = {0x00, 0x00, 0x01};
     const uint8_t badShort4[] = {0x00, 0x00, 0x00, 0x01};
     const uint8_t badPrefix[] = {0x01, 0x02, 0x03, 0x04, 0x05};
     assert(SLVideoParameterSetStartCodeLength(NULL, 10) == 0);
+    assert(SLVideoParameterSetStartCodeLength(start3, -1) == 0);
+    assert(SLVideoParameterSetStartCodeLength(start3, 0) == 0);
     assert(SLVideoParameterSetStartCodeLength(start3, sizeof(start3)) == 3);
+    assert(SLVideoParameterSetStartCodeLength(start3Exact4, sizeof(start3Exact4)) == 3);
     assert(SLVideoParameterSetStartCodeLength(start4, sizeof(start4)) == 4);
+    assert(SLVideoParameterSetStartCodeLength(start4Exact5, sizeof(start4Exact5)) == 4);
     assert(SLVideoParameterSetStartCodeLength(badShort, sizeof(badShort)) == 0);
     assert(SLVideoParameterSetStartCodeLength(badShort4, sizeof(badShort4)) == 0);
     assert(SLVideoParameterSetStartCodeLength(badPrefix, sizeof(badPrefix)) == 0);

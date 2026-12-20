@@ -96,6 +96,8 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     // can see the loading progress label as the stream is starting.
     newLayer.hidden = YES;
 
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
     displayLayer = newLayer;
     [self layoutVideoLayer];
 
@@ -107,6 +109,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     else {
         [_view.layer addSublayer:newLayer];
     }
+    [CATransaction commit];
 
     if (!keepFormatDesc && formatDesc != nil) {
         CFRelease(formatDesc);
@@ -759,7 +762,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             abort();
         }
 
-        // Replace the old format description only after successfully creating the new one.
+        // Always replace the previous format description so a failed rebuild forces a fresh IDR.
         if (formatDesc != NULL) {
             CFRelease(formatDesc);
         }
@@ -793,9 +796,22 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         }
     }
 
-    if (displayLayer.requiresFlushToResumeDecoding) {
-        Log(LOG_I, @"Flushing display layer to resume decoding (requiresFlush=1)");
+    BOOL needsFlush = NO;
+    if (@available(iOS 17.0, tvOS 17.0, *)) {
+        needsFlush = displayLayer.sampleBufferRenderer.requiresFlushToResumeDecoding;
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        needsFlush = displayLayer.requiresFlushToResumeDecoding;
+#pragma clang diagnostic pop
+    }
+    if (needsFlush) {
+        Log(LOG_I, @"Flushing display layer to resume decoding (requiresFlush=1, idr=%d)", du->frameType == FRAME_TYPE_IDR);
         [displayLayer flush];
+        if (du->frameType != FRAME_TYPE_IDR) {
+            free(data);
+            return DR_NEED_IDR;
+        }
     }
     
     // Now we're decoding actual frame data here
@@ -885,8 +901,11 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     }
     
     if (du->frameType == FRAME_TYPE_IDR) {
-        // Ensure the layer is visible now
+        // Ensure the layer is visible now without an implicit fade animation.
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
         self->displayLayer.hidden = NO;
+        [CATransaction commit];
         
         // Tell our parent VC to hide the progress indicator
         [self->_callbacks videoContentShown];
