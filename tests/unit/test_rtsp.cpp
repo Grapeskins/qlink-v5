@@ -24,6 +24,7 @@ extern "C" {
 
 // local includes
 #include <src/audio.h>
+#include <src/display_device.h>
 #include <src/rtsp.h>
 
 /**
@@ -199,4 +200,24 @@ TEST(RtspPacketsizeTest, ClampsOverlayToMtuSafeCeilingWithoutLoweringSmallerLimi
   EXPECT_EQ(clamp_packetsize(1392, 1300, true), DEFAULT_OVERLAY_MAX_PACKETSIZE);
   EXPECT_EQ(clamp_packetsize(1392, 0, true, 1200), 1200);
   EXPECT_EQ(clamp_packetsize(1392, 0, true, 0), DEFAULT_OVERLAY_MAX_PACKETSIZE);
+}
+
+TEST(RtspLifecycleTest, TerminateSessionsClearsPendingLaunchAndReleasesDisplayClaim) {
+  auto claim = display_device::prepare_stream_display(
+    display_device::stream_mode_e::primary,
+    display_device::stream_display_t {.device_id = "primary-test", .display_name = "primary-test"}
+  );
+  ASSERT_TRUE(claim);
+  EXPECT_TRUE(display_device::stream_display_claimed());
+
+  auto ticket = std::make_shared<rtsp_stream::launch_session_t>();
+  ticket->id = 4242;
+  ticket->unique_id = "rtsp-terminate-test";
+  ticket->display_claim = std::move(claim);
+  rtsp_stream::launch_session_raise(std::move(ticket));
+  ASSERT_TRUE(rtsp_stream::test_support::pending_launch());
+
+  rtsp_stream::terminate_sessions();
+  EXPECT_FALSE(rtsp_stream::test_support::pending_launch());
+  EXPECT_FALSE(display_device::stream_display_claimed());
 }

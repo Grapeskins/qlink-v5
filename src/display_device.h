@@ -123,6 +123,17 @@ namespace display_device {
   void revert_configuration();
 
   /**
+   * @brief Attempt one synchronous bounded revert when no stream capture is claimed and recovery state is pending.
+   */
+  void flush_pending_revert();
+
+  /**
+   * @brief Report whether a SideLantern secondary display recovery snapshot is currently active.
+   * @return True when `secondary_display_recovery.json` is loaded and has not yet been verified restored.
+   */
+  [[nodiscard]] bool has_secondary_recovery();
+
+  /**
    * @brief Reset persisted display state and the captured initial state.
    *
    * This is normally used to get out of the "broken" state where the algorithm wants
@@ -169,6 +180,7 @@ namespace display_device {
     bool needs_activation {false};  ///< The target is available but not yet active in Windows.
     bool is_mttvdd {false};  ///< The target was matched to the MttVDD hardware ID.
     std::optional<Resolution> current_resolution;  ///< Current desktop resolution when the target is active and reports valid dimensions.
+    bool already_sole {false};  ///< True when the target is already the sole active primary display and secondary recovery can restore the original monitor.
   };
 
   /** @brief Find the IDs of available virtual display targets managed by SideLantern.
@@ -186,9 +198,16 @@ namespace display_device {
    * @param devices Enumerated display topology.
    * @param configured_output Host-selected display ID.
    * @param virtual_targets Verified MttVDD outputs eligible for automatic selection.
+   * @param has_secondary_recovery True when a SideLantern secondary display recovery snapshot is pending.
    * @return Valid display identity or the reason it could not be selected.
    */
-  [[nodiscard]] stream_display_t select_stream_display(stream_mode_e mode, const EnumeratedDeviceList &devices, std::string_view configured_output, const StringSet &virtual_targets = {});
+  [[nodiscard]] stream_display_t select_stream_display(
+    stream_mode_e mode,
+    const EnumeratedDeviceList &devices,
+    std::string_view configured_output,
+    const StringSet &virtual_targets = {},
+    bool has_secondary_recovery = false
+  );
 
   /** @brief Client-requested stream geometry and HDR preference used when configuring temporary virtual displays. */
   struct stream_request_mode_t {
@@ -443,6 +462,28 @@ namespace display_device {
     std::function<std::optional<HdrState>(const std::string &)> get_virtual_hdr_state,
     std::function<bool(const std::string &, HdrState)> set_virtual_hdr_state
   );
+
+  /**
+   * @brief Install optional revert recovery hooks for unit tests.
+   * @param try_restore_supplied_topology Callback attempting to restore a saved active topology.
+   * @param set_as_primary Callback promoting an active display to primary.
+   */
+  void test_set_revert_hooks(
+    std::function<bool(const std::vector<std::vector<std::string>> &)> try_restore_supplied_topology,
+    std::function<bool(const std::string &)> set_as_primary
+  );
+
+  /**
+   * @brief Override the secondary display recovery snapshot path used by unit tests.
+   * @param recovery_file Path to the recovery JSON file, or empty to disable disk persistence in tests.
+   */
+  void test_set_secondary_recovery_file(const std::filesystem::path &recovery_file);
+
+  /**
+   * @brief Report whether a SideLantern secondary recovery snapshot is currently active.
+   * @return True when a recovery snapshot is held in memory.
+   */
+  [[nodiscard]] bool test_has_secondary_recovery();
 
   /**
    * @brief Override how long the revert loop waits between device checks.

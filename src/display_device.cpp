@@ -50,6 +50,7 @@
   #include <cfgmgr32.h>
   #include <display_device/windows/settings_manager.h>
   #include <display_device/windows/win_api_layer.h>
+  #include <display_device/windows/win_api_utils.h>
   #include <display_device/windows/win_display_device.h>
   #include <setupapi.h>
 #endif
@@ -66,6 +67,306 @@
 namespace display_device {
   namespace {
     constexpr std::chrono::milliseconds DEFAULT_RETRY_INTERVAL {5000};
+    constexpr std::array<std::chrono::milliseconds, 3> REVERT_BACKOFF_INTERVALS {
+      std::chrono::milliseconds {2000},
+      std::chrono::milliseconds {5000},
+      std::chrono::milliseconds {10000},
+    };
+
+    using topology_groups_t = std::vector<std::vector<std::string>>;
+
+    /** @brief SideLantern-owned snapshot used to recover from secondary-only display sessions. */
+    struct secondary_display_recovery_t {
+      topology_groups_t original_topology;  ///< Active topology groups captured before entering secondary mode.
+      std::string original_primary_device_id;  ///< Stable device ID of the primary display before entering secondary mode.
+      std::string virtual_device_id;  ///< Stable device ID of the secondary/virtual display used for the session.
+    };
+
+    /**
+     * @brief Load a persisted secondary display recovery snapshot from JSON.
+     * @param path File path to read.
+     * @return Parsed recovery snapshot when valid, otherwise `std::nullopt`.
+     */
+    std::optional<secondary_display_recovery_t> load_secondary_recovery_file(const std::filesystem::path &path) {
+      if (path.empty()) {
+        return std::nullopt;
+      }
+      std::ifstream file {path, std::ios::binary};
+      if (!file) {
+        return std::nullopt;
+      }
+      const auto json = nlohmann::json::parse(file, nullptr, false);
+      if (!json.is_object()) {
+        return std::nullopt;
+      }
+      const auto topology_it = json.find("original_topology");
+      const auto primary_it = json.find("original_primary_device_id");
+      const auto virtual_it = json.find("virtual_device_id");
+      if (topology_it == json.end() || !topology_it->is_array() || topology_it->empty() ||
+          primary_it == json.end() || !primary_it->is_string()) {
+        return std::nullopt;
+      }
+      const std::string primary_id = primary_it->get<std::string>();
+      if (primary_id.empty()) {
+        return std::nullopt;
+      }
+      topology_groups_t topology;
+      topology.reserve(topology_it->size());
+      for (const auto &group_json : *topology_it) {
+        if (!group_json.is_array() || group_json.empty()) {
+          return std::nullopt;
+        }
+        std::vector<std::string> group;
+        group.reserve(group_json.size());
+        for (const auto &id_json : group_json) {
+          if (!id_json.is_string()) {
+            return std::nullopt;
+          }
+          auto id = id_json.get<std::string>();
+          if (id.empty()) {
+            return std::nullopt;
+          }
+          group.push_back(std::move(id));
+        }
+        topology.push_back(std::move(group));
+      }
+      std::string virtual_id;
+      if (virtual_it != json.end() && virtual_it->is_string()) {
+        virtual_id = virtual_it->get<std::string>();
+      }
+      return secondary_display_recovery_t {
+        .original_topology = std::move(topology),
+        .original_primary_device_id = primary_id,
+        .virtual_device_id = std::move(virtual_id),
+      };
+    }
+
+    /**
+     * @brief Atomically persist a secondary display recovery snapshot to JSON.
+     * @param path File path to write.
+     * @param recovery Snapshot data to serialize.
+     */
+    void save_secondary_recovery_file(const std::filesystem::path &path, const secondary_display_recovery_t &recovery) {
+      if (path.empty()) {
+        return;
+      }
+      const nlohmann::json json {
+        {"original_topology", recovery.original_topology},
+        {"original_primary_device_id", recovery.original_primary_device_id},
+        {"virtual_device_id", recovery.virtual_device_id},
+      };
+      auto temporary = path;
+      temporary += ".tmp";
+      std::ofstream file {temporary, std::ios::binary | std::ios::trunc};
+      file << json.dump(2) << '\n';
+      file.close();
+      std::error_code error;
+      if (file) {
+        std::filesystem::rename(temporary, path, error);
+        if (!error) {
+          return;
+        }
+      }
+      BOOST_LOG(warning) << "Could not persist secondary display recovery snapshot at " << path;
+      std::filesystem::remove(temporary, error);
+    }
+
+    /**
+     * @brief Remove the persisted secondary display recovery snapshot file if present.
+     * @param path File path to remove.
+     */
+    void remove_secondary_recovery_file(const std::filesystem::path &path) {
+      if (path.empty()) {
+        return;
+      }
+      std::error_code error;
+      std::filesystem::remove(path, error);
+      if (error) {
+        BOOST_LOG(warning) << "Could not remove secondary display recovery snapshot at " << path << ": " << error.message();
+      }
+    }
+
+    /**
+     * @brief Thread-safe leaf container for the active secondary display recovery snapshot and its backing file.
+     *
+     * Lock ordering: this mutex is always a leaf lock and must never call back into `DD_DATA.mutex`
+     * or `RetryScheduler`.
+     */
+    class secondary_recovery_state_t {
+    public:
+      /**
+       * @brief Configure the backing file path and optionally load an existing recovery snapshot from disk.
+       * @param path Backing JSON file path, or empty for memory-only tracking.
+       * @param load_existing When true, load any valid recovery snapshot currently stored at `path`.
+       */
+      void set_file(std::filesystem::path path, const bool load_existing) {
+        std::lock_guard lock {mutex};
+        file_path = std::move(path);
+        snapshot = load_existing ? load_secondary_recovery_file(file_path) : std::nullopt;
+      }
+
+      /**
+       * @brief Return a copy of the currently active recovery snapshot.
+       * @return Snapshot if active, otherwise `std::nullopt`.
+       */
+      [[nodiscard]] std::optional<secondary_display_recovery_t> get() const {
+        std::lock_guard lock {mutex};
+        return snapshot;
+      }
+
+      /**
+       * @brief Report whether a recovery snapshot is currently active.
+       * @return True when a snapshot is held in memory.
+       */
+      [[nodiscard]] bool has_recovery() const {
+        std::lock_guard lock {mutex};
+        return snapshot.has_value();
+      }
+
+      /**
+       * @brief Store a recovery snapshot in memory and persist it when a backing file is configured.
+       * @param next Recovery snapshot to save.
+       */
+      void store(secondary_display_recovery_t next) {
+        std::lock_guard lock {mutex};
+        snapshot = std::move(next);
+        if (!file_path.empty()) {
+          save_secondary_recovery_file(file_path, *snapshot);
+        }
+      }
+
+      /**
+       * @brief Clear the recovery snapshot from memory and remove its backing file.
+       */
+      void clear() {
+        std::lock_guard lock {mutex};
+        snapshot.reset();
+        if (!file_path.empty()) {
+          remove_secondary_recovery_file(file_path);
+        }
+      }
+
+    private:
+      mutable std::mutex mutex {};  ///< Leaf mutex guarding `file_path` and `snapshot`.
+      std::filesystem::path file_path {};  ///< Backing JSON file path for crash/reboot recovery.
+      std::optional<secondary_display_recovery_t> snapshot {};  ///< Active recovery snapshot, if any.
+    };
+
+    /**
+     * @brief Build active topology groups from an enumerated display list by grouping displays that share an origin.
+     * @param devices Enumerated display snapshot.
+     * @return Topology groups containing active display device IDs.
+     */
+    topology_groups_t build_topology_from_devices(const EnumeratedDeviceList &devices) {
+      std::vector<std::pair<Point, std::size_t>> origin_to_index;
+      topology_groups_t topology;
+      for (const auto &device : devices) {
+        if (!device.m_info || device.m_device_id.empty()) {
+          continue;
+        }
+        const auto it = std::ranges::find_if(origin_to_index, [&](const auto &entry) {
+          return entry.first == device.m_info->m_origin_point;
+        });
+        if (it == origin_to_index.end()) {
+          origin_to_index.emplace_back(device.m_info->m_origin_point, topology.size());
+          topology.push_back({device.m_device_id});
+        } else {
+          topology[it->second].push_back(device.m_device_id);
+        }
+      }
+      return topology;
+    }
+
+    /**
+     * @brief Check whether a display device ID is currently active in the snapshot.
+     * @param devices Enumerated display snapshot.
+     * @param device_id Stable display device ID to look up.
+     * @return True when the device is present and active.
+     */
+    bool is_device_active(const EnumeratedDeviceList &devices, std::string_view device_id) {
+      return !device_id.empty() && std::ranges::any_of(devices, [&](const auto &device) {
+        return device.m_device_id == device_id && device.m_info.has_value();
+      });
+    }
+
+    /**
+     * @brief Check whether a display device ID is currently active and marked primary.
+     * @param devices Enumerated display snapshot.
+     * @param device_id Stable display device ID to look up.
+     * @return True when the device is present, active, and primary.
+     */
+    bool is_device_active_and_primary(const EnumeratedDeviceList &devices, std::string_view device_id) {
+      return !device_id.empty() && std::ranges::any_of(devices, [&](const auto &device) {
+        return device.m_device_id == device_id && device.m_info.has_value() && device.m_info->m_primary;
+      });
+    }
+
+    /**
+     * @brief Return whether any device required by a secondary recovery snapshot is missing from enumeration.
+     * @param devices Enumerated display snapshot.
+     * @param recovery Saved secondary display recovery snapshot.
+     * @return True when at least one device from `original_topology` (or `original_primary_device_id`) is not enumerated.
+     */
+    bool any_recovery_device_missing(const EnumeratedDeviceList &devices, const secondary_display_recovery_t &recovery) {
+      const auto is_enumerated = [&](std::string_view id) {
+        return std::ranges::any_of(devices, [&](const auto &device) {
+          return device.m_device_id == id;
+        });
+      };
+      if (!recovery.original_primary_device_id.empty() && !is_enumerated(recovery.original_primary_device_id)) {
+        return true;
+      }
+      for (const auto &group : recovery.original_topology) {
+        for (const auto &id : group) {
+          if (!is_enumerated(id)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    /**
+     * @brief Synthesize a recovery snapshot from inactive non-virtual display(s) when already stuck on a sole virtual display.
+     * @param devices Enumerated display snapshot.
+     * @param target_device_id Stable device ID of the sole active virtual display.
+     * @param virtual_targets Verified virtual display IDs to exclude from physical recovery targets.
+     * @return Synthesized recovery snapshot, or `std::nullopt` when no inactive non-virtual display exists.
+     */
+    std::optional<secondary_display_recovery_t> synthesize_secondary_recovery(
+      const EnumeratedDeviceList &devices,
+      const std::string &target_device_id,
+      const StringSet &virtual_targets
+    ) {
+      topology_groups_t original_topology;
+      std::string primary_id;
+      for (const auto &device : devices) {
+        if (device.m_device_id.empty() || device.m_info.has_value() ||
+            device.m_device_id == target_device_id || virtual_targets.contains(device.m_device_id)) {
+          continue;
+        }
+        original_topology.push_back({device.m_device_id});
+        if (primary_id.empty() || device.m_is_internal) {
+          primary_id = device.m_device_id;
+        }
+      }
+      if (original_topology.empty() || primary_id.empty()) {
+        return std::nullopt;
+      }
+      return secondary_display_recovery_t {
+        .original_topology = std::move(original_topology),
+        .original_primary_device_id = std::move(primary_id),
+        .virtual_device_id = target_device_id,
+      };
+    }
+
+    /** @brief Outcome of verifying and attempting to restore a secondary display recovery snapshot. */
+    enum class recovery_check_e {
+      no_recovery,  ///< No secondary display recovery snapshot is active.
+      restored,  ///< The original primary display is verified active and primary; snapshot cleared.
+      waiting_for_missing_device,  ///< A device required by the recovery snapshot is not currently enumerated.
+      retry,  ///< Recovery devices are enumerated, but the original primary is not yet restored as active primary.
+    };
 
     /**
      * @brief Persistence wrapper that remembers whether a settings record is still stored.
@@ -156,6 +457,10 @@ namespace display_device {
     using set_pending_single_display_mode_fn_t = std::function<void(std::optional<std::pair<std::string, Resolution>>)>;
     using get_virtual_hdr_state_fn_t = std::function<std::optional<HdrState>(const std::string &)>;
     using set_virtual_hdr_state_fn_t = std::function<bool(const std::string &, HdrState)>;
+    using get_current_topology_fn_t = std::function<topology_groups_t()>;
+    using try_restore_supplied_topology_fn_t = std::function<bool(const topology_groups_t &)>;
+    using set_as_primary_fn_t = std::function<bool(const std::string &)>;
+    using set_reverting_topology_fn_t = std::function<void(bool)>;
 
     /**
      * @brief A global for the settings manager interface and other settings whose lifetime is managed by `display_device::init(...)`.
@@ -163,8 +468,10 @@ namespace display_device {
     struct {
       std::mutex mutex {};
       std::chrono::milliseconds config_revert_delay {0};
+      bool immediate_revert_active {false};  ///< True when an immediate (`try_indefinitely`) revert was scheduled most recently.
       std::unique_ptr<RetryScheduler<SettingsManagerInterface>> sm_instance {nullptr};
       std::shared_ptr<watched_settings_persistence_t> persistence_watch {};  ///< Observes whether revert left settings stored.
+      std::shared_ptr<secondary_recovery_state_t> secondary_recovery_state {std::make_shared<secondary_recovery_state_t>()};  ///< Tracks SideLantern secondary recovery state across revert retries and restarts.
       std::filesystem::path virtual_resolution_file;  ///< Per-profile store separate from temporary layout recovery.
       std::optional<virtual_resolution_observation_t> virtual_resolution;  ///< Active virtual screen whose desktop mode may have changed.
       apply_virtual_resolution_fn_t apply_virtual_resolution {};  ///< Applies a virtual display's resolution without recording it for revert.
@@ -173,6 +480,10 @@ namespace display_device {
       set_pending_single_display_mode_fn_t set_pending_single_display_mode {};  ///< Hints an atomic single-display resolution for the next topology switch.
       get_virtual_hdr_state_fn_t get_virtual_hdr_state {};  ///< Queries the current HDR state of an active virtual display.
       set_virtual_hdr_state_fn_t set_virtual_hdr_state {};  ///< Applies a requested HDR state to an active virtual display.
+      get_current_topology_fn_t get_current_topology {};  ///< Queries the current active topology groups on platforms that support it.
+      try_restore_supplied_topology_fn_t try_restore_supplied_topology {};  ///< Restores a saved topology using the CCD DB first, falling back to temporary supplied config.
+      set_as_primary_fn_t set_as_primary {};  ///< Promotes an active display to primary during secondary recovery.
+      set_reverting_topology_fn_t set_reverting_topology {};  ///< Marks the display device wrapper as reverting so `SDC_TOPOLOGY_SUPPLIED` is attempted first.
 #ifdef SUNSHINE_TESTS
       std::optional<std::chrono::milliseconds> test_retry_interval {};  ///< Override for the revert retry delay.
 #endif
@@ -862,6 +1173,26 @@ namespace display_device {
         pending_single_display_mode = std::move(mode);
       }
 
+      /**
+       * @brief Mark whether the wrapper is currently executing a revert topology switch.
+       * @param reverting True to attempt `SDC_TOPOLOGY_SUPPLIED` before falling back to `inner->setTopology()`.
+       */
+      void set_reverting_topology(const bool reverting) {
+        reverting_topology.store(reverting);
+      }
+
+      /**
+       * @brief Restore a saved topology by trying Windows CCD DB (`SDC_TOPOLOGY_SUPPLIED`) first, then `inner->setTopology()`.
+       * @param topology Active topology groups to restore.
+       * @return True when the topology was applied and verified.
+       */
+      [[nodiscard]] bool restore_topology_with_fallback(const ActiveTopology &topology) {
+        if (try_set_topology_supplied(topology)) {
+          return true;
+        }
+        return inner->setTopology(topology);
+      }
+
       [[nodiscard]] bool apply_virtual_mode_direct(
         const std::string &device_id,
         const Resolution &resolution,
@@ -931,6 +1262,10 @@ namespace display_device {
 
         if (hint && new_topology.size() == 1 && new_topology.front().size() == 1 && new_topology.front().front() == hint->first) {
           if (try_set_single_display_topology_with_resolution(new_topology, hint->first, hint->second)) {
+            return true;
+          }
+        } else if (reverting_topology.load()) {
+          if (try_set_topology_supplied(new_topology)) {
             return true;
           }
         }
@@ -1092,10 +1427,57 @@ namespace display_device {
         return false;
       }
 
+      /**
+       * @brief Attempt to restore a topology from Windows' CCD database using `SDC_TOPOLOGY_SUPPLIED`.
+       * @param new_topology Target active topology groups.
+       * @return True when Windows accepted the switch and the resulting topology matches `new_topology`.
+       */
+      [[nodiscard]] bool try_set_topology_supplied(const ActiveTopology &new_topology) {
+        if (!inner->isTopologyValid(new_topology)) {
+          return false;
+        }
+        const auto current_topology = inner->getCurrentTopology();
+        if (!inner->isTopologyValid(current_topology)) {
+          return false;
+        }
+        if (inner->isTopologyTheSame(current_topology, new_topology)) {
+          return true;
+        }
+        const auto original_data = api->queryDisplayConfig(QueryType::All);
+        if (!original_data) {
+          return false;
+        }
+        const auto path_data = win_utils::collectSourceDataForMatchingPaths(*api, original_data->m_paths);
+        if (path_data.empty()) {
+          return false;
+        }
+        auto paths = win_utils::makePathsForNewTopology(new_topology, path_data, original_data->m_paths);
+        if (paths.empty()) {
+          return false;
+        }
+
+        constexpr UINT32 flags {SDC_APPLY | SDC_TOPOLOGY_SUPPLIED | SDC_ALLOW_PATH_ORDER_CHANGES | SDC_VIRTUAL_MODE_AWARE};
+        const LONG result = api->setDisplayConfig(std::move(paths), {}, flags);
+        if (result != ERROR_SUCCESS) {
+          BOOST_LOG(debug) << "SDC_TOPOLOGY_SUPPLIED revert returned " << api->getErrorString(result)
+                           << "; falling back to temporary supplied display config.";
+          return false;
+        }
+        if (const auto updated = inner->getCurrentTopology(); inner->isTopologyValid(updated) && inner->isTopologyTheSame(new_topology, updated)) {
+          BOOST_LOG(info) << "Reverted display topology using Windows CCD database (SDC_TOPOLOGY_SUPPLIED).";
+          return true;
+        }
+        BOOST_LOG(debug) << "SDC_TOPOLOGY_SUPPLIED returned success but topology did not match; restoring snapshot before fallback.";
+        constexpr UINT32 undo_flags {SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE};
+        static_cast<void>(api->setDisplayConfig(original_data->m_paths, original_data->m_modes, undo_flags));
+        return false;
+      }
+
       std::shared_ptr<WinApiLayer> api;
       std::shared_ptr<WinDisplayDevice> inner;
       std::mutex hint_mutex {};
       std::optional<std::pair<std::string, Resolution>> pending_single_display_mode {};
+      std::atomic_bool reverting_topology {false};  ///< True while `try_revert_settings` is executing a revert.
     };
 
     /**
@@ -1315,6 +1697,10 @@ namespace display_device {
       DD_DATA.set_pending_single_display_mode = {};
       DD_DATA.get_virtual_hdr_state = {};
       DD_DATA.set_virtual_hdr_state = {};
+      DD_DATA.get_current_topology = {};
+      DD_DATA.try_restore_supplied_topology = {};
+      DD_DATA.set_as_primary = {};
+      DD_DATA.set_reverting_topology = {};
 #ifdef _WIN32
       auto api = std::make_shared<WinApiLayer>();
       auto inner = std::make_shared<WinDisplayDevice>(api, false);
@@ -1338,6 +1724,18 @@ namespace display_device {
       };
       DD_DATA.set_virtual_hdr_state = [display_device](const std::string &device_id, const HdrState state) {
         return display_device->setHdrStates({{device_id, state}});
+      };
+      DD_DATA.get_current_topology = [display_device]() -> topology_groups_t {
+        return display_device->getCurrentTopology();
+      };
+      DD_DATA.try_restore_supplied_topology = [display_device](const topology_groups_t &topology) {
+        return display_device->restore_topology_with_fallback(topology);
+      };
+      DD_DATA.set_as_primary = [display_device](const std::string &device_id) {
+        return display_device->setAsPrimary(device_id);
+      };
+      DD_DATA.set_reverting_topology = [display_device](const bool reverting) {
+        display_device->set_reverting_topology(reverting);
       };
       return std::make_unique<SettingsManager>(
         std::move(display_device),
@@ -1467,10 +1865,107 @@ namespace display_device {
     }
 
     /**
+     * @brief Build the string set used by the revert retry loop to detect device additions/removals.
+     * @param devices Enumerated display list.
+     * @return Set of `"<id> - <friendly name>"` entries.
+     */
+    StringSet make_available_device_keys(const EnumeratedDeviceList &devices) {
+      StringSet parsed_devices;
+      std::transform(
+        std::begin(devices),
+        std::end(devices),
+        std::inserter(parsed_devices, std::end(parsed_devices)),
+        [](const auto &device) {
+          return device.m_device_id + " - " + device.m_friendly_name;
+        }
+      );
+      return parsed_devices;
+    }
+
+    /**
+     * @brief Verify the active secondary recovery snapshot against live devices and attempt restoration when needed.
+     * @param settings_iface Settings manager providing live device enumeration.
+     * @param recovery_state Active secondary recovery snapshot container.
+     * @param try_restore_supplied_topology Optional callback restoring a saved topology via `SDC_TOPOLOGY_SUPPLIED` + fallback.
+     * @param set_as_primary Optional callback promoting an active display to primary.
+     * @return Recovery verification outcome; the snapshot is cleared only when `original_primary_device_id` is verified active and primary.
+     */
+    recovery_check_e verify_and_restore_secondary_recovery(
+      SettingsManagerInterface &settings_iface,
+      const std::shared_ptr<secondary_recovery_state_t> &recovery_state,
+      const try_restore_supplied_topology_fn_t &try_restore_supplied_topology,
+      const set_as_primary_fn_t &set_as_primary
+    ) {
+      if (!recovery_state) {
+        return recovery_check_e::no_recovery;
+      }
+      const auto recovery = recovery_state->get();
+      if (!recovery) {
+        return recovery_check_e::no_recovery;
+      }
+
+      auto devices = settings_iface.enumAvailableDevices();
+      if (is_device_active_and_primary(devices, recovery->original_primary_device_id)) {
+        BOOST_LOG(info) << "Verified original primary display " << recovery->original_primary_device_id
+                        << " is active and primary; clearing secondary display recovery snapshot.";
+        recovery_state->clear();
+        return recovery_check_e::restored;
+      }
+
+      if (is_device_active(devices, recovery->original_primary_device_id)) {
+        if (set_as_primary) {
+          BOOST_LOG(info) << "Original primary display " << recovery->original_primary_device_id
+                          << " is active but not primary; promoting it to primary.";
+          static_cast<void>(set_as_primary(recovery->original_primary_device_id));
+          devices = settings_iface.enumAvailableDevices();
+          if (is_device_active_and_primary(devices, recovery->original_primary_device_id)) {
+            recovery_state->clear();
+            return recovery_check_e::restored;
+          }
+        }
+        return recovery_check_e::retry;
+      }
+
+      if (any_recovery_device_missing(devices, *recovery)) {
+        BOOST_LOG(warning) << "Original display(s) from secondary recovery snapshot are currently absent; keeping recovery snapshot pending.";
+        return recovery_check_e::waiting_for_missing_device;
+      }
+
+      if (try_restore_supplied_topology && !recovery->original_topology.empty()) {
+        BOOST_LOG(info) << "Original primary display " << recovery->original_primary_device_id
+                        << " is enumerated but inactive; attempting to restore saved topology:\n"
+                        << nlohmann::json(recovery->original_topology).dump(2);
+        static_cast<void>(try_restore_supplied_topology(recovery->original_topology));
+        devices = settings_iface.enumAvailableDevices();
+      }
+
+      if (is_device_active(devices, recovery->original_primary_device_id) &&
+          !is_device_active_and_primary(devices, recovery->original_primary_device_id) &&
+          set_as_primary) {
+        BOOST_LOG(info) << "Promoting restored display " << recovery->original_primary_device_id << " to primary.";
+        static_cast<void>(set_as_primary(recovery->original_primary_device_id));
+        devices = settings_iface.enumAvailableDevices();
+      }
+
+      if (is_device_active_and_primary(devices, recovery->original_primary_device_id)) {
+        BOOST_LOG(info) << "Verified original primary display " << recovery->original_primary_device_id
+                        << " restored as active primary; clearing secondary display recovery snapshot.";
+        recovery_state->clear();
+        return recovery_check_e::restored;
+      }
+
+      if (any_recovery_device_missing(devices, *recovery)) {
+        return recovery_check_e::waiting_for_missing_device;
+      }
+      return recovery_check_e::retry;
+    }
+
+    /**
      * @brief Attempt one scheduled revert, stopping when the saved layout is fully restored.
      * @param try_once Stop after a single revert regardless of the result.
-     * @param tried_out_devices Device snapshot from the previous attempt. Updated when another try must wait for a device change.
+     * @param tried_out_devices Device snapshot from the previous attempt. Updated only when waiting for a device change.
      * @param persistence_watch Observes whether a settings record is still stored.
+     * @param recovery_state SideLantern secondary display recovery snapshot container.
      * @param restore_virtual_mode Optional virtual display mode (resolution and refresh rate) to restore after revert.
      * @param restore_virtual_hdr Optional virtual display HDR state to restore after revert.
      * @param restore_virtual_resolution Virtual display resolution to preserve if the virtual display remains active after revert.
@@ -1479,6 +1974,9 @@ namespace display_device {
      * @param enumerate_virtual_modes Optional live mode enumeration callback.
      * @param get_virtual_hdr_state Optional HDR state query callback.
      * @param set_virtual_hdr_state Optional HDR state setter callback.
+     * @param try_restore_supplied_topology Optional callback restoring a saved topology via `SDC_TOPOLOGY_SUPPLIED` + fallback.
+     * @param set_as_primary Optional callback promoting an active display to primary.
+     * @param set_reverting_topology Optional callback marking the display device wrapper as reverting.
      * @param settings_iface Settings manager that performs the revert.
      * @param stop_token Token used to stop the scheduler once the revert is complete.
      */
@@ -1486,6 +1984,7 @@ namespace display_device {
       const bool try_once,
       StringSet &tried_out_devices,
       const std::shared_ptr<watched_settings_persistence_t> &persistence_watch,
+      const std::shared_ptr<secondary_recovery_state_t> &recovery_state,
       const std::optional<windows_virtual_mode_restore_t> &restore_virtual_mode,
       const std::optional<windows_virtual_hdr_restore_t> &restore_virtual_hdr,
       const std::optional<std::pair<std::string, Resolution>> &restore_virtual_resolution,
@@ -1494,61 +1993,80 @@ namespace display_device {
       const enumerate_virtual_modes_fn_t &enumerate_virtual_modes,
       const get_virtual_hdr_state_fn_t &get_virtual_hdr_state,
       const set_virtual_hdr_state_fn_t &set_virtual_hdr_state,
+      const try_restore_supplied_topology_fn_t &try_restore_supplied_topology,
+      const set_as_primary_fn_t &set_as_primary,
+      const set_reverting_topology_fn_t &set_reverting_topology,
       SettingsManagerInterface &settings_iface,
       SchedulerStopToken &stop_token
     ) {
+      struct reverting_guard_t {
+        const set_reverting_topology_fn_t &setter;
+        ~reverting_guard_t() {
+          if (setter) {
+            setter(false);
+          }
+        }
+      } reverting_guard {set_reverting_topology};
+      if (set_reverting_topology) {
+        set_reverting_topology(true);
+      }
+
+      using enum SettingsManagerInterface::RevertResult;
       if (try_once) {
-        if (settings_iface.revertSettings() == SettingsManagerInterface::RevertResult::Ok) {
+        const auto result {settings_iface.revertSettings()};
+        const auto recovery_result {verify_and_restore_secondary_recovery(settings_iface, recovery_state, try_restore_supplied_topology, set_as_primary)};
+        if (result == Ok || recovery_result == recovery_check_e::restored) {
           restore_active_virtual_resolution(restore_virtual_mode, restore_virtual_hdr, restore_virtual_resolution, apply_virtual_mode, apply_virtual_resolution, enumerate_virtual_modes, get_virtual_hdr_state, set_virtual_hdr_state, settings_iface);
         }
         stop_token.requestStop();
         return;
       }
 
-      auto available_devices {[&settings_iface]() {
-        const auto devices {settings_iface.enumAvailableDevices()};
-        StringSet parsed_devices;
-
-        std::transform(
-          std::begin(devices),
-          std::end(devices),
-          std::inserter(parsed_devices, std::end(parsed_devices)),
-          [](const auto &device) {
-            return device.m_device_id + " - " + device.m_friendly_name;
-          }
-        );
-
-        return parsed_devices;
-      }()};
+      const auto devices {settings_iface.enumAvailableDevices()};
+      auto available_devices {make_available_device_keys(devices)};
       if (available_devices == tried_out_devices) {
         BOOST_LOG(debug) << "Skipping reverting configuration, because no newly added/removed devices were detected since last check. Currently available devices:\n"
                          << toJson(available_devices);
         return;
       }
 
-      using enum SettingsManagerInterface::RevertResult;
       const auto result {settings_iface.revertSettings()};
+      if (result == ApiTemporarilyUnavailable) {
+        // Do nothing and retry next time.
+        return;
+      }
+
       // A saved record after success means an unplugged display still has HDR, mode, or primary settings to restore.
       const bool restores_pending {persistence_watch && persistence_watch->has_pending_restores()};
-      if (result == Ok && !restores_pending) {
+      const auto recovery_result {verify_and_restore_secondary_recovery(settings_iface, recovery_state, try_restore_supplied_topology, set_as_primary)};
+      const bool recovery_clear {recovery_result == recovery_check_e::no_recovery || recovery_result == recovery_check_e::restored};
+
+      if (result == Ok && !restores_pending && recovery_clear) {
         restore_active_virtual_resolution(restore_virtual_mode, restore_virtual_hdr, restore_virtual_resolution, apply_virtual_mode, apply_virtual_resolution, enumerate_virtual_modes, get_virtual_hdr_state, set_virtual_hdr_state, settings_iface);
         stop_token.requestStop();
         return;
       }
-      if (result == ApiTemporarilyUnavailable) {
-        // Do nothing and retry next time
+
+      if (result == Ok && restores_pending && recovery_clear) {
+        // Try again only after a device is added or removed (redocking a display whose settings are still saved).
+        BOOST_LOG(info) << "Recovered the available display layout, but settings for an unavailable display are still pending. Will retry once devices are added or removed. Currently available devices:\n"
+                        << toJson(available_devices);
+        tried_out_devices.swap(available_devices);
         return;
       }
 
-      // Try again only after a device is added or removed. That includes redocking a display whose settings are still saved.
-      if (result == Ok) {
-        BOOST_LOG(info) << "Recovered the available display layout, but settings for an unavailable display are still pending. Will retry once devices are added or removed. Currently available devices:\n"
-                        << toJson(available_devices);
-      } else {
-        BOOST_LOG(warning) << "Failed to revert display device configuration (will retry once devices are added or removed). Enabling all of the available devices:\n"
-                           << toJson(available_devices);
+      if (recovery_result == recovery_check_e::waiting_for_missing_device) {
+        auto current_available {make_available_device_keys(settings_iface.enumAvailableDevices())};
+        BOOST_LOG(warning) << "Waiting for missing display(s) from secondary recovery snapshot to return before retrying. Currently available devices:\n"
+                           << toJson(current_available);
+        tried_out_devices.swap(current_available);
+        return;
       }
-      tried_out_devices.swap(available_devices);
+
+      // Keep retrying with bounded backoff when revert failed or the original primary is still enumerated but not yet restored.
+      tried_out_devices.clear();
+      BOOST_LOG(warning) << "Failed to revert display device configuration while original display(s) are still enumerated; will retry with bounded backoff. Currently available devices:\n"
+                         << toJson(available_devices);
     }
 
     /** @brief Load the per-profile virtual desktop resolutions.
@@ -1646,45 +2164,80 @@ namespace display_device {
     }
 
     /**
+     * @brief Build the retry sleep schedule for background display reverts.
+     * @return Bounded backoff intervals (`2s -> 5s -> 10s`), or the test override when configured.
+     */
+    std::vector<std::chrono::milliseconds> make_revert_sleep_durations() {
+#ifdef SUNSHINE_TESTS
+      if (DD_DATA.test_retry_interval) {
+        return {*DD_DATA.test_retry_interval};
+      }
+#endif
+      return {REVERT_BACKOFF_INTERVALS.begin(), REVERT_BACKOFF_INTERVALS.end()};
+    }
+
+    /**
      * @brief Reverts the configuration based on the provided option.
      * @param option Revert retry behavior.
      * @param restore_virtual_mode Optional saved mode (with refresh rate) to restore after reverting topology.
      * @param restore_virtual_hdr Optional saved HDR state to restore after reverting topology.
+     * @param execution Override scheduler execution mode (`Immediate` or `ScheduledOnly`).
      * @note This function does not lock mutex.
      */
     void revert_configuration_unlocked(
       const revert_option_e option,
       const std::optional<windows_virtual_mode_restore_t> &restore_virtual_mode = std::nullopt,
-      const std::optional<windows_virtual_hdr_restore_t> &restore_virtual_hdr = std::nullopt
+      const std::optional<windows_virtual_hdr_restore_t> &restore_virtual_hdr = std::nullopt,
+      const std::optional<SchedulerOptions::Execution> execution = std::nullopt
     ) {
-      const auto restore_virtual_resolution = remember_virtual_resolution_unlocked();
       if (!DD_DATA.sm_instance) {
         // Platform is not supported, nothing to do.
         return;
       }
 
+      if (option == revert_option_e::try_indefinitely_with_delay) {
+        if (DD_DATA.immediate_revert_active && DD_DATA.sm_instance->isScheduled()) {
+          BOOST_LOG(debug) << "Keeping active immediate display revert instead of replacing it with a delayed revert.";
+          return;
+        }
+        const bool has_pending_work = (DD_DATA.persistence_watch && DD_DATA.persistence_watch->has_pending_restores()) ||
+                                      (DD_DATA.secondary_recovery_state && DD_DATA.secondary_recovery_state->has_recovery()) ||
+                                      DD_DATA.virtual_resolution.has_value();
+        if (!has_pending_work && DD_DATA.config_revert_delay > std::chrono::milliseconds::zero()) {
+          BOOST_LOG(debug) << "Skipping delayed display revert because no display settings are pending.";
+          return;
+        }
+      }
+
+      const auto restore_virtual_resolution = remember_virtual_resolution_unlocked();
+
       // Note: by default the executor function is immediately executed in the calling thread. With delay, we want to avoid that.
-#ifdef SUNSHINE_TESTS
-      const auto retry_interval {DD_DATA.test_retry_interval.value_or(DEFAULT_RETRY_INTERVAL)};
-#else
-      const auto retry_interval {DEFAULT_RETRY_INTERVAL};
-#endif
-      SchedulerOptions scheduler_option {.m_sleep_durations = {retry_interval}};
+      auto sleep_durations = make_revert_sleep_durations();
+      SchedulerOptions scheduler_option {.m_sleep_durations = sleep_durations};
       if (option == revert_option_e::try_indefinitely_with_delay && DD_DATA.config_revert_delay > std::chrono::milliseconds::zero()) {
-        scheduler_option.m_sleep_durations = {DD_DATA.config_revert_delay, retry_interval};
+        scheduler_option.m_sleep_durations.insert(scheduler_option.m_sleep_durations.begin(), DD_DATA.config_revert_delay);
         scheduler_option.m_execution = SchedulerOptions::Execution::ScheduledOnly;
+      }
+      if (execution) {
+        scheduler_option.m_execution = *execution;
       }
 
       const auto persistence_watch {DD_DATA.persistence_watch};
+      const auto recovery_state {DD_DATA.secondary_recovery_state};
       const auto apply_virtual_mode {DD_DATA.apply_virtual_mode};
       const auto apply_virtual_resolution {DD_DATA.apply_virtual_resolution};
       const auto enumerate_virtual_modes {DD_DATA.enumerate_virtual_modes};
       const auto get_virtual_hdr_state {DD_DATA.get_virtual_hdr_state};
       const auto set_virtual_hdr_state {DD_DATA.set_virtual_hdr_state};
+      const auto try_restore_supplied_topology {DD_DATA.try_restore_supplied_topology};
+      const auto set_as_primary {DD_DATA.set_as_primary};
+      const auto set_reverting_topology {DD_DATA.set_reverting_topology};
+      DD_DATA.immediate_revert_active = (option == revert_option_e::try_indefinitely);
       DD_DATA.sm_instance->schedule(
         [try_once = (option == revert_option_e::try_once),
          tried_out_devices = StringSet {},
          persistence_watch,
+         recovery_state,
          restore_virtual_mode,
          restore_virtual_hdr,
          restore_virtual_resolution,
@@ -1692,11 +2245,15 @@ namespace display_device {
          apply_virtual_resolution,
          enumerate_virtual_modes,
          get_virtual_hdr_state,
-         set_virtual_hdr_state](auto &settings_iface, auto &stop_token) mutable {
+         set_virtual_hdr_state,
+         try_restore_supplied_topology,
+         set_as_primary,
+         set_reverting_topology](auto &settings_iface, auto &stop_token) mutable {
           try_revert_settings(
             try_once,
             tried_out_devices,
             persistence_watch,
+            recovery_state,
             restore_virtual_mode,
             restore_virtual_hdr,
             restore_virtual_resolution,
@@ -1705,12 +2262,82 @@ namespace display_device {
             enumerate_virtual_modes,
             get_virtual_hdr_state,
             set_virtual_hdr_state,
+            try_restore_supplied_topology,
+            set_as_primary,
+            set_reverting_topology,
             settings_iface,
             stop_token
           );
         },
         scheduler_option
       );
+      if (DD_DATA.immediate_revert_active && !DD_DATA.sm_instance->isScheduled()) {
+        DD_DATA.immediate_revert_active = false;
+      }
+    }
+
+    /**
+     * @brief Perform one synchronous bounded revert attempt when recovery state is pending.
+     * @note The caller must hold `DD_DATA.mutex`.
+     * @param schedule_on_failure When true, ensure background retries remain scheduled if recovery is still pending.
+     */
+    void flush_pending_revert_unlocked(const bool schedule_on_failure) {
+      if (!DD_DATA.sm_instance) {
+        return;
+      }
+      const bool has_pending_restores = DD_DATA.persistence_watch && DD_DATA.persistence_watch->has_pending_restores();
+      const bool has_recovery = DD_DATA.secondary_recovery_state && DD_DATA.secondary_recovery_state->has_recovery();
+      if (!has_pending_restores && !has_recovery) {
+        return;
+      }
+
+      const auto persistence_watch {DD_DATA.persistence_watch};
+      const auto recovery_state {DD_DATA.secondary_recovery_state};
+      const auto apply_virtual_mode {DD_DATA.apply_virtual_mode};
+      const auto apply_virtual_resolution {DD_DATA.apply_virtual_resolution};
+      const auto enumerate_virtual_modes {DD_DATA.enumerate_virtual_modes};
+      const auto get_virtual_hdr_state {DD_DATA.get_virtual_hdr_state};
+      const auto set_virtual_hdr_state {DD_DATA.set_virtual_hdr_state};
+      const auto try_restore_supplied_topology {DD_DATA.try_restore_supplied_topology};
+      const auto set_as_primary {DD_DATA.set_as_primary};
+      const auto set_reverting_topology {DD_DATA.set_reverting_topology};
+
+      bool completed = false;
+      DD_DATA.sm_instance->execute([&](auto &settings_iface, auto &stop_token) {
+        StringSet fresh_tried;
+        SchedulerStopToken local_stop {[] {}};
+        try_revert_settings(
+          false,
+          fresh_tried,
+          persistence_watch,
+          recovery_state,
+          std::nullopt,
+          std::nullopt,
+          std::nullopt,
+          apply_virtual_mode,
+          apply_virtual_resolution,
+          enumerate_virtual_modes,
+          get_virtual_hdr_state,
+          set_virtual_hdr_state,
+          try_restore_supplied_topology,
+          set_as_primary,
+          set_reverting_topology,
+          settings_iface,
+          local_stop
+        );
+        completed = local_stop.stopRequested();
+        if (completed) {
+          stop_token.requestStop();
+        }
+      });
+
+      if (completed) {
+        DD_DATA.immediate_revert_active = false;
+        return;
+      }
+      if (schedule_on_failure && !DD_DATA.sm_instance->isScheduled()) {
+        revert_configuration_unlocked(revert_option_e::try_indefinitely, std::nullopt, std::nullopt, SchedulerOptions::Execution::ScheduledOnly);
+      }
     }
   }  // namespace
 
@@ -1720,6 +2347,7 @@ namespace display_device {
     revert_configuration_unlocked(revert_option_e::try_once);
     DD_DATA.config_revert_delay = video_config.dd.config_revert_delay;
     DD_DATA.virtual_resolution_file = persistence_filepath.parent_path() / "virtual_display_resolutions.json";
+    DD_DATA.secondary_recovery_state->set_file(persistence_filepath.parent_path() / "secondary_display_recovery.json", true);
     DD_DATA.sm_instance = nullptr;
 
     // If we fail to create settings manager, this means platform is not supported, and
@@ -1753,12 +2381,17 @@ namespace display_device {
         }
 
         DD_DATA.sm_instance = nullptr;
+        DD_DATA.immediate_revert_active = false;
         DD_DATA.apply_virtual_resolution = {};
         DD_DATA.apply_virtual_mode = {};
         DD_DATA.enumerate_virtual_modes = {};
         DD_DATA.set_pending_single_display_mode = {};
         DD_DATA.get_virtual_hdr_state = {};
         DD_DATA.set_virtual_hdr_state = {};
+        DD_DATA.get_current_topology = {};
+        DD_DATA.try_restore_supplied_topology = {};
+        DD_DATA.set_as_primary = {};
+        DD_DATA.set_reverting_topology = {};
 #ifdef __APPLE__
         platf::macos::virtual_display::disable();
 #endif
@@ -1866,8 +2499,27 @@ namespace display_device {
     revert_configuration_unlocked(revert_option_e::try_indefinitely_with_delay);
   }
 
+  void flush_pending_revert() {
+    if (stream_display_claimed()) {
+      return;
+    }
+    std::lock_guard lock {DD_DATA.mutex};
+    if (stream_display_claimed()) {
+      return;
+    }
+    flush_pending_revert_unlocked(true);
+  }
+
+  bool has_secondary_recovery() {
+    return DD_DATA.secondary_recovery_state && DD_DATA.secondary_recovery_state->has_recovery();
+  }
+
   bool reset_persistence() {
     std::lock_guard lock {DD_DATA.mutex};
+    DD_DATA.immediate_revert_active = false;
+    if (DD_DATA.secondary_recovery_state) {
+      DD_DATA.secondary_recovery_state->clear();
+    }
     if (!DD_DATA.sm_instance) {
       // Platform is not supported, assume success.
       return true;
@@ -1956,7 +2608,7 @@ namespace display_device {
     return devices;
   }
 
-  stream_display_t select_stream_display(stream_mode_e mode, const EnumeratedDeviceList &devices, std::string_view configured_output, const StringSet &virtual_targets) {
+  stream_display_t select_stream_display(stream_mode_e mode, const EnumeratedDeviceList &devices, std::string_view configured_output, const StringSet &virtual_targets, bool has_secondary_recovery) {
     const auto active = [](const auto &device) {
       return device.m_info && !device.m_device_id.empty() && !device.m_display_name.empty();
     };
@@ -1978,6 +2630,28 @@ namespace display_device {
 
     if (primary == devices.end()) {
       return {.reason = "secondary_display_unavailable"};
+    }
+
+    if (mode == stream_mode_e::secondary) {
+      const auto active_count = std::ranges::count_if(devices, [](const auto &device) {
+        return device.m_info.has_value();
+      });
+      if (active_count == 1) {
+        const bool is_virtual_primary = virtual_targets.contains(primary->m_device_id);
+        const bool matches_configured = !configured_output.empty() && primary->m_device_id == configured_output;
+        const bool is_sole_virtual = virtual_targets.size() == 1 && is_virtual_primary;
+        if ((matches_configured && (is_virtual_primary || has_secondary_recovery)) || is_sole_virtual) {
+          const bool has_inactive_non_virtual = std::ranges::any_of(devices, [&](const auto &device) {
+            return !device.m_device_id.empty() &&
+                   !device.m_info &&
+                   device.m_device_id != primary->m_device_id &&
+                   !virtual_targets.contains(device.m_device_id);
+          });
+          if (has_secondary_recovery || has_inactive_non_virtual) {
+            return {primary->m_device_id, primary->m_display_name, {}, false, is_virtual_primary, valid_resolution(*primary), true};
+          }
+        }
+      }
     }
 
     const auto eligible = [&](const auto &device) {
@@ -2688,18 +3362,14 @@ namespace display_device {
       return {.ok = false, .http_status = 409, .error = "stream_active"};
     }
 
-    // Complete any delayed stream revert before applying a manual desktop UI change so it cannot
-    // run later and undo the user's explicit toggle.
-    if (!stream_active && DD_DATA.sm_instance && DD_DATA.persistence_watch && DD_DATA.persistence_watch->has_pending_restores()) {
-      const auto persistence_watch = DD_DATA.persistence_watch;
-      DD_DATA.sm_instance->execute([&persistence_watch](auto &settings_iface, auto &stop_token) {
-        if (settings_iface.revertSettings() == SettingsManagerInterface::RevertResult::Ok && !persistence_watch->has_pending_restores()) {
-          stop_token.requestStop();
-        }
-      });
+    // Complete any delayed stream revert or pending secondary recovery before applying a manual
+    // desktop UI change so it cannot run later and undo the user's explicit toggle.
+    if (!stream_active) {
+      flush_pending_revert_unlocked(false);
     }
 
-    const bool pending_restores = DD_DATA.persistence_watch && DD_DATA.persistence_watch->has_pending_restores();
+    const bool pending_restores = (DD_DATA.persistence_watch && DD_DATA.persistence_watch->has_pending_restores()) ||
+                                  (DD_DATA.secondary_recovery_state && DD_DATA.secondary_recovery_state->has_recovery());
     if (!stream_active && pending_restores) {
       return {.ok = false, .http_status = 400, .error = "display_revert_pending"};
     }
@@ -2825,6 +3495,9 @@ namespace display_device {
     const stream_display_t &target,
     std::optional<stream_request_mode_t> requested_mode
   ) {
+    if (mode == stream_mode_e::primary) {
+      flush_pending_revert();
+    }
     if (target.device_id.empty() || explicit_capture_claimed.exchange(true)) {
       return {};
     }
@@ -2924,7 +3597,18 @@ namespace display_device {
     }
     const auto applied = DD_DATA.sm_instance->execute([&](auto &settings_iface, auto &stop_token) {
       const auto before = settings_iface.enumAvailableDevices();
-      const auto current = select_stream_display(mode, before, target.device_id);
+      StringSet check_virtual_targets;
+      if (target.is_mttvdd) {
+        check_virtual_targets.insert(target.device_id);
+      }
+#ifdef _WIN32
+      if (mode == stream_mode_e::secondary) {
+        const auto detected = enumerate_mttvdd_targets();
+        check_virtual_targets.insert(detected.begin(), detected.end());
+      }
+#endif
+      const bool has_existing_recovery = DD_DATA.secondary_recovery_state && DD_DATA.secondary_recovery_state->has_recovery();
+      const auto current = select_stream_display(mode, before, target.device_id, check_virtual_targets, has_existing_recovery);
       if (!current.reason.empty()) {
         return false;
       }
@@ -2983,6 +3667,65 @@ namespace display_device {
       stop_token.requestStop();
       claim->restore_layout = true;
 
+      if (mode == stream_mode_e::secondary && current.already_sole) {
+        // Never overwrite an existing recovery snapshot with [[V]]; if none exists on disk yet,
+        // synthesize one from inactive non-virtual display(s) so exiting restores the physical monitor.
+        if (DD_DATA.secondary_recovery_state && !DD_DATA.secondary_recovery_state->has_recovery()) {
+          if (auto synthesized = synthesize_secondary_recovery(before, target.device_id, check_virtual_targets)) {
+            BOOST_LOG(info) << "Synthesized secondary display recovery snapshot for already-sole virtual display "
+                            << target.device_id << " -> primary " << synthesized->original_primary_device_id << '.';
+            DD_DATA.secondary_recovery_state->store(std::move(*synthesized));
+          }
+        }
+        if (auto_match_virtual) {
+          std::optional<virtual_display_mode_t> live_current;
+          const auto chosen = resolve_requested_virtual_mode(target.device_id, *requested_mode, live_current);
+          const auto previous_mode = live_current.or_else([&] {
+            return active_mode(before, target.device_id);
+          });
+          if (chosen && (!previous_mode || !virtual_display_modes_match(*chosen, *previous_mode))) {
+            const Resolution target_res {chosen->width, chosen->height};
+            const auto target_fps = chosen->refresh_rate > 1 ? std::optional {chosen->refresh_rate} : std::nullopt;
+            if (apply_direct_virtual_mode(settings_iface, config, target.device_id, target_res, target_fps) && previous_mode) {
+              claim->restore_windows_virtual_display_mode = make_windows_restore(target.device_id, *previous_mode);
+            }
+          }
+        }
+        if (requested_hdr) {
+          const auto previous_hdr = (DD_DATA.get_virtual_hdr_state ? DD_DATA.get_virtual_hdr_state(target.device_id) : std::nullopt).or_else([&] {
+            return active_hdr_state(before, target.device_id);
+          });
+          apply_virtual_hdr_for_stream(target.device_id, *requested_hdr, previous_hdr, claim->restore_windows_virtual_display_hdr);
+        }
+        return true;
+      }
+
+      bool created_recovery_snapshot = false;
+      std::string saved_original_primary_id;
+      if (mode == stream_mode_e::secondary && DD_DATA.secondary_recovery_state && !DD_DATA.secondary_recovery_state->has_recovery()) {
+        const auto primary_it = std::ranges::find_if(before, [](const auto &device) {
+          return device.m_info && !device.m_device_id.empty() && device.m_info->m_primary;
+        });
+        if (primary_it != before.end()) {
+          topology_groups_t original_topology;
+          if (DD_DATA.get_current_topology) {
+            original_topology = DD_DATA.get_current_topology();
+          }
+          if (original_topology.empty()) {
+            original_topology = build_topology_from_devices(before);
+          }
+          if (!original_topology.empty()) {
+            saved_original_primary_id = primary_it->m_device_id;
+            DD_DATA.secondary_recovery_state->store(secondary_display_recovery_t {
+              .original_topology = std::move(original_topology),
+              .original_primary_device_id = saved_original_primary_id,
+              .virtual_device_id = target.device_id,
+            });
+            created_recovery_snapshot = true;
+          }
+        }
+      }
+
       std::optional<HdrState> previous_hdr;
       if (requested_hdr && !current.needs_activation) {
         previous_hdr = (DD_DATA.get_virtual_hdr_state ? DD_DATA.get_virtual_hdr_state(target.device_id) : std::nullopt).or_else([&] {
@@ -3035,6 +3778,10 @@ namespace display_device {
           clear_hint_guard.active = true;
         }
         if (settings_iface.applySettings(config) != SettingsManagerInterface::ApplyResult::Ok) {
+          if (created_recovery_snapshot && DD_DATA.secondary_recovery_state &&
+              is_device_active_and_primary(settings_iface.enumAvailableDevices(), saved_original_primary_id)) {
+            DD_DATA.secondary_recovery_state->clear();
+          }
           return false;
         }
       }
@@ -3219,6 +3966,11 @@ namespace display_device {
     DD_DATA.set_pending_single_display_mode = {};
     DD_DATA.get_virtual_hdr_state = {};
     DD_DATA.set_virtual_hdr_state = {};
+    DD_DATA.get_current_topology = {};
+    DD_DATA.try_restore_supplied_topology = {};
+    DD_DATA.set_as_primary = {};
+    DD_DATA.set_reverting_topology = {};
+    DD_DATA.immediate_revert_active = false;
     if (!manager || !DD_DATA.persistence_watch) {
       return;
     }
@@ -3246,6 +3998,24 @@ namespace display_device {
     DD_DATA.set_virtual_hdr_state = std::move(set_virtual_hdr_state);
   }
 
+  void test_set_revert_hooks(
+    std::function<bool(const std::vector<std::vector<std::string>> &)> try_restore_supplied_topology,
+    std::function<bool(const std::string &)> set_as_primary
+  ) {
+    std::lock_guard lock {DD_DATA.mutex};
+    DD_DATA.try_restore_supplied_topology = std::move(try_restore_supplied_topology);
+    DD_DATA.set_as_primary = std::move(set_as_primary);
+  }
+
+  void test_set_secondary_recovery_file(const std::filesystem::path &recovery_file) {
+    std::lock_guard lock {DD_DATA.mutex};
+    DD_DATA.secondary_recovery_state->set_file(recovery_file, true);
+  }
+
+  bool test_has_secondary_recovery() {
+    return has_secondary_recovery();
+  }
+
   void test_set_retry_interval(const std::chrono::milliseconds interval) {
     std::lock_guard lock {DD_DATA.mutex};
     DD_DATA.test_retry_interval = interval;
@@ -3263,6 +4033,8 @@ namespace display_device {
     }
     DD_DATA.sm_instance.reset();
     DD_DATA.persistence_watch.reset();
+    DD_DATA.secondary_recovery_state->set_file({}, false);
+    DD_DATA.immediate_revert_active = false;
     DD_DATA.virtual_resolution_file.clear();
     DD_DATA.virtual_resolution.reset();
     DD_DATA.apply_virtual_resolution = {};
@@ -3271,6 +4043,10 @@ namespace display_device {
     DD_DATA.set_pending_single_display_mode = {};
     DD_DATA.get_virtual_hdr_state = {};
     DD_DATA.set_virtual_hdr_state = {};
+    DD_DATA.get_current_topology = {};
+    DD_DATA.try_restore_supplied_topology = {};
+    DD_DATA.set_as_primary = {};
+    DD_DATA.set_reverting_topology = {};
     DD_DATA.test_retry_interval.reset();
   }
 #endif

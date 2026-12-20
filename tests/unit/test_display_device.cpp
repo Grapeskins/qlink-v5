@@ -644,6 +644,14 @@ namespace {
     [[nodiscard]] RevertResult revertSettings() override {
       std::lock_guard lock {mutex};
       ++revert_calls;
+      if (transient_revert_failures > 0) {
+        --transient_revert_failures;
+        return RevertResult::SwitchingTopologyFailed;
+      }
+      if (drop_state_only_on_revert) {
+        pending_saved = !persistence->clear();
+        return RevertResult::Ok;
+      }
       if (keep_pending) {
         pending_saved = persistence->store({1});
         return RevertResult::Ok;
@@ -670,6 +678,22 @@ namespace {
       hdr_restored = !pending_saved;
       restored.notify_all();
       return RevertResult::Ok;
+    }
+
+    /** @brief Configure how many upcoming revertSettings() calls return SwitchingTopologyFailed.
+     * @param count Number of transient failures to simulate.
+     */
+    void set_transient_revert_failures(const int count) {
+      std::lock_guard lock {mutex};
+      transient_revert_failures = count;
+    }
+
+    /** @brief Simulate libdisplaydevice clearing its state while leaving the current topology untouched.
+     * @param drop True to clear persistence and return Ok without restoring `saved_layout`.
+     */
+    void set_drop_state_only_on_revert(const bool drop) {
+      std::lock_guard lock {mutex};
+      drop_state_only_on_revert = drop;
     }
 
     [[nodiscard]] bool resetPersistence() override {
@@ -757,6 +781,8 @@ namespace {
     bool hdr_restored {false};  ///< True when redocking cleared the pending record.
     bool reject_resolution {false};  ///< Reject resolution changes while still accepting layout preparation.
     bool reset_virtual_resolution_on_revert {false};  ///< Simulate Windows dropping an active virtual display to 1366x768 on topology restore.
+    int transient_revert_failures {0};  ///< Number of upcoming revert calls that return SwitchingTopologyFailed.
+    bool drop_state_only_on_revert {false};  ///< Simulate libdisplaydevice clearing persistence without restoring the physical primary.
     std::optional<rational_t> reverted_virtual_refresh_rate;  ///< Optional refresh rate override applied when topology restore completes.
     mutable std::mutex mutex;  ///< Guards the device list and revert bookkeeping.
   };
@@ -1979,4 +2005,220 @@ TEST(DisplayStreamMode, MttvddHdrAutoMatchRestoreAndBestEffortFallback) {
     EXPECT_TRUE(hdr_changes.empty());
     EXPECT_EQ(hdr_state, hdr_state_e::Enabled);
   }
+}
+
+TEST(DisplayDeviceRevert, TransientSwitchingTopologyFailedKeepsRetryingWithUnchangedDevices) {
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_retry_interval(20ms);
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  manager->set_devices({active_display("panel", true, 0), active_display("virtual", false, 1920)});
+  manager->set_keep_pending(false);
+  manager->set_transient_revert_failures(2);
+  auto *manager_ptr {manager.get()};
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  display_device::revert_configuration();
+
+  // First attempt failed transiently; retry loop must NOT wedge on unchanged device list.
+  EXPECT_TRUE(display_device::test_revert_retry_is_scheduled());
+  EXPECT_EQ(manager_ptr->progress().revert_calls, 1);
+  ASSERT_TRUE(manager_ptr->wait_for_hdr_restore(2s));
+  EXPECT_GE(manager_ptr->progress().revert_calls, 3);
+  EXPECT_TRUE(wait_until_revert_stops());
+}
+
+TEST(DisplayDeviceRevert, SecondaryRecoverySurvivesTransientlyMissingPrimaryAndRestoresWhenReturned) {
+  using enum display_device::stream_mode_e;
+  const auto recovery_file = std::filesystem::current_path() / std::format("secondary-recovery-a2-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  auto cleanup = util::fail_guard([&] {
+    std::error_code error;
+    std::filesystem::remove(recovery_file, error);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_retry_interval(20ms);
+  display_device::test_set_secondary_recovery_file(recovery_file);
+
+  const display_device::EnumeratedDeviceList initial {active_display("phys", true, 0), active_display("virtual", false, 1920)};
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  manager_ptr->set_devices(initial);
+  manager_ptr->set_drop_state_only_on_revert(true);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  std::vector<std::vector<std::vector<std::string>>> restore_calls;
+  std::vector<std::string> primary_calls;
+  display_device::test_set_revert_hooks(
+    [&](const std::vector<std::vector<std::string>> &topology) {
+      restore_calls.push_back(topology);
+      // Restore both displays, intentionally leaving virtual as primary first to verify setAsPrimary promotion.
+      manager_ptr->set_devices({active_display("phys", false, 1920), active_display("virtual", true, 0)});
+      return true;
+    },
+    [&](const std::string &device_id) {
+      primary_calls.push_back(device_id);
+      manager_ptr->set_devices({active_display("phys", true, 0), active_display("virtual", false, 1920)});
+      return true;
+    }
+  );
+
+  const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+  auto claim = display_device::prepare_stream_display(secondary, target);
+  ASSERT_TRUE(claim);
+  ASSERT_TRUE(std::filesystem::is_regular_file(recovery_file));
+  EXPECT_TRUE(display_device::test_has_secondary_recovery());
+
+  // Simulate physical monitor transiently dropping out during exit (only virtual enumerated).
+  manager_ptr->set_devices({active_display("virtual", true, 0)});
+  claim.reset();
+
+  // Recovery file MUST remain intact while phys is missing, waiting for device change.
+  EXPECT_TRUE(display_device::test_has_secondary_recovery());
+  EXPECT_TRUE(std::filesystem::is_regular_file(recovery_file));
+  EXPECT_TRUE(display_device::test_revert_retry_is_scheduled());
+  const auto calls_while_missing = manager_ptr->progress().revert_calls;
+  std::this_thread::sleep_for(60ms);
+  EXPECT_EQ(manager_ptr->progress().revert_calls, calls_while_missing);
+
+  // Physical monitor returns (still inactive). Recovery loop must restore topology, promote phys to primary, and clear file.
+  manager_ptr->set_devices({{.m_device_id = "phys", .m_friendly_name = "Physical"}, active_display("virtual", true, 0)});
+  ASSERT_TRUE(wait_until_revert_stops());
+  EXPECT_FALSE(display_device::test_has_secondary_recovery());
+  EXPECT_FALSE(std::filesystem::exists(recovery_file));
+  ASSERT_FALSE(restore_calls.empty());
+  EXPECT_EQ(restore_calls.front(), (std::vector<std::vector<std::string>> {{"phys"}, {"virtual"}}));
+  ASSERT_EQ(primary_calls, (std::vector<std::string> {"phys"}));
+  const auto final_devices = display_device::enumerate_devices();
+  EXPECT_TRUE(final_devices[0].m_info && final_devices[0].m_info->m_primary);
+}
+
+TEST(DisplayStreamMode, SecondaryModeBreaksAlreadySoleVirtualPrimaryDeadlockAndRestoresPhysical) {
+  using enum display_device::stream_mode_e;
+  const auto recovery_file = std::filesystem::current_path() / std::format("secondary-recovery-bugb-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  auto cleanup = util::fail_guard([&] {
+    std::error_code error;
+    std::filesystem::remove(recovery_file, error);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_secondary_recovery_file(recovery_file);
+
+  // MttVDD is stuck as sole active primary while the physical display is connected but inactive.
+  const display_device::EnumeratedDeviceList stuck {
+    {.m_device_id = "phys", .m_friendly_name = "Physical", .m_is_internal = true},
+    active_display("virtual", true, 0),
+  };
+  const auto selection = display_device::select_stream_display(secondary, stuck, "", {"virtual"});
+  ASSERT_TRUE(selection.reason.empty());
+  EXPECT_EQ(selection.device_id, "virtual");
+  EXPECT_TRUE(selection.already_sole);
+  EXPECT_TRUE(selection.is_mttvdd);
+
+  // Physical sole primary with an inactive unrelated display must NOT trigger already_sole without recovery.
+  const display_device::EnumeratedDeviceList phys_sole {
+    active_display("phys", true, 0),
+    {.m_device_id = "other", .m_friendly_name = "Other"},
+  };
+  EXPECT_EQ(display_device::select_stream_display(secondary, phys_sole, "phys").reason, "secondary_display_unavailable");
+
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  manager_ptr->set_devices(stuck);
+  manager_ptr->set_drop_state_only_on_revert(true);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  bool restored_topology = false;
+  display_device::test_set_revert_hooks(
+    [&](const std::vector<std::vector<std::string>> &topology) {
+      EXPECT_EQ(topology, (std::vector<std::vector<std::string>> {{"phys"}}));
+      manager_ptr->set_devices({active_display("phys", true, 0), {.m_device_id = "virtual", .m_friendly_name = "Virtual"}});
+      restored_topology = true;
+      return true;
+    },
+    {}
+  );
+
+  auto claim = display_device::prepare_stream_display(secondary, selection);
+  ASSERT_TRUE(claim);
+  EXPECT_TRUE(display_device::test_has_secondary_recovery());
+  EXPECT_TRUE(std::filesystem::is_regular_file(recovery_file));
+  // Must NOT overwrite display_device.state via applySettings(EnsureOnlyDisplay) when already sole.
+  EXPECT_EQ(manager_ptr->resolution_apply_count(), 0);
+
+  claim.reset();
+  EXPECT_TRUE(restored_topology);
+  EXPECT_FALSE(display_device::test_has_secondary_recovery());
+  EXPECT_FALSE(std::filesystem::exists(recovery_file));
+  const auto restored = display_device::enumerate_devices();
+  EXPECT_TRUE(restored[0].m_info && restored[0].m_info->m_primary);
+}
+
+TEST(DisplayDeviceRevert, FlushPendingRevertRestoresPhysicalPrimaryBeforePrimaryStream) {
+  using enum display_device::stream_mode_e;
+  const auto recovery_file = std::filesystem::current_path() / std::format("secondary-recovery-flush-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  auto cleanup = util::fail_guard([&] {
+    std::error_code error;
+    std::filesystem::remove(recovery_file, error);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+
+  // Pre-seed a recovery file simulating a previous crashed/wedged secondary session.
+  {
+    std::ofstream out {recovery_file, std::ios::binary | std::ios::trunc};
+    out << R"({"original_topology":[["phys"],["virtual"]],"original_primary_device_id":"phys","virtual_device_id":"virtual"})" << '\n';
+  }
+
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  manager_ptr->set_devices({{.m_device_id = "phys", .m_friendly_name = "Physical"}, active_display("virtual", true, 0)});
+  manager_ptr->set_drop_state_only_on_revert(true);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+  display_device::test_set_secondary_recovery_file(recovery_file);
+  ASSERT_TRUE(display_device::test_has_secondary_recovery());
+
+  display_device::test_set_revert_hooks(
+    [&](const std::vector<std::vector<std::string>> &) {
+      manager_ptr->set_devices({active_display("phys", true, 0), active_display("virtual", false, 1920)});
+      return true;
+    },
+    {}
+  );
+
+  // prepare_stream_display(primary) triggers flush_pending_revert() before claiming capture.
+  const display_device::stream_display_t initial_primary {.device_id = "virtual", .display_name = "virtual"};
+  auto claim = display_device::prepare_stream_display(primary, initial_primary);
+  ASSERT_TRUE(claim);
+  EXPECT_FALSE(display_device::test_has_secondary_recovery());
+  EXPECT_FALSE(std::filesystem::exists(recovery_file));
+  const auto devices = display_device::enumerate_devices();
+  EXPECT_EQ(display_device::select_stream_display(primary, devices, "").device_id, "phys");
+  claim.reset();
+}
+
+TEST(DisplayDeviceRevert, DelayedRevertDoesNotDowngradeActiveImmediateRevert) {
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_retry_interval(30ms);
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  manager_ptr->set_devices({active_display("panel", true, 0), active_display("virtual", false, 1920)});
+  manager_ptr->set_keep_pending(false);
+  manager_ptr->set_transient_revert_failures(1);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  const auto target = display_device::select_stream_display(display_device::stream_mode_e::secondary, manager_ptr->enumAvailableDevices(), "", {"virtual"});
+  auto claim = display_device::prepare_stream_display(display_device::stream_mode_e::secondary, target);
+  ASSERT_TRUE(claim);
+  // Claim release triggers an immediate revert; the first call fails transiently so it remains scheduled.
+  claim.reset();
+  ASSERT_TRUE(display_device::test_revert_retry_is_scheduled());
+  EXPECT_EQ(manager_ptr->progress().revert_calls, 1);
+
+  // Calling revert_configuration() (delayed path) must NOT replace/downgrade the active immediate revert.
+  display_device::revert_configuration();
+  ASSERT_TRUE(manager_ptr->wait_for_hdr_restore(2s));
+  EXPECT_TRUE(wait_until_revert_stops());
+  EXPECT_FALSE(display_device::test_has_secondary_recovery());
 }

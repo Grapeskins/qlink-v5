@@ -15,9 +15,12 @@ extern "C" {
 #include <array>
 #include <cctype>
 #include <format>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 // lib includes
 #include <boost/asio.hpp>
@@ -110,21 +113,70 @@ namespace rtsp_stream {
     }
 
     /**
+     * @brief Attach a launch session to this RTSP socket.
+     * @param next Launch session claimed by the accepted socket.
+     */
+    void set_session(std::shared_ptr<launch_session_t> next) {
+      std::lock_guard lock {session_mutex};
+      session = std::move(next);
+    }
+
+    /**
+     * @brief Obtain a thread-safe reference to the launch session attached to this socket.
+     * @return Session pointer, or nullptr if already released.
+     */
+    [[nodiscard]] std::shared_ptr<launch_session_t> peek_session() const {
+      std::lock_guard lock {session_mutex};
+      return session;
+    }
+
+    /**
+     * @brief Atomically detach and return the launch session attached to this socket.
+     * @return Detached session pointer, or nullptr if already released.
+     */
+    [[nodiscard]] std::shared_ptr<launch_session_t> take_session() {
+      std::lock_guard lock {session_mutex};
+      return std::exchange(session, nullptr);
+    }
+
+    /**
+     * @brief Release the launch session attached to this socket if it matches the optional ID.
+     * @param launch_session_id Optional session ID filter; `std::nullopt` releases unconditionally.
+     * @return True when a session reference was released.
+     */
+    bool release_session(const std::optional<uint32_t> launch_session_id = std::nullopt) {
+      std::lock_guard lock {session_mutex};
+      if (!session || (launch_session_id && session->id != *launch_session_id)) {
+        return false;
+      }
+      session.reset();
+      return true;
+    }
+
+    /**
      * @brief Queue an asynchronous read to begin the next message.
      */
     void read() {
-      if (begin == std::end(msg_buf) || (session->rtsp_cipher && begin + sizeof(encrypted_rtsp_header_t) >= std::end(msg_buf))) {
+      auto local_session = peek_session();
+      if (!local_session) {
+        boost::system::error_code ec;
+        sock.close(ec);
+        return;
+      }
+
+      if (begin == std::end(msg_buf) || (local_session->rtsp_cipher && begin + sizeof(encrypted_rtsp_header_t) >= std::end(msg_buf))) {
         BOOST_LOG(error) << "RTSP: read(): Exceeded maximum rtsp packet size: "sv << msg_buf.size();
 
-        respond(sock, *session, nullptr, 400, "BAD REQUEST", 0, {});
+        respond(sock, *local_session, nullptr, 400, "BAD REQUEST", 0, {});
 
         boost::system::error_code ec;
         sock.close(ec);
+        release_session();
 
         return;
       }
 
-      if (session->rtsp_cipher) {
+      if (local_session->rtsp_cipher) {
         // For encrypted RTSP, we will read the the entire header first
         boost::asio::async_read(sock, boost::asio::buffer(begin, sizeof(encrypted_rtsp_header_t)), boost::bind(&socket_t::handle_read_encrypted_header, shared_from_this(), boost::asio::placeholders::error, boost::asio::placeholders::bytes_transferred));
       } else {
@@ -150,18 +202,24 @@ namespace rtsp_stream {
       BOOST_LOG(debug) << "handle_read_encrypted_header(): Handle read of size: "sv << bytes << " bytes"sv;
 
       auto sock_close = util::fail_guard([&socket]() {
-        boost::system::error_code ec;
-        socket->sock.close(ec);
+        boost::system::error_code close_ec;
+        socket->sock.close(close_ec);
+        socket->release_session();
 
-        if (ec) {
-          BOOST_LOG(error) << "RTSP: handle_read_encrypted_header(): Couldn't close tcp socket: "sv << ec.message();
+        if (close_ec) {
+          BOOST_LOG(error) << "RTSP: handle_read_encrypted_header(): Couldn't close tcp socket: "sv << close_ec.message();
         }
       });
+
+      auto local_session = socket->peek_session();
+      if (!local_session) {
+        return;
+      }
 
       if (ec || bytes < sizeof(encrypted_rtsp_header_t)) {
         BOOST_LOG(error) << "RTSP: handle_read_encrypted_header(): Couldn't read from tcp socket: "sv << ec.message();
 
-        respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
+        respond(socket->sock, *local_session, nullptr, 400, "BAD REQUEST", 0, {});
         return;
       }
 
@@ -169,7 +227,7 @@ namespace rtsp_stream {
       if (!header->is_encrypted()) {
         BOOST_LOG(error) << "RTSP: handle_read_encrypted_header(): Rejecting unencrypted RTSP message"sv;
 
-        respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
+        respond(socket->sock, *local_session, nullptr, 400, "BAD REQUEST", 0, {});
         return;
       }
 
@@ -179,7 +237,7 @@ namespace rtsp_stream {
       if (socket->begin + sizeof(*header) + payload_length >= std::end(socket->msg_buf)) {
         BOOST_LOG(error) << "RTSP: handle_read_encrypted_header(): Exceeded maximum rtsp packet size: "sv << socket->msg_buf.size();
 
-        respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
+        respond(socket->sock, *local_session, nullptr, 400, "BAD REQUEST", 0, {});
         return;
       }
 
@@ -199,13 +257,19 @@ namespace rtsp_stream {
       BOOST_LOG(debug) << "handle_read_encrypted(): Handle read of size: "sv << bytes << " bytes"sv;
 
       auto sock_close = util::fail_guard([&socket]() {
-        boost::system::error_code ec;
-        socket->sock.close(ec);
+        boost::system::error_code close_ec;
+        socket->sock.close(close_ec);
+        socket->release_session();
 
-        if (ec) {
-          BOOST_LOG(error) << "RTSP: handle_read_encrypted_message(): Couldn't close tcp socket: "sv << ec.message();
+        if (close_ec) {
+          BOOST_LOG(error) << "RTSP: handle_read_encrypted_message(): Couldn't close tcp socket: "sv << close_ec.message();
         }
       });
+
+      auto local_session = socket->peek_session();
+      if (!local_session || !local_session->rtsp_cipher) {
+        return;
+      }
 
       auto header = (encrypted_rtsp_header_t *) socket->begin;
       auto payload_length = header->payload_length();
@@ -214,7 +278,7 @@ namespace rtsp_stream {
       if (ec || bytes < payload_length) {
         BOOST_LOG(error) << "RTSP: handle_read_encrypted(): Couldn't read from tcp socket: "sv << ec.message();
 
-        respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
+        respond(socket->sock, *local_session, nullptr, 400, "BAD REQUEST", 0, {});
         return;
       }
 
@@ -232,10 +296,10 @@ namespace rtsp_stream {
       iv[11] = 'R';  // RTSP
 
       std::vector<uint8_t> plaintext;
-      if (socket->session->rtsp_cipher->decrypt(std::string_view {(const char *) header->tag.data(), sizeof(header->tag) + bytes}, plaintext, &iv)) {
+      if (local_session->rtsp_cipher->decrypt(std::string_view {(const char *) header->tag.data(), sizeof(header->tag) + bytes}, plaintext, &iv)) {
         BOOST_LOG(error) << "Failed to verify RTSP message tag"sv;
 
-        respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
+        respond(socket->sock, *local_session, nullptr, 400, "BAD REQUEST", 0, {});
         return;
       }
 
@@ -243,7 +307,7 @@ namespace rtsp_stream {
       if (auto status = parseRtspMessage(req.get(), (char *) plaintext.data(), (int) plaintext.size())) {
         BOOST_LOG(error) << "Malformed RTSP message: ["sv << status << ']';
 
-        respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
+        respond(socket->sock, *local_session, nullptr, 400, "BAD REQUEST", 0, {});
         return;
       }
 
@@ -258,13 +322,21 @@ namespace rtsp_stream {
      * @brief Queue an asynchronous read of the payload portion of a plaintext message.
      */
     void read_plaintext_payload() {
+      auto local_session = peek_session();
+      if (!local_session) {
+        boost::system::error_code ec;
+        sock.close(ec);
+        return;
+      }
+
       if (begin == std::end(msg_buf)) {
         BOOST_LOG(error) << "RTSP: read_plaintext_payload(): Exceeded maximum rtsp packet size: "sv << msg_buf.size();
 
-        respond(sock, *session, nullptr, 400, "BAD REQUEST", 0, {});
+        respond(sock, *local_session, nullptr, 400, "BAD REQUEST", 0, {});
 
         boost::system::error_code ec;
         sock.close(ec);
+        release_session();
 
         return;
       }
@@ -290,13 +362,19 @@ namespace rtsp_stream {
       BOOST_LOG(debug) << "handle_plaintext_payload(): Handle read of size: "sv << bytes << " bytes"sv;
 
       auto sock_close = util::fail_guard([&socket]() {
-        boost::system::error_code ec;
-        socket->sock.close(ec);
+        boost::system::error_code close_ec;
+        socket->sock.close(close_ec);
+        socket->release_session();
 
-        if (ec) {
-          BOOST_LOG(error) << "RTSP: handle_plaintext_payload(): Couldn't close tcp socket: "sv << ec.message();
+        if (close_ec) {
+          BOOST_LOG(error) << "RTSP: handle_plaintext_payload(): Couldn't close tcp socket: "sv << close_ec.message();
         }
       });
+
+      auto local_session = socket->peek_session();
+      if (!local_session) {
+        return;
+      }
 
       if (ec) {
         BOOST_LOG(error) << "RTSP: handle_plaintext_payload(): Couldn't read from tcp socket: "sv << ec.message();
@@ -309,7 +387,7 @@ namespace rtsp_stream {
       if (auto status = parseRtspMessage(req.get(), socket->msg_buf.data(), (int) (end - socket->msg_buf.data()))) {
         BOOST_LOG(error) << "Malformed RTSP message: ["sv << status << ']';
 
-        respond(socket->sock, *socket->session, nullptr, 400, "BAD REQUEST", 0, {});
+        respond(socket->sock, *local_session, nullptr, 400, "BAD REQUEST", 0, {});
         return;
       }
 
@@ -364,6 +442,7 @@ namespace rtsp_stream {
 
         boost::system::error_code close_error;
         socket->sock.close(close_error);
+        socket->release_session();
 
         if (close_error) {
           BOOST_LOG(error) << "RTSP: handle_read_plaintext(): Couldn't close tcp socket: "sv << close_error.message();
@@ -404,7 +483,13 @@ namespace rtsp_stream {
      * @param req Parsed RTSP request being handled.
      */
     void handle_data(msg_t &&req) {
-      handle_data_fn(sock, *session, std::move(req));
+      auto local_session = take_session();
+      if (!local_session) {
+        boost::system::error_code ec;
+        sock.close(ec);
+        return;
+      }
+      handle_data_fn(sock, *local_session, std::move(req));
     }
 
     std::function<void(tcp::socket &sock, launch_session_t &, msg_t &&)> handle_data_fn;  ///< Command dispatcher installed by the RTSP server.
@@ -416,6 +501,8 @@ namespace rtsp_stream {
     char *crlf;  ///< Pointer to the next CRLF delimiter while parsing the receive buffer.
     char *begin = msg_buf.data();  ///< Start of the unparsed data currently in `msg_buf`.
 
+  private:
+    mutable std::mutex session_mutex {};  ///< Guards `session` so teardown can release launch claims from any thread.
     std::shared_ptr<launch_session_t> session;  ///< Launch session claimed by this RTSP socket.
   };
 
@@ -489,6 +576,7 @@ namespace rtsp_stream {
 
       boost::system::error_code ec;
       sock.shutdown(boost::asio::socket_base::shutdown_type::shutdown_both, ec);
+      sock.close(ec);
     }
 
     /**
@@ -510,7 +598,8 @@ namespace rtsp_stream {
       auto launch_session {launch_event.view(0s)};
       if (launch_session) {
         // Associate the current RTSP session with this socket and start reading
-        socket->session = launch_session;
+        socket->set_session(launch_session);
+        track_socket(socket);
         socket->read();
       } else {
         // This can happen due to normal things like port scanning, so let's not make these visible by default
@@ -547,6 +636,7 @@ namespace rtsp_stream {
      * @param launch_session Streaming session information.
      */
     void session_raise(std::shared_ptr<launch_session_t> launch_session) {
+      std::lock_guard timer_lock {_timer_mutex};
       // If a launch event is still pending, don't overwrite it.
       if (launch_event.view(0s)) {
         return;
@@ -572,17 +662,21 @@ namespace rtsp_stream {
      * @param launch_session_id The ID of the session to clear.
      */
     void session_clear(uint32_t launch_session_id) {
-      // We currently only support a single pending RTSP session,
-      // so the ID should always match the one for that session.
-      auto launch_session = launch_event.view(0s);
-      if (launch_session) {
-        if (launch_session->id != launch_session_id) {
-          BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
-        } else {
-          raised_timer.cancel();
-          launch_event.pop();
+      {
+        std::lock_guard timer_lock {_timer_mutex};
+        // We currently only support a single pending RTSP session,
+        // so the ID should always match the one for that session.
+        auto launch_session = launch_event.view(0s);
+        if (launch_session) {
+          if (launch_session->id != launch_session_id) {
+            BOOST_LOG(error) << "Attempted to clear unexpected session: "sv << launch_session_id << " vs "sv << launch_session->id;
+          } else {
+            raised_timer.cancel();
+            launch_event.pop(0s);
+          }
         }
       }
+      close_active_sockets(launch_session_id);
     }
 
     /**
@@ -674,6 +768,11 @@ namespace rtsp_stream {
           i++;
         }
       }
+
+      if (all) {
+        clear_pending_launch();
+        close_active_sockets();
+      }
     }
 
     /**
@@ -764,13 +863,91 @@ namespace rtsp_stream {
     }
 
   private:
+    /**
+     * @brief Cancel the pending launch expiration timer and drop any unstarted launch event.
+     */
+    void clear_pending_launch() {
+      std::lock_guard timer_lock {_timer_mutex};
+      raised_timer.cancel();
+      auto discarded = launch_event.pop(0s);
+      if (discarded) {
+        BOOST_LOG(debug) << "Cleared pending RTSP launch session: "sv << discarded->unique_id;
+      }
+    }
+
+    /**
+     * @brief Record a socket holding a pending launch session so teardown can release it promptly.
+     * @param socket Accepted RTSP socket with an attached launch session.
+     */
+    void track_socket(const std::shared_ptr<socket_t> &socket) {
+      std::lock_guard lock {_sockets_mutex};
+      std::erase_if(_active_sockets, [](const auto &weak) {
+        return weak.expired();
+      });
+      _active_sockets.emplace_back(socket);
+    }
+
+    /**
+     * @brief Release launch session claims and close lingering RTSP sockets.
+     * @param launch_session_id Optional session ID filter; `std::nullopt` releases and closes all tracked sockets.
+     */
+    void close_active_sockets(const std::optional<uint32_t> launch_session_id = std::nullopt) {
+      std::vector<std::weak_ptr<socket_t>> sockets_to_close;
+      {
+        std::lock_guard lock {_sockets_mutex};
+        if (!launch_session_id) {
+          sockets_to_close = std::move(_active_sockets);
+          _active_sockets.clear();
+        } else {
+          for (auto it = _active_sockets.begin(); it != _active_sockets.end();) {
+            auto socket = it->lock();
+            if (!socket) {
+              it = _active_sockets.erase(it);
+              continue;
+            }
+            const auto current = socket->peek_session();
+            if (!current || current->id == *launch_session_id) {
+              sockets_to_close.push_back(*it);
+              it = _active_sockets.erase(it);
+            } else {
+              ++it;
+            }
+          }
+        }
+      }
+
+      const bool stopped = io_context.stopped();
+      for (const auto &weak : sockets_to_close) {
+        auto socket = weak.lock();
+        if (!socket) {
+          continue;
+        }
+        socket->release_session(launch_session_id);
+        if (stopped) {
+          boost::system::error_code ec;
+          socket->sock.close(ec);
+        } else {
+          boost::asio::post(io_context, [weak]() {
+            if (auto live = weak.lock()) {
+              boost::system::error_code ec;
+              live->sock.close(ec);
+            }
+          });
+        }
+      }
+    }
+
     std::unordered_map<std::string_view, cmd_func_t> _map_cmd_cb;
 
     sync_util::sync_t<std::set<std::shared_ptr<stream::session_t>>> _session_slots;
 
     boost::asio::io_context io_context;
     tcp::acceptor acceptor {io_context};
+    std::mutex _timer_mutex {};  ///< Synchronizes `raised_timer` and `launch_event` cancellation across threads.
     boost::asio::steady_timer raised_timer {io_context};
+
+    std::mutex _sockets_mutex {};  ///< Leaf mutex guarding `_active_sockets`.
+    std::vector<std::weak_ptr<socket_t>> _active_sockets;  ///< Accepted sockets that may hold a launch session reference.
 
     std::shared_ptr<socket_t> next_socket;
   };

@@ -2248,12 +2248,12 @@ namespace nvhttp {
      */
     display_device::stream_display_t mode_display([[maybe_unused]] stream_mode_e mode, [[maybe_unused]] const display_device::EnumeratedDeviceList &devices, [[maybe_unused]] const display_device::StringSet &virtual_targets) {
 #ifdef _WIN32
-      return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets);
+      return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets, display_device::has_secondary_recovery());
 #elif defined(__APPLE__)
       if (mode == stream_mode_e::secondary) {
         return {{}, {}, "unsupported_platform"};
       }
-      return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets);
+      return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets, display_device::has_secondary_recovery());
 #else
       return {{}, {}, "unsupported_platform"};
 #endif
@@ -2302,6 +2302,7 @@ namespace nvhttp {
       if (current || !requested_mode) {
         return stream_request_t {{}, {}, std::move(current), false};
       }
+      display_device::flush_pending_revert();
       const auto mode = *requested_mode;
       const auto virtual_targets = mode == stream_mode_e::primary ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
       auto devices = display_device::enumerate_stream_devices();
@@ -2380,6 +2381,9 @@ namespace nvhttp {
      */
     void stream_mode_list(const resp_https_t &response, bool clipboard_enabled) {
       const auto joining = rtsp_stream::current_capture_display().has_value();
+      if (!joining) {
+        display_device::flush_pending_revert();
+      }
       const auto virtual_targets = joining ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
       auto devices = joining ? display_device::EnumeratedDeviceList {} : display_device::enumerate_stream_devices();
 #ifdef __APPLE__
