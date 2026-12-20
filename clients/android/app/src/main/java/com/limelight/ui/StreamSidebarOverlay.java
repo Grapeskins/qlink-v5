@@ -6,6 +6,9 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -25,6 +28,7 @@ import com.limelight.binding.input.KeyboardShortcutStore;
 import com.limelight.nvstream.ManualVideoController;
 import com.limelight.nvstream.http.ManualVideoSettings;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.utils.UiHelper;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -101,12 +105,16 @@ public class StreamSidebarOverlay extends FrameLayout {
     private final LinearLayout railDesktopBtn;
 
     // Stream settings controls
+    private final boolean isTelevision;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final TvFocusHelper.NonTouchSeekBarCommitter bitrateCommitter;
     private final TextView statusNoticeView;
     private final LinearLayout manualVideoGroup;
     private final LinearLayout resolutionGridContainer;
     private final LinearLayout fpsRowContainer;
     private final TextView bitrateLabel;
     private final SeekBar bitrateSeekBar;
+    private final TextView touchModeHeader;
     private final LinearLayout touchModeRow;
     private final LinearLayout oscGroup;
     private final LinearLayout oscRow;
@@ -125,19 +133,21 @@ public class StreamSidebarOverlay extends FrameLayout {
     private boolean oscEnabled = false;
     private boolean statsEnabled = false;
     private boolean updatingSeekBar = false;
-    private boolean trackingBitrateSeekBar = false;
     private String lastErrorNoticeKey = null;
     private int navBottomInset = 0;
     private int imeBottomInset = 0;
 
     public StreamSidebarOverlay(Context context, KeyboardShortcutStore shortcutStore) {
         super(context);
+        this.isTelevision = UiHelper.isTelevision(context);
         setVisibility(GONE);
 
         // Full-screen transparent dismiss mask
         View dismissMask = new View(context);
         dismissMask.setBackgroundColor(0x01000000);
         dismissMask.setClickable(true);
+        dismissMask.setFocusable(false);
+        dismissMask.setFocusableInTouchMode(false);
         dismissMask.setOnClickListener(v -> dismiss());
         addView(dismissMask, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -146,6 +156,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         panelContainer = new LinearLayout(context);
         panelContainer.setOrientation(LinearLayout.HORIZONTAL);
         panelContainer.setClickable(true);
+        panelContainer.setFocusable(false);
+        panelContainer.setFocusableInTouchMode(false);
         panelContainer.setClipToOutline(true);
         FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
                 dp(420), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.END);
@@ -197,6 +209,7 @@ public class StreamSidebarOverlay extends FrameLayout {
         quickActionRow.setOrientation(LinearLayout.HORIZONTAL);
         quickActionRow.setGravity(Gravity.CENTER_VERTICAL);
         quickActionRow.setPadding(dp(16), dp(10), dp(16), dp(10));
+        TvFocusHelper.allowChildFocusOverflow(quickActionRow);
 
         TextView rotateButton = new TextView(context);
         rotateButton.setText(R.string.sl_sidebar_rotate_screen);
@@ -213,6 +226,11 @@ public class StreamSidebarOverlay extends FrameLayout {
                 callbacks.onRotateScreen();
             }
         });
+        TvFocusHelper.applyFocusRing(rotateButton, 10f);
+        TvFocusHelper.setFocusKey(rotateButton, "sidebar:rotate");
+        if (isTelevision) {
+            rotateButton.setVisibility(GONE);
+        }
         LinearLayout.LayoutParams rotateLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         rotateLp.rightMargin = dp(8);
@@ -238,6 +256,8 @@ public class StreamSidebarOverlay extends FrameLayout {
                 callbacks.onExitStream();
             }
         });
+        TvFocusHelper.applyFocusRing(exitButton, 10f);
+        TvFocusHelper.setFocusKey(exitButton, "sidebar:exit");
         quickActionRow.addView(exitButton, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -257,9 +277,11 @@ public class StreamSidebarOverlay extends FrameLayout {
 
         // Tab 0: Live Stream Settings
         streamScrollView = new ScrollView(context);
+        TvFocusHelper.allowChildFocusOverflow(streamScrollView);
         LinearLayout settingsBody = new LinearLayout(context);
         settingsBody.setOrientation(LinearLayout.VERTICAL);
         settingsBody.setPadding(dp(16), dp(12), dp(16), dp(24));
+        TvFocusHelper.allowChildFocusOverflow(settingsBody);
 
         int goldColor = SideLanternTheme.accentGold(context);
         statusNoticeView = new TextView(context);
@@ -278,19 +300,53 @@ public class StreamSidebarOverlay extends FrameLayout {
         manualVideoGroup = new LinearLayout(context);
         manualVideoGroup.setOrientation(LinearLayout.VERTICAL);
         manualVideoGroup.setVisibility(GONE);
+        TvFocusHelper.allowChildFocusOverflow(manualVideoGroup);
 
         manualVideoGroup.addView(makeSectionLabel(context.getString(R.string.sl_settings_resolution)));
         resolutionGridContainer = new LinearLayout(context);
         resolutionGridContainer.setOrientation(LinearLayout.VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(resolutionGridContainer);
         manualVideoGroup.addView(resolutionGridContainer);
 
         manualVideoGroup.addView(makeSectionLabel(context.getString(R.string.sl_settings_framerate)));
         fpsRowContainer = new LinearLayout(context);
         fpsRowContainer.setOrientation(LinearLayout.HORIZONTAL);
+        TvFocusHelper.allowChildFocusOverflow(fpsRowContainer);
         manualVideoGroup.addView(fpsRowContainer);
 
         bitrateLabel = makeSectionLabel(formatBitrateLabel(currentBitrateBudgetKbps));
         manualVideoGroup.addView(bitrateLabel);
+
+        bitrateCommitter = new TvFocusHelper.NonTouchSeekBarCommitter(
+                new TvFocusHelper.NonTouchSeekBarCommitter.Scheduler() {
+                    @Override
+                    public void schedule(Runnable action, long delayMs) {
+                        mainHandler.postDelayed(action, delayMs);
+                    }
+
+                    @Override
+                    public void cancel(Runnable action) {
+                        mainHandler.removeCallbacks(action);
+                    }
+                },
+                TvFocusHelper.BITRATE_DPAD_COMMIT_DEBOUNCE_MS,
+                new TvFocusHelper.NonTouchSeekBarCommitter.Listener() {
+                    @Override
+                    public void onInteractionStarted() {
+                        if (callbacks != null) {
+                            callbacks.onBitrateTouchStarted();
+                        }
+                    }
+
+                    @Override
+                    public void onCommitValue(int kbps) {
+                        currentBitrateBudgetKbps = kbps;
+                        bitrateLabel.setText(formatBitrateLabel(kbps));
+                        if (callbacks != null) {
+                            callbacks.onBitrateCommitted(kbps);
+                        }
+                    }
+                });
 
         bitrateSeekBar = new SeekBar(context);
         bitrateSeekBar.setMax(BITRATE_STEPS.length - 1);
@@ -298,6 +354,9 @@ public class StreamSidebarOverlay extends FrameLayout {
         ColorStateList accentTint = ColorStateList.valueOf(SideLanternTheme.accent(context));
         bitrateSeekBar.setProgressTintList(accentTint);
         bitrateSeekBar.setThumbTintList(accentTint);
+        bitrateSeekBar.setPadding(dp(12), dp(8), dp(12), dp(8));
+        TvFocusHelper.applyFocusRing(bitrateSeekBar, 8f);
+        TvFocusHelper.setFocusKey(bitrateSeekBar, "sidebar:bitrate");
         bitrateSeekBar.setOnTouchListener((v, event) -> {
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) {
@@ -317,29 +376,22 @@ public class StreamSidebarOverlay extends FrameLayout {
                 if (updatingSeekBar) return;
                 int kbps = BITRATE_STEPS[Math.max(0, Math.min(progress, BITRATE_STEPS.length - 1))];
                 bitrateLabel.setText(formatBitrateLabel(kbps));
+                bitrateCommitter.onProgressChanged(kbps, fromUser);
             }
 
             @Override
             public void onStartTrackingTouch(SeekBar seekBar) {
-                trackingBitrateSeekBar = true;
-                if (callbacks != null) {
-                    callbacks.onBitrateTouchStarted();
-                }
+                bitrateCommitter.onTouchStart();
             }
 
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
-                trackingBitrateSeekBar = false;
                 if (seekBar.getParent() != null) {
                     seekBar.getParent().requestDisallowInterceptTouchEvent(false);
                 }
                 int idx = Math.max(0, Math.min(seekBar.getProgress(), BITRATE_STEPS.length - 1));
                 int kbps = BITRATE_STEPS[idx];
-                currentBitrateBudgetKbps = kbps;
-                bitrateLabel.setText(formatBitrateLabel(kbps));
-                if (callbacks != null) {
-                    callbacks.onBitrateCommitted(kbps);
-                }
+                bitrateCommitter.onTouchStop(kbps);
             }
         });
         LinearLayout.LayoutParams seekLp = new LinearLayout.LayoutParams(
@@ -349,18 +401,26 @@ public class StreamSidebarOverlay extends FrameLayout {
 
         settingsBody.addView(manualVideoGroup);
 
-        // Touch Mode
-        settingsBody.addView(makeSectionLabel(context.getString(R.string.sl_settings_touch)));
+        // Touch Mode (hidden on TV)
+        touchModeHeader = makeSectionLabel(context.getString(R.string.sl_settings_touch));
+        settingsBody.addView(touchModeHeader);
         touchModeRow = new LinearLayout(context);
         touchModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        TvFocusHelper.allowChildFocusOverflow(touchModeRow);
         settingsBody.addView(touchModeRow);
+        if (isTelevision) {
+            touchModeHeader.setVisibility(GONE);
+            touchModeRow.setVisibility(GONE);
+        }
 
-        // On-Screen Controls (Touchpad mode only)
+        // On-Screen Controls (Touchpad mode only, hidden on TV)
         oscGroup = new LinearLayout(context);
         oscGroup.setOrientation(LinearLayout.VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(oscGroup);
         oscGroup.addView(makeSectionLabel(context.getString(R.string.sl_settings_controls)));
         oscRow = new LinearLayout(context);
         oscRow.setOrientation(LinearLayout.HORIZONTAL);
+        TvFocusHelper.allowChildFocusOverflow(oscRow);
         oscGroup.addView(oscRow);
 
         TextView customizeOscButton = new TextView(context);
@@ -380,16 +440,22 @@ public class StreamSidebarOverlay extends FrameLayout {
                 callbacks.onCustomizeGamepadLayout();
             }
         });
+        TvFocusHelper.applyFocusRing(customizeOscButton, 8f);
+        TvFocusHelper.setFocusKey(customizeOscButton, "sidebar:osc:customize");
         LinearLayout.LayoutParams custOscLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         custOscLp.topMargin = dp(8);
         oscGroup.addView(customizeOscButton, custOscLp);
+        if (isTelevision) {
+            oscGroup.setVisibility(GONE);
+        }
         settingsBody.addView(oscGroup);
 
         // Statistics Overlay
         settingsBody.addView(makeSectionLabel(context.getString(R.string.sl_settings_statistics)));
         statsRow = new LinearLayout(context);
         statsRow.setOrientation(LinearLayout.HORIZONTAL);
+        TvFocusHelper.allowChildFocusOverflow(statsRow);
         settingsBody.addView(statsRow);
 
         streamScrollView.addView(settingsBody, new ViewGroup.LayoutParams(
@@ -430,17 +496,18 @@ public class StreamSidebarOverlay extends FrameLayout {
         rail.setBackgroundColor(SideLanternTheme.surface(context));
         rail.setPadding(dp(6), dp(14), dp(6), dp(14));
         rail.setGravity(Gravity.CENTER_HORIZONTAL);
+        TvFocusHelper.allowChildFocusOverflow(rail);
         panelContainer.addView(rail, new LinearLayout.LayoutParams(
                 dp(76), ViewGroup.LayoutParams.MATCH_PARENT));
 
-        railStreamBtn = makeRailButton("⚙", context.getString(R.string.sl_sidebar_stream), () -> selectTab(TAB_STREAM));
-        railKeyboardBtn = makeRailButton("⌨", context.getString(R.string.sl_sidebar_keyboard), () -> {
+        railStreamBtn = makeRailButton("⚙", context.getString(R.string.sl_sidebar_stream), "sidebar:rail:stream", () -> selectTab(TAB_STREAM));
+        railKeyboardBtn = makeRailButton("⌨", context.getString(R.string.sl_sidebar_keyboard), "sidebar:rail:keyboard", () -> {
             if (callbacks != null) {
                 callbacks.onToggleKeyboard();
             }
         });
-        railShortcutsBtn = makeRailButton("⌘", context.getString(R.string.sl_sidebar_shortcuts), () -> selectTab(TAB_SHORTCUTS));
-        railDesktopBtn = makeRailButton("🖥", context.getString(R.string.sl_sidebar_desktop), () -> {
+        railShortcutsBtn = makeRailButton("⌘", context.getString(R.string.sl_sidebar_shortcuts), "sidebar:rail:shortcuts", () -> selectTab(TAB_SHORTCUTS));
+        railDesktopBtn = makeRailButton("🖥", context.getString(R.string.sl_sidebar_desktop), "sidebar:rail:desktop", () -> {
             if (callbacks != null) {
                 callbacks.onTriggerShortcut(KeyboardShortcut.showDesktopShortcut(context, hostPlatform));
             }
@@ -469,7 +536,7 @@ public class StreamSidebarOverlay extends FrameLayout {
 
     public void setRemoteRoute(boolean remoteRoute) {
         this.remoteRoute = remoteRoute;
-        if (!trackingBitrateSeekBar) {
+        if (!bitrateCommitter.isInteractionActive()) {
             bitrateLabel.setText(formatBitrateLabel(currentBitrateBudgetKbps));
         }
     }
@@ -483,10 +550,16 @@ public class StreamSidebarOverlay extends FrameLayout {
         resetExitButton();
         setVisibility(VISIBLE);
         bringToFront();
+        post(() -> {
+            if (!isOpen()) {
+                return;
+            }
+            TvFocusHelper.requestInitialTvFocus(panelContainer, findInitialFocusTarget());
+        });
     }
 
     public void dismiss() {
-        trackingBitrateSeekBar = false;
+        bitrateCommitter.cancel();
         if (bitrateSeekBar.getParent() != null) {
             bitrateSeekBar.getParent().requestDisallowInterceptTouchEvent(false);
         }
@@ -496,6 +569,39 @@ public class StreamSidebarOverlay extends FrameLayout {
                 callbacks.onDismissed();
             }
         }
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        super.onDetachedFromWindow();
+        bitrateCommitter.cancel();
+    }
+
+    private View findInitialFocusTarget() {
+        if (activeTab == TAB_SHORTCUTS) {
+            View target = shortcutsPanel.getPreferredFocusTarget();
+            if (target != null) {
+                return target;
+            }
+        } else {
+            if (manualVideoAvailable && manualVideoGroup.getVisibility() == VISIBLE) {
+                View chip = TvFocusHelper.findFirstFocusableView(resolutionGridContainer);
+                if (chip != null) {
+                    return chip;
+                }
+            }
+            if (!isTelevision && touchModeRow.getVisibility() == VISIBLE) {
+                View chip = TvFocusHelper.findFirstFocusableView(touchModeRow);
+                if (chip != null) {
+                    return chip;
+                }
+            }
+            View statsChip = TvFocusHelper.findFirstFocusableView(statsRow);
+            if (statsChip != null) {
+                return statsChip;
+            }
+        }
+        return exitButton;
     }
 
     public void resetExitButton() {
@@ -634,14 +740,14 @@ public class StreamSidebarOverlay extends FrameLayout {
 
         manualVideoGroup.setVisibility(available ? VISIBLE : GONE);
         if (!available) {
-            trackingBitrateSeekBar = false;
+            bitrateCommitter.cancel();
             if (bitrateSeekBar.getParent() != null) {
                 bitrateSeekBar.getParent().requestDisallowInterceptTouchEvent(false);
             }
         } else {
             rebuildResolutionGrid();
             rebuildFpsRow();
-            if (!trackingBitrateSeekBar) {
+            if (!bitrateCommitter.isInteractionActive()) {
                 updatingSeekBar = true;
                 bitrateSeekBar.setProgress(findClosestBitrateIndex(currentBitrateBudgetKbps));
                 bitrateLabel.setText(formatBitrateLabel(currentBitrateBudgetKbps));
@@ -722,6 +828,9 @@ public class StreamSidebarOverlay extends FrameLayout {
                 : SideLanternTheme.textPrimary(ctx);
         btn.setBackground(SideLanternTheme.roundedRect(
                 active ? SideLanternTheme.accent(ctx) : Color.TRANSPARENT, dp(10)));
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            TvFocusHelper.attachFocusRingDrawable(btn, 10f);
+        }
         for (int i = 0; i < btn.getChildCount(); i++) {
             View child = btn.getChildAt(i);
             if (child instanceof TextView) {
@@ -730,7 +839,7 @@ public class StreamSidebarOverlay extends FrameLayout {
         }
     }
 
-    private LinearLayout makeRailButton(String glyph, String label, Runnable onClick) {
+    private LinearLayout makeRailButton(String glyph, String label, String focusKey, Runnable onClick) {
         LinearLayout btn = new LinearLayout(getContext());
         btn.setOrientation(LinearLayout.VERTICAL);
         btn.setGravity(Gravity.CENTER);
@@ -760,10 +869,13 @@ public class StreamSidebarOverlay extends FrameLayout {
         btn.addView(labelTv);
 
         btn.setOnClickListener(v -> onClick.run());
+        TvFocusHelper.applyFocusRing(btn, 10f);
+        TvFocusHelper.setFocusKey(btn, focusKey);
         return btn;
     }
 
     private void rebuildResolutionGrid() {
+        String prevFocusKey = isOpen() ? TvFocusHelper.captureFocusKey(resolutionGridContainer) : null;
         resolutionGridContainer.removeAllViews();
         boolean matchedPreset = false;
         for (int[] preset : RESOLUTION_PRESETS) {
@@ -776,11 +888,12 @@ public class StreamSidebarOverlay extends FrameLayout {
         // Row 1: 360p, 480p, 720p, 1080p
         LinearLayout row1 = new LinearLayout(getContext());
         row1.setOrientation(LinearLayout.HORIZONTAL);
+        TvFocusHelper.allowChildFocusOverflow(row1);
         for (int i = 0; i < 4; i++) {
             final int w = RESOLUTION_PRESETS[i][0];
             final int h = RESOLUTION_PRESETS[i][1];
             boolean selected = (w == currentWidth && h == currentHeight);
-            TextView chip = makeOptionChip(RESOLUTION_LABELS[i], selected);
+            TextView chip = makeOptionChip(RESOLUTION_LABELS[i], selected, "sidebar:res:" + w + "x" + h);
             chip.setOnClickListener(v -> {
                 if (callbacks != null) callbacks.onResolutionSelected(w, h);
             });
@@ -796,11 +909,12 @@ public class StreamSidebarOverlay extends FrameLayout {
         // Row 2: 1440p, 4K, Custom (shows WxH if currently custom)
         LinearLayout row2 = new LinearLayout(getContext());
         row2.setOrientation(LinearLayout.HORIZONTAL);
+        TvFocusHelper.allowChildFocusOverflow(row2);
         for (int i = 4; i < 6; i++) {
             final int w = RESOLUTION_PRESETS[i][0];
             final int h = RESOLUTION_PRESETS[i][1];
             boolean selected = (w == currentWidth && h == currentHeight);
-            TextView chip = makeOptionChip(RESOLUTION_LABELS[i], selected);
+            TextView chip = makeOptionChip(RESOLUTION_LABELS[i], selected, "sidebar:res:" + w + "x" + h);
             chip.setOnClickListener(v -> {
                 if (callbacks != null) callbacks.onResolutionSelected(w, h);
             });
@@ -812,15 +926,18 @@ public class StreamSidebarOverlay extends FrameLayout {
         String customLabel = matchedPreset
                 ? getContext().getString(R.string.sl_settings_custom)
                 : (currentWidth + "×" + currentHeight);
-        TextView customChip = makeOptionChip(customLabel, !matchedPreset);
+        TextView customChip = makeOptionChip(customLabel, !matchedPreset, "sidebar:res:custom");
         customChip.setOnClickListener(v -> showCustomResolutionDialog());
         LinearLayout.LayoutParams custLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f);
         custLp.leftMargin = dp(6);
         row2.addView(customChip, custLp);
         resolutionGridContainer.addView(row2);
+
+        restoreContainerFocusIfNeeded(resolutionGridContainer, prevFocusKey);
     }
 
     private void rebuildFpsRow() {
+        String prevFocusKey = isOpen() ? TvFocusHelper.captureFocusKey(fpsRowContainer) : null;
         fpsRowContainer.removeAllViews();
         List<Integer> values = new ArrayList<>();
         boolean foundCurrent = false;
@@ -833,7 +950,7 @@ public class StreamSidebarOverlay extends FrameLayout {
         }
         for (int i = 0; i < values.size(); i++) {
             final int fps = values.get(i);
-            TextView chip = makeOptionChip(Integer.toString(fps), fps == currentFps);
+            TextView chip = makeOptionChip(Integer.toString(fps), fps == currentFps, "sidebar:fps:" + fps);
             chip.setOnClickListener(v -> {
                 if (callbacks != null) callbacks.onFrameRateSelected(fps);
             });
@@ -841,10 +958,15 @@ public class StreamSidebarOverlay extends FrameLayout {
             if (i > 0) lp.leftMargin = dp(6);
             fpsRowContainer.addView(chip, lp);
         }
+        restoreContainerFocusIfNeeded(fpsRowContainer, prevFocusKey);
     }
 
     private void rebuildControlToggles() {
-        // Touch mode: Touchpad | Touchscreen | Native Multi-Touch
+        String prevTouchFocusKey = isOpen() ? TvFocusHelper.captureFocusKey(touchModeRow) : null;
+        String prevOscFocusKey = isOpen() ? TvFocusHelper.captureFocusKey(oscRow) : null;
+        String prevStatsFocusKey = isOpen() ? TvFocusHelper.captureFocusKey(statsRow) : null;
+
+        // Touch mode: Touchpad | Touchscreen | Native Multi-Touch (hidden on TV)
         touchModeRow.removeAllViews();
         int[][] modes = new int[][]{
                 {PreferenceConfiguration.TOUCH_MODE_TRACKPAD, R.string.sl_settings_touchpad},
@@ -853,7 +975,10 @@ public class StreamSidebarOverlay extends FrameLayout {
         };
         for (int i = 0; i < modes.length; i++) {
             final int modeVal = modes[i][0];
-            TextView chip = makeOptionChip(getContext().getString(modes[i][1]), touchMode == modeVal);
+            TextView chip = makeOptionChip(
+                    getContext().getString(modes[i][1]),
+                    touchMode == modeVal,
+                    "sidebar:touch:" + modeVal);
             chip.setOnClickListener(v -> {
                 if (touchMode != modeVal && callbacks != null) {
                     callbacks.onTouchModeChanged(modeVal);
@@ -863,15 +988,16 @@ public class StreamSidebarOverlay extends FrameLayout {
             if (i > 0) lp.leftMargin = dp(6);
             touchModeRow.addView(chip, lp);
         }
+        restoreContainerFocusIfNeeded(touchModeRow, prevTouchFocusKey);
 
-        // OSC (visible ONLY in touchpad mode)
-        oscGroup.setVisibility(touchMode == PreferenceConfiguration.TOUCH_MODE_TRACKPAD ? VISIBLE : GONE);
+        // OSC (visible ONLY in touchpad mode and never on TV)
+        oscGroup.setVisibility(!isTelevision && touchMode == PreferenceConfiguration.TOUCH_MODE_TRACKPAD ? VISIBLE : GONE);
         oscRow.removeAllViews();
-        TextView oscOff = makeOptionChip(getContext().getString(R.string.sl_settings_off), !oscEnabled);
+        TextView oscOff = makeOptionChip(getContext().getString(R.string.sl_settings_off), !oscEnabled, "sidebar:osc:off");
         oscOff.setOnClickListener(v -> {
             if (oscEnabled && callbacks != null) callbacks.onOnScreenControlsChanged(false);
         });
-        TextView oscOn = makeOptionChip(getContext().getString(R.string.sl_settings_on), oscEnabled);
+        TextView oscOn = makeOptionChip(getContext().getString(R.string.sl_settings_on), oscEnabled, "sidebar:osc:on");
         oscOn.setOnClickListener(v -> {
             if (!oscEnabled && callbacks != null) callbacks.onOnScreenControlsChanged(true);
         });
@@ -879,14 +1005,15 @@ public class StreamSidebarOverlay extends FrameLayout {
         LinearLayout.LayoutParams ooLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         ooLp.leftMargin = dp(6);
         oscRow.addView(oscOn, ooLp);
+        restoreContainerFocusIfNeeded(oscRow, prevOscFocusKey);
 
         // Stats overlay
         statsRow.removeAllViews();
-        TextView stOff = makeOptionChip(getContext().getString(R.string.sl_settings_off), !statsEnabled);
+        TextView stOff = makeOptionChip(getContext().getString(R.string.sl_settings_off), !statsEnabled, "sidebar:stats:off");
         stOff.setOnClickListener(v -> {
             if (statsEnabled && callbacks != null) callbacks.onStatisticsOverlayChanged(false);
         });
-        TextView stOn = makeOptionChip(getContext().getString(R.string.sl_settings_on), statsEnabled);
+        TextView stOn = makeOptionChip(getContext().getString(R.string.sl_settings_on), statsEnabled, "sidebar:stats:on");
         stOn.setOnClickListener(v -> {
             if (!statsEnabled && callbacks != null) callbacks.onStatisticsOverlayChanged(true);
         });
@@ -894,6 +1021,19 @@ public class StreamSidebarOverlay extends FrameLayout {
         LinearLayout.LayoutParams soLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         soLp.leftMargin = dp(6);
         statsRow.addView(stOn, soLp);
+        restoreContainerFocusIfNeeded(statsRow, prevStatsFocusKey);
+    }
+
+    private void restoreContainerFocusIfNeeded(ViewGroup container, String prevFocusKey) {
+        if (prevFocusKey == null || container.getVisibility() != VISIBLE) {
+            return;
+        }
+        if (!TvFocusHelper.restoreFocusKey(container, prevFocusKey)) {
+            View fallback = TvFocusHelper.findFirstFocusableView(container);
+            if (fallback != null) {
+                fallback.requestFocus();
+            }
+        }
     }
 
     private void showCustomResolutionDialog() {
@@ -947,7 +1087,7 @@ public class StreamSidebarOverlay extends FrameLayout {
         return tv;
     }
 
-    private TextView makeOptionChip(String text, boolean selected) {
+    private TextView makeOptionChip(String text, boolean selected, String focusKey) {
         Context ctx = getContext();
         int onAccent = SideLanternTheme.isDarkMode(ctx) ? 0xFF0E1210 : Color.WHITE;
         TextView tv = new TextView(ctx);
@@ -960,6 +1100,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         tv.setPadding(dp(6), dp(10), dp(6), dp(10));
         tv.setBackground(SideLanternTheme.roundedRect(
                 selected ? SideLanternTheme.accent(ctx) : SideLanternTheme.surface(ctx), dp(8)));
+        TvFocusHelper.applyFocusRing(tv, 8f);
+        TvFocusHelper.setFocusKey(tv, focusKey);
         return tv;
     }
 

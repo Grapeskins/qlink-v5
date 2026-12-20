@@ -26,6 +26,7 @@ import com.limelight.easytier.EasyTierState;
 import com.limelight.network.NetworkRouter;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.ui.TvFocusHelper;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -59,10 +60,12 @@ public final class TailscaleDialog {
 
         ScrollView scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
+        TvFocusHelper.allowChildFocusOverflow(scroll);
 
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(activity, 20), dp(activity, 12), dp(activity, 20), dp(activity, 8));
+        TvFocusHelper.allowChildFocusOverflow(root);
         scroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -90,6 +93,8 @@ public final class TailscaleDialog {
         final Switch enableSwitch = new Switch(activity);
         enableSwitch.setChecked(manager.isEnabled());
         enableSwitch.setOnCheckedChangeListener((btn, isChecked) -> manager.setEnabled(isChecked));
+        TvFocusHelper.applyFocusRing(enableSwitch, 14f);
+        TvFocusHelper.setFocusKey(enableSwitch, "ts:enable");
         toggleRow.addView(enableSwitch);
         root.addView(toggleRow);
 
@@ -145,6 +150,7 @@ public final class TailscaleDialog {
         final LinearLayout actionRow = new LinearLayout(activity);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
         actionRow.setGravity(Gravity.END);
+        TvFocusHelper.allowChildFocusOverflow(actionRow);
         LinearLayout.LayoutParams actionLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         actionLp.topMargin = dp(activity, 10);
@@ -153,6 +159,9 @@ public final class TailscaleDialog {
         final Button signInBtn = makeActionButton(activity, R.string.sl_ts_sign_in, blue);
         final Button refreshBtn = makeActionButton(activity, R.string.sl_ts_refresh_peers, blue);
         final Button signOutBtn = makeActionButton(activity, R.string.sl_ts_sign_out, SideLanternTheme.dangerRed(activity));
+        TvFocusHelper.setFocusKey(signInBtn, "ts:signin");
+        TvFocusHelper.setFocusKey(refreshBtn, "ts:refresh");
+        TvFocusHelper.setFocusKey(signOutBtn, "ts:signout");
         actionRow.addView(signInBtn);
         actionRow.addView(refreshBtn);
         actionRow.addView(signOutBtn);
@@ -171,6 +180,7 @@ public final class TailscaleDialog {
 
         final LinearLayout peersContainer = new LinearLayout(activity);
         peersContainer.setOrientation(LinearLayout.VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(peersContainer);
         root.addView(peersContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -189,6 +199,8 @@ public final class TailscaleDialog {
         etRow.setGravity(Gravity.CENTER_VERTICAL);
         etRow.setBackground(SideLanternTheme.roundedRect(surface, dp(activity, 10)));
         etRow.setPadding(dp(activity, 12), dp(activity, 10), dp(activity, 12), dp(activity, 10));
+        TvFocusHelper.applyFocusRing(etRow, 10f);
+        TvFocusHelper.setFocusKey(etRow, "ts:easytier");
 
         final View etDot = new View(activity);
         LinearLayout.LayoutParams etDotLp = new LinearLayout.LayoutParams(dp(activity, 8), dp(activity, 8));
@@ -321,6 +333,7 @@ public final class TailscaleDialog {
             signOutBtn.setVisibility(state.isRunning() ? View.VISIBLE : View.GONE);
             signOutBtn.setOnClickListener(v -> manager.logout());
 
+            String prevPeerFocusKey = TvFocusHelper.captureFocusKey(peersContainer);
             peersHeader.setVisibility(state.isRunning() ? View.VISIBLE : View.GONE);
             peersContainer.setVisibility(state.isRunning() ? View.VISIBLE : View.GONE);
             peersContainer.removeAllViews();
@@ -338,6 +351,18 @@ public final class TailscaleDialog {
                         peersContainer.addView(createPeerRow(
                                 activity, peer, surface, primary, secondary, blue,
                                 () -> connectToPeer(activity, manager, managerBinder, dialog, connecting, peer, onPeerConnected)));
+                    }
+                }
+            }
+            if (prevPeerFocusKey != null) {
+                if (!TvFocusHelper.restoreFocusKey(peersContainer, prevPeerFocusKey)) {
+                    View fallback = TvFocusHelper.findFirstFocusableView(peersContainer);
+                    if (fallback != null) {
+                        fallback.requestFocus();
+                    } else if (refreshBtn.getVisibility() == View.VISIBLE) {
+                        refreshBtn.requestFocus();
+                    } else {
+                        enableSwitch.requestFocus();
                     }
                 }
             }
@@ -482,6 +507,8 @@ public final class TailscaleDialog {
             arrowLp.leftMargin = dp(activity, 8);
             row.addView(arrow, arrowLp);
             row.setOnClickListener(v -> onClick.run());
+            TvFocusHelper.applyFocusRing(row, 10f);
+            TvFocusHelper.setFocusKey(row, "peer:" + peer.ip);
         } else {
             row.setAlpha(0.6f);
         }
@@ -563,6 +590,7 @@ public final class TailscaleDialog {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.leftMargin = dp(activity, 8);
         btn.setLayoutParams(lp);
+        TvFocusHelper.applyFocusRing(btn, 999f);
         return btn;
     }
 

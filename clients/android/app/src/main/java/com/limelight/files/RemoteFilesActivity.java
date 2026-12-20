@@ -32,6 +32,7 @@ import com.limelight.computers.ComputerManagerService;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.preferences.AppLanguageManager;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.ui.TvFocusHelper;
 import com.limelight.utils.UiHelper;
 
 import java.util.ArrayList;
@@ -159,12 +160,14 @@ public class RemoteFilesActivity extends Activity {
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(surface);
         topBar.setPadding(dp(8), dp(8), dp(12), dp(8));
+        TvFocusHelper.allowChildFocusOverflow(topBar);
 
         ImageButton backBtn = new ImageButton(this);
         backBtn.setImageResource(android.R.drawable.ic_media_previous);
         backBtn.setColorFilter(primary);
         backBtn.setBackgroundColor(Color.TRANSPARENT);
         backBtn.setOnClickListener(v -> handleBack());
+        TvFocusHelper.applyFocusRing(backBtn, 10f);
         topBar.addView(backBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         TextView titleTv = new TextView(this);
@@ -181,6 +184,7 @@ public class RemoteFilesActivity extends Activity {
         selectAllBtn.setTextSize(14);
         selectAllBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
         selectAllBtn.setOnClickListener(v -> toggleSelectAll());
+        TvFocusHelper.applyFocusRing(selectAllBtn, 8f);
         topBar.addView(selectAllBtn);
 
         root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -194,6 +198,7 @@ public class RemoteFilesActivity extends Activity {
         rootsContainer = new LinearLayout(this);
         rootsContainer.setOrientation(LinearLayout.VERTICAL);
         rootsContainer.setPadding(dp(12), dp(12), dp(12), dp(24));
+        TvFocusHelper.allowChildFocusOverflow(rootsContainer);
         rootsScroll.addView(rootsContainer);
 
         filesPane = new LinearLayout(this);
@@ -208,12 +213,14 @@ public class RemoteFilesActivity extends Activity {
         pathButton.setPadding(dp(16), dp(12), dp(16), dp(12));
         pathButton.setBackgroundColor(secSurface);
         pathButton.setOnClickListener(v -> goUp());
+        TvFocusHelper.applyFocusRing(pathButton, 6f);
         filesPane.addView(pathButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         ScrollView filesScroll = new ScrollView(this);
         filesContainer = new LinearLayout(this);
         filesContainer.setOrientation(LinearLayout.VERTICAL);
         filesContainer.setPadding(dp(12), dp(10), dp(12), dp(24));
+        TvFocusHelper.allowChildFocusOverflow(filesContainer);
         filesScroll.addView(filesContainer);
         filesPane.addView(filesScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -227,6 +234,7 @@ public class RemoteFilesActivity extends Activity {
         bottomBar = new LinearLayout(this);
         bottomBar.setBackgroundColor(surface);
         bottomBar.setPadding(dp(16), dp(10), dp(16), dp(12));
+        TvFocusHelper.allowChildFocusOverflow(bottomBar);
         downloadButton = new Button(this);
         downloadButton.setAllCaps(false);
         downloadButton.setTextColor(Color.WHITE);
@@ -234,6 +242,7 @@ public class RemoteFilesActivity extends Activity {
         downloadButton.setTypeface(null, Typeface.BOLD);
         downloadButton.setBackground(SideLanternTheme.roundedRect(blue, dp(10)));
         downloadButton.setOnClickListener(v -> downloadSelected());
+        TvFocusHelper.applyFocusRing(downloadButton, 10f);
         bottomBar.addView(downloadButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)));
         root.addView(bottomBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -365,6 +374,7 @@ public class RemoteFilesActivity extends Activity {
 
         downloadButton.setText(getString(R.string.sl_ft_download_count, selectedFiles.size()));
         downloadButton.setEnabled(!selectedFiles.isEmpty());
+        downloadButton.setFocusable(!selectedFiles.isEmpty());
         downloadButton.setAlpha(selectedFiles.isEmpty() ? 0.45f : 1.0f);
 
         if (selectedRoot != null) {
@@ -372,10 +382,12 @@ public class RemoteFilesActivity extends Activity {
             pathButton.setText(pathText);
             boolean canUp = !currentPath.isEmpty() || !wideLayout;
             pathButton.setEnabled(canUp);
+            pathButton.setFocusable(canUp);
             pathButton.setAlpha(canUp ? 1.0f : 0.6f);
         }
 
         // Populate roots
+        String prevRootFocusKey = TvFocusHelper.captureFocusKey(rootsContainer);
         rootsContainer.removeAllViews();
         TextView sharesTitle = new TextView(this);
         sharesTitle.setText(R.string.sl_ft_shares);
@@ -423,11 +435,22 @@ public class RemoteFilesActivity extends Activity {
                     currentPath = "";
                     reloadDirectory();
                 });
+                TvFocusHelper.applyFocusRing(row, 10f);
+                TvFocusHelper.setFocusKey(row, "root:" + r.identifier);
                 rootsContainer.addView(row);
+            }
+        }
+        if (prevRootFocusKey != null) {
+            if (!TvFocusHelper.restoreFocusKey(rootsContainer, prevRootFocusKey)) {
+                View fallback = TvFocusHelper.findFirstFocusableView(rootsContainer);
+                if (fallback != null) {
+                    fallback.requestFocus();
+                }
             }
         }
 
         // Populate directory entries
+        String prevEntryFocusKey = TvFocusHelper.captureFocusKey(filesContainer);
         filesContainer.removeAllViews();
         if (selectedRoot == null) {
             filesContainer.addView(makeMessageView(roots.isEmpty() ? getString(R.string.sl_ft_no_shares) : getString(R.string.sl_ft_choose_share)));
@@ -495,6 +518,8 @@ public class RemoteFilesActivity extends Activity {
                         render();
                     }
                 });
+                TvFocusHelper.applyFocusRing(row, 10f);
+                TvFocusHelper.setFocusKey(row, "entry:" + e.name);
                 filesContainer.addView(row);
             }
 
@@ -505,9 +530,19 @@ public class RemoteFilesActivity extends Activity {
                 moreBtn.setTextColor(blue);
                 moreBtn.setBackgroundColor(Color.TRANSPARENT);
                 moreBtn.setOnClickListener(v -> loadPage(nextOffset));
+                TvFocusHelper.applyFocusRing(moreBtn, 8f);
+                TvFocusHelper.setFocusKey(moreBtn, "entry:load_more");
                 filesContainer.addView(moreBtn);
             } else if (truncated) {
                 filesContainer.addView(makeMessageView(getString(R.string.sl_ft_directory_truncated)));
+            }
+        }
+        if (prevEntryFocusKey != null) {
+            if (!TvFocusHelper.restoreFocusKey(filesContainer, prevEntryFocusKey)) {
+                View fallback = TvFocusHelper.findFirstFocusableView(filesContainer);
+                if (fallback != null) {
+                    fallback.requestFocus();
+                }
             }
         }
     }

@@ -38,6 +38,7 @@ import com.limelight.tailscale.TailscaleManager;
 import com.limelight.tailscale.TailscaleState;
 import com.limelight.ui.DeviceBrowserPrefs;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.ui.TvFocusHelper;
 import com.limelight.utils.CacheHelper;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.HelpLauncher;
@@ -61,6 +62,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
@@ -215,10 +217,12 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         scrollView = new ScrollView(this);
         scrollView.setFillViewport(true);
         scrollView.setBackgroundColor(bg);
+        TvFocusHelper.allowChildFocusOverflow(scrollView);
 
         contentStack = new LinearLayout(this);
         contentStack.setOrientation(LinearLayout.VERTICAL);
         contentStack.setPadding(dp(18), dp(12), dp(18), dp(32));
+        TvFocusHelper.allowChildFocusOverflow(contentStack);
         scrollView.addView(contentStack, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         setContentView(scrollView);
@@ -406,7 +410,12 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         if (nextSig.equals(lastRenderSignature)) return;
         lastRenderSignature = nextSig;
 
-        int scrollY = scrollView != null ? scrollView.getScrollY() : 0;
+        final int scrollY = scrollView != null ? scrollView.getScrollY() : 0;
+        final String previousFocusKey = TvFocusHelper.captureFocusKey(contentStack);
+        final boolean manageFocus = !contentStack.isInTouchMode() || UiHelper.isTelevision(this);
+        final List<String> availableFocusKeys = new ArrayList<>();
+        final List<String> fallbackFocusKeys = new ArrayList<>();
+
         contentStack.removeAllViews();
 
         int surface = SideLanternTheme.surface(this);
@@ -419,6 +428,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(topBar);
         LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         topLp.bottomMargin = dp(16);
@@ -429,6 +439,9 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         backBtn.setTextSize(30);
         backBtn.setGravity(Gravity.CENTER);
         backBtn.setOnClickListener(v -> finish());
+        TvFocusHelper.applyFocusRing(backBtn, 10f);
+        TvFocusHelper.setFocusKey(backBtn, "btn:back");
+        availableFocusKeys.add("btn:back");
         topBar.addView(backBtn, new LinearLayout.LayoutParams(dp(40), dp(44)));
 
         LinearLayout statusPill = createStatusPill(state);
@@ -454,6 +467,9 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         settingsBtn.setBackgroundColor(Color.TRANSPARENT);
         settingsBtn.setContentDescription(getString(R.string.sl_settings));
         settingsBtn.setOnClickListener(v -> startActivity(new Intent(AppView.this, StreamSettings.class)));
+        TvFocusHelper.applyFocusRing(settingsBtn, 10f);
+        TvFocusHelper.setFocusKey(settingsBtn, "btn:settings");
+        availableFocusKeys.add("btn:settings");
         topBar.addView(settingsBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         ImageButton moreBtn = new ImageButton(this);
@@ -462,6 +478,9 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         moreBtn.setBackgroundColor(Color.TRANSPARENT);
         moreBtn.setContentDescription(getString(R.string.sl_more));
         moreBtn.setOnClickListener(v -> showHostMoreMenu());
+        TvFocusHelper.applyFocusRing(moreBtn, 10f);
+        TvFocusHelper.setFocusKey(moreBtn, "btn:more");
+        availableFocusKeys.add("btn:more");
         topBar.addView(moreBtn, new LinearLayout.LayoutParams(dp(40), dp(44)));
 
         contentStack.addView(topBar, topLp);
@@ -470,11 +489,15 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         LinearLayout heroCard = new LinearLayout(this);
         heroCard.setOrientation(LinearLayout.VERTICAL);
         heroCard.setBackground(SideLanternTheme.roundedRect(surface, dp(14)));
-        heroCard.setClipToOutline(true);
+        TvFocusHelper.allowChildFocusOverflow(heroCard);
 
         int coverHeight = dp(Math.min(280, Math.max(170, (int) ((widthDp - 36) * 9.0f / 16.0f))));
         FrameLayout coverArea = new FrameLayout(this);
-        coverArea.setBackground(SideLanternTheme.coverPlaceholderGradient());
+        GradientDrawable coverBg = SideLanternTheme.coverPlaceholderGradient();
+        float coverRadius = dp(14);
+        coverBg.setCornerRadii(new float[]{coverRadius, coverRadius, coverRadius, coverRadius, 0f, 0f, 0f, 0f});
+        coverArea.setBackground(coverBg);
+        coverArea.setClipToOutline(true);
 
         Bitmap desktopArt = desktopApp != null ? artCache.get(desktopApp.getAppId()) : null;
         if (desktopArt != null) {
@@ -512,26 +535,53 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         coverArea.setEnabled(canStreamDesktop);
         coverArea.setAlpha(canStreamDesktop ? 1.0f : 0.65f);
         coverArea.setOnClickListener(v -> launchDesktopEntry(StreamModesResponse.MODE_PRIMARY));
+        TvFocusHelper.applyCardFocus(coverArea, 14f);
+        TvFocusHelper.setFocusKey(coverArea, "hero:desktop");
+        if (canStreamDesktop) {
+            availableFocusKeys.add("hero:desktop");
+            fallbackFocusKeys.add("hero:desktop");
+        } else {
+            coverArea.setFocusable(false);
+        }
         heroCard.addView(coverArea, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, coverHeight));
 
         // 3-column feature bar: File Transfer | Virtual Display | All Apps (monochrome vector icons)
         LinearLayout featureBar = new LinearLayout(this);
         featureBar.setOrientation(LinearLayout.HORIZONTAL);
         featureBar.setGravity(Gravity.CENTER_VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(featureBar);
 
-        featureBar.addView(createFeatureItem(R.drawable.ic_sl_files, getString(R.string.sl_files),
-                filesSupported, v -> openFileTransfer()));
+        LinearLayout filesItem = createFeatureItem(R.drawable.ic_sl_files, getString(R.string.sl_files),
+                filesSupported, "feat:files", v -> openFileTransfer());
+        if (filesSupported) {
+            availableFocusKeys.add("feat:files");
+            fallbackFocusKeys.add("feat:files");
+        }
+        featureBar.addView(filesItem);
         featureBar.addView(createVerticalDivider(divider));
-        featureBar.addView(createFeatureItem(R.drawable.ic_sl_display, getString(R.string.sl_display_modes),
-                canStreamDesktop, v -> showDisplayModePicker()));
+
+        LinearLayout displayItem = createFeatureItem(R.drawable.ic_sl_display, getString(R.string.sl_display_modes),
+                canStreamDesktop, "feat:display", v -> showDisplayModePicker());
+        if (canStreamDesktop) {
+            availableFocusKeys.add("feat:display");
+            fallbackFocusKeys.add("feat:display");
+        }
+        featureBar.addView(displayItem);
         featureBar.addView(createVerticalDivider(divider));
-        featureBar.addView(createFeatureItem(R.drawable.ic_sl_apps,
+
+        boolean canToggleApps = !allApps.isEmpty();
+        LinearLayout appsItem = createFeatureItem(R.drawable.ic_sl_apps,
                 getString(showAllApps ? R.string.sl_apps_quick_launch : R.string.sl_apps_all),
-                !allApps.isEmpty(), v -> {
+                canToggleApps, "feat:apps", v -> {
                     showAllApps = !showAllApps;
                     lastRenderSignature = null;
                     renderDetail();
-                }));
+                });
+        if (canToggleApps) {
+            availableFocusKeys.add("feat:apps");
+            fallbackFocusKeys.add("feat:apps");
+        }
+        featureBar.addView(appsItem);
 
         heroCard.addView(featureBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(72)));
         LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
@@ -543,6 +593,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         LinearLayout quickHeader = new LinearLayout(this);
         quickHeader.setOrientation(LinearLayout.HORIZONTAL);
         quickHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(quickHeader);
         LinearLayout.LayoutParams qhLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         qhLp.bottomMargin = dp(14);
@@ -562,6 +613,10 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         manageBtn.setBackground(SideLanternTheme.pillButtonBg(this));
         manageBtn.setPadding(dp(14), dp(9), dp(14), dp(9));
         manageBtn.setOnClickListener(v -> showManageQuickLaunchDialog());
+        TvFocusHelper.applyFocusRing(manageBtn, 999f);
+        TvFocusHelper.setFocusKey(manageBtn, "btn:manage");
+        availableFocusKeys.add("btn:manage");
+        fallbackFocusKeys.add("btn:manage");
         quickHeader.addView(manageBtn);
         contentStack.addView(quickHeader, qhLp);
 
@@ -579,6 +634,7 @@ public class AppView extends Activity implements FileTransferManager.Listener {
             for (int i = 0; i < displayedApps.size(); i += cols) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
+                TvFocusHelper.allowChildFocusOverflow(row);
                 LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 rowLp.bottomMargin = dp(14);
@@ -586,7 +642,13 @@ public class AppView extends Activity implements FileTransferManager.Listener {
                     LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(0, dp(164), 1f);
                     if (c > 0) cellLp.leftMargin = dp(12);
                     if (i + c < displayedApps.size()) {
-                        row.addView(createAppCard(displayedApps.get(i + c), onlinePaired), cellLp);
+                        NvApp app = displayedApps.get(i + c);
+                        if (onlinePaired) {
+                            String appKey = "app:" + app.getAppId();
+                            availableFocusKeys.add(appKey);
+                            fallbackFocusKeys.add(appKey);
+                        }
+                        row.addView(createAppCard(app, onlinePaired), cellLp);
                     } else {
                         row.addView(new View(this), cellLp);
                     }
@@ -595,12 +657,30 @@ public class AppView extends Activity implements FileTransferManager.Listener {
             }
         }
 
+        fallbackFocusKeys.add("btn:settings");
+        fallbackFocusKeys.add("btn:back");
+
+        final String targetFocusKey = manageFocus
+                ? TvFocusHelper.resolveFocusKey(previousFocusKey, availableFocusKeys, fallbackFocusKeys)
+                : null;
+        if (targetFocusKey != null) {
+            TvFocusHelper.restoreFocusKey(contentStack, targetFocusKey);
+        }
+
         if (scrollView != null) {
-            scrollView.post(() -> scrollView.scrollTo(0, scrollY));
+            scrollView.post(() -> {
+                scrollView.scrollTo(0, scrollY);
+                if (targetFocusKey != null
+                        && (!contentStack.isInTouchMode() || UiHelper.isTelevision(AppView.this))
+                        && contentStack.findFocus() == null) {
+                    TvFocusHelper.restoreFocusKey(contentStack, targetFocusKey);
+                }
+            });
         }
     }
 
-    private LinearLayout createFeatureItem(int iconRes, String title, boolean enabled, View.OnClickListener listener) {
+    private LinearLayout createFeatureItem(int iconRes, String title, boolean enabled,
+                                           String focusKey, View.OnClickListener listener) {
         LinearLayout item = new LinearLayout(this);
         item.setOrientation(LinearLayout.VERTICAL);
         item.setGravity(Gravity.CENTER);
@@ -626,6 +706,11 @@ public class AppView extends Activity implements FileTransferManager.Listener {
         item.addView(labelTv);
 
         item.setOnClickListener(listener);
+        TvFocusHelper.applyFocusRing(item, 8f);
+        TvFocusHelper.setFocusKey(item, focusKey);
+        if (!enabled) {
+            item.setFocusable(false);
+        }
         return item;
     }
 
@@ -737,6 +822,11 @@ public class AppView extends Activity implements FileTransferManager.Listener {
             showAppActionMenu(app);
             return true;
         });
+        TvFocusHelper.applyCardFocus(card, 12f);
+        TvFocusHelper.setFocusKey(card, "app:" + app.getAppId());
+        if (!onlinePaired) {
+            card.setFocusable(false);
+        }
         return card;
     }
 

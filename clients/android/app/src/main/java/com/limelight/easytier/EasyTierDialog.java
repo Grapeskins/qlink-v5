@@ -31,6 +31,7 @@ import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.tailscale.TailscaleDialog;
 import com.limelight.tailscale.TailscaleManager;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.ui.TvFocusHelper;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -63,10 +64,12 @@ public final class EasyTierDialog {
 
         ScrollView scroll = new ScrollView(activity);
         scroll.setFillViewport(true);
+        TvFocusHelper.allowChildFocusOverflow(scroll);
 
         LinearLayout root = new LinearLayout(activity);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(activity, 20), dp(activity, 12), dp(activity, 20), dp(activity, 12));
+        TvFocusHelper.allowChildFocusOverflow(root);
         scroll.addView(root, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -93,6 +96,8 @@ public final class EasyTierDialog {
 
         final Switch enableSwitch = new Switch(activity);
         enableSwitch.setChecked(manager.isEnabled());
+        TvFocusHelper.applyFocusRing(enableSwitch, 14f);
+        TvFocusHelper.setFocusKey(enableSwitch, "et:enable");
         toggleRow.addView(enableSwitch);
         root.addView(toggleRow);
 
@@ -167,6 +172,8 @@ public final class EasyTierDialog {
         pasteInviteBtn.setTypeface(null, Typeface.BOLD);
         pasteInviteBtn.setBackground(SideLanternTheme.roundedRect(blue, dp(activity, 10)));
         pasteInviteBtn.setPadding(dp(activity, 16), dp(activity, 11), dp(activity, 16), dp(activity, 11));
+        TvFocusHelper.applyFocusRing(pasteInviteBtn, 10f);
+        TvFocusHelper.setFocusKey(pasteInviteBtn, "et:paste");
         LinearLayout.LayoutParams heroLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         heroLp.topMargin = dp(activity, 12);
@@ -195,6 +202,7 @@ public final class EasyTierDialog {
         LinearLayout actionRow1 = new LinearLayout(activity);
         actionRow1.setOrientation(LinearLayout.HORIZONTAL);
         actionRow1.setGravity(Gravity.START);
+        TvFocusHelper.allowChildFocusOverflow(actionRow1);
         LinearLayout.LayoutParams actionRowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         actionRowLp.topMargin = dp(activity, 8);
@@ -202,12 +210,15 @@ public final class EasyTierDialog {
 
         Button editNodesBtn = makeActionButton(activity, R.string.sl_et_edit_nodes, blue);
         final Button copyInviteBtn = makeActionButton(activity, R.string.sl_et_copy_invite, blue);
+        TvFocusHelper.setFocusKey(editNodesBtn, "et:edit_nodes");
+        TvFocusHelper.setFocusKey(copyInviteBtn, "et:copy_invite");
         actionRow1.addView(editNodesBtn);
         actionRow1.addView(copyInviteBtn);
 
         LinearLayout actionRow2 = new LinearLayout(activity);
         actionRow2.setOrientation(LinearLayout.HORIZONTAL);
         actionRow2.setGravity(Gravity.START);
+        TvFocusHelper.allowChildFocusOverflow(actionRow2);
         LinearLayout.LayoutParams actionRow2Lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         actionRow2Lp.topMargin = dp(activity, 6);
@@ -215,6 +226,8 @@ public final class EasyTierDialog {
 
         final Button refreshBtn = makeActionButton(activity, R.string.sl_ts_refresh_peers, blue);
         Button regenBtn = makeActionButton(activity, R.string.sl_et_regenerate_credentials, SideLanternTheme.dangerRed(activity));
+        TvFocusHelper.setFocusKey(refreshBtn, "et:refresh");
+        TvFocusHelper.setFocusKey(regenBtn, "et:regen");
         actionRow2.addView(refreshBtn);
         actionRow2.addView(regenBtn);
 
@@ -232,6 +245,7 @@ public final class EasyTierDialog {
 
         final LinearLayout peersContainer = new LinearLayout(activity);
         peersContainer.setOrientation(LinearLayout.VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(peersContainer);
         root.addView(peersContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -255,11 +269,13 @@ public final class EasyTierDialog {
                 nodesSummary.setText(R.string.sl_et_nodes_empty);
                 nodesSummary.setTextColor(secondary);
                 copyInviteBtn.setEnabled(false);
+                copyInviteBtn.setFocusable(false);
                 copyInviteBtn.setAlpha(0.5f);
             } else {
                 nodesSummary.setText(TextUtils.join("\n", nodes));
                 nodesSummary.setTextColor(primary);
                 copyInviteBtn.setEnabled(true);
+                copyInviteBtn.setFocusable(true);
                 copyInviteBtn.setAlpha(1.0f);
             }
         };
@@ -369,6 +385,7 @@ public final class EasyTierDialog {
                 errorText.setVisibility(View.GONE);
             }
 
+            String prevPeerFocusKey = TvFocusHelper.captureFocusKey(peersContainer);
             refreshBtn.setVisibility(state.isConnected() ? View.VISIBLE : View.GONE);
             peersHeader.setVisibility(state.isConnected() ? View.VISIBLE : View.GONE);
             peersContainer.setVisibility(state.isConnected() ? View.VISIBLE : View.GONE);
@@ -387,6 +404,18 @@ public final class EasyTierDialog {
                         peersContainer.addView(createPeerRow(
                                 activity, peer, surface, primary, secondary, blue,
                                 () -> connectToPeer(activity, manager, managerBinder, dialog, connecting, peer, onPeerConnected)));
+                    }
+                }
+            }
+            if (prevPeerFocusKey != null) {
+                if (!TvFocusHelper.restoreFocusKey(peersContainer, prevPeerFocusKey)) {
+                    View fallback = TvFocusHelper.findFirstFocusableView(peersContainer);
+                    if (fallback != null) {
+                        fallback.requestFocus();
+                    } else if (refreshBtn.getVisibility() == View.VISIBLE) {
+                        refreshBtn.requestFocus();
+                    } else {
+                        pasteInviteBtn.requestFocus();
                     }
                 }
             }
@@ -665,6 +694,8 @@ public final class EasyTierDialog {
             arrowLp.leftMargin = dp(activity, 8);
             row.addView(arrow, arrowLp);
             row.setOnClickListener(v -> onClick.run());
+            TvFocusHelper.applyFocusRing(row, 10f);
+            TvFocusHelper.setFocusKey(row, "peer:" + peer.ip);
         } else {
             row.setAlpha(0.6f);
         }
@@ -763,6 +794,7 @@ public final class EasyTierDialog {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.rightMargin = dp(activity, 8);
         btn.setLayoutParams(lp);
+        TvFocusHelper.applyFocusRing(btn, 999f);
         return btn;
     }
 

@@ -32,9 +32,11 @@ import com.limelight.PcView;
 import com.limelight.R;
 import com.limelight.binding.video.MediaCodecHelper;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.ui.TvFocusHelper;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.UiHelper;
 
+import android.widget.ListView;
 import android.widget.TextView;
 
 import java.lang.reflect.Method;
@@ -82,6 +84,9 @@ public class StreamSettings extends Activity {
         View topBar = findViewById(R.id.settings_top_bar);
         if (topBar != null) {
             topBar.setBackgroundColor(SideLanternTheme.surface(this));
+            if (topBar instanceof ViewGroup) {
+                TvFocusHelper.allowChildFocusOverflow((ViewGroup) topBar);
+            }
         }
         View divider = findViewById(R.id.settings_divider);
         if (divider != null) {
@@ -91,6 +96,7 @@ public class StreamSettings extends Activity {
         if (backBtn != null) {
             backBtn.setTextColor(SideLanternTheme.textPrimary(this));
             backBtn.setOnClickListener(v -> finish());
+            TvFocusHelper.applyFocusRing(backBtn, 10f);
         }
         TextView titleTv = findViewById(R.id.settings_title);
         if (titleTv != null) {
@@ -298,6 +304,17 @@ public class StreamSettings extends Activity {
         public View onCreateView(LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
             View view = super.onCreateView(inflater, container, savedInstanceState);
             UiHelper.applyStatusBarPadding(view);
+            if (view != null && getActivity() != null) {
+                View list = view.findViewById(android.R.id.list);
+                if (list instanceof ListView) {
+                    ListView listView = (ListView) list;
+                    listView.setSelector(TvFocusHelper.createListSelectorDrawable(getActivity()));
+                    listView.setDrawSelectorOnTop(true);
+                    if (UiHelper.isTelevision(getActivity())) {
+                        listView.post(listView::requestFocus);
+                    }
+                }
+            }
             return view;
         }
 

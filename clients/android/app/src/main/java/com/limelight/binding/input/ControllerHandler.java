@@ -329,6 +329,14 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         return (device.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
     }
 
+    /**
+     * Returns true only for real physical gamepad devices (joystick axes or gamepad buttons),
+     * excluding TV remotes, keyboards, and null/virtual devices.
+     */
+    public static boolean isPhysicalGamepadDevice(InputDevice device) {
+        return device != null && (hasJoystickAxes(device) || hasGamepadButtons(device));
+    }
+
     public static boolean isGameControllerDevice(InputDevice device) {
         if (device == null) {
             return true;

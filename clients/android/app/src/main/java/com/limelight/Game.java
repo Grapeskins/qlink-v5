@@ -55,6 +55,7 @@ import com.limelight.ui.SideLanternTheme;
 import com.limelight.ui.StreamSettingsButton;
 import com.limelight.ui.StreamSidebarOverlay;
 import com.limelight.ui.StreamView;
+import com.limelight.ui.TvFocusHelper;
 import com.limelight.ui.VirtualControllerEditorOverlay;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.NetHelper;
@@ -301,6 +302,8 @@ public class Game extends Activity implements SurfaceHolder.Callback,
     private Utf8TextSender utf8TextSender;
     private boolean composeModeEnabled = KeyboardInputModePrefs.DEFAULT_COMPOSE_MODE;
     private boolean softKeyboardVisible = false;
+    private boolean isTelevision = false;
+    private int swallowedBackOrMenuKeyCode = KeyEvent.KEYCODE_UNKNOWN;
     private int currentImeHeight = 0;
     private int lockedBarModifiers = 0;
 
@@ -329,6 +332,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         super.onCreate(savedInstanceState);
 
         UiHelper.setLocale(this);
+        isTelevision = UiHelper.isTelevision(this);
 
         // We don't want a title bar
         requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -715,6 +719,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     virtualController.show();
                 }
                 if (settingsButton != null
+                        && !isTelevision
                         && (gamepadLayoutEditorOverlay == null || !gamepadLayoutEditorOverlay.isOpen())) {
                     settingsButton.setVisibility(View.VISIBLE);
                 }
@@ -892,6 +897,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
         if (softKeyboardVisible) {
             hideSoftKeyboard();
+            return;
+        }
+        if (isTelevision && sidebarOverlay != null) {
+            openSidebarOverlay();
             return;
         }
         super.onBackPressed();
@@ -1713,16 +1722,90 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 ControllerHandler.isGameControllerDevice(device));
     }
 
+    private boolean isResumeOverlayVisible() {
+        return resumeOverlayContainer != null && resumeOverlayContainer.getVisibility() == View.VISIBLE;
+    }
+
+    private TvFocusHelper.TvKeyAction resolveTvKeyAction(int keyCode, int action, KeyEvent event) {
+        int repeatCount = event != null ? event.getRepeatCount() : 0;
+        int source = event != null ? event.getSource() : 0;
+        boolean physicalGamepad = event != null && ControllerHandler.isPhysicalGamepadDevice(event.getDevice());
+        boolean sidebarOpen = sidebarOverlay != null && sidebarOverlay.isOpen();
+        boolean gamepadEditorOpen = gamepadLayoutEditorOverlay != null && gamepadLayoutEditorOverlay.isOpen();
+        return TvFocusHelper.resolveTvInStreamKeyAction(
+                isTelevision,
+                keyCode,
+                action,
+                repeatCount,
+                source,
+                physicalGamepad,
+                sidebarOpen,
+                isResumeOverlayVisible(),
+                softKeyboardVisible,
+                gamepadEditorOpen);
+    }
+
+    private void executeTvKeyAction(TvFocusHelper.TvKeyAction tvAction, int keyCode) {
+        switch (tvAction) {
+            case OPEN_SIDEBAR:
+                swallowedBackOrMenuKeyCode = keyCode;
+                openSidebarOverlay();
+                break;
+            case DISMISS_SIDEBAR:
+                swallowedBackOrMenuKeyCode = keyCode;
+                if (sidebarOverlay != null) {
+                    sidebarOverlay.dismiss();
+                }
+                break;
+            case EXIT_STREAM_FROM_RESUME_OVERLAY:
+                swallowedBackOrMenuKeyCode = keyCode;
+                exitStreamSession();
+                break;
+            default:
+                break;
+        }
+    }
+
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (shouldBypassStreamForCompose(event)) {
             return super.onKeyDown(keyCode, event);
         }
-        return handleKeyDown(event) || super.onKeyDown(keyCode, event);
+        TvFocusHelper.TvKeyAction tvAction = resolveTvKeyAction(keyCode, KeyEvent.ACTION_DOWN, event);
+        switch (tvAction) {
+            case OPEN_SIDEBAR:
+            case DISMISS_SIDEBAR:
+            case EXIT_STREAM_FROM_RESUME_OVERLAY:
+                executeTvKeyAction(tvAction, keyCode);
+                return true;
+            case CONSUME_NOOP:
+                return true;
+            case PASSTHROUGH_TO_UI:
+                return super.onKeyDown(keyCode, event);
+            case PASSTHROUGH_TO_STREAM:
+            default:
+                return handleKeyDown(event) || super.onKeyDown(keyCode, event);
+        }
     }
 
     @Override
     public boolean handleKeyDown(KeyEvent event) {
+        TvFocusHelper.TvKeyAction tvAction = resolveTvKeyAction(event.getKeyCode(), KeyEvent.ACTION_DOWN, event);
+        switch (tvAction) {
+            case OPEN_SIDEBAR:
+            case DISMISS_SIDEBAR:
+            case EXIT_STREAM_FROM_RESUME_OVERLAY:
+                executeTvKeyAction(tvAction, event.getKeyCode());
+                return true;
+            case CONSUME_NOOP:
+                return true;
+            case PASSTHROUGH_TO_UI:
+                return false;
+            case PASSTHROUGH_TO_STREAM:
+            default:
+                break;
+        }
+
         // Pass-through virtual navigation keys
         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
             return false;
@@ -1804,14 +1887,43 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (swallowedBackOrMenuKeyCode != KeyEvent.KEYCODE_UNKNOWN && keyCode == swallowedBackOrMenuKeyCode) {
+            swallowedBackOrMenuKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+            return true;
+        }
         if (shouldBypassStreamForCompose(event)) {
             return super.onKeyUp(keyCode, event);
         }
-        return handleKeyUp(event) || super.onKeyUp(keyCode, event);
+        TvFocusHelper.TvKeyAction tvAction = resolveTvKeyAction(keyCode, KeyEvent.ACTION_UP, event);
+        switch (tvAction) {
+            case CONSUME_NOOP:
+                return true;
+            case PASSTHROUGH_TO_UI:
+                return super.onKeyUp(keyCode, event);
+            case PASSTHROUGH_TO_STREAM:
+            default:
+                return handleKeyUp(event) || super.onKeyUp(keyCode, event);
+        }
     }
 
     @Override
     public boolean handleKeyUp(KeyEvent event) {
+        if (swallowedBackOrMenuKeyCode != KeyEvent.KEYCODE_UNKNOWN
+                && event.getKeyCode() == swallowedBackOrMenuKeyCode) {
+            swallowedBackOrMenuKeyCode = KeyEvent.KEYCODE_UNKNOWN;
+            return true;
+        }
+        TvFocusHelper.TvKeyAction tvAction = resolveTvKeyAction(event.getKeyCode(), KeyEvent.ACTION_UP, event);
+        switch (tvAction) {
+            case CONSUME_NOOP:
+                return true;
+            case PASSTHROUGH_TO_UI:
+                return false;
+            case PASSTHROUGH_TO_STREAM:
+            default:
+                break;
+        }
+
         // Pass-through virtual navigation keys
         if ((event.getFlags() & KeyEvent.FLAG_VIRTUAL_HARD_KEY) != 0) {
             return false;
@@ -3698,22 +3810,12 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
         rootOverlayContainer.addView(keyboardDockContainer, dockLp);
 
-        // Floating draggable gear settings button
+        // Floating draggable gear settings button (hidden on TV — remote BACK/MENU opens sidebar)
         settingsButton = new StreamSettingsButton(this);
-        settingsButton.setOnSettingsClickListener(() -> {
-            cancelAllTouches();
-            hideSoftKeyboard();
-            if (manualVideoController != null && manualVideoController.canRetryRefresh()) {
-                manualVideoController.refresh();
-            }
-            if (sidebarOverlay != null) {
-                sidebarOverlay.updateControlState(
-                        prefConfig.touchMode,
-                        prefConfig.onscreenController,
-                        prefConfig.enablePerfOverlay);
-                sidebarOverlay.open();
-            }
-        });
+        settingsButton.setOnSettingsClickListener(this::openSidebarOverlay);
+        if (isTelevision) {
+            settingsButton.setVisibility(View.GONE);
+        }
         rootOverlayContainer.addView(settingsButton);
 
         // Right-edge sidebar overlay
@@ -3727,6 +3829,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         sidebarOverlay.setCallbacks(new StreamSidebarOverlay.Callbacks() {
             @Override
             public void onDismissed() {
+                restoreStreamViewFocus();
                 hideSystemUi(300);
             }
 
@@ -3836,7 +3939,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             if (saved) {
                 prefConfig.oscOpacity = PreferenceConfiguration.readPreferences(Game.this).oscOpacity;
             }
-            if (settingsButton != null && !isHidingOverlays) {
+            if (settingsButton != null && !isHidingOverlays && !isTelevision) {
                 settingsButton.setVisibility(View.VISIBLE);
             }
             bringSideLanternOverlaysToFront();
@@ -4054,6 +4157,37 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                     prefConfig.touchMode,
                     prefConfig.onscreenController,
                     prefConfig.enablePerfOverlay);
+        }
+    }
+
+    private void openSidebarOverlay() {
+        cancelAllTouches();
+        hideSoftKeyboard();
+        if (manualVideoController != null && manualVideoController.canRetryRefresh()) {
+            manualVideoController.refresh();
+        }
+        if (sidebarOverlay != null) {
+            sidebarOverlay.updateControlState(
+                    prefConfig.touchMode,
+                    prefConfig.onscreenController,
+                    prefConfig.enablePerfOverlay);
+            if (streamView != null) {
+                streamView.setFocusable(false);
+                streamView.setFocusableInTouchMode(false);
+                streamView.clearFocus();
+            }
+            sidebarOverlay.open();
+        }
+    }
+
+    private void restoreStreamViewFocus() {
+        if (streamView != null
+                && !softKeyboardVisible
+                && (sidebarOverlay == null || !sidebarOverlay.isOpen())
+                && !isResumeOverlayVisible()) {
+            streamView.setFocusable(true);
+            streamView.setFocusableInTouchMode(true);
+            streamView.requestFocus();
         }
     }
 
@@ -5469,7 +5603,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         resumeOverlayContainer = new FrameLayout(this);
         resumeOverlayContainer.setBackgroundColor(Color.argb(185, 10, 14, 12));
         resumeOverlayContainer.setClickable(true);
-        resumeOverlayContainer.setFocusable(true);
+        resumeOverlayContainer.setFocusable(false);
         resumeOverlayContainer.setVisibility(View.GONE);
 
         LinearLayout card = new LinearLayout(this);
@@ -5504,6 +5638,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         LinearLayout buttonRow = new LinearLayout(this);
         buttonRow.setOrientation(LinearLayout.HORIZONTAL);
         buttonRow.setGravity(Gravity.CENTER);
+        TvFocusHelper.allowChildFocusOverflow(buttonRow);
 
         resumeOverlayRetryButton = new Button(this);
         resumeOverlayRetryButton.setText(R.string.sl_bg_retry);
@@ -5515,6 +5650,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8),
                 SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8));
         resumeOverlayRetryButton.setVisibility(View.GONE);
+        TvFocusHelper.applyFocusRing(resumeOverlayRetryButton, 10f);
         resumeOverlayRetryButton.setOnClickListener(v -> {
             StreamBackgroundStateMachine.Action action = backgroundStateMachine.onUserRetry();
             if (action == StreamBackgroundStateMachine.Action.START_AUTO_RESUME) {
@@ -5545,6 +5681,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         resumeOverlayExitButton.setPadding(
                 SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8),
                 SideLanternTheme.dp(this, 18), SideLanternTheme.dp(this, 8));
+        TvFocusHelper.applyFocusRing(resumeOverlayExitButton, 10f);
         resumeOverlayExitButton.setOnClickListener(v -> exitStreamSession());
         buttonRow.addView(resumeOverlayExitButton, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -5566,27 +5703,40 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (resumeOverlayContainer == null) {
             return;
         }
+        if (streamView != null) {
+            streamView.setFocusable(false);
+            streamView.setFocusableInTouchMode(false);
+            streamView.clearFocus();
+        }
         resumeOverlayProgress.setVisibility(View.VISIBLE);
         resumeOverlayStatusText.setText(R.string.sl_bg_reconnecting);
         resumeOverlayRetryButton.setVisibility(View.GONE);
         resumeOverlayContainer.setVisibility(View.VISIBLE);
         resumeOverlayContainer.bringToFront();
+        resumeOverlayContainer.post(() -> TvFocusHelper.requestInitialTvFocus(resumeOverlayContainer, resumeOverlayExitButton));
     }
 
     private void showResumeOverlayError(String message) {
         if (resumeOverlayContainer == null) {
             return;
         }
+        if (streamView != null) {
+            streamView.setFocusable(false);
+            streamView.setFocusableInTouchMode(false);
+            streamView.clearFocus();
+        }
         resumeOverlayProgress.setVisibility(View.GONE);
         resumeOverlayStatusText.setText(message);
         resumeOverlayRetryButton.setVisibility(View.VISIBLE);
         resumeOverlayContainer.setVisibility(View.VISIBLE);
         resumeOverlayContainer.bringToFront();
+        resumeOverlayContainer.post(() -> TvFocusHelper.requestInitialTvFocus(resumeOverlayContainer, resumeOverlayRetryButton));
     }
 
     private void hideResumeOverlay() {
         if (resumeOverlayContainer != null) {
             resumeOverlayContainer.setVisibility(View.GONE);
+            restoreStreamViewFocus();
         }
     }
 
