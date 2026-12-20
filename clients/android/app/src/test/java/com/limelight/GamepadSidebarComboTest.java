@@ -17,73 +17,94 @@ import static org.junit.Assert.assertTrue;
 
 public class GamepadSidebarComboTest {
 
-    private static final int START_AND_SELECT =
+    private static final int MODE_AND_START =
+            ControllerPacket.SPECIAL_BUTTON_FLAG | ControllerPacket.PLAY_FLAG;
+    private static final int OLD_START_SELECT =
             ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG;
     private static final int QUIT_COMBO =
             ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG
                     | ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG;
-    private static final byte FULL_TRIGGER = (byte) 0xFF;
-    private static final byte THRESHOLD_TRIGGER = (byte) 128;
-    private static final byte BELOW_THRESHOLD_TRIGGER = (byte) 127;
 
     @Test
-    public void exactDigitalComboActivates() {
-        assertTrue(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER));
+    public void modeAndStartComboActivates() {
+        assertTrue(ControllerHandler.isSidebarShortcutComboActive(MODE_AND_START));
+        assertTrue(ControllerHandler.isSidebarShortcutComboActive(MODE_AND_START, 0));
     }
 
     @Test
-    public void analogTriggerThresholdIsExactUnsigned128() {
-        // Signed byte (byte)128 == -128 in Java; must be treated as unsigned 128 (>= 128).
-        assertTrue(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, THRESHOLD_TRIGGER, THRESHOLD_TRIGGER));
-        assertTrue(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, (byte) 200, (byte) 254));
-        assertTrue(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, THRESHOLD_TRIGGER, FULL_TRIGGER));
-        assertTrue(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, FULL_TRIGGER, THRESHOLD_TRIGGER));
-
+    public void modeAloneStartAloneAndOldComboDoNotActivate() {
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(0));
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(ControllerPacket.SPECIAL_BUTTON_FLAG));
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(ControllerPacket.PLAY_FLAG));
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(ControllerPacket.BACK_FLAG));
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(OLD_START_SELECT));
         assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, BELOW_THRESHOLD_TRIGGER, BELOW_THRESHOLD_TRIGGER));
+                OLD_START_SELECT | ControllerPacket.LB_FLAG));
         assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, BELOW_THRESHOLD_TRIGGER, FULL_TRIGGER));
-        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, FULL_TRIGGER, BELOW_THRESHOLD_TRIGGER));
-        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, (byte) 0, FULL_TRIGGER));
-        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT, FULL_TRIGGER, (byte) 0));
+                OLD_START_SELECT | ControllerPacket.RB_FLAG));
     }
 
     @Test
-    public void missingStartOrSelectDoesNotActivate() {
+    public void emulatedSpecialDoesNotActivateSidebarCombo() {
+        // Without a physical Mode button, Start+Select (or Start+RB) emits SPECIAL_BUTTON_FLAG
+        // with EMULATING_SPECIAL and clears PLAY_FLAG.
         assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                0, FULL_TRIGGER, FULL_TRIGGER));
+                ControllerPacket.SPECIAL_BUTTON_FLAG, ControllerHandler.EMULATING_SPECIAL));
+        // Even if PLAY_FLAG is also present (e.g. repeated Start event or split device),
+        // EMULATING_SPECIAL must block the sidebar shortcut combo.
         assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                ControllerPacket.PLAY_FLAG, FULL_TRIGGER, FULL_TRIGGER));
-        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                ControllerPacket.BACK_FLAG, FULL_TRIGGER, FULL_TRIGGER));
+                MODE_AND_START, ControllerHandler.EMULATING_SPECIAL));
+
+        SidebarComboLatch latch = new SidebarComboLatch();
+        assertFalse(latch.update(MODE_AND_START, ControllerHandler.EMULATING_SPECIAL, false));
+        assertFalse(latch.isLatched());
+
+        // Physical Mode + Start (EMULATING_SPECIAL clear) still fires.
+        assertTrue(latch.update(MODE_AND_START, 0, false));
+        assertTrue(latch.isLatched());
     }
 
     @Test
-    public void extraButtonsIncludingSingleBumperStillActivate() {
+    public void extraButtonsIncludingSingleBumperOrSelectStillActivate() {
         assertTrue(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT | ControllerPacket.A_FLAG, FULL_TRIGGER, FULL_TRIGGER));
+                MODE_AND_START | ControllerPacket.A_FLAG));
         assertTrue(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT | ControllerPacket.LB_FLAG, FULL_TRIGGER, FULL_TRIGGER));
+                MODE_AND_START | ControllerPacket.BACK_FLAG));
         assertTrue(ControllerHandler.isSidebarShortcutComboActive(
-                START_AND_SELECT | ControllerPacket.RB_FLAG, FULL_TRIGGER, FULL_TRIGGER));
+                MODE_AND_START | ControllerPacket.LB_FLAG));
+        assertTrue(ControllerHandler.isSidebarShortcutComboActive(
+                MODE_AND_START | ControllerPacket.RB_FLAG));
     }
 
     @Test
     public void quitComboTakesPrecedenceOverSidebarCombo() {
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(QUIT_COMBO));
         assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                QUIT_COMBO, (byte) 0, (byte) 0));
+                QUIT_COMBO | ControllerPacket.SPECIAL_BUTTON_FLAG));
         assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                QUIT_COMBO, FULL_TRIGGER, FULL_TRIGGER));
-        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                QUIT_COMBO | ControllerPacket.A_FLAG, FULL_TRIGGER, FULL_TRIGGER));
+                QUIT_COMBO | ControllerPacket.SPECIAL_BUTTON_FLAG | ControllerPacket.A_FLAG));
+    }
+
+    @Test
+    public void latchActivatesInBothPressOrdersAndSimultaneously() {
+        // Mode-first
+        SidebarComboLatch modeFirst = new SidebarComboLatch();
+        assertFalse(modeFirst.update(ControllerPacket.SPECIAL_BUTTON_FLAG, false));
+        assertFalse(modeFirst.isLatched());
+        assertTrue(modeFirst.update(MODE_AND_START, false));
+        assertTrue(modeFirst.isLatched());
+
+        // Start-first
+        SidebarComboLatch startFirst = new SidebarComboLatch();
+        assertFalse(startFirst.update(ControllerPacket.PLAY_FLAG, false));
+        assertFalse(startFirst.isLatched());
+        assertTrue(startFirst.update(MODE_AND_START, false));
+        assertTrue(startFirst.isLatched());
+
+        // Simultaneous (e.g. USB report setting both flags in one frame)
+        SidebarComboLatch simultaneous = new SidebarComboLatch();
+        assertTrue(simultaneous.update(MODE_AND_START, false));
+        assertTrue(simultaneous.isLatched());
     }
 
     @Test
@@ -91,110 +112,50 @@ public class GamepadSidebarComboTest {
         SidebarComboLatch latch = new SidebarComboLatch();
 
         assertFalse(latch.isLatched());
-        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertTrue(latch.update(MODE_AND_START, false));
         assertTrue(latch.isLatched());
 
-        // Holding all four buttons (or jittering analog values >= 128) must not re-fire.
-        assertFalse(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
-        assertFalse(latch.update(START_AND_SELECT, (byte) 210, THRESHOLD_TRIGGER, false));
-        assertFalse(latch.update(START_AND_SELECT | ControllerPacket.A_FLAG, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertFalse(latch.update(MODE_AND_START, false));
+        assertFalse(latch.update(MODE_AND_START | ControllerPacket.A_FLAG, false));
+        assertFalse(latch.update(MODE_AND_START | ControllerPacket.BACK_FLAG, false));
         assertTrue(latch.isLatched());
     }
 
     @Test
-    public void latchRearmsWhenAnySingleComboInputIsReleased() {
+    public void latchRearmsWhenEitherModeOrStartIsReleased() {
         SidebarComboLatch latch = new SidebarComboLatch();
 
         // Release Start
-        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
-        assertFalse(latch.update(ControllerPacket.BACK_FLAG, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertTrue(latch.update(MODE_AND_START, false));
+        assertFalse(latch.update(ControllerPacket.SPECIAL_BUTTON_FLAG, false));
         assertFalse(latch.isLatched());
-        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertTrue(latch.update(MODE_AND_START, false));
 
-        // Release Select
-        assertFalse(latch.update(ControllerPacket.PLAY_FLAG, FULL_TRIGGER, FULL_TRIGGER, false));
+        // Release Mode
+        assertFalse(latch.update(ControllerPacket.PLAY_FLAG, false));
         assertFalse(latch.isLatched());
-        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
-
-        // Drop L2 below threshold
-        assertFalse(latch.update(START_AND_SELECT, BELOW_THRESHOLD_TRIGGER, FULL_TRIGGER, false));
-        assertFalse(latch.isLatched());
-        assertTrue(latch.update(START_AND_SELECT, THRESHOLD_TRIGGER, FULL_TRIGGER, false));
-
-        // Drop R2 below threshold
-        assertFalse(latch.update(START_AND_SELECT, FULL_TRIGGER, BELOW_THRESHOLD_TRIGGER, false));
-        assertFalse(latch.isLatched());
-        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, THRESHOLD_TRIGGER, false));
+        assertTrue(latch.update(MODE_AND_START, false));
     }
 
     @Test
     public void latchResetRearmsAndPendingExitBlocksTrigger() {
         SidebarComboLatch latch = new SidebarComboLatch();
 
-        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertTrue(latch.update(MODE_AND_START, false));
         latch.reset();
         assertFalse(latch.isLatched());
 
-        // While quit combo exit is pending, even lifting LB/RB while holding Start+Select+L2+R2 must not fire.
-        assertFalse(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, true));
+        // While quit combo exit is pending, Mode+Start must not fire.
+        assertFalse(latch.update(MODE_AND_START, true));
         assertFalse(latch.isLatched());
 
-        // Quit combo with triggers held does not latch or fire either.
-        assertFalse(latch.update(QUIT_COMBO, FULL_TRIGGER, FULL_TRIGGER, false));
+        // Quit combo with Mode held does not latch or fire either.
+        assertFalse(latch.update(QUIT_COMBO | ControllerPacket.SPECIAL_BUTTON_FLAG, false));
         assertFalse(latch.isLatched());
 
-        // Once exit is not pending and only the 4 sidebar inputs are held, it fires once.
-        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
+        // Once exit is not pending and Mode+Start are held, it fires once.
+        assertTrue(latch.update(MODE_AND_START, false));
         assertTrue(latch.isLatched());
-    }
-
-    @Test
-    public void emulatedSpecialFromStartSelectPromotesForSidebarComboOnlyWhenTriggersMeetThreshold() {
-        int promotedSpecial = ControllerPacket.SPECIAL_BUTTON_FLAG;
-
-        // Without Mode button, Start+Select becomes SPECIAL_BUTTON_FLAG + EMULATING_SPECIAL.
-        int effective = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
-                promotedSpecial, true, ControllerHandler.EMULATING_SPECIAL,
-                THRESHOLD_TRIGGER, THRESHOLD_TRIGGER);
-        assertEquals(START_AND_SELECT, effective);
-        assertTrue(ControllerHandler.isSidebarShortcutComboActive(
-                effective, THRESHOLD_TRIGGER, THRESHOLD_TRIGGER));
-
-        // Works end-to-end with the edge-triggered latch: fires once, stays latched while held.
-        SidebarComboLatch latch = new SidebarComboLatch();
-        assertTrue(latch.update(effective, FULL_TRIGGER, FULL_TRIGGER, false));
-        assertFalse(latch.update(effective, FULL_TRIGGER, FULL_TRIGGER, false));
-        assertTrue(latch.isLatched());
-
-        // Below threshold must NOT promote (keeps Start+Select special-button behavior intact).
-        int belowThreshold = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
-                promotedSpecial, true, ControllerHandler.EMULATING_SPECIAL,
-                BELOW_THRESHOLD_TRIGGER, FULL_TRIGGER);
-        assertEquals(promotedSpecial, belowThreshold);
-        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                belowThreshold, BELOW_THRESHOLD_TRIGGER, FULL_TRIGGER));
-
-        // Physical Mode/Home button (EMULATING_SPECIAL not set) must NOT promote.
-        int realMode = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
-                promotedSpecial, true, 0, FULL_TRIGGER, FULL_TRIGGER);
-        assertEquals(promotedSpecial, realMode);
-        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                realMode, FULL_TRIGGER, FULL_TRIGGER));
-
-        // Without physical Select button, EMULATING_SPECIAL came from Start+RB, not Start+Select.
-        int noSelect = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
-                promotedSpecial, false, ControllerHandler.EMULATING_SPECIAL,
-                FULL_TRIGGER, FULL_TRIGGER);
-        assertEquals(promotedSpecial, noSelect);
-        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                noSelect, FULL_TRIGGER, FULL_TRIGGER));
-
-        // If LB+RB are also held with promoted Start+Select, quit combo still takes precedence.
-        int promotedWithBumpers = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
-                promotedSpecial | ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG,
-                true, ControllerHandler.EMULATING_SPECIAL, FULL_TRIGGER, FULL_TRIGGER);
-        assertFalse(ControllerHandler.isSidebarShortcutComboActive(
-                promotedWithBumpers, FULL_TRIGGER, FULL_TRIGGER));
     }
 
     @Test
@@ -226,7 +187,7 @@ public class GamepadSidebarComboTest {
     @Test
     public void latchDoesNotReTriggerAfterResetWhileBlockedThenReArms() {
         SidebarComboLatch latch = new SidebarComboLatch();
-        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertTrue(latch.update(MODE_AND_START, false));
         assertTrue(latch.isLatched());
 
         // Simulates clearInputState() on overlay open/dismiss resetting latch.
@@ -234,24 +195,30 @@ public class GamepadSidebarComboTest {
         assertFalse(latch.isLatched());
 
         // Next full press triggers once again.
-        assertTrue(latch.update(START_AND_SELECT, FULL_TRIGGER, FULL_TRIGGER, false));
+        assertTrue(latch.update(MODE_AND_START, false));
         assertTrue(latch.isLatched());
     }
 
     @Test
-    public void physicalGamepadButtonsReachControllerHandlerOnBothTvAndNonTv() {
+    public void physicalGamepadModeAndStartButtonsReachControllerHandlerOnBothTvAndNonTv() {
         for (boolean isTv : new boolean[]{true, false}) {
+            assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_BUTTON_MODE, KeyEvent.ACTION_DOWN, 0,
+                    InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
+            assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_BUTTON_MODE, KeyEvent.ACTION_UP, 0,
+                    InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
             assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
                     isTv, KeyEvent.KEYCODE_BUTTON_START, KeyEvent.ACTION_DOWN, 0,
                     InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
             assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_BUTTON_START, KeyEvent.ACTION_UP, 0,
+                    InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
+            assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
+                    isTv, KeyEvent.KEYCODE_MENU, KeyEvent.ACTION_DOWN, 0,
+                    InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
+            assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
                     isTv, KeyEvent.KEYCODE_BUTTON_SELECT, KeyEvent.ACTION_DOWN, 0,
-                    InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
-            assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
-                    isTv, KeyEvent.KEYCODE_BUTTON_L2, KeyEvent.ACTION_DOWN, 0,
-                    InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
-            assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
-                    isTv, KeyEvent.KEYCODE_BUTTON_R2, KeyEvent.ACTION_DOWN, 0,
                     InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
         }
     }
