@@ -40,6 +40,7 @@ import com.limelight.computers.ComputerManagerService;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.preferences.AppLanguageManager;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.ui.TvFocusHelper;
 import com.limelight.utils.UiHelper;
 
 import java.io.File;
@@ -177,6 +178,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(surface);
         topBar.setPadding(dp(8), dp(8), dp(8), dp(8));
+        TvFocusHelper.allowChildFocusOverflow(topBar);
 
         ImageButton closeBtn = new ImageButton(this);
         closeBtn.setImageResource(android.R.drawable.ic_menu_close_clear_cancel);
@@ -184,6 +186,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         closeBtn.setBackgroundColor(Color.TRANSPARENT);
         closeBtn.setContentDescription(getString(R.string.sl_ft_close));
         closeBtn.setOnClickListener(v -> finish());
+        TvFocusHelper.applyFocusRing(closeBtn, 10f);
         topBar.addView(closeBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         titleView = new TextView(this);
@@ -206,6 +209,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
                 manager.refreshCapabilities(() -> mainHandler.post(this::render));
             }
         });
+        TvFocusHelper.applyFocusRing(refreshBtn, 10f);
         topBar.addView(refreshBtn, new LinearLayout.LayoutParams(dp(44), dp(44)));
 
         root.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -251,6 +255,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         activeContainer = new LinearLayout(this);
         activeContainer.setOrientation(LinearLayout.VERTICAL);
         activeContainer.setPadding(dp(14), 0, dp(14), 0);
+        TvFocusHelper.allowChildFocusOverflow(activeContainer);
         content.addView(activeContainer);
 
         // History header row
@@ -258,6 +263,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         historyHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
         historyHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
         historyHeaderRow.setPadding(dp(18), dp(20), dp(14), dp(8));
+        TvFocusHelper.allowChildFocusOverflow(historyHeaderRow);
 
         historyHeader = new TextView(this);
         historyHeader.setTextColor(secondary);
@@ -271,6 +277,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         clearBtn.setTextSize(14);
         clearBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
         clearBtn.setOnClickListener(v -> confirmClearHistory());
+        TvFocusHelper.applyFocusRing(clearBtn, 8f);
         historyHeaderRow.addView(clearBtn);
         content.addView(historyHeaderRow);
 
@@ -279,6 +286,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         filterBar.setOrientation(LinearLayout.HORIZONTAL);
         filterBar.setBackground(SideLanternTheme.roundedRect(secSurface, dp(10)));
         filterBar.setPadding(dp(3), dp(3), dp(3), dp(3));
+        TvFocusHelper.allowChildFocusOverflow(filterBar);
         LinearLayout.LayoutParams filterLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         filterLp.setMargins(dp(16), 0, dp(16), dp(10));
@@ -299,6 +307,8 @@ public class FileTransferActivity extends Activity implements FileTransferManage
                 historyFilter = idx;
                 render();
             });
+            TvFocusHelper.applyFocusRing(tab, 8f);
+            TvFocusHelper.setFocusKey(tab, "ft:tab:" + i);
             filterButtons[i] = tab;
             filterBar.addView(tab, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         }
@@ -307,6 +317,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         historyContainer = new LinearLayout(this);
         historyContainer.setOrientation(LinearLayout.VERTICAL);
         historyContainer.setPadding(dp(14), 0, dp(14), 0);
+        TvFocusHelper.allowChildFocusOverflow(historyContainer);
         content.addView(historyContainer);
 
         scroll.addView(content);
@@ -339,6 +350,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         item.addView(tv);
 
         item.setOnClickListener(listener);
+        TvFocusHelper.applyFocusRing(item, 12f);
         return item;
     }
 
@@ -351,6 +363,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         for (int i = 0; i < 3; i++) {
             boolean selected = historyFilter == i;
             filterButtons[i].setBackground(selected ? SideLanternTheme.roundedRect(surface, dp(8)) : null);
+            TvFocusHelper.attachFocusRingDrawable(filterButtons[i], 8f);
             filterButtons[i].setTextColor(selected ? primary : secondary);
             filterButtons[i].setTypeface(null, selected ? Typeface.BOLD : Typeface.NORMAL);
         }
@@ -404,13 +417,23 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         }
         Collections.sort(history, (a, b) -> Long.compare(b.dateMs, a.dateMs));
 
+        String prevActiveFocusKey = TvFocusHelper.captureFocusKey(activeContainer);
         activeHeader.setText(getString(R.string.sl_ft_active_count, active.size()));
         activeHeader.setVisibility(active.isEmpty() ? View.GONE : View.VISIBLE);
         activeContainer.removeAllViews();
         for (FileTransferManager.Task t : active) {
             activeContainer.addView(createTaskCard(t));
         }
+        if (prevActiveFocusKey != null) {
+            if (!TvFocusHelper.restoreFocusKey(activeContainer, prevActiveFocusKey)) {
+                View fallback = TvFocusHelper.findFirstFocusableView(activeContainer);
+                if (fallback != null) {
+                    fallback.requestFocus();
+                }
+            }
+        }
 
+        String prevHistoryFocusKey = TvFocusHelper.captureFocusKey(historyContainer);
         historyHeader.setText(getString(R.string.sl_ft_history_count, history.size()));
         historyContainer.removeAllViews();
         if (history.isEmpty()) {
@@ -424,6 +447,14 @@ public class FileTransferActivity extends Activity implements FileTransferManage
         } else {
             for (FileTransferManager.Task t : history) {
                 historyContainer.addView(createTaskCard(t));
+            }
+        }
+        if (prevHistoryFocusKey != null) {
+            if (!TvFocusHelper.restoreFocusKey(historyContainer, prevHistoryFocusKey)) {
+                View fallback = TvFocusHelper.findFirstFocusableView(historyContainer);
+                if (fallback != null) {
+                    fallback.requestFocus();
+                }
             }
         }
     }
@@ -508,6 +539,8 @@ public class FileTransferActivity extends Activity implements FileTransferManage
                     if (canPause) manager.pauseTask(task.identifier);
                     else manager.resumeTask(task.identifier);
                 });
+                TvFocusHelper.applyFocusRing(toggleBtn, 8f);
+                TvFocusHelper.setFocusKey(toggleBtn, "ft:toggle:" + task.identifier);
                 card.addView(toggleBtn);
             }
             Button cancelBtn = new Button(this);
@@ -520,9 +553,13 @@ public class FileTransferActivity extends Activity implements FileTransferManage
             cancelBtn.setMinimumWidth(0);
             cancelBtn.setPadding(dp(8), dp(4), dp(4), dp(4));
             cancelBtn.setOnClickListener(v -> manager.cancelTask(task.identifier));
+            TvFocusHelper.applyFocusRing(cancelBtn, 8f);
+            TvFocusHelper.setFocusKey(cancelBtn, "ft:cancel:" + task.identifier);
             card.addView(cancelBtn);
         } else if (task.state == FileTransferManager.State.COMPLETED && !task.upload) {
             card.setOnClickListener(v -> showReceivedFileActions(task));
+            TvFocusHelper.applyFocusRing(card, 12f);
+            TvFocusHelper.setFocusKey(card, "ft:task:" + task.identifier);
         }
 
         return card;
@@ -738,6 +775,7 @@ public class FileTransferActivity extends Activity implements FileTransferManage
 
     private void setActionEnabled(View view, boolean enabled) {
         view.setEnabled(enabled);
+        view.setFocusable(enabled);
         view.setAlpha(enabled ? 1.0f : 0.4f);
     }
 

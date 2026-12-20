@@ -8,7 +8,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.util.TypedValue;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
+import android.widget.FrameLayout;
 
 /**
  * Shared SideLantern adaptive light/dark color palette (pine-green brand accent,
@@ -151,5 +153,61 @@ public final class SideLanternTheme {
 
     public static int withAlpha(int color, int alpha) {
         return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color));
+    }
+
+    /**
+     * FrameLayout that always measures {@code MATCH_PARENT} children to its final exact bounds,
+     * avoiding AOSP {@link FrameLayout#onMeasure}'s {@code count > 1} skip when only one child
+     * uses {@code MATCH_PARENT} inside a horizontal/weighted {@code LinearLayout}.
+     */
+    public static FrameLayout createFullBleedFrameLayout(Context context) {
+        return new FrameLayout(context) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+                ensureMatchParentChildrenMeasured(
+                        Math.max(0, getMeasuredWidth() - getPaddingLeft() - getPaddingRight()),
+                        Math.max(0, getMeasuredHeight() - getPaddingTop() - getPaddingBottom()));
+            }
+
+            @Override
+            protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+                ensureMatchParentChildrenMeasured(
+                        Math.max(0, (right - left) - getPaddingLeft() - getPaddingRight()),
+                        Math.max(0, (bottom - top) - getPaddingTop() - getPaddingBottom()));
+                super.onLayout(changed, left, top, right, bottom);
+            }
+
+            private void ensureMatchParentChildrenMeasured(int availW, int availH) {
+                int childCount = getChildCount();
+                for (int i = 0; i < childCount; i++) {
+                    View child = getChildAt(i);
+                    if (child == null || child.getVisibility() == GONE) {
+                        continue;
+                    }
+                    ViewGroup.LayoutParams rawLp = child.getLayoutParams();
+                    if (!(rawLp instanceof MarginLayoutParams)) {
+                        continue;
+                    }
+                    MarginLayoutParams lp = (MarginLayoutParams) rawLp;
+                    boolean matchW = lp.width == ViewGroup.LayoutParams.MATCH_PARENT;
+                    boolean matchH = lp.height == ViewGroup.LayoutParams.MATCH_PARENT;
+                    if (!matchW && !matchH) {
+                        continue;
+                    }
+                    int targetW = matchW
+                            ? Math.max(0, availW - lp.leftMargin - lp.rightMargin)
+                            : child.getMeasuredWidth();
+                    int targetH = matchH
+                            ? Math.max(0, availH - lp.topMargin - lp.bottomMargin)
+                            : child.getMeasuredHeight();
+                    if (child.getMeasuredWidth() != targetW || child.getMeasuredHeight() != targetH) {
+                        child.measure(
+                                MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY),
+                                MeasureSpec.makeMeasureSpec(targetH, MeasureSpec.EXACTLY));
+                    }
+                }
+            }
+        };
     }
 }

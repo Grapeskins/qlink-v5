@@ -91,6 +91,7 @@
     <string name="sl_sidebar_desktop">Show Desktop</string>
     <string name="sl_sidebar_pending">Coming soon</string>
     <string name="sl_sidebar_exit_stream">Exit Stream</string>
+    <string name="sl_sidebar_quit_app">Quit App &amp; Exit</string>
     <string name="sl_sidebar_rotate_screen">Rotate Screen</string>
     <string name="sl_sidebar_exit_stream_hint">Disconnect and return to the home screen. The app on the host keeps running.</string>
     <string name="sl_stream_exit_tip">Open settings and choose Exit Stream to disconnect.</string>

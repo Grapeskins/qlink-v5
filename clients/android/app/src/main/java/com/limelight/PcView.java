@@ -35,6 +35,7 @@ import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.DeviceBrowserPrefs;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.ui.TvFocusHelper;
 import com.limelight.easytier.EasyTierManager;
 import com.limelight.easytier.EasyTierProvider;
 import com.limelight.easytier.EasyTierState;
@@ -204,10 +205,12 @@ public class PcView extends Activity {
         scrollView = new ScrollView(this);
         scrollView.setFillViewport(true);
         scrollView.setBackgroundColor(bg);
+        TvFocusHelper.allowChildFocusOverflow(scrollView);
 
         listStack = new LinearLayout(this);
         listStack.setOrientation(LinearLayout.VERTICAL);
         listStack.setPadding(dp(18), dp(18), dp(18), dp(32));
+        TvFocusHelper.allowChildFocusOverflow(listStack);
         scrollView.addView(listStack, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scrollView, new LinearLayout.LayoutParams(
@@ -520,7 +523,14 @@ public class PcView extends Activity {
             uiHandler.postDelayed(directGraceRefreshRunnable, minGraceRemainingMs + 25L);
         }
 
-        int scrollY = scrollView != null ? scrollView.getScrollY() : 0;
+        final int scrollY = scrollView != null ? scrollView.getScrollY() : 0;
+        final String previousFocusKey = TvFocusHelper.captureFocusKey(listStack);
+        final boolean manageFocus = !listStack.isInTouchMode() || UiHelper.isTelevision(this);
+        final List<String> availableFocusKeys = new ArrayList<>();
+        String firstOnlineHostKey = null;
+        String firstAnyHostKey = null;
+        boolean hasEmptyAddBtn = false;
+
         listStack.removeAllViews();
 
         int primary = SideLanternTheme.textPrimary(this);
@@ -531,6 +541,7 @@ public class PcView extends Activity {
         LinearLayout heading = new LinearLayout(this);
         heading.setOrientation(LinearLayout.HORIZONTAL);
         heading.setGravity(Gravity.CENTER_VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(heading);
         LinearLayout.LayoutParams headingLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         headingLp.bottomMargin = dp(12);
@@ -543,10 +554,15 @@ public class PcView extends Activity {
         heading.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         LinearLayout remoteBtn = new LinearLayout(this);
+        remoteBtn.setId(R.id.sl_pcview_remote_btn);
         remoteBtn.setOrientation(LinearLayout.HORIZONTAL);
         remoteBtn.setGravity(Gravity.CENTER_VERTICAL);
         remoteBtn.setBackground(SideLanternTheme.pillButtonBg(this));
         remoteBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        TvFocusHelper.applyFocusRing(remoteBtn, 999f);
+        TvFocusHelper.setFocusKey(remoteBtn, "btn:remote");
+        remoteBtn.setNextFocusRightId(R.id.sl_pcview_more_btn);
+        availableFocusKeys.add("btn:remote");
         boolean anyRemoteConnected = tailscaleState.isRunning() || easyTierState.isConnected();
         boolean anyRemoteConnecting = tailscaleState.isStartingOrRecovering()
                 || (ts.isEnabled() && ts.isNeedsRecovery())
@@ -584,11 +600,34 @@ public class PcView extends Activity {
         heading.addView(remoteBtn, remoteLp);
 
         ImageButton moreBtn = new ImageButton(this);
+        moreBtn.setId(R.id.sl_pcview_more_btn);
         moreBtn.setImageResource(R.drawable.ic_sl_more);
         moreBtn.setColorFilter(primary);
         moreBtn.setBackgroundColor(Color.TRANSPARENT);
         moreBtn.setContentDescription(getString(R.string.sl_more));
+        TvFocusHelper.applyFocusRing(moreBtn, 20f);
+        TvFocusHelper.setFocusKey(moreBtn, "btn:more");
+        moreBtn.setNextFocusLeftId(R.id.sl_pcview_remote_btn);
+        availableFocusKeys.add("btn:more");
         moreBtn.setOnClickListener(v -> {
+            if (UiHelper.isTelevision(PcView.this) || !v.isInTouchMode()) {
+                String[] options = new String[]{
+                        getString(R.string.sl_devices_add),
+                        getString(R.string.sl_app_settings_title)
+                };
+                new AlertDialog.Builder(PcView.this)
+                        .setTitle(R.string.sl_more)
+                        .setItems(options, (d, which) -> {
+                            if (which == 0) {
+                                startActivity(new Intent(PcView.this, AddComputerManually.class));
+                            } else if (which == 1) {
+                                startActivity(new Intent(PcView.this, AppSettingsActivity.class));
+                            }
+                        })
+                        .setNegativeButton(R.string.sl_cancel, null)
+                        .show();
+                return;
+            }
             android.widget.PopupMenu popup = new android.widget.PopupMenu(PcView.this, v);
             popup.getMenu().add(0, 1, 0, R.string.sl_devices_add);
             popup.getMenu().add(0, 2, 1, R.string.sl_app_settings_title);
@@ -612,11 +651,15 @@ public class PcView extends Activity {
         LinearLayout filterRow = new LinearLayout(this);
         filterRow.setOrientation(LinearLayout.HORIZONTAL);
         filterRow.setGravity(Gravity.CENTER_VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(filterRow);
         LinearLayout.LayoutParams filterRowLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         filterRowLp.bottomMargin = dp(12);
 
         TextView allPill = makeFilterPill(R.string.sl_devices_all, !onlineOnly, blue, secondary);
+        TvFocusHelper.applyFocusRing(allPill, 999f);
+        TvFocusHelper.setFocusKey(allPill, "pill:all");
+        availableFocusKeys.add("pill:all");
         allPill.setOnClickListener(v -> {
             if (onlineOnly) {
                 onlineOnly = false;
@@ -630,6 +673,9 @@ public class PcView extends Activity {
         filterRow.addView(allPill, allPillLp);
 
         TextView onlinePill = makeFilterPill(R.string.sl_devices_online_only, onlineOnly, blue, secondary);
+        TvFocusHelper.applyFocusRing(onlinePill, 999f);
+        TvFocusHelper.setFocusKey(onlinePill, "pill:online");
+        availableFocusKeys.add("pill:online");
         onlinePill.setOnClickListener(v -> {
             if (!onlineOnly) {
                 onlineOnly = true;
@@ -673,6 +719,8 @@ public class PcView extends Activity {
             for (int i = 0; i < groupHosts.size(); i += columns) {
                 LinearLayout row = new LinearLayout(this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setBaselineAligned(false);
+                TvFocusHelper.allowChildFocusOverflow(row);
                 LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 rowLp.bottomMargin = dp(12);
@@ -681,7 +729,16 @@ public class PcView extends Activity {
                             0, dp(columns == 2 ? 124 : 108), 1f);
                     if (col > 0) cellLp.leftMargin = dp(14);
                     if (i + col < groupHosts.size()) {
-                        row.addView(createDeviceCard(groupHosts.get(i + col), renderNowMs), cellLp);
+                        ComputerDetails host = groupHosts.get(i + col);
+                        String hostKey = "host:" + host.uuid;
+                        availableFocusKeys.add(hostKey);
+                        if (group == 0 && firstOnlineHostKey == null) {
+                            firstOnlineHostKey = hostKey;
+                        }
+                        if (firstAnyHostKey == null) {
+                            firstAnyHostKey = hostKey;
+                        }
+                        row.addView(createDeviceCard(host, renderNowMs), cellLp);
                     } else {
                         row.addView(new View(this), cellLp);
                     }
@@ -705,6 +762,10 @@ public class PcView extends Activity {
             addBtn.setTextColor(blue);
             addBtn.setBackground(SideLanternTheme.pillButtonBg(this));
             addBtn.setPadding(dp(20), dp(10), dp(20), dp(10));
+            TvFocusHelper.applyFocusRing(addBtn, 999f);
+            TvFocusHelper.setFocusKey(addBtn, "btn:add_empty");
+            availableFocusKeys.add("btn:add_empty");
+            hasEmptyAddBtn = true;
             addBtn.setOnClickListener(v -> startActivity(new Intent(PcView.this, AddComputerManually.class)));
             LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -712,8 +773,34 @@ public class PcView extends Activity {
             listStack.addView(addBtn, addLp);
         }
 
+        List<String> fallbackKeys = new ArrayList<>();
+        if (firstOnlineHostKey != null) {
+            fallbackKeys.add(firstOnlineHostKey);
+        }
+        if (firstAnyHostKey != null) {
+            fallbackKeys.add(firstAnyHostKey);
+        }
+        if (hasEmptyAddBtn) {
+            fallbackKeys.add("btn:add_empty");
+        }
+        fallbackKeys.add("btn:remote");
+
+        final String targetFocusKey = manageFocus
+                ? TvFocusHelper.resolveFocusKey(previousFocusKey, availableFocusKeys, fallbackKeys)
+                : null;
+        if (targetFocusKey != null) {
+            TvFocusHelper.restoreFocusKey(listStack, targetFocusKey);
+        }
+
         if (scrollView != null) {
-            scrollView.post(() -> scrollView.scrollTo(0, scrollY));
+            scrollView.post(() -> {
+                scrollView.scrollTo(0, scrollY);
+                if (targetFocusKey != null
+                        && (!listStack.isInTouchMode() || UiHelper.isTelevision(PcView.this))
+                        && listStack.findFocus() == null) {
+                    TvFocusHelper.restoreFocusKey(listStack, targetFocusKey);
+                }
+            });
         }
     }
 
@@ -725,21 +812,23 @@ public class PcView extends Activity {
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setBaselineAligned(false);
         card.setBackground(SideLanternTheme.roundedRect(surface, dp(14)));
         card.setClipToOutline(true);
         card.setAlpha(computer.state == ComputerDetails.State.OFFLINE ? 0.72f : 1.0f);
 
         // Left cover (35% width)
-        FrameLayout coverBox = new FrameLayout(this);
+        FrameLayout coverBox = SideLanternTheme.createFullBleedFrameLayout(this);
         coverBox.setBackground(SideLanternTheme.coverPlaceholderGradient());
 
         Bitmap coverBmp = desktopCoverCache.get(computer.uuid);
         if (coverBmp != null) {
             ImageView img = new ImageView(this);
+            img.setAdjustViewBounds(false);
             img.setImageBitmap(coverBmp);
             img.setScaleType(ImageView.ScaleType.CENTER_CROP);
             coverBox.addView(img, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.FILL));
         } else {
             ImageView icon = new ImageView(this);
             icon.setImageResource(R.drawable.ic_computer);
@@ -811,6 +900,8 @@ public class PcView extends Activity {
             showHostActions(computer);
             return true;
         });
+        TvFocusHelper.applyCardFocus(card, 14f);
+        TvFocusHelper.setFocusKey(card, "host:" + computer.uuid);
         return card;
     }
 

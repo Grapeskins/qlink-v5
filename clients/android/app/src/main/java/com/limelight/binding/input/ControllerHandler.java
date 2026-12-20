@@ -62,13 +62,120 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     private static final int MINIMUM_BUTTON_DOWN_TIME_MS = 25;
 
-    private static final int EMULATING_SPECIAL = 0x1;
+    public static final int EMULATING_SPECIAL = 0x1;
     private static final int EMULATING_SELECT = 0x2;
     private static final int EMULATING_TOUCHPAD = 0x4;
 
     private static final short MAX_GAMEPADS = 16; // Limited by bits in activeGamepadMask
 
     private static final int BATTERY_RECHECK_INTERVAL_MS = 120 * 1000;
+
+    public static final int SIDEBAR_COMBO_BUTTON_MASK =
+            ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG;
+    public static final int QUIT_COMBO_BUTTON_MASK =
+            ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG
+                    | ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG;
+    public static final int SIDEBAR_COMBO_TRIGGER_THRESHOLD = 128;
+
+    private enum SidebarComboAction {
+        PASS_THROUGH,
+        SUPPRESS,
+        OPEN_SIDEBAR
+    }
+
+    /**
+     * Resolves the effective button flags used for sidebar shortcut combo detection.
+     *
+     * <p>On controllers without a physical Mode/Home button, {@code Start + Select}
+     * may already have been promoted to {@link ControllerPacket#SPECIAL_BUTTON_FLAG}
+     * with {@link #EMULATING_SPECIAL} before L2/R2 cross the trigger threshold. When
+     * {@code hasSelect} and {@link #EMULATING_SPECIAL} are set and both triggers are
+     * pulled past threshold, treat the promoted flags as {@code PLAY_FLAG | BACK_FLAG}.
+     */
+    public static int resolveEffectiveInputMapForSidebarCombo(int inputMap,
+                                                              boolean hasSelect,
+                                                              int emulatingButtonFlags,
+                                                              byte leftTrigger,
+                                                              byte rightTrigger) {
+        if (hasSelect
+                && (emulatingButtonFlags & EMULATING_SPECIAL) != 0
+                && (leftTrigger & 0xFF) >= SIDEBAR_COMBO_TRIGGER_THRESHOLD
+                && (rightTrigger & 0xFF) >= SIDEBAR_COMBO_TRIGGER_THRESHOLD) {
+            return (inputMap & ~ControllerPacket.SPECIAL_BUTTON_FLAG) | SIDEBAR_COMBO_BUTTON_MASK;
+        }
+        return inputMap;
+    }
+
+    /**
+     * Returns whether releasing Start should toggle mouse emulation.
+     * Guards against {@code startDownTime == 0} (e.g. after {@link #clearInputState()}).
+     */
+    public static boolean shouldToggleMouseEmulationOnStartUp(boolean suppressNextStartMouseToggle,
+                                                              int inputMap,
+                                                              long startDownTime,
+                                                              long eventTime,
+                                                              boolean mouseEmulationEnabled) {
+        return !suppressNextStartMouseToggle
+                && startDownTime > 0
+                && (inputMap & ControllerPacket.PLAY_FLAG) != 0
+                && (eventTime - startDownTime) > START_DOWN_TIME_MOUSE_MODE_MS
+                && mouseEmulationEnabled;
+    }
+
+    /**
+     * Evaluates whether the in-stream settings sidebar shortcut combo
+     * ({@code Start + Select/Option + L2 + R2}) is currently active.
+     *
+     * <p>The existing quit combo ({@code Start + Select + LB + RB}) takes precedence
+     * when all four quit-combo buttons are held simultaneously.
+     */
+    public static boolean isSidebarShortcutComboActive(int inputMap, byte leftTrigger, byte rightTrigger) {
+        if ((inputMap & SIDEBAR_COMBO_BUTTON_MASK) != SIDEBAR_COMBO_BUTTON_MASK) {
+            return false;
+        }
+        if ((inputMap & QUIT_COMBO_BUTTON_MASK) == QUIT_COMBO_BUTTON_MASK) {
+            return false;
+        }
+        return (leftTrigger & 0xFF) >= SIDEBAR_COMBO_TRIGGER_THRESHOLD
+                && (rightTrigger & 0xFF) >= SIDEBAR_COMBO_TRIGGER_THRESHOLD;
+    }
+
+    /**
+     * Edge-triggered latch for the gamepad sidebar shortcut combo.
+     * Fires once on the transition to active and only re-arms after at least one
+     * of the four combo inputs is released (or {@link #reset()} is called).
+     */
+    public static final class SidebarComboLatch {
+        private boolean latched;
+
+        /**
+         * Updates latch state from the latest combined controller input.
+         *
+         * @return {@code true} only on the rising edge when the sidebar should open.
+         */
+        public boolean update(int inputMap, byte leftTrigger, byte rightTrigger, boolean pendingExit) {
+            if (pendingExit) {
+                return false;
+            }
+            if (!isSidebarShortcutComboActive(inputMap, leftTrigger, rightTrigger)) {
+                latched = false;
+                return false;
+            }
+            if (latched) {
+                return false;
+            }
+            latched = true;
+            return true;
+        }
+
+        public boolean isLatched() {
+            return latched;
+        }
+
+        public void reset() {
+            latched = false;
+        }
+    }
 
     @SuppressLint("InlinedApi")
     private static final Map<Integer, Integer> ANDROID_TO_LI_BUTTON_MAP = Map.ofEntries(
@@ -124,8 +231,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     private final Handler mainThreadHandler;
     private final HandlerThread backgroundHandlerThread;
     private final Handler backgroundThreadHandler;
+    private final Object inputLock = new Object();
+    private volatile boolean overlayBlockingInput = false;
     private boolean hasGameController;
-    private boolean stopped = false;
+    private volatile boolean stopped = false;
 
     private final PreferenceConfiguration prefConfig;
     private short currentControllers, initialControllers;
@@ -274,7 +383,9 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
 
         // Stop new device contexts from being created or used
-        stopped = true;
+        synchronized (inputLock) {
+            stopped = true;
+        }
 
         // Unregister our input device callbacks
         inputManager.unregisterInputDeviceListener(this);
@@ -327,6 +438,14 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
 
     private static boolean hasGamepadButtons(InputDevice device) {
         return (device.getSources() & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD;
+    }
+
+    /**
+     * Returns true only for real physical gamepad devices (joystick axes or gamepad buttons),
+     * excluding TV remotes, keyboards, and null/virtual devices.
+     */
+    public static boolean isPhysicalGamepadDevice(InputDevice device) {
+        return device != null && (hasJoystickAxes(device) || hasGamepadButtons(device));
     }
 
     public static boolean isGameControllerDevice(InputDevice device) {
@@ -1205,7 +1324,33 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
     }
 
+    /**
+     * Enables or disables forwarding controller input while an overlay (such as the
+     * in-stream sidebar or resume overlay) owns focus.
+     */
+    public void setOverlayBlockingInput(boolean blocking) {
+        overlayBlockingInput = blocking;
+    }
+
+    public boolean isOverlayBlockingInput() {
+        return overlayBlockingInput;
+    }
+
     private void sendControllerInputPacket(GenericControllerContext originalContext) {
+        SidebarComboAction comboAction;
+        synchronized (inputLock) {
+            comboAction = sendControllerInputPacketLocked(originalContext);
+        }
+        if (comboAction == SidebarComboAction.OPEN_SIDEBAR && gestures != null) {
+            gestures.openSidebarFromGamepad();
+        }
+    }
+
+    private SidebarComboAction sendControllerInputPacketLocked(GenericControllerContext originalContext) {
+        if (stopped || overlayBlockingInput) {
+            return SidebarComboAction.SUPPRESS;
+        }
+
         assignControllerNumberIfNeeded(originalContext);
 
         // Take the context's controller number and fuse all inputs with the same number
@@ -1257,6 +1402,12 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             leftStickY |= maxByMagnitude(leftStickY, defaultContext.leftStickY);
             rightStickX |= maxByMagnitude(rightStickX, defaultContext.rightStickX);
             rightStickY |= maxByMagnitude(rightStickY, defaultContext.rightStickY);
+        }
+
+        SidebarComboAction comboAction = handleSidebarShortcutComboLocked(
+                originalContext, controllerNumber, inputMap, leftTrigger, rightTrigger);
+        if (comboAction != SidebarComboAction.PASS_THROUGH) {
+            return comboAction;
         }
 
         if (originalContext.mouseEmulationActive) {
@@ -1313,6 +1464,140 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                     leftTrigger, rightTrigger,
                     leftStickX, leftStickY,
                     rightStickX, rightStickY);
+        }
+        return SidebarComboAction.PASS_THROUGH;
+    }
+
+    private SidebarComboAction handleSidebarShortcutComboLocked(GenericControllerContext originalContext,
+                                                                short controllerNumber,
+                                                                int inputMap,
+                                                                byte leftTrigger,
+                                                                byte rightTrigger) {
+        if (originalContext == defaultContext) {
+            return SidebarComboAction.PASS_THROUGH;
+        }
+
+        boolean pendingExit = false;
+        boolean alreadyLatched = false;
+        boolean promotedStartSelect = false;
+        for (int i = 0; i < inputDeviceContexts.size(); i++) {
+            InputDeviceContext context = inputDeviceContexts.valueAt(i);
+            if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
+                pendingExit |= context.pendingExit;
+                alreadyLatched |= context.sidebarComboLatch.isLatched();
+                promotedStartSelect |= (context.hasSelect
+                        && (context.emulatingButtonFlags & EMULATING_SPECIAL) != 0);
+            }
+        }
+        for (int i = 0; i < usbDeviceContexts.size(); i++) {
+            UsbDeviceContext context = usbDeviceContexts.valueAt(i);
+            if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
+                alreadyLatched |= context.sidebarComboLatch.isLatched();
+            }
+        }
+
+        if (pendingExit) {
+            return SidebarComboAction.PASS_THROUGH;
+        }
+
+        int effectiveInputMap = promotedStartSelect
+                ? resolveEffectiveInputMapForSidebarCombo(
+                        inputMap, true, EMULATING_SPECIAL, leftTrigger, rightTrigger)
+                : inputMap;
+
+        if (!isSidebarShortcutComboActive(effectiveInputMap, leftTrigger, rightTrigger)) {
+            if (alreadyLatched) {
+                for (int i = 0; i < inputDeviceContexts.size(); i++) {
+                    InputDeviceContext context = inputDeviceContexts.valueAt(i);
+                    if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
+                        context.sidebarComboLatch.update(effectiveInputMap, leftTrigger, rightTrigger, false);
+                    }
+                }
+                for (int i = 0; i < usbDeviceContexts.size(); i++) {
+                    UsbDeviceContext context = usbDeviceContexts.valueAt(i);
+                    if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
+                        context.sidebarComboLatch.update(effectiveInputMap, leftTrigger, rightTrigger, false);
+                    }
+                }
+            }
+            return SidebarComboAction.PASS_THROUGH;
+        }
+
+        if (alreadyLatched) {
+            return SidebarComboAction.SUPPRESS;
+        }
+
+        // Rising edge: latch across fused contexts, clear promoted Start+Select->Special flags,
+        // suppress mouse-emulation toggle on Start release, release held inputs on the host
+        // immediately, and request opening the sidebar outside inputLock.
+        for (int i = 0; i < inputDeviceContexts.size(); i++) {
+            InputDeviceContext context = inputDeviceContexts.valueAt(i);
+            if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
+                context.sidebarComboLatch.update(effectiveInputMap, leftTrigger, rightTrigger, false);
+                context.suppressNextStartMouseToggle = true;
+                if (context.hasSelect && (context.emulatingButtonFlags & EMULATING_SPECIAL) != 0) {
+                    context.emulatingButtonFlags &= ~EMULATING_SPECIAL;
+                    context.inputMap &= ~ControllerPacket.SPECIAL_BUTTON_FLAG;
+                }
+            }
+        }
+        for (int i = 0; i < usbDeviceContexts.size(); i++) {
+            UsbDeviceContext context = usbDeviceContexts.valueAt(i);
+            if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
+                context.sidebarComboLatch.update(effectiveInputMap, leftTrigger, rightTrigger, false);
+            }
+        }
+
+        if (conn != null) {
+            conn.sendControllerInput(controllerNumber, getActiveControllerMask(),
+                    (short)0, (byte)0, (byte)0, (short)0, (short)0, (short)0, (short)0);
+        }
+        return SidebarComboAction.OPEN_SIDEBAR;
+    }
+
+    /**
+     * Clears cached held controller input state across all contexts and sends a zeroed
+     * controller packet for any assigned controller that had non-zero state (unless stopped).
+     * Call when opening or dismissing an overlay that absorbs key-up / neutral-axis events.
+     */
+    public void clearInputState() {
+        synchronized (inputLock) {
+            for (int i = 0; i < inputDeviceContexts.size(); i++) {
+                clearInputDeviceContextStateLocked(inputDeviceContexts.valueAt(i));
+            }
+            for (int i = 0; i < usbDeviceContexts.size(); i++) {
+                clearContextInputStateLocked(usbDeviceContexts.valueAt(i));
+            }
+            clearInputDeviceContextStateLocked(defaultContext);
+        }
+    }
+
+    private void clearInputDeviceContextStateLocked(InputDeviceContext context) {
+        clearContextInputStateLocked(context);
+        context.emulatingButtonFlags = 0;
+        context.suppressNextStartMouseToggle = false;
+        context.startDownTime = 0;
+    }
+
+    private void clearContextInputStateLocked(GenericControllerContext context) {
+        boolean hadState = context.inputMap != 0
+                || context.leftTrigger != 0
+                || context.rightTrigger != 0
+                || context.leftStickX != 0
+                || context.leftStickY != 0
+                || context.rightStickX != 0
+                || context.rightStickY != 0;
+        context.inputMap = 0;
+        context.leftTrigger = 0;
+        context.rightTrigger = 0;
+        context.leftStickX = 0;
+        context.leftStickY = 0;
+        context.rightStickX = 0;
+        context.rightStickY = 0;
+        context.sidebarComboLatch.reset();
+        if (!stopped && hadState && context.assignedControllerNumber && conn != null) {
+            conn.sendControllerInput(context.controllerNumber, getActiveControllerMask(),
+                    (short)0, (byte)0, (byte)0, (short)0, (short)0, (short)0, (short)0);
         }
     }
 
@@ -2366,11 +2651,16 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             // Sometimes we'll get a spurious key up event on controller disconnect.
             // Make sure it's real by checking that the key is actually down before taking
             // any action.
-            if ((context.inputMap & ControllerPacket.PLAY_FLAG) != 0 &&
-                    event.getEventTime() - context.startDownTime > ControllerHandler.START_DOWN_TIME_MOUSE_MODE_MS &&
-                    prefConfig.mouseEmulation) {
+            if (shouldToggleMouseEmulationOnStartUp(
+                    context.suppressNextStartMouseToggle,
+                    context.inputMap,
+                    context.startDownTime,
+                    event.getEventTime(),
+                    prefConfig.mouseEmulation)) {
                 context.toggleMouseEmulation();
             }
+            context.suppressNextStartMouseToggle = false;
+            context.startDownTime = 0;
             context.inputMap &= ~ControllerPacket.PLAY_FLAG;
             break;
         case KeyEvent.KEYCODE_BACK:
@@ -2583,8 +2873,15 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         case KeyEvent.KEYCODE_MENU:
             if (event.getRepeatCount() == 0) {
                 context.startDownTime = event.getEventTime();
+                context.suppressNextStartMouseToggle = false;
+                context.inputMap |= ControllerPacket.PLAY_FLAG;
+            } else if (context.startDownTime == 0) {
+                // Repeat left over from a press that started before clearInputState();
+                // do not re-assert PLAY_FLAG or leave startDownTime at 0.
+                return true;
+            } else {
+                context.inputMap |= ControllerPacket.PLAY_FLAG;
             }
-            context.inputMap |= ControllerPacket.PLAY_FLAG;
             break;
         case KeyEvent.KEYCODE_BACK:
         case KeyEvent.KEYCODE_BUTTON_SELECT:
@@ -2757,7 +3054,9 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         // otherwise we'll use Start+RB.
         if (!context.hasMode) {
             if (context.hasSelect) {
-                if (context.inputMap == (ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG)) {
+                if (context.inputMap == (ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG) &&
+                        !isSidebarShortcutComboActive(context.inputMap, context.leftTrigger, context.rightTrigger) &&
+                        !context.sidebarComboLatch.isLatched()) {
                     context.inputMap &= ~(ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG);
                     context.inputMap |= ControllerPacket.SPECIAL_BUTTON_FLAG;
 
@@ -2807,59 +3106,74 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                                       float leftStickX, float leftStickY,
                                       float rightStickX, float rightStickY,
                                       float leftTrigger, float rightTrigger) {
-        GenericControllerContext context = usbDeviceContexts.get(controllerId);
-        if (context == null) {
-            return;
+        SidebarComboAction comboAction;
+        synchronized (inputLock) {
+            if (stopped || overlayBlockingInput) {
+                return;
+            }
+
+            GenericControllerContext context = usbDeviceContexts.get(controllerId);
+            if (context == null) {
+                return;
+            }
+
+            Vector2d leftStickVector = populateCachedVector(leftStickX, leftStickY);
+
+            handleDeadZone(leftStickVector, context.leftStickDeadzoneRadius);
+
+            context.leftStickX = (short) (leftStickVector.getX() * 0x7FFE);
+            context.leftStickY = (short) (-leftStickVector.getY() * 0x7FFE);
+
+            Vector2d rightStickVector = populateCachedVector(rightStickX, rightStickY);
+
+            handleDeadZone(rightStickVector, context.rightStickDeadzoneRadius);
+
+            context.rightStickX = (short) (rightStickVector.getX() * 0x7FFE);
+            context.rightStickY = (short) (-rightStickVector.getY() * 0x7FFE);
+
+            if (leftTrigger <= context.triggerDeadzone) {
+                leftTrigger = 0;
+            }
+            if (rightTrigger <= context.triggerDeadzone) {
+                rightTrigger = 0;
+            }
+
+            context.leftTrigger = (byte)(leftTrigger * 0xFF);
+            context.rightTrigger = (byte)(rightTrigger * 0xFF);
+
+            context.inputMap = buttonFlags;
+
+            comboAction = sendControllerInputPacketLocked(context);
         }
 
-        Vector2d leftStickVector = populateCachedVector(leftStickX, leftStickY);
-
-        handleDeadZone(leftStickVector, context.leftStickDeadzoneRadius);
-
-        context.leftStickX = (short) (leftStickVector.getX() * 0x7FFE);
-        context.leftStickY = (short) (-leftStickVector.getY() * 0x7FFE);
-
-        Vector2d rightStickVector = populateCachedVector(rightStickX, rightStickY);
-
-        handleDeadZone(rightStickVector, context.rightStickDeadzoneRadius);
-
-        context.rightStickX = (short) (rightStickVector.getX() * 0x7FFE);
-        context.rightStickY = (short) (-rightStickVector.getY() * 0x7FFE);
-
-        if (leftTrigger <= context.triggerDeadzone) {
-            leftTrigger = 0;
+        if (comboAction == SidebarComboAction.OPEN_SIDEBAR && gestures != null) {
+            gestures.openSidebarFromGamepad();
         }
-        if (rightTrigger <= context.triggerDeadzone) {
-            rightTrigger = 0;
-        }
-
-        context.leftTrigger = (byte)(leftTrigger * 0xFF);
-        context.rightTrigger = (byte)(rightTrigger * 0xFF);
-
-        context.inputMap = buttonFlags;
-
-        sendControllerInputPacket(context);
     }
 
     @Override
     public void deviceRemoved(AbstractController controller) {
-        UsbDeviceContext context = usbDeviceContexts.get(controller.getControllerId());
-        if (context != null) {
-            LimeLog.info("Removed controller: "+controller.getControllerId());
-            releaseControllerNumber(context);
-            context.destroy();
-            usbDeviceContexts.remove(controller.getControllerId());
+        synchronized (inputLock) {
+            UsbDeviceContext context = usbDeviceContexts.get(controller.getControllerId());
+            if (context != null) {
+                LimeLog.info("Removed controller: "+controller.getControllerId());
+                releaseControllerNumber(context);
+                context.destroy();
+                usbDeviceContexts.remove(controller.getControllerId());
+            }
         }
     }
 
     @Override
     public void deviceAdded(AbstractController controller) {
-        if (stopped) {
-            return;
-        }
+        synchronized (inputLock) {
+            if (stopped) {
+                return;
+            }
 
-        UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
-        usbDeviceContexts.put(controller.getControllerId(), context);
+            UsbDeviceContext context = createUsbDeviceContextForDevice(controller);
+            usbDeviceContexts.put(controller.getControllerId(), context);
+        }
     }
 
     class GenericControllerContext {
@@ -2889,6 +3203,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public int mouseEmulationLastInputMap;
         public final int mouseEmulationReportPeriod = 50;
 
+        public final SidebarComboLatch sidebarComboLatch = new SidebarComboLatch();
+
         public final Runnable mouseEmulationRunnable = new Runnable() {
             @Override
             public void run() {
@@ -2896,18 +3212,20 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                     return;
                 }
 
-                // Send mouse events from analog sticks
-                if (prefConfig.analogStickForScrolling == PreferenceConfiguration.AnalogStickForScrolling.RIGHT) {
-                    sendEmulatedMouseMove(leftStickX, leftStickY);
-                    sendEmulatedMouseScroll(rightStickX, rightStickY);
-                }
-                else if (prefConfig.analogStickForScrolling == PreferenceConfiguration.AnalogStickForScrolling.LEFT) {
-                    sendEmulatedMouseMove(rightStickX, rightStickY);
-                    sendEmulatedMouseScroll(leftStickX, leftStickY);
-                }
-                else {
-                    sendEmulatedMouseMove(leftStickX, leftStickY);
-                    sendEmulatedMouseMove(rightStickX, rightStickY);
+                if (!stopped && !overlayBlockingInput) {
+                    // Send mouse events from analog sticks
+                    if (prefConfig.analogStickForScrolling == PreferenceConfiguration.AnalogStickForScrolling.RIGHT) {
+                        sendEmulatedMouseMove(leftStickX, leftStickY);
+                        sendEmulatedMouseScroll(rightStickX, rightStickY);
+                    }
+                    else if (prefConfig.analogStickForScrolling == PreferenceConfiguration.AnalogStickForScrolling.LEFT) {
+                        sendEmulatedMouseMove(rightStickX, rightStickY);
+                        sendEmulatedMouseScroll(leftStickX, leftStickY);
+                    }
+                    else {
+                        sendEmulatedMouseMove(leftStickX, leftStickY);
+                        sendEmulatedMouseMove(rightStickX, rightStickY);
+                    }
                 }
 
                 // Requeue the callback
@@ -3004,6 +3322,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public long lastRbUpTime = 0;
 
         public long startDownTime = 0;
+        public boolean suppressNextStartMouseToggle = false;
 
         public final Runnable batteryStateUpdateRunnable = new Runnable() {
             @Override

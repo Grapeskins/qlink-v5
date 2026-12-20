@@ -37,6 +37,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
     private String hostPlatform;
 
     private final LinearLayout listRoot;
+    private final Button addBtn;
     private final LinearLayout listItemsContainer;
     private View editorView;
 
@@ -47,9 +48,10 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
 
         listRoot = new LinearLayout(context);
         listRoot.setOrientation(LinearLayout.VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(listRoot);
 
         int onAccent = SideLanternTheme.isDarkMode(context) ? 0xFF0E1210 : Color.WHITE;
-        Button addBtn = new Button(context);
+        addBtn = new Button(context);
         addBtn.setAllCaps(false);
         addBtn.setText("+ " + context.getString(R.string.sl_shortcut_add));
         addBtn.setTextColor(onAccent);
@@ -57,15 +59,19 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         addBtn.setTypeface(null, Typeface.BOLD);
         addBtn.setBackground(SideLanternTheme.roundedRect(SideLanternTheme.accent(context), dp(10)));
         addBtn.setOnClickListener(v -> showEditor(null));
+        TvFocusHelper.applyFocusRing(addBtn, 10f, true);
+        TvFocusHelper.setFocusKey(addBtn, "sc:add");
         LinearLayout.LayoutParams addLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(42));
         addLp.setMargins(dp(14), dp(10), dp(14), dp(8));
         listRoot.addView(addBtn, addLp);
 
         ScrollView scroll = new ScrollView(context);
+        TvFocusHelper.allowChildFocusOverflow(scroll);
         listItemsContainer = new LinearLayout(context);
         listItemsContainer.setOrientation(LinearLayout.VERTICAL);
         listItemsContainer.setPadding(dp(14), dp(4), dp(14), dp(24));
+        TvFocusHelper.allowChildFocusOverflow(listItemsContainer);
         scroll.addView(listItemsContainer, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         listRoot.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -103,7 +109,16 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         post(this::reloadList);
     }
 
+    public View getPreferredFocusTarget() {
+        if (editorView instanceof ViewGroup) {
+            return TvFocusHelper.findFirstFocusableView((ViewGroup) editorView);
+        }
+        View firstRow = TvFocusHelper.findFirstFocusableView(listItemsContainer);
+        return firstRow != null ? firstRow : addBtn;
+    }
+
     private void reloadList() {
+        String prevFocusKey = TvFocusHelper.captureFocusKey(listItemsContainer);
         listItemsContainer.removeAllViews();
         Context ctx = getContext();
 
@@ -124,6 +139,17 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         } else {
             for (KeyboardShortcut sc : custom) {
                 listItemsContainer.addView(createShortcutRow(sc, true));
+            }
+        }
+
+        if (prevFocusKey != null) {
+            if (!TvFocusHelper.restoreFocusKey(listItemsContainer, prevFocusKey)) {
+                View fallback = TvFocusHelper.findFirstFocusableView(listItemsContainer);
+                if (fallback != null) {
+                    fallback.requestFocus();
+                } else {
+                    addBtn.requestFocus();
+                }
             }
         }
     }
@@ -186,12 +212,16 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
                         .setNegativeButton(R.string.sl_cancel, null)
                         .show();
             });
+            TvFocusHelper.applyFocusRing(more, 8f);
+            TvFocusHelper.setFocusKey(more, "sc:more:" + sc.identifier);
             row.addView(more, new LinearLayout.LayoutParams(dp(36), dp(36)));
         }
 
         row.setOnClickListener(v -> {
             if (callbacks != null) callbacks.onTriggerShortcut(sc);
         });
+        TvFocusHelper.applyFocusRing(row, 10f);
+        TvFocusHelper.setFocusKey(row, "sc:row:" + sc.identifier);
         return row;
     }
 
@@ -214,6 +244,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setBackgroundColor(SideLanternTheme.surface(ctx));
         header.setPadding(dp(8), dp(8), dp(8), dp(8));
+        TvFocusHelper.allowChildFocusOverflow(header);
 
         TextView cancelBtn = new TextView(ctx);
         cancelBtn.setText(R.string.sl_cancel);
@@ -221,6 +252,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         cancelBtn.setTextSize(14);
         cancelBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
         cancelBtn.setOnClickListener(v -> closeEditor());
+        TvFocusHelper.applyFocusRing(cancelBtn, 8f);
         header.addView(cancelBtn);
 
         TextView titleTv = new TextView(ctx);
@@ -237,14 +269,17 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         saveBtn.setTextSize(14);
         saveBtn.setTypeface(null, Typeface.BOLD);
         saveBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        TvFocusHelper.applyFocusRing(saveBtn, 8f);
         header.addView(saveBtn);
 
         editor.addView(header);
 
         ScrollView formScroll = new ScrollView(ctx);
+        TvFocusHelper.allowChildFocusOverflow(formScroll);
         LinearLayout form = new LinearLayout(ctx);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(14), dp(8), dp(14), dp(24));
+        TvFocusHelper.allowChildFocusOverflow(form);
 
         TextView previewLabel = new TextView(ctx);
         previewLabel.setText(KeyboardShortcut.formatCombination(chosenKeyCode[0], chosenModifiers[0], macOs));
@@ -287,6 +322,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         form.addView(makeFieldLabel(ctx.getString(R.string.sl_shortcut_editor_modifiers)));
         LinearLayout modRow = new LinearLayout(ctx);
         modRow.setOrientation(LinearLayout.HORIZONTAL);
+        TvFocusHelper.allowChildFocusOverflow(modRow);
         Object[][] mods = macOs ? new Object[][]{
                 {"⌃", KeyboardShortcut.MOD_CTRL},
                 {"⌥", KeyboardShortcut.MOD_ALT},
@@ -308,11 +344,13 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
             btn.setTypeface(null, Typeface.BOLD);
             btn.setGravity(Gravity.CENTER);
             btn.setPadding(dp(6), dp(10), dp(6), dp(10));
+            TvFocusHelper.applyFocusRing(btn, 8f);
             Runnable refreshMod = () -> {
                 boolean active = (chosenModifiers[0] & flag) != 0;
                 btn.setTextColor(active ? onAccent : SideLanternTheme.textPrimary(ctx));
                 btn.setBackground(SideLanternTheme.roundedRect(
                         active ? SideLanternTheme.accent(ctx) : SideLanternTheme.surface(ctx), dp(8)));
+                TvFocusHelper.attachFocusRingDrawable(btn, 8f, active);
             };
             refreshMod.run();
             btn.setOnClickListener(v -> {
@@ -334,6 +372,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         keyBtn.setTextColor(SideLanternTheme.textPrimary(ctx));
         keyBtn.setTextSize(14);
         keyBtn.setBackground(SideLanternTheme.roundedRect(SideLanternTheme.surface(ctx), dp(8)));
+        TvFocusHelper.applyFocusRing(keyBtn, 8f);
         keyBtn.setOnClickListener(v -> {
             List<KeyboardShortcut.KeyChoice> choices = KeyboardShortcut.getKeyChoices();
             String[] titles = new String[choices.size()];
@@ -363,6 +402,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
             deleteBtn.setTextColor(dangerColor);
             deleteBtn.setBackground(SideLanternTheme.roundedRect(
                     SideLanternTheme.withAlpha(dangerColor, 0x26), dp(8)));
+            TvFocusHelper.applyFocusRing(deleteBtn, 8f);
             deleteBtn.setOnClickListener(v -> {
                 store.removeShortcut(existing.identifier);
                 closeEditor();
@@ -395,6 +435,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         listRoot.setVisibility(View.GONE);
         addView(editorView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        editor.post(() -> TvFocusHelper.requestInitialTvFocus(editor, keyBtn));
     }
 
     private void closeEditor() {
@@ -404,6 +445,7 @@ public class KeyboardShortcutsPanel extends FrameLayout implements KeyboardShort
         }
         listRoot.setVisibility(View.VISIBLE);
         reloadList();
+        listRoot.post(() -> TvFocusHelper.requestInitialTvFocus(listRoot, addBtn));
     }
 
     private TextView makeFieldLabel(String text) {

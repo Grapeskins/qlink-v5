@@ -19,6 +19,7 @@ import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.ui.TvFocusHelper;
 import com.limelight.utils.Dialog;
 import com.limelight.utils.ServerHelper;
 import com.limelight.utils.SpinnerDialog;
@@ -307,7 +308,9 @@ public class AddComputerManually extends Activity {
             }
         });
 
-        findViewById(R.id.addPcButton).setOnClickListener(new View.OnClickListener() {
+        View addPcButton = findViewById(R.id.addPcButton);
+        TvFocusHelper.applyFocusRing(addPcButton, 8f);
+        addPcButton.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View view) {
                 handleDoneEvent();

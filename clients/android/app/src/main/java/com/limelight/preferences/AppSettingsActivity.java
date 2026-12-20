@@ -24,6 +24,7 @@ import com.limelight.BuildConfig;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.ui.SideLanternTheme;
+import com.limelight.ui.TvFocusHelper;
 import com.limelight.utils.DiagnosticsLogExporter;
 import com.limelight.utils.UiHelper;
 
@@ -85,10 +86,12 @@ public class AppSettingsActivity extends Activity {
         ScrollView scrollView = new ScrollView(this);
         scrollView.setFillViewport(true);
         scrollView.setBackgroundColor(bg);
+        TvFocusHelper.allowChildFocusOverflow(scrollView);
 
         LinearLayout contentStack = new LinearLayout(this);
         contentStack.setOrientation(LinearLayout.VERTICAL);
         contentStack.setPadding(dp(18), dp(18), dp(18), dp(32));
+        TvFocusHelper.allowChildFocusOverflow(contentStack);
         scrollView.addView(contentStack, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(scrollView, new LinearLayout.LayoutParams(
@@ -98,6 +101,7 @@ public class AppSettingsActivity extends Activity {
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
+        TvFocusHelper.allowChildFocusOverflow(topBar);
         LinearLayout.LayoutParams topLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         topLp.bottomMargin = dp(18);
@@ -109,6 +113,7 @@ public class AppSettingsActivity extends Activity {
         backBtn.setGravity(Gravity.CENTER);
         backBtn.setContentDescription(getString(R.string.sl_back));
         backBtn.setOnClickListener(v -> finish());
+        TvFocusHelper.applyFocusRing(backBtn, 10f);
         topBar.addView(backBtn, new LinearLayout.LayoutParams(dp(40), dp(44)));
 
         TextView titleTv = new TextView(this);
@@ -128,12 +133,13 @@ public class AppSettingsActivity extends Activity {
         LinearLayout langCard = createCardContainer(surface);
         String currentLang = AppLanguageManager.getLanguage(this);
 
-        langCard.addView(createLanguageRow(
+        View firstLangRow = createLanguageRow(
                 getString(R.string.sl_app_settings_lang_system),
                 AppLanguageManager.LANG_SYSTEM,
                 currentLang,
                 primary,
-                accent));
+                accent);
+        langCard.addView(firstLangRow);
         langCard.addView(createCardDivider(dividerColor));
         langCard.addView(createLanguageRow(
                 getString(R.string.sl_app_settings_lang_zh_cn),
@@ -208,6 +214,8 @@ public class AppSettingsActivity extends Activity {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             setShouldDockBigOverlays(false);
         }
+
+        contentStack.post(() -> TvFocusHelper.requestInitialTvFocus(contentStack, firstLangRow));
     }
 
     private TextView createSectionHeader(int textRes, int textColor) {
@@ -270,6 +278,7 @@ public class AppSettingsActivity extends Activity {
                 recreate();
             }
         });
+        TvFocusHelper.applyFocusRing(row, 8f);
         return row;
     }
 
@@ -319,6 +328,7 @@ public class AppSettingsActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         row.setOnClickListener(v -> triggerExportLogs());
+        TvFocusHelper.applyFocusRing(row, 8f);
 
         this.exportLogsRow = row;
         this.exportLogsSubtitleTv = subtitleTv;
@@ -406,6 +416,7 @@ public class AppSettingsActivity extends Activity {
         if (onClick != null) {
             applySelectableBackground(row);
             row.setOnClickListener(onClick);
+            TvFocusHelper.applyFocusRing(row, 8f);
         }
 
         TextView labelTv = new TextView(this);
