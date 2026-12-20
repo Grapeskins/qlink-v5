@@ -843,6 +843,16 @@ namespace platf {
       return true;
     }
 
+    /**
+     * @brief Refresh cached display dimensions and desktop bounds after a live mode change.
+     *
+     * Backends that keep capturing without reinitializing on mode switches (such as macOS
+     * `CGVirtualDisplay`) override this so input coordinate mapping stays aligned.
+     */
+    virtual void refresh_geometry() {
+      // Backends that reinitialize capture on mode changes update geometry during reinit.
+    }
+
     virtual ~display_t() = default;
 
     // Offsets for when streaming a specific monitor. By default, they are 0.

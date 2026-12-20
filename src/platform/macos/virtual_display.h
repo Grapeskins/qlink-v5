@@ -108,6 +108,13 @@ namespace platf::macos::virtual_display {
   [[nodiscard]] bool enable(std::optional<mode_t> requested_mode = std::nullopt);
 
   /**
+   * @brief Update the resolution and refresh rate of an already-active virtual display without creating one.
+   * @param requested_mode Valid target mode to apply.
+   * @return True if an active virtual display was updated, false if disabled, invalid, or the update failed.
+   */
+  [[nodiscard]] bool update_mode(mode_t requested_mode);
+
+  /**
    * @brief Destroy the SideLantern-owned virtual display if currently active.
    * @return True after the virtual display has been released.
    */

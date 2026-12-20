@@ -375,6 +375,23 @@ test('accepts macOS virtual display ID and manages virtual display endpoint', as
   const winEnabled = await winFixture.client.setVirtualDisplay({enabled: true});
   assert.equal(winEnabled.state, 'active');
   assert.equal(winEnabled.displayName, String.raw`\\.\DISPLAY2`);
+  assert.equal(winInitial.syncResolution, undefined);
+
+  let syncState = true;
+  const syncFixture = await fixture(t, ({method, url, body}) => {
+    if (url === '/api/virtual-display' && method === 'GET') {
+      return [200, {status: true, available: true, controllable: false, detected: true, enabled: false, sync_resolution: syncState, state: 'ready', output_id: winId, display_name: '', mode: null, modes: []}];
+    }
+    if (url === '/api/virtual-display' && method === 'POST') {
+      if (typeof body.sync_resolution === 'boolean') syncState = body.sync_resolution;
+      return [200, {status: true, available: true, controllable: false, detected: true, enabled: false, sync_resolution: syncState, state: 'ready', output_id: winId, display_name: '', mode: null, modes: []}];
+    }
+    return [200, {status: true}];
+  });
+  assert.equal((await syncFixture.client.getVirtualDisplay()).syncResolution, true);
+  assert.equal((await syncFixture.client.setVirtualDisplay({syncResolution: false})).syncResolution, false);
+  assert.deepEqual(syncFixture.requests.at(-1).body, {sync_resolution: false});
+  await assert.rejects(syncFixture.client.setVirtualDisplay({syncResolution: 'false'}), /分辨率同步参数无效/);
 });
 
 test('updates and tolerates missing remote access endpoint', async (t) => {

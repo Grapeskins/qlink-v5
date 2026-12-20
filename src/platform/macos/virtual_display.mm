@@ -429,6 +429,56 @@ namespace platf::macos::virtual_display {
     }
   }
 
+  bool update_mode(mode_t requested_mode) {
+    if (!valid_mode(requested_mode)) {
+      BOOST_LOG(warning) << "Rejected invalid macOS virtual display mode update: "sv
+                         << requested_mode.width << 'x' << requested_mode.height << '@' << requested_mode.refresh_rate;
+      return false;
+    }
+
+    @autoreleasepool {
+      const auto classes = load_classes();
+      if (!classes.valid()) {
+        return false;
+      }
+
+      std::uint32_t display_id {0};
+      {
+        std::lock_guard lock {state().mutex};
+        if (!state().display || state().display_id == 0) {
+          return false;
+        }
+        CGVirtualDisplaySettings *settings = build_settings(classes, requested_mode);
+        if (!settings) {
+          return false;
+        }
+        const BOOL applied = [state().display applySettings:settings];
+        [settings release];
+        if (!applied) {
+          BOOST_LOG(warning) << "Failed to update active macOS virtual display settings."sv;
+          return false;
+        }
+        state().current_mode = requested_mode;
+        display_id = state().display_id;
+      }
+
+      if (!wait_for_display_active(display_id)) {
+        BOOST_LOG(warning) << "Timed out waiting for macOS virtual display "sv << display_id
+                           << " to remain active after mode update."sv;
+        return false;
+      }
+
+      if (!apply_cg_display_mode(display_id, requested_mode)) {
+        BOOST_LOG(warning) << "Could not switch macOS virtual display "sv << display_id << " to "sv
+                           << requested_mode.width << 'x' << requested_mode.height << '@' << requested_mode.refresh_rate << "Hz."sv;
+      }
+
+      BOOST_LOG(info) << "Updated macOS virtual display mode (CGDirectDisplayID="sv << display_id << ", "sv
+                      << requested_mode.width << 'x' << requested_mode.height << '@' << requested_mode.refresh_rate << "Hz)"sv;
+      return true;
+    }
+  }
+
   bool disable() {
     @autoreleasepool {
       std::lock_guard lock {state().mutex};

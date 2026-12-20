@@ -1499,6 +1499,7 @@ namespace confighttp {
         {"controllable", current.available},
         {"detected", current.available},
         {"enabled", current.enabled},
+        {"sync_resolution", config::video.virtual_display_sync_resolution.load()},
         {"output_id", std::string {platf::macos::virtual_display::VIRTUAL_DISPLAY_ID}},
         {"display_name", current.enabled && current.display_id != 0 ? std::to_string(current.display_id) : std::string {}},
         {"mode", std::move(active_mode)},
@@ -1528,6 +1529,7 @@ namespace confighttp {
         {"controllable", current.controllable},
         {"detected", current.detected},
         {"enabled", current.enabled},
+        {"sync_resolution", config::video.virtual_display_sync_resolution.load()},
         {"state", std::string {display_device::virtual_display_state_name(current.state)}},
         {"output_id", current.output_id},
         {"display_name", current.display_name},
@@ -1541,6 +1543,7 @@ namespace confighttp {
         {"controllable", false},
         {"detected", false},
         {"enabled", false},
+        {"sync_resolution", config::video.virtual_display_sync_resolution.load()},
         {"modes", nlohmann::json::array()},
       };
 #endif
@@ -1560,8 +1563,8 @@ namespace confighttp {
   }
 
   /**
-   * @brief Enable, disable, or change the resolution/refresh rate of the SideLantern virtual display.
-   * @api_examples{/api/virtual-display|:| POST|:| {"enabled":true,"width":1920,"height":1080,"refreshRate":60}}
+   * @brief Enable, disable, change the resolution/refresh rate, or update resolution-sync preference of the SideLantern virtual display.
+   * @api_examples{/api/virtual-display|:| POST|:| {"enabled":true,"width":1920,"height":1080,"refreshRate":60,"sync_resolution":true}}
    */
   void setVirtualDisplay(const resp_https_t &response, const req_https_t &request) {
     if (!authenticate(response, request)) {
@@ -1575,119 +1578,142 @@ namespace confighttp {
       return;
     }
 
+    try {
+      const auto input = nlohmann::json::parse(request->content.string());
+      if (!input.is_object()) {
+        bad_request(response, "JSON object is required");
+        return;
+      }
+
+      const bool has_enabled = input.contains("enabled");
+      const bool has_sync_resolution = input.contains("sync_resolution");
+      if (!has_enabled && !has_sync_resolution) {
+        bad_request(response, "Boolean enabled or sync_resolution field is required");
+        return;
+      }
+      if (has_enabled && !input["enabled"].is_boolean()) {
+        bad_request(response, "Boolean enabled field is required");
+        return;
+      }
+      if (has_sync_resolution && !input["sync_resolution"].is_boolean()) {
+        bad_request(response, "Boolean sync_resolution field is required");
+        return;
+      }
+
+      if (has_enabled) {
 #ifdef __APPLE__
-    try {
-      const auto input = nlohmann::json::parse(request->content.string());
-      if (!input.is_object() || !input.contains("enabled") || !input["enabled"].is_boolean()) {
-        bad_request(response, "Boolean enabled field is required");
-        return;
-      }
+        const bool enabled = input["enabled"].get<bool>();
+        if (!enabled) {
+          const auto active_id = platf::macos::virtual_display::active_display_id();
+          const auto capture_output = video::active_capture_output();
+          const bool in_use = active_id && !rtsp_stream::active_sessions().empty() &&
+                              (capture_output == std::to_string(*active_id) ||
+                               display_device::stream_display_claimed() ||
+                               config::video.output_name == platf::macos::virtual_display::VIRTUAL_DISPLAY_ID);
+          if (in_use) {
+            SimpleWeb::CaseInsensitiveMultimap headers;
+            headers.emplace("Content-Type", "application/json");
+            headers.emplace("X-Frame-Options", "DENY");
+            headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+            response->write(
+              SimpleWeb::StatusCode::client_error_conflict,
+              nlohmann::json {{"status", false}, {"error", "stream_active"}}.dump(),
+              headers
+            );
+            return;
+          }
+          platf::macos::virtual_display::disable();
+        } else {
+          std::optional<platf::macos::virtual_display::mode_t> requested_mode;
+          if (input.contains("width") || input.contains("height") || input.contains("refreshRate")) {
+            if (!input.contains("width") || !input.contains("height") || !input["width"].is_number_unsigned() || !input["height"].is_number_unsigned() || (input.contains("refreshRate") && !input["refreshRate"].is_number_unsigned())) {
+              bad_request(response, "Invalid virtual display mode");
+              return;
+            }
+            requested_mode = platf::macos::virtual_display::mode_t {
+              input["width"].get<unsigned int>(),
+              input["height"].get<unsigned int>(),
+              input.contains("refreshRate") ? input["refreshRate"].get<unsigned int>() : platf::macos::virtual_display::DEFAULT_MODE.refresh_rate,
+            };
+          } else if (const auto existing = platf::macos::virtual_display::status().current_mode) {
+            requested_mode = existing;
+          }
 
-      const bool enabled = input["enabled"].get<bool>();
-      if (!enabled) {
-        const auto active_id = platf::macos::virtual_display::active_display_id();
-        const auto capture_output = video::active_capture_output();
-        const bool in_use = active_id && !rtsp_stream::active_sessions().empty() &&
-                            (capture_output == std::to_string(*active_id) ||
-                             display_device::stream_display_claimed() ||
-                             config::video.output_name == platf::macos::virtual_display::VIRTUAL_DISPLAY_ID);
-        if (in_use) {
-          SimpleWeb::CaseInsensitiveMultimap headers;
-          headers.emplace("Content-Type", "application/json");
-          headers.emplace("X-Frame-Options", "DENY");
-          headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
-          response->write(
-            SimpleWeb::StatusCode::client_error_conflict,
-            nlohmann::json {{"status", false}, {"error", "stream_active"}}.dump(),
-            headers
-          );
-          return;
+          if (!platf::macos::virtual_display::enable(requested_mode)) {
+            bad_request(response, "Failed to apply virtual display configuration");
+            return;
+          }
         }
-        platf::macos::virtual_display::disable();
-        send_response(response, virtual_display_status_json());
-        return;
-      }
-
-      std::optional<platf::macos::virtual_display::mode_t> requested_mode;
-      if (input.contains("width") || input.contains("height") || input.contains("refreshRate")) {
-        if (!input.contains("width") || !input.contains("height") || !input["width"].is_number_unsigned() || !input["height"].is_number_unsigned() || (input.contains("refreshRate") && !input["refreshRate"].is_number_unsigned())) {
-          bad_request(response, "Invalid virtual display mode");
-          return;
-        }
-        requested_mode = platf::macos::virtual_display::mode_t {
-          input["width"].get<unsigned int>(),
-          input["height"].get<unsigned int>(),
-          input.contains("refreshRate") ? input["refreshRate"].get<unsigned int>() : platf::macos::virtual_display::DEFAULT_MODE.refresh_rate,
-        };
-      } else if (const auto existing = platf::macos::virtual_display::status().current_mode) {
-        requested_mode = existing;
-      }
-
-      if (!platf::macos::virtual_display::enable(requested_mode)) {
-        bad_request(response, "Failed to apply virtual display configuration");
-        return;
-      }
-      send_response(response, virtual_display_status_json());
-    } catch (const nlohmann::json::exception &) {
-      bad_request(response, "Invalid virtual display request");
-    }
 #elif defined(_WIN32)
-    try {
-      const auto input = nlohmann::json::parse(request->content.string());
-      if (!input.is_object() || !input.contains("enabled") || !input["enabled"].is_boolean()) {
-        bad_request(response, "Boolean enabled field is required");
-        return;
-      }
+        display_device::virtual_display_request_t req;
+        req.enabled = input["enabled"].get<bool>();
 
-      display_device::virtual_display_request_t req;
-      req.enabled = input["enabled"].get<bool>();
+        if (req.enabled && (input.contains("width") || input.contains("height") || input.contains("refreshRate"))) {
+          const auto valid_uint = [](const nlohmann::json &value) {
+            return value.is_number_unsigned() && value.get<std::uint64_t>() <= std::numeric_limits<unsigned int>::max();
+          };
+          if (!input.contains("width") || !input.contains("height") || !valid_uint(input["width"]) || !valid_uint(input["height"]) || (input.contains("refreshRate") && !valid_uint(input["refreshRate"]))) {
+            bad_request(response, "Invalid virtual display mode");
+            return;
+          }
+          req.width = input["width"].get<unsigned int>();
+          req.height = input["height"].get<unsigned int>();
+          if (input.contains("refreshRate")) {
+            req.refresh_rate = input["refreshRate"].get<unsigned int>();
+          }
+        }
 
-      if (req.enabled && (input.contains("width") || input.contains("height") || input.contains("refreshRate"))) {
-        const auto valid_uint = [](const nlohmann::json &value) {
-          return value.is_number_unsigned() && value.get<std::uint64_t>() <= std::numeric_limits<unsigned int>::max();
-        };
-        if (!input.contains("width") || !input.contains("height") || !valid_uint(input["width"]) || !valid_uint(input["height"]) || (input.contains("refreshRate") && !valid_uint(input["refreshRate"]))) {
-          bad_request(response, "Invalid virtual display mode");
+        const bool stream_active = !rtsp_stream::active_sessions().empty();
+        const auto capture_output = video::active_capture_output();
+        const auto result = display_device::set_windows_virtual_display(
+          req,
+          config::video.output_name,
+          stream_active,
+          capture_output
+        );
+        if (!result.ok) {
+          if (result.http_status == 409) {
+            SimpleWeb::CaseInsensitiveMultimap headers;
+            headers.emplace("Content-Type", "application/json");
+            headers.emplace("X-Frame-Options", "DENY");
+            headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
+            response->write(
+              SimpleWeb::StatusCode::client_error_conflict,
+              nlohmann::json {{"status", false}, {"error", result.error.empty() ? "stream_active" : result.error}}.dump(),
+              headers
+            );
+            return;
+          }
+          bad_request(response, result.error.empty() ? "Failed to apply virtual display configuration" : result.error);
           return;
         }
-        req.width = input["width"].get<unsigned int>();
-        req.height = input["height"].get<unsigned int>();
-        if (input.contains("refreshRate")) {
-          req.refresh_rate = input["refreshRate"].get<unsigned int>();
-        }
+#else
+        bad_request(response, "Virtual display control is not supported on this platform");
+        return;
+#endif
       }
 
-      const bool stream_active = !rtsp_stream::active_sessions().empty();
-      const auto capture_output = video::active_capture_output();
-      const auto result = display_device::set_windows_virtual_display(
-        req,
-        config::video.output_name,
-        stream_active,
-        capture_output
-      );
-      if (!result.ok) {
-        if (result.http_status == 409) {
+      if (has_sync_resolution) {
+        const bool next_sync = input["sync_resolution"].get<bool>();
+        if (!config::persist_config_option("virtual_display_sync_resolution", next_sync ? "true" : "false")) {
           SimpleWeb::CaseInsensitiveMultimap headers;
           headers.emplace("Content-Type", "application/json");
           headers.emplace("X-Frame-Options", "DENY");
           headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
           response->write(
-            SimpleWeb::StatusCode::client_error_conflict,
-            nlohmann::json {{"status", false}, {"error", result.error.empty() ? "stream_active" : result.error}}.dump(),
+            SimpleWeb::StatusCode::server_error_internal_server_error,
+            nlohmann::json {{"status", false}, {"error", "Failed to persist virtual display sync setting"}}.dump(),
             headers
           );
           return;
         }
-        bad_request(response, result.error.empty() ? "Failed to apply virtual display configuration" : result.error);
-        return;
+        config::video.virtual_display_sync_resolution.store(next_sync, std::memory_order_release);
       }
+
       send_response(response, virtual_display_status_json());
     } catch (const nlohmann::json::exception &) {
       bad_request(response, "Invalid virtual display request");
     }
-#else
-    bad_request(response, "Virtual display control is not supported on this platform");
-#endif
   }
 
   namespace {
@@ -2088,27 +2114,33 @@ namespace confighttp {
       }
       file_handler::write_file(config::sunshine.config_file.c_str(), config_stream.str());
 
-      // Immediately apply clipboard_sync toggle so disabling takes effect before engine restart.
-      bool next_clipboard_sync = true;
-      if (const auto it = input_tree.find("clipboard_sync"); it != input_tree.end() && !it->is_null()) {
-        if (it->is_boolean()) {
-          next_clipboard_sync = it->get<bool>();
-        } else if (it->is_string()) {
-          std::string raw = it->get<std::string>();
-          boost::trim(raw);
-          if (!raw.empty()) {
+      // Immediately apply runtime boolean toggles so changes take effect before engine restart.
+      const auto parse_bool_setting = [&](const char *key, bool default_value) {
+        bool result = default_value;
+        if (const auto it = input_tree.find(key); it != input_tree.end() && !it->is_null()) {
+          if (it->is_boolean()) {
+            result = it->get<bool>();
+          } else if (it->is_string()) {
+            std::string raw = it->get<std::string>();
+            boost::trim(raw);
+            if (!raw.empty()) {
+              boost::to_lower(raw);
+              result = raw == "true" || raw == "yes" || raw == "enable" || raw == "enabled" || raw == "on" ||
+                       raw.find('1') != std::string::npos;
+            }
+          } else {
+            std::string raw = it->dump();
             boost::to_lower(raw);
-            next_clipboard_sync = raw == "true" || raw == "yes" || raw == "enable" || raw == "enabled" || raw == "on" ||
-                                  raw.find('1') != std::string::npos;
+            result = raw == "true" || raw.find('1') != std::string::npos;
           }
-        } else {
-          std::string raw = it->dump();
-          boost::to_lower(raw);
-          next_clipboard_sync = raw == "true" || raw.find('1') != std::string::npos;
         }
-      }
+        return result;
+      };
+      const bool next_clipboard_sync = parse_bool_setting("clipboard_sync", true);
       config::stream.clipboard_sync.store(next_clipboard_sync, std::memory_order_release);
       clipboard_sync::global_service()->set_enabled(next_clipboard_sync);
+      const bool next_vd_sync = parse_bool_setting("virtual_display_sync_resolution", true);
+      config::video.virtual_display_sync_resolution.store(next_vd_sync, std::memory_order_release);
 
       output_tree["status"] = true;
       send_response(response, output_tree);

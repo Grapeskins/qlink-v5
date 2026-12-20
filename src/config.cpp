@@ -12,6 +12,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -852,7 +853,8 @@ namespace config {
 
     0,  // max_bitrate
     0,  // minimum_fps_target (0 = framerate)
-    "auto"s  // encoding_quality_preset
+    "auto"s,  // encoding_quality_preset
+    true  // virtual_display_sync_resolution
   };
 
   /**
@@ -1101,7 +1103,12 @@ namespace config {
     return vars;
   }
 
+  namespace {
+    std::mutex config_file_mutex;  ///< Serializes targeted read-modify-write updates to `sunshine.config_file`.
+  }  // namespace
+
   bool persist_config_option_if_missing(const std::string_view name, const std::string_view value) {
+    std::lock_guard lock {config_file_mutex};
     auto file_content = file_handler::read_file(sunshine.config_file.c_str());
     if (parse_config(file_content).contains(std::string {name})) {
       return false;
@@ -1117,6 +1124,50 @@ namespace config {
     }
 
     BOOST_LOG(info) << "Automatically selected config option '"sv << name << "' = "sv << value;
+    return true;
+  }
+
+  bool persist_config_option(const std::string_view name, const std::string_view value) {
+    if (sunshine.config_file.empty() || name.empty()) {
+      return false;
+    }
+    std::lock_guard lock {config_file_mutex};
+    const auto file_content = file_handler::read_file(sunshine.config_file.c_str());
+    std::string updated;
+    updated.reserve(file_content.size() + name.size() + value.size() + 8);
+
+    const std::string_view content_view {file_content};
+    auto pos = content_view.begin();
+    const auto end = content_view.end();
+    bool replaced = false;
+
+    while (pos < end) {
+      const auto line_start = pos;
+      TUPLE_2D(endl, var, parse_option(pos, end));
+      const auto next_pos = (endl != end) ?
+                              ((*endl == '\r' && (endl + 1) != end && *(endl + 1) == '\n') ? (endl + 2) : (endl + 1)) :
+                              end;
+      if (var && var->first == name) {
+        updated += std::format("{} = {}", name, value);
+        updated.append(endl, next_pos);
+        replaced = true;
+      } else {
+        updated.append(line_start, next_pos);
+      }
+      pos = next_pos;
+    }
+
+    if (!replaced) {
+      if (!updated.empty() && updated.back() != '\n') {
+        updated += '\n';
+      }
+      updated += std::format("{} = {}\n", name, value);
+    }
+
+    if (file_handler::write_file(sunshine.config_file.c_str(), updated) != 0) {
+      BOOST_LOG(warning) << "Failed to persist config option '"sv << name << "'"sv;
+      return false;
+    }
     return true;
   }
 
@@ -1885,6 +1936,9 @@ namespace config {
     string_f(vars, "encoder", video.encoder);
     string_f(vars, "adapter_name", video.adapter_name);
     string_f(vars, "output_name", video.output_name);
+    bool virtual_display_sync_enabled = video.virtual_display_sync_resolution.load();
+    bool_f(vars, "virtual_display_sync_resolution", virtual_display_sync_enabled);
+    video.virtual_display_sync_resolution.store(virtual_display_sync_enabled);
 
     generic_f(vars, "dd_configuration_option", video.dd.configuration_option, dd::config_option_from_view);
     generic_f(vars, "dd_resolution_option", video.dd.resolution_option, dd::resolution_option_from_view);

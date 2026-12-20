@@ -205,6 +205,68 @@ TEST_F(ConfigPersistenceTest, SelectsAllDriversOnlyForLicensedUsersWithoutAPrefe
   EXPECT_EQ(file_handler::read_file(config_file().string().c_str()), "gamepad_driver = all\n");
 }
 
+TEST_F(ConfigPersistenceTest, UpdatesExistingOptionAndPreservesOtherEntries) {
+  ASSERT_EQ(
+    file_handler::write_file(
+      config_file().string().c_str(),
+      "# top comment\noutput_name = foo\n# virtual_display_sync_resolution = true\nvirtual_display_sync_resolution = true\n"
+    ),
+    0
+  );
+
+  EXPECT_TRUE(config::persist_config_option("virtual_display_sync_resolution", "false"));
+  EXPECT_EQ(
+    file_handler::read_file(config_file().string().c_str()),
+    "# top comment\noutput_name = foo\n# virtual_display_sync_resolution = true\nvirtual_display_sync_resolution = false\n"
+  );
+
+  EXPECT_TRUE(config::persist_config_option("new_flag", "true"));
+  EXPECT_EQ(
+    file_handler::read_file(config_file().string().c_str()),
+    "# top comment\noutput_name = foo\n# virtual_display_sync_resolution = true\nvirtual_display_sync_resolution = false\nnew_flag = true\n"
+  );
+}
+
+TEST_F(ConfigPersistenceTest, PersistConfigOptionHandlesBareTrailingCarriageReturn) {
+  ASSERT_EQ(
+    file_handler::write_file(config_file().string().c_str(), "virtual_display_sync_resolution = true\r"),
+    0
+  );
+  EXPECT_TRUE(config::persist_config_option("virtual_display_sync_resolution", "false"));
+  EXPECT_EQ(
+    file_handler::read_file(config_file().string().c_str()),
+    "virtual_display_sync_resolution = false\r"
+  );
+
+  ASSERT_EQ(
+    file_handler::write_file(config_file().string().c_str(), "output_name = foo\r"),
+    0
+  );
+  EXPECT_TRUE(config::persist_config_option("virtual_display_sync_resolution", "false"));
+  EXPECT_EQ(
+    file_handler::read_file(config_file().string().c_str()),
+    "output_name = foo\r\nvirtual_display_sync_resolution = false\n"
+  );
+}
+
+TEST_F(ConfigPersistenceTest, ParsesVirtualDisplaySyncResolutionOption) {
+  const auto original_sync = config::video.virtual_display_sync_resolution.load();
+  const auto restore_sync = util::fail_guard([original_sync]() {
+    config::video.virtual_display_sync_resolution.store(original_sync);
+  });
+  const auto apps_file = config_file().parent_path() / "sunshine_test_vd_sync_apps.json";
+  ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);
+  config::stream.file_apps = apps_file.string();
+
+  EXPECT_TRUE(original_sync);
+
+  config::apply_config_for_test("virtual_display_sync_resolution = false\n");
+  EXPECT_FALSE(config::video.virtual_display_sync_resolution.load());
+
+  config::apply_config_for_test("virtual_display_sync_resolution = true\n");
+  EXPECT_TRUE(config::video.virtual_display_sync_resolution.load());
+}
+
 TEST_F(ConfigPersistenceTest, AcceptsAllGamepadProfilesAcrossRepeatedConfigurationChanges) {
   const auto apps_file = config_file().parent_path() / "sunshine_test_config_apps.json";
   ASSERT_EQ(file_handler::write_file(apps_file.string().c_str(), "{}"), 0);

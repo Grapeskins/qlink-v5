@@ -69,6 +69,8 @@ namespace video {
      * @param release_encoder Callback invoked to tear down the previous or failed replacement session.
      * @param on_rebuild Callback invoked after a full rebuild updates geometry or frame rate.
      * @param requested_idr_frame Set to true when the applied update requires an immediate IDR frame.
+     * @param sync_virtual_display Optional callback invoked after resolution/FPS changes when virtual display sync is enabled.
+     * @param on_display_synced Optional callback invoked after `sync_virtual_display` succeeds to refresh display geometry and touch coordinates.
      * @return True when a pending update existed and was applied, false otherwise.
      */
     bool apply_manual_video_change(
@@ -78,7 +80,9 @@ namespace video {
       const std::function<bool(encode_session_t &)> &prime_replacement,
       const std::function<void(std::unique_ptr<encode_session_t>)> &release_encoder,
       const std::function<void(const config_t &)> &on_rebuild,
-      bool &requested_idr_frame
+      bool &requested_idr_frame,
+      const std::function<bool(int, int, int)> &sync_virtual_display = {},
+      const std::function<void(const config_t &)> &on_display_synced = {}
     );
 
     /**

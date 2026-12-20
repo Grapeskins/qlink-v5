@@ -189,6 +189,7 @@ function normalizeVirtualDisplay(result) {
     displayName: typeof result.display_name === 'string' ? result.display_name : '',
     mode,
     modes: Array.isArray(result.modes) ? result.modes : [],
+    ...(typeof result.sync_resolution === 'boolean' ? { syncResolution: result.sync_resolution } : {}),
   };
 }
 
@@ -445,28 +446,44 @@ function createSunshineClient({ port, username, password, certificate }) {
     },
 
     async setVirtualDisplay(payload) {
-      if (!payload || typeof payload.enabled !== 'boolean') {
+      const hasEnabled = payload && payload.enabled !== undefined;
+      const hasSyncResolution = payload && payload.syncResolution !== undefined;
+      if (!hasEnabled && !hasSyncResolution) {
         throw new TypeError('虚拟显示器开关参数无效。');
       }
-      const body = { enabled: payload.enabled };
-      if (payload.enabled && (payload.width !== undefined || payload.height !== undefined || payload.refreshRate !== undefined)) {
-        if (!Number.isSafeInteger(payload.width) || payload.width <= 0 ||
-            !Number.isSafeInteger(payload.height) || payload.height <= 0 ||
-            (payload.refreshRate !== undefined && (!Number.isSafeInteger(payload.refreshRate) || payload.refreshRate <= 0))) {
-          throw new TypeError('虚拟显示器模式参数无效。');
+      const body = {};
+      if (hasEnabled) {
+        if (typeof payload.enabled !== 'boolean') {
+          throw new TypeError('虚拟显示器开关参数无效。');
         }
-        body.width = payload.width;
-        body.height = payload.height;
-        if (payload.refreshRate !== undefined) body.refreshRate = payload.refreshRate;
+        body.enabled = payload.enabled;
+        if (payload.enabled && (payload.width !== undefined || payload.height !== undefined || payload.refreshRate !== undefined)) {
+          if (!Number.isSafeInteger(payload.width) || payload.width <= 0 ||
+              !Number.isSafeInteger(payload.height) || payload.height <= 0 ||
+              (payload.refreshRate !== undefined && (!Number.isSafeInteger(payload.refreshRate) || payload.refreshRate <= 0))) {
+            throw new TypeError('虚拟显示器模式参数无效。');
+          }
+          body.width = payload.width;
+          body.height = payload.height;
+          if (payload.refreshRate !== undefined) body.refreshRate = payload.refreshRate;
+        }
+      }
+      if (hasSyncResolution) {
+        if (typeof payload.syncResolution !== 'boolean') {
+          throw new TypeError('虚拟显示器分辨率同步参数无效。');
+        }
+        body.sync_resolution = payload.syncResolution;
       }
       let result;
       try {
         result = await write('/api/virtual-display', 'POST', body);
       } catch (error) {
         if (error instanceof SunshineResponseError && error.statusCode === 409) {
-          throw new Error(payload.enabled
-            ? '请先结束使用虚拟副屏的串流，再更改虚拟显示器设置。'
-            : '请先结束使用虚拟副屏的串流，再关闭虚拟显示器。');
+          throw new Error(hasEnabled
+            ? (payload.enabled
+              ? '请先结束使用虚拟副屏的串流，再更改虚拟显示器设置。'
+              : '请先结束使用虚拟副屏的串流，再关闭虚拟显示器。')
+            : '当前状态冲突，请稍后重试。');
         }
         throw error;
       }

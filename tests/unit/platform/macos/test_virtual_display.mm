@@ -20,6 +20,7 @@
   #include <display_device/settings_manager_interface.h>
 
   // local includes
+  #include "src/config.h"
   #include "src/display_device.h"
   #include "src/platform/macos/misc.h"
   #include "src/platform/macos/virtual_display.h"
@@ -245,6 +246,45 @@ TEST(MacosVirtualDisplayTest, ExtendStreamDynamicallyMatchesClientModeAndRestore
       buffer << in.rdbuf();
       EXPECT_EQ(buffer.str(), saved_pref);
     }
+
+    // Case 3: Toggle OFF keeps existing virtual display resolution untouched and ignores mid-stream sync.
+    const bool original_sync = config::video.virtual_display_sync_resolution.load();
+    auto restore_sync = util::fail_guard([&] {
+      config::video.virtual_display_sync_resolution.store(original_sync);
+    });
+    config::video.virtual_display_sync_resolution.store(false);
+    {
+      auto claim = display_device::prepare_stream_display(
+        display_device::stream_mode_e::extend,
+        target,
+        display_device::stream_request_mode_t {3840, 2160, 60, std::nullopt}
+      );
+      ASSERT_NE(claim, nullptr);
+      expect_active_mode(*manual_id, manual_mode);
+      EXPECT_FALSE(display_device::sync_active_virtual_display_mode(2560, 1440, 60));
+      expect_active_mode(*manual_id, manual_mode);
+    }
+
+    // Case 4: Toggle ON mid-stream sync updates mode and preserves original pre-stream restore mode.
+    config::video.virtual_display_sync_resolution.store(true);
+    {
+      auto claim = display_device::prepare_stream_display(
+        display_device::stream_mode_e::extend,
+        target,
+        display_device::stream_request_mode_t {2560, 1440, 60, std::nullopt}
+      );
+      ASSERT_NE(claim, nullptr);
+      expect_active_mode(*manual_id, {2560, 1440, 60});
+      EXPECT_TRUE(display_device::sync_active_virtual_display_mode(1280, 720, 60));
+      expect_active_mode(*manual_id, {1280, 720, 60});
+    }
+    EXPECT_EQ(platf::macos::virtual_display::active_display_id(), manual_id);
+    expect_active_mode(*manual_id, manual_mode);
+
+    // Case 5: update_mode() returns false and does not create a virtual display when disabled.
+    EXPECT_TRUE(platf::macos::virtual_display::disable());
+    EXPECT_FALSE(platf::macos::virtual_display::update_mode({1920, 1080, 60}));
+    EXPECT_FALSE(platf::macos::virtual_display::active_display_id().has_value());
   }};
   platf::run_background_event_loop(finished);
 }

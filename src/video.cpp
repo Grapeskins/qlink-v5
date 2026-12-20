@@ -1586,6 +1586,8 @@ namespace video {
      * @param release_encoder Callback invoked to tear down the previous or failed replacement session.
      * @param on_rebuild Callback invoked after a full rebuild updates geometry or frame rate.
      * @param requested_idr_frame Set to true when an applied update requires an immediate IDR frame.
+     * @param sync_virtual_display Optional callback synchronizing the active virtual display mode after non-bitrate-only updates.
+     * @param on_display_synced Optional callback invoked after `sync_virtual_display` succeeds to refresh display geometry and touch coordinates.
      * @return True when a pending update existed and was applied, false otherwise.
      */
     template<typename BuildReplacementFn, typename PrimeReplacementFn, typename ReleaseEncoderFn, typename OnRebuildFn>
@@ -1596,7 +1598,9 @@ namespace video {
       PrimeReplacementFn &&prime_replacement,
       ReleaseEncoderFn &&release_encoder,
       OnRebuildFn &&on_rebuild,
-      bool &requested_idr_frame
+      bool &requested_idr_frame,
+      const std::function<bool(int, int, int)> &sync_virtual_display = {},
+      const std::function<void(const config_t &)> &on_display_synced = {}
     ) {
       if (!config.manual_settings) {
         return false;
@@ -1606,6 +1610,7 @@ namespace video {
         return false;
       }
 
+      const bool bitrate_only = is_bitrate_only_change(config, *desired);
       auto updated = config;
       updated.width = desired->width;
       updated.height = desired->height;
@@ -1615,7 +1620,7 @@ namespace video {
       }
       updated.bitrate = desired->bitrate_kbps;
 
-      if (is_bitrate_only_change(config, *desired) && session && session->reconfigure_bitrate(updated.bitrate, true)) {
+      if (bitrate_only && session && session->reconfigure_bitrate(updated.bitrate, true)) {
         config = std::move(updated);
         if (config.congestion) {
           config.congestion->on_user_target_bitrate_changed(config.bitrate);
@@ -1638,6 +1643,11 @@ namespace video {
       }
       config.manual_settings->finish(applied);
       release_encoder(std::move(replacement));
+      if (applied && !bitrate_only && config::video.virtual_display_sync_resolution.load() && sync_virtual_display) {
+        if (sync_virtual_display(config.width, config.height, config.framerate) && on_display_synced) {
+          on_display_synced(config);
+        }
+      }
       return applied;
     }
 
@@ -1766,7 +1776,9 @@ namespace video {
       const std::function<bool(encode_session_t &)> &prime_replacement,
       const std::function<void(std::unique_ptr<encode_session_t>)> &release_encoder,
       const std::function<void(const config_t &)> &on_rebuild,
-      bool &requested_idr_frame
+      bool &requested_idr_frame,
+      const std::function<bool(int, int, int)> &sync_virtual_display,
+      const std::function<void(const config_t &)> &on_display_synced
     ) {
       return manual_video_reconfigure(
         session,
@@ -1775,7 +1787,9 @@ namespace video {
         prime_replacement,
         release_encoder,
         on_rebuild,
-        requested_idr_frame
+        requested_idr_frame,
+        sync_virtual_display,
+        on_display_synced
       );
     }
 
@@ -2925,7 +2939,14 @@ namespace video {
             max_frametime = frame_wait(applied_config.framerate);
             mail->event<input::touch_port_t>(mail::touch_port)->raise(make_port(disp.get(), applied_config));
           },
-          requested_idr_frame
+          requested_idr_frame,
+          [](const int width, const int height, const int fps) {
+            return display_device::sync_active_virtual_display_mode(width, height, fps);
+          },
+          [&](const config_t &applied_config) {
+            disp->refresh_geometry();
+            mail->event<input::touch_port_t>(mail::touch_port)->raise(make_port(disp.get(), applied_config));
+          }
         );
         if (manual_applied) {
           abr_applied_bitrate_kbps = nvenc::clamp_bitrate_kbps(config.bitrate, config::video.max_bitrate);

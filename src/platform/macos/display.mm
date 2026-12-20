@@ -250,6 +250,31 @@ namespace platf {
       SCCapture *capture;  ///< Borrowed capture controller.
       dispatch_semaphore_t frame_signal {};  ///< Frame-arrival semaphore, retained while the stream runs.
     };
+    /**
+     * @brief Refresh a macOS display's pixel and logical geometry from CoreGraphics after a mode switch.
+     *
+     * @param display Display instance whose bounds and pixel dimensions should be updated.
+     * @param display_id Active CoreGraphics display identifier.
+     */
+    void refresh_macos_display_geometry(display_t &display, CGDirectDisplayID display_id) {
+      if (display_id == 0) {
+        return;
+      }
+      display_helpers::init_display_geometry(display, display_id);
+      if (CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display_id)) {
+        auto pixel_width = static_cast<int>(CGDisplayModeGetPixelWidth(mode));
+        auto pixel_height = static_cast<int>(CGDisplayModeGetPixelHeight(mode));
+        if (pixel_width <= 0 || pixel_height <= 0) {
+          pixel_width = static_cast<int>(CGDisplayModeGetWidth(mode));
+          pixel_height = static_cast<int>(CGDisplayModeGetHeight(mode));
+        }
+        CGDisplayModeRelease(mode);
+        if (pixel_width > 0 && pixel_height > 0) {
+          display.width = pixel_width;
+          display.height = pixel_height;
+        }
+      }
+    }
   }  // namespace
 
   /**
@@ -401,6 +426,13 @@ namespace platf {
         }
       );
     }
+
+    /**
+     * @copydoc display_t::refresh_geometry
+     */
+    void refresh_geometry() override {
+      refresh_macos_display_geometry(*this, display_id);
+    }
   };
 
   /**
@@ -491,6 +523,13 @@ namespace platf {
       // ScreenCaptureKit only delivers frames on screen updates, so synthesize a blank frame
       // instead of waiting for one.
       return make_dummy_img(img, sc_capture.frameWidth, sc_capture.frameHeight, sc_capture.pixelFormat, "SCCapture"sv);
+    }
+
+    /**
+     * @copydoc display_t::refresh_geometry
+     */
+    void refresh_geometry() override {
+      refresh_macos_display_geometry(*this, display_id);
     }
   };
 
