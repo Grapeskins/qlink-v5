@@ -130,6 +130,86 @@ public class GamepadSidebarComboTest {
     }
 
     @Test
+    public void emulatedSpecialFromStartSelectFirstStillTriggersWhenL1R1Added() {
+        int inputWithBumpers = ControllerPacket.SPECIAL_BUTTON_FLAG
+                | ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG;
+        int effective = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                inputWithBumpers, true, ControllerHandler.EMULATING_SPECIAL);
+        assertEquals(SIDEBAR_COMBO, effective);
+        assertTrue(ControllerHandler.isSidebarShortcutComboActive(effective));
+
+        SidebarComboLatch latch = new SidebarComboLatch();
+        assertTrue(latch.update(effective));
+        assertTrue(latch.isLatched());
+
+        // Partial emulated combo (missing RB or missing LB) must NOT trigger.
+        int missingRb = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                ControllerPacket.SPECIAL_BUTTON_FLAG | ControllerPacket.LB_FLAG,
+                true, ControllerHandler.EMULATING_SPECIAL);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(missingRb));
+        int missingLb = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                ControllerPacket.SPECIAL_BUTTON_FLAG | ControllerPacket.RB_FLAG,
+                true, ControllerHandler.EMULATING_SPECIAL);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(missingLb));
+
+        // Without physical Select, EMULATING_SPECIAL came from Start+RB and must NOT promote.
+        int noSelect = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                inputWithBumpers, false, ControllerHandler.EMULATING_SPECIAL);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(noSelect));
+
+        // Real physical Mode button (EMULATING_SPECIAL unset) must NOT promote.
+        int physicalMode = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                inputWithBumpers, true, 0);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(physicalMode));
+    }
+
+    @Test
+    public void emulatedTouchpadFromSelectL1FirstStillTriggersWhenR1StartAdded() {
+        int inputWithR1Start = ControllerPacket.TOUCHPAD_FLAG
+                | ControllerPacket.RB_FLAG | ControllerPacket.PLAY_FLAG;
+        int effective = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                inputWithR1Start, true, ControllerHandler.EMULATING_TOUCHPAD);
+        assertEquals(SIDEBAR_COMBO, effective);
+        assertTrue(ControllerHandler.isSidebarShortcutComboActive(effective));
+
+        // Partial emulated combo (missing RB or missing PLAY) must NOT trigger.
+        int missingRb = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                ControllerPacket.TOUCHPAD_FLAG | ControllerPacket.PLAY_FLAG,
+                true, ControllerHandler.EMULATING_TOUCHPAD);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(missingRb));
+        int missingStart = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                ControllerPacket.TOUCHPAD_FLAG | ControllerPacket.RB_FLAG,
+                true, ControllerHandler.EMULATING_TOUCHPAD);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(missingStart));
+
+        // Real physical Touchpad click (EMULATING_TOUCHPAD unset) must NOT promote.
+        int physicalTouchpad = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                inputWithR1Start, true, 0);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(physicalTouchpad));
+    }
+
+    @Test
+    public void emulatedSelectOnFirstPressBeforeSelectSeenStillTriggersOnceSelectAndR1Held() {
+        int inputWithBackAndRb = ControllerPacket.BACK_FLAG | ControllerPacket.RB_FLAG;
+
+        // Before physical Select is seen (hasSelect == false), Start+L1+R1 is only 3 buttons.
+        int beforeSelect = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                inputWithBackAndRb, false, ControllerHandler.EMULATING_SELECT);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(beforeSelect));
+
+        // Once physical Select is pressed (hasSelect == true) with R1+BACK still held, all 4 are active.
+        int afterSelect = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                inputWithBackAndRb, true, ControllerHandler.EMULATING_SELECT);
+        assertEquals(SIDEBAR_COMBO, afterSelect);
+        assertTrue(ControllerHandler.isSidebarShortcutComboActive(afterSelect));
+
+        // Missing RB must NOT trigger even when hasSelect == true.
+        int missingRb = ControllerHandler.resolveEffectiveInputMapForSidebarCombo(
+                ControllerPacket.BACK_FLAG, true, ControllerHandler.EMULATING_SELECT);
+        assertFalse(ControllerHandler.isSidebarShortcutComboActive(missingRb));
+    }
+
+    @Test
     public void physicalGamepadComboButtonsReachControllerHandlerOnBothTvAndNonTv() {
         for (boolean isTv : new boolean[]{true, false}) {
             assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(

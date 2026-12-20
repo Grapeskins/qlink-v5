@@ -63,8 +63,8 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     private static final int MINIMUM_BUTTON_DOWN_TIME_MS = 25;
 
     public static final int EMULATING_SPECIAL = 0x1;
-    private static final int EMULATING_SELECT = 0x2;
-    private static final int EMULATING_TOUCHPAD = 0x4;
+    public static final int EMULATING_SELECT = 0x2;
+    public static final int EMULATING_TOUCHPAD = 0x4;
 
     private static final short MAX_GAMEPADS = 16; // Limited by bits in activeGamepadMask
 
@@ -94,6 +94,50 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                 && (inputMap & ControllerPacket.PLAY_FLAG) != 0
                 && (eventTime - startDownTime) > START_DOWN_TIME_MOUSE_MODE_MS
                 && mouseEmulationEnabled;
+    }
+
+    /**
+     * Resolves the effective button flags used for sidebar shortcut combo detection
+     * ({@code L1 + R1 + Start + Select/Option}) when an earlier button pair triggered
+     * button emulation before all four combo buttons were held.
+     *
+     * <ul>
+     *   <li>{@code Start + Select} promoted to {@link ControllerPacket#SPECIAL_BUTTON_FLAG}
+     *       with {@link #EMULATING_SPECIAL} (when {@code hasSelect} is {@code true}):
+     *       if {@code L1 + R1} are also held, restore {@code PLAY_FLAG | BACK_FLAG}.</li>
+     *   <li>{@code Select + L1} promoted to {@link ControllerPacket#TOUCHPAD_FLAG}
+     *       with {@link #EMULATING_TOUCHPAD}:
+     *       if {@code Start + R1} are also held, restore {@code BACK_FLAG | LB_FLAG}.</li>
+     *   <li>{@code Start + L1} promoted to {@link ControllerPacket#BACK_FLAG}
+     *       with {@link #EMULATING_SELECT} before {@code Select} was observed (e.g. first
+     *       press on {@code defaultContext}): once {@code hasSelect} is {@code true} and
+     *       {@code R1 + BACK_FLAG} are held, restore {@code PLAY_FLAG | LB_FLAG | BACK_FLAG}.</li>
+     * </ul>
+     */
+    public static int resolveEffectiveInputMapForSidebarCombo(int inputMap,
+                                                              boolean hasSelect,
+                                                              int emulatingButtonFlags) {
+        int effective = inputMap;
+        if (hasSelect
+                && (emulatingButtonFlags & EMULATING_SPECIAL) != 0
+                && (effective & (ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG))
+                        == (ControllerPacket.LB_FLAG | ControllerPacket.RB_FLAG)) {
+            effective = (effective & ~ControllerPacket.SPECIAL_BUTTON_FLAG)
+                    | ControllerPacket.PLAY_FLAG | ControllerPacket.BACK_FLAG;
+        }
+        if ((emulatingButtonFlags & EMULATING_TOUCHPAD) != 0
+                && (effective & (ControllerPacket.PLAY_FLAG | ControllerPacket.RB_FLAG))
+                        == (ControllerPacket.PLAY_FLAG | ControllerPacket.RB_FLAG)) {
+            effective = (effective & ~ControllerPacket.TOUCHPAD_FLAG)
+                    | ControllerPacket.BACK_FLAG | ControllerPacket.LB_FLAG;
+        }
+        if (hasSelect
+                && (emulatingButtonFlags & EMULATING_SELECT) != 0
+                && (effective & (ControllerPacket.RB_FLAG | ControllerPacket.BACK_FLAG))
+                        == (ControllerPacket.RB_FLAG | ControllerPacket.BACK_FLAG)) {
+            effective |= ControllerPacket.PLAY_FLAG | ControllerPacket.LB_FLAG;
+        }
+        return effective;
     }
 
     /**
@@ -1449,15 +1493,33 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         return SidebarComboAction.PASS_THROUGH;
     }
 
+    private void clearPromotedEmulationFlagsLocked(InputDeviceContext context) {
+        if (context.hasSelect && (context.emulatingButtonFlags & EMULATING_SPECIAL) != 0) {
+            context.emulatingButtonFlags &= ~EMULATING_SPECIAL;
+            context.inputMap &= ~ControllerPacket.SPECIAL_BUTTON_FLAG;
+        }
+        if ((context.emulatingButtonFlags & EMULATING_TOUCHPAD) != 0) {
+            context.emulatingButtonFlags &= ~EMULATING_TOUCHPAD;
+            context.inputMap &= ~ControllerPacket.TOUCHPAD_FLAG;
+        }
+        if (context.hasSelect && (context.emulatingButtonFlags & EMULATING_SELECT) != 0) {
+            context.emulatingButtonFlags &= ~EMULATING_SELECT;
+        }
+    }
+
     private SidebarComboAction handleSidebarShortcutComboLocked(short controllerNumber,
                                                                 int inputMap) {
         boolean defaultMatches = defaultContext.assignedControllerNumber
                 && defaultContext.controllerNumber == controllerNumber;
         boolean alreadyLatched = defaultMatches && defaultContext.sidebarComboLatch.isLatched();
+        boolean hasSelect = defaultMatches && defaultContext.hasSelect;
+        int emulatingButtonFlags = defaultMatches ? defaultContext.emulatingButtonFlags : 0;
         for (int i = 0; i < inputDeviceContexts.size(); i++) {
             InputDeviceContext context = inputDeviceContexts.valueAt(i);
             if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
                 alreadyLatched |= context.sidebarComboLatch.isLatched();
+                hasSelect |= context.hasSelect;
+                emulatingButtonFlags |= context.emulatingButtonFlags;
             }
         }
         for (int i = 0; i < usbDeviceContexts.size(); i++) {
@@ -1467,21 +1529,24 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             }
         }
 
-        if (!isSidebarShortcutComboActive(inputMap)) {
+        int effectiveInputMap = resolveEffectiveInputMapForSidebarCombo(
+                inputMap, hasSelect, emulatingButtonFlags);
+
+        if (!isSidebarShortcutComboActive(effectiveInputMap)) {
             if (alreadyLatched) {
                 if (defaultMatches) {
-                    defaultContext.sidebarComboLatch.update(inputMap);
+                    defaultContext.sidebarComboLatch.update(effectiveInputMap);
                 }
                 for (int i = 0; i < inputDeviceContexts.size(); i++) {
                     InputDeviceContext context = inputDeviceContexts.valueAt(i);
                     if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
-                        context.sidebarComboLatch.update(inputMap);
+                        context.sidebarComboLatch.update(effectiveInputMap);
                     }
                 }
                 for (int i = 0; i < usbDeviceContexts.size(); i++) {
                     UsbDeviceContext context = usbDeviceContexts.valueAt(i);
                     if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
-                        context.sidebarComboLatch.update(inputMap);
+                        context.sidebarComboLatch.update(effectiveInputMap);
                     }
                 }
             }
@@ -1493,23 +1558,25 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
 
         // Rising edge: latch across fused contexts (including defaultContext for deviceId 0/-1),
-        // suppress mouse-emulation toggle on Start release, release held inputs on the host
-        // immediately, and request opening the sidebar outside inputLock.
+        // clear any promoted emulation flags, suppress mouse-emulation toggle on Start release,
+        // release held inputs on the host immediately, and request opening the sidebar outside inputLock.
         if (defaultMatches) {
-            defaultContext.sidebarComboLatch.update(inputMap);
+            defaultContext.sidebarComboLatch.update(effectiveInputMap);
             defaultContext.suppressNextStartMouseToggle = true;
+            clearPromotedEmulationFlagsLocked(defaultContext);
         }
         for (int i = 0; i < inputDeviceContexts.size(); i++) {
             InputDeviceContext context = inputDeviceContexts.valueAt(i);
             if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
-                context.sidebarComboLatch.update(inputMap);
+                context.sidebarComboLatch.update(effectiveInputMap);
                 context.suppressNextStartMouseToggle = true;
+                clearPromotedEmulationFlagsLocked(context);
             }
         }
         for (int i = 0; i < usbDeviceContexts.size(); i++) {
             UsbDeviceContext context = usbDeviceContexts.valueAt(i);
             if (context.assignedControllerNumber && context.controllerNumber == controllerNumber) {
-                context.sidebarComboLatch.update(inputMap);
+                context.sidebarComboLatch.update(effectiveInputMap);
             }
         }
 

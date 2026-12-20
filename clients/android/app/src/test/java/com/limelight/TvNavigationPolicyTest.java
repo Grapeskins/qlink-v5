@@ -161,7 +161,7 @@ public class TvNavigationPolicyTest {
                 true, KeyEvent.KEYCODE_BACK, KeyEvent.ACTION_DOWN, 0,
                 InputDevice.SOURCE_MOUSE_RELATIVE, false, false, false, false, false));
 
-        // Physical gamepads retain Select/Start & Select+Start+LB+RB quit combos
+        // Physical gamepads retain Select/Start & Select+Start+LB+RB sidebar shortcut combos
         assertEquals(TvKeyAction.PASSTHROUGH_TO_STREAM, TvFocusHelper.resolveTvInStreamKeyAction(
                 true, KeyEvent.KEYCODE_BACK, KeyEvent.ACTION_DOWN, 0,
                 InputDevice.SOURCE_GAMEPAD, true, false, false, false, false));
