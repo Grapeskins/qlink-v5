@@ -12,7 +12,9 @@
 #include <condition_variable>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <mutex>
+#include <sstream>
 #include <thread>
 
 // lib includes
@@ -576,6 +578,9 @@ namespace {
       using enum device_prep_t;
       if (config.m_device_prep == EnsureOnlyDisplay || config.m_device_prep == EnsureActive) {
         std::lock_guard lock {mutex};
+        if (apply_unavailable) {
+          return ApplyResult::ApiTemporarilyUnavailable;
+        }
         if (config.m_resolution) {
           ++resolution_apply_calls;
         }
@@ -631,9 +636,25 @@ namespace {
       reset_virtual_resolution_on_revert = reset;
     }
 
+    /** @brief Simulate Windows keeping a specific refresh rate on the virtual display after topology revert.
+     * @param rate Refresh rate reported in the reverted topology snapshot.
+     */
+    void set_reverted_virtual_refresh_rate(std::optional<rational_t> rate) {
+      std::lock_guard lock {mutex};
+      reverted_virtual_refresh_rate = rate;
+    }
+
     [[nodiscard]] RevertResult revertSettings() override {
       std::lock_guard lock {mutex};
       ++revert_calls;
+      if (transient_revert_failures > 0) {
+        --transient_revert_failures;
+        return RevertResult::SwitchingTopologyFailed;
+      }
+      if (drop_state_only_on_revert) {
+        pending_saved = !persistence->clear();
+        return RevertResult::Ok;
+      }
       if (keep_pending) {
         pending_saved = persistence->store({1});
         return RevertResult::Ok;
@@ -649,10 +670,41 @@ namespace {
             }
           }
         }
+        if (reverted_virtual_refresh_rate) {
+          for (auto &device : devices) {
+            if (device.m_device_id == "virtual" && device.m_info) {
+              device.m_info->m_refresh_rate = *reverted_virtual_refresh_rate;
+            }
+          }
+        }
       }
       hdr_restored = !pending_saved;
       restored.notify_all();
       return RevertResult::Ok;
+    }
+
+    /** @brief Configure applySettings() to return ApiTemporarilyUnavailable for retry tests.
+     * @param unavailable When true, applySettings() returns ApiTemporarilyUnavailable.
+     */
+    void set_apply_unavailable(const bool unavailable) {
+      std::lock_guard lock {mutex};
+      apply_unavailable = unavailable;
+    }
+
+    /** @brief Configure how many upcoming revertSettings() calls return SwitchingTopologyFailed.
+     * @param count Number of transient failures to simulate.
+     */
+    void set_transient_revert_failures(const int count) {
+      std::lock_guard lock {mutex};
+      transient_revert_failures = count;
+    }
+
+    /** @brief Simulate libdisplaydevice clearing its state while leaving the current topology untouched.
+     * @param drop True to clear persistence and return Ok without restoring `saved_layout`.
+     */
+    void set_drop_state_only_on_revert(const bool drop) {
+      std::lock_guard lock {mutex};
+      drop_state_only_on_revert = drop;
     }
 
     [[nodiscard]] bool resetPersistence() override {
@@ -740,6 +792,10 @@ namespace {
     bool hdr_restored {false};  ///< True when redocking cleared the pending record.
     bool reject_resolution {false};  ///< Reject resolution changes while still accepting layout preparation.
     bool reset_virtual_resolution_on_revert {false};  ///< Simulate Windows dropping an active virtual display to 1366x768 on topology restore.
+    int transient_revert_failures {0};  ///< Number of upcoming revert calls that return SwitchingTopologyFailed.
+    bool drop_state_only_on_revert {false};  ///< Simulate libdisplaydevice clearing persistence without restoring the physical primary.
+    bool apply_unavailable {false};  ///< Simulate ApiTemporarilyUnavailable on applySettings().
+    std::optional<rational_t> reverted_virtual_refresh_rate;  ///< Optional refresh rate override applied when topology restore completes.
     mutable std::mutex mutex;  ///< Guards the device list and revert bookkeeping.
   };
 
@@ -1387,4 +1443,931 @@ TEST(VirtualDisplayControl, WindowsRuntimeApiRespectsPlatformAndStreamClaim) {
   EXPECT_EQ(result.http_status, 400);
   EXPECT_EQ(result.error, "unsupported");
 #endif
+}
+
+TEST(DisplayStreamMode, SelectStreamDisplayPopulatesCurrentResolutionAndVirtualFlag) {
+  using enum display_device::stream_mode_e;
+  auto main = active_display("main", true, 0);
+  main.m_info->m_resolution = {3840, 2160};
+  auto vdd = active_display("vdd", false, 3840);
+  vdd.m_info->m_resolution = {2560, 1440};
+
+  const display_device::EnumeratedDeviceList active_devices {main, vdd};
+  const auto primary_target = display_device::select_stream_display(primary, active_devices, "", {"vdd"});
+  EXPECT_TRUE(primary_target.reason.empty());
+  EXPECT_FALSE(primary_target.is_mttvdd);
+  EXPECT_EQ(primary_target.current_resolution, (resolution_t {3840, 2160}));
+
+  const auto extend_target = display_device::select_stream_display(extend, active_devices, "", {"vdd"});
+  EXPECT_TRUE(extend_target.reason.empty());
+  EXPECT_TRUE(extend_target.is_mttvdd);
+  EXPECT_EQ(extend_target.current_resolution, (resolution_t {2560, 1440}));
+
+  const display_device::EnumeratedDeviceList inactive_devices {main, {.m_device_id = "vdd"}};
+  const auto inactive_target = display_device::select_stream_display(extend, inactive_devices, "", {"vdd"});
+  EXPECT_TRUE(inactive_target.reason.empty());
+  EXPECT_TRUE(inactive_target.is_mttvdd);
+  EXPECT_TRUE(inactive_target.needs_activation);
+  EXPECT_FALSE(inactive_target.current_resolution.has_value());
+}
+
+TEST(VirtualDisplayControl, SelectNearestVirtualDisplayModeExactRefreshAndFallback) {
+  using mode_t = display_device::virtual_display_mode_t;
+  const std::vector<mode_t> supported {
+    {320, 240, 60},
+    {1080, 2340, 60},
+    {1080, 2400, 60},
+    {1280, 720, 60},
+    {1280, 720, 120},
+    {1920, 1080, 30},
+    {1920, 1080, 60},
+    {1920, 1080, 120},
+    {2340, 1080, 60},
+    {2400, 1080, 60},
+    {2560, 1440, 60},
+    {2560, 1440, 144},
+    {3840, 2160, 60},
+    {3840, 2160, 120},
+  };
+
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode(supported, 0, 1080, 60).has_value());
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode(supported, -1920, 1080, 60).has_value());
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode(supported, 1, 1, 60).has_value());
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode({}, 1920, 1080, 60).has_value());
+
+  // Exact match (odd dimensions normalized down to even pixels).
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1921, 1081, 60), (mode_t {1920, 1080, 60}));
+  // Refresh rate preference: exact > smallest >= req_fps > highest < req_fps; non-positive picks highest.
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1920, 1080, 90), (mode_t {1920, 1080, 120}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1920, 1080, 165), (mode_t {1920, 1080, 120}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1920, 1080, 0), (mode_t {1920, 1080, 120}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 2560, 1440, 120), (mode_t {2560, 1440, 144}));
+
+  // Aspect tolerance bucket (< 0.03): compare 2340x1080 vs 2400x1080 by pixel scale error.
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 2380, 1080, 60), (mode_t {2400, 1080, 60}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 2350, 1080, 60), (mode_t {2340, 1080, 60}));
+
+  // Non-standard 16:9 request picks nearest 16:9 mode by pixel scale instead of falling back to tiny modes.
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 2000, 1125, 60), (mode_t {1920, 1080, 60}));
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 3200, 1800, 60), (mode_t {3840, 2160, 60}));
+
+  // Orientation filtering picks portrait mode for portrait request and excludes modes smaller than 640x360 on long/short edges.
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(supported, 1080, 2400, 60), (mode_t {1080, 2400, 60}));
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode({{320, 240, 60}}, 640, 480, 60).has_value());
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode({{540, 960, 60}}, 1080, 1920, 60), (mode_t {540, 960, 60}));
+  EXPECT_FALSE(display_device::select_nearest_virtual_display_mode({{350, 700, 60}}, 1080, 1920, 60).has_value());
+
+  // Equal log-area distance (exact 0.25x vs 4.0x area) prefers supersampling over downscaling.
+  const std::vector<mode_t> tied_scale {
+    {960, 540, 60},
+    {3840, 2160, 60},
+  };
+  EXPECT_EQ(display_device::select_nearest_virtual_display_mode(tied_scale, 1920, 1080, 60), (mode_t {3840, 2160, 60}));
+}
+
+TEST(DisplayStreamMode, MttvddAutoResolutionCoversActiveAndInactiveExtendAndSecondaryPaths) {
+  using enum display_device::stream_mode_e;
+  using mode_t = display_device::virtual_display_mode_t;
+  const auto settings_file = std::filesystem::current_path() / std::format("virtual-display-auto-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  const std::string saved_pref = "{\n  \"virtual\": [2560, 1600]\n}\n";
+  auto write_pref = [&](const std::string &content) {
+    std::ofstream out {settings_file, std::ios::binary | std::ios::trunc};
+    out << content;
+  };
+  auto read_pref = [&] {
+    std::ifstream in {settings_file, std::ios::binary};
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    return buf.str();
+  };
+  auto cleanup = util::fail_guard([&] {
+    std::error_code error;
+    std::filesystem::remove(settings_file, error);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+
+  const std::vector<mode_t> live_modes {
+    {1280, 720, 60},
+    {1920, 1080, 60},
+    {1920, 1080, 120},
+    {2560, 1440, 60},
+    {2560, 1600, 60},
+    {3840, 2160, 60},
+    {3840, 2160, 120},
+  };
+
+  auto install = [&](const display_device::EnumeratedDeviceList &initial, mode_t &live_current, std::vector<std::pair<resolution_t, std::optional<unsigned int>>> &applied_modes, std::vector<std::optional<std::pair<std::string, resolution_t>>> &hints) {
+    display_device::test_reset_display_device();
+    const auto persistence = display_device::test_make_watched_persistence();
+    auto manager = std::make_unique<redock_settings_manager_t>(persistence);
+    auto *manager_ptr = manager.get();
+    manager_ptr->set_devices(initial);
+    manager_ptr->set_keep_pending(false);
+    display_device::test_install_settings_manager(std::move(manager), persistence, settings_file);
+    display_device::test_set_virtual_display_hooks(
+      [&live_current, &live_modes](const std::string &, std::optional<mode_t> &current_out) {
+        current_out = live_current;
+        return live_modes;
+      },
+      [manager_ptr, &live_current, &applied_modes](const std::string &device_id, const resolution_t &res, std::optional<unsigned int> fps) {
+        applied_modes.emplace_back(res, fps);
+        live_current = {res.m_width, res.m_height, fps.value_or(live_current.refresh_rate)};
+        return manager_ptr->apply_virtual_resolution_direct(device_id, res);
+      },
+      [&hints](std::optional<std::pair<std::string, resolution_t>> hint) {
+        hints.push_back(std::move(hint));
+      }
+    );
+    return manager_ptr;
+  };
+
+  // Path 1: secondary + inactive MttVDD passes resolution hint, applies nearest 4K mode, detaches on exit, preserves saved pref unless user changes mode.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    const display_device::EnumeratedDeviceList initial {main, {.m_device_id = "virtual"}};
+    mode_t live_current {1366, 768, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    auto *manager_ptr = install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {3840, 2160, 60, std::nullopt});
+    ASSERT_TRUE(claim);
+    ASSERT_FALSE(hints.empty());
+    ASSERT_TRUE(hints.front().has_value());
+    EXPECT_EQ(hints.front()->second, (resolution_t {3840, 2160}));
+    EXPECT_FALSE(hints.back().has_value());
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[0].second, 60U);
+    EXPECT_EQ(manager_ptr->resolution_apply_count(), 0);
+
+    claim.reset();
+    EXPECT_EQ(display_device::enumerate_devices(), initial);
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Path 1b: temporarily activated MttVDD records virtual_display_resolutions.json ONLY when user manually changes resolution mid-stream.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    const display_device::EnumeratedDeviceList initial {main, {.m_device_id = "virtual"}};
+    mode_t live_current {1366, 768, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    auto *manager_ptr = install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {1280, 720, 60, std::nullopt});
+    ASSERT_TRUE(claim);
+    auto active = display_device::enumerate_devices();
+    ASSERT_TRUE(active[1].m_info);
+    active[1].m_info->m_resolution = {1920, 1080};
+    manager_ptr->set_devices(active);
+    claim.reset();
+    EXPECT_NE(read_pref().find("1920"), std::string::npos);
+  }
+
+  // Path 2: secondary + already-active MttVDD captures & restores previous resolution and refresh rate without touching saved pref.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto vdd = active_display("virtual", false, 1920);
+    vdd.m_info->m_resolution = {1920, 1080};
+    vdd.m_info->m_refresh_rate = rational_t {60, 1};
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    mode_t live_current {1920, 1080, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {3840, 2160, 120, std::nullopt});
+    ASSERT_TRUE(claim);
+    ASSERT_FALSE(hints.empty());
+    ASSERT_TRUE(hints.front().has_value());
+    EXPECT_EQ(hints.front()->second, (resolution_t {3840, 2160}));
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[0].second, 120U);
+
+    claim.reset();
+    ASSERT_EQ(applied_modes.size(), 2U);
+    EXPECT_EQ(applied_modes[1].first, (resolution_t {1920, 1080}));
+    EXPECT_EQ(applied_modes[1].second, 60U);
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Path 3: extend + already-active MttVDD resizes in place without touching Primary, restores resolution & refresh rate on exit, preserves saved pref.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {2560, 1440};
+    auto vdd = active_display("virtual", false, 2560);
+    vdd.m_info->m_resolution = {1920, 1080};
+    vdd.m_info->m_refresh_rate = rational_t {60, 1};
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    mode_t live_current {1920, 1080, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {1920, 1080, 120, std::nullopt});
+    ASSERT_TRUE(claim);
+    EXPECT_TRUE(hints.empty());
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {1920, 1080}));
+    EXPECT_EQ(applied_modes[0].second, 120U);
+    EXPECT_EQ(display_device::enumerate_devices().front(), main);
+
+    claim.reset();
+    ASSERT_EQ(applied_modes.size(), 2U);
+    EXPECT_EQ(applied_modes[1].first, (resolution_t {1920, 1080}));
+    EXPECT_EQ(applied_modes[1].second, 60U);
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Path 4: extend + inactive MttVDD prefers client requested_mode, falls back to saved pref when requested_mode is absent, and detaches on exit.
+  {
+    write_pref(saved_pref);
+    auto main = active_display("main", true, 0);
+    const display_device::EnumeratedDeviceList initial {main, {.m_device_id = "virtual"}};
+    mode_t live_current {1366, 768, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    install(initial, live_current, applied_modes, hints);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {3840, 2160, 60, std::nullopt});
+    ASSERT_TRUE(claim);
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[0].second, 60U);
+    claim.reset();
+    EXPECT_EQ(display_device::enumerate_devices(), initial);
+    EXPECT_EQ(read_pref(), saved_pref);
+
+    applied_modes.clear();
+    live_current = {1366, 768, 60};
+    claim = display_device::prepare_stream_display(extend, target, std::nullopt);
+    ASSERT_TRUE(claim);
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {2560, 1600}));
+    claim.reset();
+    EXPECT_EQ(display_device::enumerate_devices(), initial);
+    EXPECT_EQ(read_pref(), saved_pref);
+  }
+
+  // Safety invariant: physical displays are never auto-resized or given resolution hints.
+  {
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto physical = active_display("physical", false, 1920);
+    physical.m_info->m_resolution = {2560, 1440};
+    const display_device::EnumeratedDeviceList initial {main, physical};
+    mode_t live_current {2560, 1440, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    std::vector<std::optional<std::pair<std::string, resolution_t>>> hints;
+    auto *manager_ptr = install(initial, live_current, applied_modes, hints);
+
+    const auto extend_physical = display_device::select_stream_display(extend, initial, "physical", {"virtual"});
+    ASSERT_FALSE(extend_physical.is_mttvdd);
+    auto claim = display_device::prepare_stream_display(extend, extend_physical, display_device::stream_request_mode_t {3840, 2160, 120, std::nullopt});
+    ASSERT_TRUE(claim);
+    EXPECT_TRUE(applied_modes.empty());
+    EXPECT_TRUE(hints.empty());
+    EXPECT_EQ(manager_ptr->resolution_apply_count(), 0);
+    claim.reset();
+
+    const auto secondary_physical = display_device::select_stream_display(secondary, initial, "physical", {"virtual"});
+    ASSERT_FALSE(secondary_physical.is_mttvdd);
+    claim = display_device::prepare_stream_display(secondary, secondary_physical, display_device::stream_request_mode_t {3840, 2160, 120, std::nullopt});
+    ASSERT_TRUE(claim);
+    EXPECT_TRUE(applied_modes.empty());
+    EXPECT_TRUE(hints.empty());
+    EXPECT_EQ(manager_ptr->resolution_apply_count(), 0);
+    claim.reset();
+  }
+}
+
+TEST(DisplayStreamMode, MttvddRefreshRateSwitchAndUnknownCurrentRate) {
+  using enum display_device::stream_mode_e;
+  using mode_t = display_device::virtual_display_mode_t;
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+
+  const std::vector<mode_t> live_modes {
+    {3840, 2160, 60},
+    {3840, 2160, 120},
+  };
+
+  auto install = [&](const display_device::EnumeratedDeviceList &initial, std::optional<mode_t> &live_current, std::vector<std::pair<resolution_t, std::optional<unsigned int>>> &applied_modes) {
+    display_device::test_reset_display_device();
+    const auto persistence = display_device::test_make_watched_persistence();
+    auto manager = std::make_unique<redock_settings_manager_t>(persistence);
+    auto *manager_ptr = manager.get();
+    manager_ptr->set_devices(initial);
+    manager_ptr->set_keep_pending(false);
+    display_device::test_install_settings_manager(std::move(manager), persistence);
+    display_device::test_set_virtual_display_hooks(
+      [&live_current, &live_modes](const std::string &, std::optional<mode_t> &current_out) {
+        current_out = live_current;
+        return live_modes;
+      },
+      [manager_ptr, &live_current, &applied_modes](const std::string &device_id, const resolution_t &res, std::optional<unsigned int> fps) {
+        applied_modes.emplace_back(res, fps);
+        if (live_current) {
+          live_current = {res.m_width, res.m_height, fps.value_or(live_current->refresh_rate)};
+        }
+        return manager_ptr->apply_virtual_resolution_direct(device_id, res);
+      }
+    );
+    return manager_ptr;
+  };
+
+  // Same resolution (3840x2160) with different refresh rate (60 -> 120) must apply and restore.
+  {
+    auto main = active_display("main", true, 0);
+    main.m_info->m_resolution = {1920, 1080};
+    auto vdd = active_display("virtual", false, 1920);
+    vdd.m_info->m_resolution = {3840, 2160};
+    vdd.m_info->m_refresh_rate = rational_t {60, 1};
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    std::optional<mode_t> live_current = mode_t {3840, 2160, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    install(initial, live_current, applied_modes);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {3840, 2160, 120, std::nullopt});
+    ASSERT_TRUE(claim);
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[0].second, 120U);
+
+    claim.reset();
+    ASSERT_EQ(applied_modes.size(), 2U);
+    EXPECT_EQ(applied_modes[1].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[1].second, 60U);
+  }
+
+  // Unknown current refresh rate (0) must NOT match an explicit target refresh rate (120).
+  {
+    auto main = active_display("main", true, 0);
+    auto vdd = active_display("virtual", false, 1920);
+    vdd.m_info->m_resolution = {3840, 2160};
+    vdd.m_info->m_refresh_rate = rational_t {0, 1};
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    std::optional<mode_t> live_current = mode_t {3840, 2160, 0};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    install(initial, live_current, applied_modes);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {3840, 2160, 120, std::nullopt});
+    ASSERT_TRUE(claim);
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[0].second, 120U);
+  }
+
+  // Missing live_current on revert falls back to EnumeratedDevice refresh rate when restoring secondary mode.
+  {
+    auto main = active_display("main", true, 0);
+    auto vdd = active_display("virtual", false, 1920);
+    vdd.m_info->m_resolution = {3840, 2160};
+    vdd.m_info->m_refresh_rate = rational_t {60, 1};
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    std::optional<mode_t> live_current = mode_t {3840, 2160, 60};
+    std::vector<std::pair<resolution_t, std::optional<unsigned int>>> applied_modes;
+    auto *manager_ptr = install(initial, live_current, applied_modes);
+
+    const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {3840, 2160, 120, std::nullopt});
+    ASSERT_TRUE(claim);
+    ASSERT_EQ(applied_modes.size(), 1U);
+    EXPECT_EQ(applied_modes[0].second, 120U);
+
+    // Simulate live enumeration failing during revert while topology snapshot reports 120Hz.
+    live_current.reset();
+    manager_ptr->set_reverted_virtual_refresh_rate(rational_t {120, 1});
+    claim.reset();
+    ASSERT_EQ(applied_modes.size(), 2U);
+    EXPECT_EQ(applied_modes[1].first, (resolution_t {3840, 2160}));
+    EXPECT_EQ(applied_modes[1].second, 60U);
+  }
+}
+
+TEST(DisplayStreamMode, MttvddHdrAutoMatchRestoreAndBestEffortFallback) {
+  using enum display_device::stream_mode_e;
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+
+  auto install = [&](const display_device::EnumeratedDeviceList &initial, std::optional<hdr_state_e> &hdr_state, bool &allow_set_hdr, std::vector<hdr_state_e> &hdr_changes, bool &hdr_queried) {
+    display_device::test_reset_display_device();
+    const auto persistence = display_device::test_make_watched_persistence();
+    auto manager = std::make_unique<redock_settings_manager_t>(persistence);
+    manager->set_devices(initial);
+    manager->set_keep_pending(false);
+    display_device::test_install_settings_manager(std::move(manager), persistence);
+    display_device::test_set_virtual_display_hdr_hooks(
+      [&hdr_state, &hdr_queried](const std::string &) {
+        hdr_queried = true;
+        return hdr_state;
+      },
+      [&hdr_state, &allow_set_hdr, &hdr_changes](const std::string &, const hdr_state_e next) {
+        hdr_changes.push_back(next);
+        if (!allow_set_hdr) {
+          return false;
+        }
+        hdr_state = next;
+        return true;
+      }
+    );
+  };
+
+  // Active extend: SDR -> HDR on launch, restored to SDR on exit; works even when resolution is 0x0.
+  {
+    auto main = active_display("main", true, 0);
+    auto vdd = active_display("virtual", false, 1920);
+    vdd.m_info->m_hdr_state = hdr_state_e::Disabled;
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    std::optional<hdr_state_e> hdr_state = hdr_state_e::Disabled;
+    bool allow_set_hdr = true;
+    std::vector<hdr_state_e> hdr_changes;
+    bool hdr_queried = false;
+    install(initial, hdr_state, allow_set_hdr, hdr_changes, hdr_queried);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {0, 0, 0, true});
+    ASSERT_TRUE(claim);
+    EXPECT_EQ(hdr_state, hdr_state_e::Enabled);
+    ASSERT_EQ(hdr_changes.size(), 1U);
+    EXPECT_EQ(hdr_changes[0], hdr_state_e::Enabled);
+
+    claim.reset();
+    EXPECT_EQ(hdr_state, hdr_state_e::Disabled);
+    ASSERT_EQ(hdr_changes.size(), 2U);
+    EXPECT_EQ(hdr_changes[1], hdr_state_e::Disabled);
+  }
+
+  // Active secondary: HDR -> SDR on launch, restored to HDR after topology revert.
+  {
+    auto main = active_display("main", true, 0);
+    auto vdd = active_display("virtual", false, 1920);
+    vdd.m_info->m_resolution = {1920, 1080};
+    vdd.m_info->m_hdr_state = hdr_state_e::Enabled;
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    std::optional<hdr_state_e> hdr_state = hdr_state_e::Enabled;
+    bool allow_set_hdr = true;
+    std::vector<hdr_state_e> hdr_changes;
+    bool hdr_queried = false;
+    install(initial, hdr_state, allow_set_hdr, hdr_changes, hdr_queried);
+
+    const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {1920, 1080, 60, false});
+    ASSERT_TRUE(claim);
+    EXPECT_EQ(hdr_state, hdr_state_e::Disabled);
+    ASSERT_EQ(hdr_changes.size(), 1U);
+    EXPECT_EQ(hdr_changes[0], hdr_state_e::Disabled);
+
+    claim.reset();
+    EXPECT_EQ(hdr_state, hdr_state_e::Enabled);
+    ASSERT_EQ(hdr_changes.size(), 2U);
+    EXPECT_EQ(hdr_changes[1], hdr_state_e::Enabled);
+  }
+
+  // Inactive extend: HDR enabled after activation and restored to Disabled before detaching on exit.
+  {
+    auto main = active_display("main", true, 0);
+    const display_device::EnumeratedDeviceList initial {main, {.m_device_id = "virtual"}};
+    std::optional<hdr_state_e> hdr_state = hdr_state_e::Disabled;
+    bool allow_set_hdr = true;
+    std::vector<hdr_state_e> hdr_changes;
+    bool hdr_queried = false;
+    install(initial, hdr_state, allow_set_hdr, hdr_changes, hdr_queried);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {1920, 1080, 60, true});
+    ASSERT_TRUE(claim);
+    EXPECT_EQ(hdr_state, hdr_state_e::Enabled);
+    ASSERT_EQ(hdr_changes.size(), 1U);
+
+    claim.reset();
+    EXPECT_EQ(hdr_state, hdr_state_e::Disabled);
+    ASSERT_EQ(hdr_changes.size(), 2U);
+  }
+
+  // Best-effort failure: setHdrStates returning false does not fail launch or attempt restore.
+  {
+    auto main = active_display("main", true, 0);
+    auto vdd = active_display("virtual", false, 1920);
+    vdd.m_info->m_hdr_state = hdr_state_e::Disabled;
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    std::optional<hdr_state_e> hdr_state = hdr_state_e::Disabled;
+    bool allow_set_hdr = false;
+    std::vector<hdr_state_e> hdr_changes;
+    bool hdr_queried = false;
+    install(initial, hdr_state, allow_set_hdr, hdr_changes, hdr_queried);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {1920, 1080, 60, true});
+    ASSERT_TRUE(claim);
+    EXPECT_EQ(hdr_state, hdr_state_e::Disabled);
+    EXPECT_EQ(hdr_changes.size(), 1U);
+
+    claim.reset();
+    EXPECT_EQ(hdr_changes.size(), 1U);
+  }
+
+  // Unsupported HDR (HDRPlus=false -> getHdrState returns nullopt): launch succeeds without calling setHdrStates.
+  {
+    auto main = active_display("main", true, 0);
+    auto vdd = active_display("virtual", false, 1920);
+    const display_device::EnumeratedDeviceList initial {main, vdd};
+    std::optional<hdr_state_e> hdr_state = std::nullopt;
+    bool allow_set_hdr = true;
+    std::vector<hdr_state_e> hdr_changes;
+    bool hdr_queried = false;
+    install(initial, hdr_state, allow_set_hdr, hdr_changes, hdr_queried);
+
+    const auto target = display_device::select_stream_display(extend, initial, "", {"virtual"});
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {1920, 1080, 60, true});
+    ASSERT_TRUE(claim);
+    EXPECT_TRUE(hdr_changes.empty());
+  }
+
+  // Safety invariant: physical display HDR state is never queried or modified.
+  {
+    auto main = active_display("main", true, 0);
+    auto physical = active_display("physical", false, 1920);
+    physical.m_info->m_hdr_state = hdr_state_e::Enabled;
+    const display_device::EnumeratedDeviceList initial {main, physical};
+    std::optional<hdr_state_e> hdr_state = hdr_state_e::Enabled;
+    bool allow_set_hdr = true;
+    std::vector<hdr_state_e> hdr_changes;
+    bool hdr_queried = false;
+    install(initial, hdr_state, allow_set_hdr, hdr_changes, hdr_queried);
+
+    const auto target = display_device::select_stream_display(extend, initial, "physical", {"virtual"});
+    ASSERT_FALSE(target.is_mttvdd);
+    auto claim = display_device::prepare_stream_display(extend, target, display_device::stream_request_mode_t {1920, 1080, 60, false});
+    ASSERT_TRUE(claim);
+    EXPECT_FALSE(hdr_queried);
+    EXPECT_TRUE(hdr_changes.empty());
+    EXPECT_EQ(hdr_state, hdr_state_e::Enabled);
+  }
+}
+
+TEST(DisplayDeviceRevert, TransientSwitchingTopologyFailedKeepsRetryingWithUnchangedDevices) {
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_retry_interval(20ms);
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  manager->set_devices({active_display("panel", true, 0), active_display("virtual", false, 1920)});
+  manager->set_keep_pending(false);
+  manager->set_transient_revert_failures(2);
+  auto *manager_ptr {manager.get()};
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  display_device::revert_configuration();
+
+  // First attempt failed transiently; retry loop must NOT wedge on unchanged device list.
+  EXPECT_TRUE(display_device::test_revert_retry_is_scheduled());
+  EXPECT_EQ(manager_ptr->progress().revert_calls, 1);
+  ASSERT_TRUE(manager_ptr->wait_for_hdr_restore(2s));
+  EXPECT_GE(manager_ptr->progress().revert_calls, 3);
+  EXPECT_TRUE(wait_until_revert_stops());
+}
+
+TEST(DisplayDeviceRevert, SecondaryRecoverySurvivesTransientlyMissingPrimaryAndRestoresWhenReturned) {
+  using enum display_device::stream_mode_e;
+  const auto recovery_file = std::filesystem::current_path() / std::format("secondary-recovery-a2-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  auto cleanup = util::fail_guard([&] {
+    std::error_code error;
+    std::filesystem::remove(recovery_file, error);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_retry_interval(20ms);
+  display_device::test_set_secondary_recovery_file(recovery_file);
+
+  const display_device::EnumeratedDeviceList initial {active_display("phys", true, 0), active_display("virtual", false, 1920)};
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  manager_ptr->set_devices(initial);
+  manager_ptr->set_drop_state_only_on_revert(true);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  std::vector<std::vector<std::vector<std::string>>> restore_calls;
+  std::vector<std::string> primary_calls;
+  display_device::test_set_revert_hooks(
+    [&](const std::vector<std::vector<std::string>> &topology) {
+      restore_calls.push_back(topology);
+      // Restore both displays, intentionally leaving virtual as primary first to verify setAsPrimary promotion.
+      manager_ptr->set_devices({active_display("phys", false, 1920), active_display("virtual", true, 0)});
+      return true;
+    },
+    [&](const std::string &device_id) {
+      primary_calls.push_back(device_id);
+      manager_ptr->set_devices({active_display("phys", true, 0), active_display("virtual", false, 1920)});
+      return true;
+    }
+  );
+
+  const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+  auto claim = display_device::prepare_stream_display(secondary, target);
+  ASSERT_TRUE(claim);
+  ASSERT_TRUE(std::filesystem::is_regular_file(recovery_file));
+  EXPECT_TRUE(display_device::test_has_secondary_recovery());
+
+  // Simulate physical monitor transiently dropping out during exit (only virtual enumerated).
+  manager_ptr->set_devices({active_display("virtual", true, 0)});
+  claim.reset();
+
+  // Recovery file MUST remain intact while phys is missing, waiting for device change.
+  EXPECT_TRUE(display_device::test_has_secondary_recovery());
+  EXPECT_TRUE(std::filesystem::is_regular_file(recovery_file));
+  EXPECT_TRUE(display_device::test_revert_retry_is_scheduled());
+  const auto calls_while_missing = manager_ptr->progress().revert_calls;
+  std::this_thread::sleep_for(60ms);
+  EXPECT_EQ(manager_ptr->progress().revert_calls, calls_while_missing);
+
+  // Physical monitor returns (still inactive). Recovery loop must restore topology, promote phys to primary, and clear file.
+  manager_ptr->set_devices({{.m_device_id = "phys", .m_friendly_name = "Physical"}, active_display("virtual", true, 0)});
+  ASSERT_TRUE(wait_until_revert_stops());
+  EXPECT_FALSE(display_device::test_has_secondary_recovery());
+  EXPECT_FALSE(std::filesystem::exists(recovery_file));
+  ASSERT_FALSE(restore_calls.empty());
+  EXPECT_EQ(restore_calls.front(), (std::vector<std::vector<std::string>> {{"phys"}, {"virtual"}}));
+  ASSERT_EQ(primary_calls, (std::vector<std::string> {"phys"}));
+  const auto final_devices = display_device::enumerate_devices();
+  EXPECT_TRUE(final_devices[0].m_info && final_devices[0].m_info->m_primary);
+}
+
+TEST(DisplayStreamMode, SecondaryModeBreaksAlreadySoleVirtualPrimaryDeadlockAndRestoresPhysical) {
+  using enum display_device::stream_mode_e;
+  const auto recovery_file = std::filesystem::current_path() / std::format("secondary-recovery-bugb-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  auto cleanup = util::fail_guard([&] {
+    std::error_code error;
+    std::filesystem::remove(recovery_file, error);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_secondary_recovery_file(recovery_file);
+
+  // MttVDD is stuck as sole active primary while the physical display is connected but inactive.
+  const display_device::EnumeratedDeviceList stuck {
+    {.m_device_id = "phys", .m_friendly_name = "Physical", .m_is_internal = true},
+    active_display("virtual", true, 0),
+  };
+  const auto selection = display_device::select_stream_display(secondary, stuck, "", {"virtual"});
+  ASSERT_TRUE(selection.reason.empty());
+  EXPECT_EQ(selection.device_id, "virtual");
+  EXPECT_TRUE(selection.already_sole);
+  EXPECT_TRUE(selection.is_mttvdd);
+
+  // Physical sole primary with an inactive unrelated display must NOT trigger already_sole without recovery.
+  const display_device::EnumeratedDeviceList phys_sole {
+    active_display("phys", true, 0),
+    {.m_device_id = "other", .m_friendly_name = "Other"},
+  };
+  EXPECT_EQ(display_device::select_stream_display(secondary, phys_sole, "phys").reason, "secondary_display_unavailable");
+
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  manager_ptr->set_devices(stuck);
+  manager_ptr->set_drop_state_only_on_revert(true);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  bool restored_topology = false;
+  display_device::test_set_revert_hooks(
+    [&](const std::vector<std::vector<std::string>> &topology) {
+      EXPECT_EQ(topology, (std::vector<std::vector<std::string>> {{"phys"}}));
+      manager_ptr->set_devices({active_display("phys", true, 0), {.m_device_id = "virtual", .m_friendly_name = "Virtual"}});
+      restored_topology = true;
+      return true;
+    },
+    {}
+  );
+
+  auto claim = display_device::prepare_stream_display(secondary, selection);
+  ASSERT_TRUE(claim);
+  EXPECT_TRUE(display_device::test_has_secondary_recovery());
+  EXPECT_TRUE(std::filesystem::is_regular_file(recovery_file));
+  // Must NOT overwrite display_device.state via applySettings(EnsureOnlyDisplay) when already sole.
+  EXPECT_EQ(manager_ptr->resolution_apply_count(), 0);
+
+  claim.reset();
+  EXPECT_TRUE(restored_topology);
+  EXPECT_FALSE(display_device::test_has_secondary_recovery());
+  EXPECT_FALSE(std::filesystem::exists(recovery_file));
+  const auto restored = display_device::enumerate_devices();
+  EXPECT_TRUE(restored[0].m_info && restored[0].m_info->m_primary);
+}
+
+TEST(DisplayDeviceRevert, FlushPendingRevertRestoresPhysicalPrimaryBeforePrimaryStream) {
+  using enum display_device::stream_mode_e;
+  const auto recovery_file = std::filesystem::current_path() / std::format("secondary-recovery-flush-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  auto cleanup = util::fail_guard([&] {
+    std::error_code error;
+    std::filesystem::remove(recovery_file, error);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+
+  // Pre-seed a recovery file simulating a previous crashed/wedged secondary session.
+  {
+    std::ofstream out {recovery_file, std::ios::binary | std::ios::trunc};
+    out << R"({"original_topology":[["phys"],["virtual"]],"original_primary_device_id":"phys","virtual_device_id":"virtual"})" << '\n';
+  }
+
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  manager_ptr->set_devices({{.m_device_id = "phys", .m_friendly_name = "Physical"}, active_display("virtual", true, 0)});
+  manager_ptr->set_drop_state_only_on_revert(true);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+  display_device::test_set_secondary_recovery_file(recovery_file);
+  ASSERT_TRUE(display_device::test_has_secondary_recovery());
+
+  display_device::test_set_revert_hooks(
+    [&](const std::vector<std::vector<std::string>> &) {
+      manager_ptr->set_devices({active_display("phys", true, 0), active_display("virtual", false, 1920)});
+      return true;
+    },
+    {}
+  );
+
+  // prepare_stream_display(primary) triggers flush_pending_revert() before claiming capture.
+  const display_device::stream_display_t initial_primary {.device_id = "virtual", .display_name = "virtual"};
+  auto claim = display_device::prepare_stream_display(primary, initial_primary);
+  ASSERT_TRUE(claim);
+  EXPECT_FALSE(display_device::test_has_secondary_recovery());
+  EXPECT_FALSE(std::filesystem::exists(recovery_file));
+  const auto devices = display_device::enumerate_devices();
+  EXPECT_EQ(display_device::select_stream_display(primary, devices, "").device_id, "phys");
+  claim.reset();
+}
+
+TEST(DisplayDeviceRevert, DelayedRevertDoesNotDowngradeActiveImmediateRevert) {
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_retry_interval(30ms);
+  display_device::test_set_config_revert_delay(500ms);
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  manager_ptr->set_devices({active_display("panel", true, 0), active_display("virtual", false, 1920)});
+  manager_ptr->set_keep_pending(false);
+  manager_ptr->set_transient_revert_failures(1);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  const auto target = display_device::select_stream_display(display_device::stream_mode_e::secondary, manager_ptr->enumAvailableDevices(), "", {"virtual"});
+  auto claim = display_device::prepare_stream_display(display_device::stream_mode_e::secondary, target);
+  ASSERT_TRUE(claim);
+  // Claim release triggers an immediate revert; the first call fails transiently so it remains scheduled.
+  claim.reset();
+  ASSERT_TRUE(display_device::test_revert_retry_is_scheduled());
+  EXPECT_EQ(manager_ptr->progress().revert_calls, 1);
+
+  // Calling revert_configuration() (delayed path with 500ms delay) must NOT replace/downgrade the active 30ms immediate revert.
+  display_device::revert_configuration();
+  EXPECT_EQ(manager_ptr->progress().revert_calls, 1);
+  ASSERT_TRUE(display_device::test_revert_retry_is_scheduled());
+  ASSERT_TRUE(manager_ptr->wait_for_hdr_restore(250ms));
+  EXPECT_TRUE(wait_until_revert_stops());
+  EXPECT_FALSE(display_device::test_has_secondary_recovery());
+}
+
+TEST(DisplayDeviceRevert, SecondaryRecoveryRestoresAvailablePrimaryWhenSecondaryMonitorUnplugged) {
+  using enum display_device::stream_mode_e;
+  const auto recovery_file = std::filesystem::current_path() / std::format("secondary-recovery-partial-{}.json", std::chrono::steady_clock::now().time_since_epoch().count());
+  auto cleanup = util::fail_guard([&] {
+    std::error_code error;
+    std::filesystem::remove(recovery_file, error);
+  });
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_retry_interval(20ms);
+
+  {
+    std::ofstream out {recovery_file, std::ios::binary | std::ios::trunc};
+    out << R"({"original_topology":[["phys"],["aux"],["virtual"]],"original_primary_device_id":"phys","virtual_device_id":"virtual"})" << '\n';
+  }
+
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  // `aux` is unplugged, but `phys` IS enumerated as inactive while `virtual` is sole primary.
+  manager_ptr->set_devices({{.m_device_id = "phys", .m_friendly_name = "Physical"}, active_display("virtual", true, 0)});
+  manager_ptr->set_drop_state_only_on_revert(true);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+  display_device::test_set_secondary_recovery_file(recovery_file);
+  ASSERT_TRUE(display_device::test_has_secondary_recovery());
+
+  std::vector<std::vector<std::vector<std::string>>> restore_calls;
+  display_device::test_set_revert_hooks(
+    [&](const std::vector<std::vector<std::string>> &topology) {
+      restore_calls.push_back(topology);
+      manager_ptr->set_devices({active_display("phys", true, 0), active_display("virtual", false, 1920)});
+      return true;
+    },
+    {}
+  );
+
+  display_device::flush_pending_revert();
+  ASSERT_EQ(restore_calls.size(), 1U);
+  EXPECT_EQ(restore_calls.front(), (std::vector<std::vector<std::string>> {{"phys"}, {"virtual"}}));
+  EXPECT_FALSE(display_device::test_has_secondary_recovery());
+  EXPECT_FALSE(std::filesystem::exists(recovery_file));
+}
+
+TEST(DisplayDeviceRevert, FlushPendingRevertPreservesPendingVirtualModeAndHdrRestore) {
+  using enum display_device::stream_mode_e;
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_retry_interval(5s);
+
+  auto main = active_display("phys", true, 0);
+  auto vdd = active_display("virtual", false, 1920);
+  vdd.m_info->m_resolution = resolution_t {1920, 1080};
+  vdd.m_info->m_refresh_rate = rational_t {60, 1};
+  vdd.m_info->m_hdr_state = hdr_state_e::Disabled;
+  const display_device::EnumeratedDeviceList initial {main, vdd};
+
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  auto *manager_ptr {manager.get()};
+  manager_ptr->set_devices(initial);
+  manager_ptr->set_keep_pending(false);
+  manager_ptr->set_transient_revert_failures(1);
+  manager_ptr->set_reset_virtual_resolution_on_revert(true);
+  manager_ptr->set_reverted_virtual_refresh_rate(rational_t {120, 1});
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  std::optional<display_device::virtual_display_mode_t> live_current = display_device::virtual_display_mode_t {1920, 1080, 60};
+  std::vector<std::tuple<std::string, resolution_t, std::optional<unsigned int>>> applied_modes;
+  display_device::test_set_virtual_display_hooks(
+    [&](const std::string &, std::optional<display_device::virtual_display_mode_t> &out_current) {
+      out_current = live_current;
+      return std::vector<display_device::virtual_display_mode_t> {
+        {1920, 1080, 60},
+        {2560, 1440, 120},
+      };
+    },
+    [&](const std::string &device_id, const resolution_t &res, std::optional<unsigned int> fps) {
+      applied_modes.emplace_back(device_id, res, fps);
+      live_current = display_device::virtual_display_mode_t {res.m_width, res.m_height, fps.value_or(60)};
+      return true;
+    }
+  );
+
+  std::optional<hdr_state_e> hdr_state = hdr_state_e::Disabled;
+  std::vector<hdr_state_e> hdr_changes;
+  display_device::test_set_virtual_display_hdr_hooks(
+    [&](const std::string &) {
+      return hdr_state;
+    },
+    [&](const std::string &, const hdr_state_e next) {
+      hdr_state = next;
+      hdr_changes.push_back(next);
+      return true;
+    }
+  );
+
+  const auto target = display_device::select_stream_display(secondary, initial, "", {"virtual"});
+  auto claim = display_device::prepare_stream_display(secondary, target, display_device::stream_request_mode_t {2560, 1440, 120, true});
+  ASSERT_TRUE(claim);
+  ASSERT_EQ(hdr_state, hdr_state_e::Enabled);
+
+  // Release claim: first revert fails transiently, leaving mode & HDR restore pending.
+  claim.reset();
+  ASSERT_TRUE(display_device::test_revert_retry_is_scheduled());
+  EXPECT_EQ(hdr_state, hdr_state_e::Enabled);
+
+  // Simulate Windows dropping virtual display back to 1366x768@120Hz on flush revert.
+  live_current = display_device::virtual_display_mode_t {1366, 768, 120};
+  display_device::flush_pending_revert();
+
+  EXPECT_FALSE(display_device::test_revert_retry_is_scheduled());
+  EXPECT_EQ(hdr_state, hdr_state_e::Disabled);
+  ASSERT_FALSE(applied_modes.empty());
+  EXPECT_EQ(std::get<1>(applied_modes.back()), (resolution_t {1920, 1080}));
+  EXPECT_EQ(std::get<2>(applied_modes.back()), std::optional<unsigned int> {60});
+}
+
+TEST(DisplayDeviceRevert, DelayedRevertWithNothingPendingStopsRetryingScheduler) {
+  [[maybe_unused]] const display_device_revert_guard_t guard;
+  display_device::test_set_config_revert_delay(500ms);
+  const auto persistence {display_device::test_make_watched_persistence()};
+  auto manager {std::make_unique<redock_settings_manager_t>(persistence)};
+  manager->set_apply_unavailable(true);
+  display_device::test_install_settings_manager(std::move(manager), persistence);
+
+  // Schedule a retrying configure_display() task, then call revert_configuration() with nothing pending.
+  display_device::SingleDisplayConfiguration cfg {};
+  cfg.m_device_id = "panel";
+  cfg.m_device_prep = device_prep_t::EnsureActive;
+  display_device::configure_display(cfg);
+  ASSERT_TRUE(display_device::test_revert_retry_is_scheduled());
+
+  display_device::revert_configuration();
+  EXPECT_FALSE(display_device::test_revert_retry_is_scheduled());
 }

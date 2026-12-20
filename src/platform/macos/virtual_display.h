@@ -51,9 +51,11 @@ namespace platf::macos::virtual_display {
   /**
    * @brief Sanitize client-requested stream geometry into a valid `CGVirtualDisplay` mode.
    *
-   * Positive odd dimensions are rounded down to even pixels. Refresh rates outside the
-   * supported range are clamped (or defaulted to `DEFAULT_MODE.refresh_rate` when non-positive).
-   * Returns `std::nullopt` when width or height is non-positive or outside `CGVirtualDisplay` bounds.
+   * Dimensions exceeding `CGVirtualDisplay`'s `3840x2160` ceiling are proportionally scaled down
+   * to fit while preserving aspect ratio. Odd dimensions are rounded down to even pixels. Refresh
+   * rates outside the supported range are clamped (or defaulted to `DEFAULT_MODE.refresh_rate`
+   * when non-positive). Returns `std::nullopt` when width or height is non-positive or falls
+   * below minimum bounds after scaling.
    *
    * @param width Client-requested stream width in pixels.
    * @param height Client-requested stream height in pixels.

@@ -123,6 +123,17 @@ namespace display_device {
   void revert_configuration();
 
   /**
+   * @brief Attempt one synchronous bounded revert when no stream capture is claimed and recovery state is pending.
+   */
+  void flush_pending_revert();
+
+  /**
+   * @brief Report whether a SideLantern secondary display recovery snapshot is currently active.
+   * @return True when `secondary_display_recovery.json` is loaded and has not yet been verified restored.
+   */
+  [[nodiscard]] bool has_secondary_recovery();
+
+  /**
    * @brief Reset persisted display state and the captured initial state.
    *
    * This is normally used to get out of the "broken" state where the algorithm wants
@@ -168,6 +179,8 @@ namespace display_device {
     std::string_view reason;  ///< Empty for a valid target, otherwise the protocol failure reason.
     bool needs_activation {false};  ///< The target is available but not yet active in Windows.
     bool is_mttvdd {false};  ///< The target was matched to the MttVDD hardware ID.
+    std::optional<Resolution> current_resolution;  ///< Current desktop resolution when the target is active and reports valid dimensions.
+    bool already_sole {false};  ///< True when the target is already the sole active primary display and secondary recovery can restore the original monitor.
   };
 
   /** @brief Find the IDs of available virtual display targets managed by SideLantern.
@@ -185,15 +198,23 @@ namespace display_device {
    * @param devices Enumerated display topology.
    * @param configured_output Host-selected display ID.
    * @param virtual_targets Verified MttVDD outputs eligible for automatic selection.
+   * @param has_secondary_recovery True when a SideLantern secondary display recovery snapshot is pending.
    * @return Valid display identity or the reason it could not be selected.
    */
-  [[nodiscard]] stream_display_t select_stream_display(stream_mode_e mode, const EnumeratedDeviceList &devices, std::string_view configured_output, const StringSet &virtual_targets = {});
+  [[nodiscard]] stream_display_t select_stream_display(
+    stream_mode_e mode,
+    const EnumeratedDeviceList &devices,
+    std::string_view configured_output,
+    const StringSet &virtual_targets = {},
+    bool has_secondary_recovery = false
+  );
 
-  /** @brief Client-requested stream geometry used when sizing temporary virtual displays. */
+  /** @brief Client-requested stream geometry and HDR preference used when configuring temporary virtual displays. */
   struct stream_request_mode_t {
     int width {0};  ///< Client-requested stream width in pixels.
     int height {0};  ///< Client-requested stream height in pixels.
     int fps {0};  ///< Client-requested stream frame rate in Hz.
+    std::optional<bool> enable_hdr;  ///< Optional client HDR request (`true` = HDR, `false` = SDR, `std::nullopt` = leave unchanged).
   };
 
   /** @brief Claim the capture source and apply any temporary display changes required by the mode.
@@ -285,6 +306,27 @@ namespace display_device {
     unsigned int width,
     unsigned int height,
     std::optional<unsigned int> refresh_rate = std::nullopt
+  );
+
+  /** @brief Select the exact or nearest supported virtual display mode for a client stream request.
+   *
+   * Rejects non-positive requested dimensions and rounds odd dimensions down to even pixels.
+   * Prefers an exact `(width, height)` match, otherwise falls back to same-orientation candidates
+   * at least `640x360` ranked by quantized aspect-ratio error (`< 0.03` grouped together), pixel
+   * scale error (preferring slight supersampling on ties), and refresh-rate closeness (exact, then
+   * smallest `>= req_fps`, then highest `< req_fps`).
+   *
+   * @param supported_modes Available display modes reported by the virtual display driver.
+   * @param req_w Client-requested stream width in pixels.
+   * @param req_h Client-requested stream height in pixels.
+   * @param req_fps Client-requested stream frame rate in Hz (non-positive selects the highest refresh rate).
+   * @return Best matching mode, or `std::nullopt` when inputs are invalid or no eligible mode exists.
+   */
+  [[nodiscard]] std::optional<virtual_display_mode_t> select_nearest_virtual_display_mode(
+    const std::vector<virtual_display_mode_t> &supported_modes,
+    int req_w,
+    int req_h,
+    int req_fps = 0
   );
 
   /** @brief Compute virtual display control status from a display topology snapshot.
@@ -400,10 +442,60 @@ namespace display_device {
   );
 
   /**
+   * @brief Install optional virtual display mode hooks for unit tests.
+   * @param enumerate_virtual_modes Live mode enumeration callback keyed by stable device ID.
+   * @param apply_virtual_mode Direct resolution and optional refresh-rate applier.
+   * @param set_pending_single_display_mode Optional callback receiving the atomic single-display hint.
+   */
+  void test_set_virtual_display_hooks(
+    std::function<std::vector<virtual_display_mode_t>(const std::string &, std::optional<virtual_display_mode_t> &)> enumerate_virtual_modes,
+    std::function<bool(const std::string &, const Resolution &, std::optional<unsigned int>)> apply_virtual_mode,
+    std::function<void(std::optional<std::pair<std::string, Resolution>>)> set_pending_single_display_mode = {}
+  );
+
+  /**
+   * @brief Install optional virtual display HDR hooks for unit tests.
+   * @param get_virtual_hdr_state Callback returning the virtual display's current HDR state.
+   * @param set_virtual_hdr_state Callback applying a requested HDR state to the virtual display.
+   */
+  void test_set_virtual_display_hdr_hooks(
+    std::function<std::optional<HdrState>(const std::string &)> get_virtual_hdr_state,
+    std::function<bool(const std::string &, HdrState)> set_virtual_hdr_state
+  );
+
+  /**
+   * @brief Install optional revert recovery hooks for unit tests.
+   * @param try_restore_supplied_topology Callback attempting to restore a saved active topology.
+   * @param set_as_primary Callback promoting an active display to primary.
+   */
+  void test_set_revert_hooks(
+    std::function<bool(const std::vector<std::vector<std::string>> &)> try_restore_supplied_topology,
+    std::function<bool(const std::string &)> set_as_primary
+  );
+
+  /**
+   * @brief Override the secondary display recovery snapshot path used by unit tests.
+   * @param recovery_file Path to the recovery JSON file, or empty to disable disk persistence in tests.
+   */
+  void test_set_secondary_recovery_file(const std::filesystem::path &recovery_file);
+
+  /**
+   * @brief Report whether a SideLantern secondary recovery snapshot is currently active.
+   * @return True when a recovery snapshot is held in memory.
+   */
+  [[nodiscard]] bool test_has_secondary_recovery();
+
+  /**
    * @brief Override how long the revert loop waits between device checks.
    * @param interval Delay between attempts. Must be greater than zero.
    */
   void test_set_retry_interval(std::chrono::milliseconds interval);
+
+  /**
+   * @brief Override the delayed revert wait duration used by `revert_configuration()`.
+   * @param delay Delay applied before the first scheduled attempt of a delayed revert.
+   */
+  void test_set_config_revert_delay(std::chrono::milliseconds delay);
 
   /**
    * @brief Report whether another revert attempt is still scheduled.

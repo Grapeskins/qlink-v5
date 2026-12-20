@@ -669,9 +669,9 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
   {
     const auto modes = request_get("/sidelantern/v1/stream-modes");
     EXPECT_NE(modes.find("status_code=\"200\""), std::string::npos) << modes;
-    EXPECT_NE(modes.find("<mode id=\"primary\" available=\"1\" reason=\"\"/>"), std::string::npos) << modes;
-    EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\"/>"), std::string::npos) << modes;
-    EXPECT_NE(modes.find("<mode id=\"extend\" available=\"1\" reason=\"\"/>"), std::string::npos) << modes;
+    EXPECT_NE(modes.find("<mode id=\"primary\" available=\"1\" reason=\"\" is_virtual=\"0\""), std::string::npos) << modes;
+    EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+    EXPECT_NE(modes.find("<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"0\""), std::string::npos) << modes;
     EXPECT_EQ(wake_count.load(), 0);
   }
 
@@ -680,11 +680,11 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
     single_display_only.store(true);
     config::video.output_name.clear();
     const auto modes = request_get("/sidelantern/v1/stream-modes");
-    EXPECT_NE(modes.find("<mode id=\"primary\" available=\"1\" reason=\"\"/>"), std::string::npos) << modes;
+    EXPECT_NE(modes.find("<mode id=\"primary\" available=\"1\" reason=\"\" is_virtual=\"0\""), std::string::npos) << modes;
     if (platf::macos::virtual_display::is_available()) {
-      EXPECT_NE(modes.find("<mode id=\"extend\" available=\"1\" reason=\"\"/>"), std::string::npos) << modes;
+      EXPECT_NE(modes.find("<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"1\"/>"), std::string::npos) << modes;
     } else {
-      EXPECT_NE(modes.find("<mode id=\"extend\" available=\"0\" reason=\"secondary_display_unavailable\"/>"), std::string::npos) << modes;
+      EXPECT_NE(modes.find("<mode id=\"extend\" available=\"0\" reason=\"secondary_display_unavailable\" is_virtual=\"0\"/>"), std::string::npos) << modes;
     }
     EXPECT_EQ(wake_count.load(), 0);
     single_display_only.store(false);
@@ -695,8 +695,8 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
   {
     headless.store(true);
     const auto modes = request_get("/sidelantern/v1/stream-modes");
-    EXPECT_NE(modes.find("<mode id=\"primary\" available=\"0\" reason=\"primary_display_unavailable\"/>"), std::string::npos) << modes;
-    EXPECT_NE(modes.find("<mode id=\"extend\" available=\"0\" reason=\"secondary_display_unavailable\"/>"), std::string::npos) << modes;
+    EXPECT_NE(modes.find("<mode id=\"primary\" available=\"0\" reason=\"primary_display_unavailable\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+    EXPECT_NE(modes.find("<mode id=\"extend\" available=\"0\" reason=\"secondary_display_unavailable\" is_virtual=\"0\"/>"), std::string::npos) << modes;
     EXPECT_EQ(wake_count.load(), 0);
     headless.store(false);
   }

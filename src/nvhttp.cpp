@@ -2248,12 +2248,12 @@ namespace nvhttp {
      */
     display_device::stream_display_t mode_display([[maybe_unused]] stream_mode_e mode, [[maybe_unused]] const display_device::EnumeratedDeviceList &devices, [[maybe_unused]] const display_device::StringSet &virtual_targets) {
 #ifdef _WIN32
-      return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets);
+      return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets, display_device::has_secondary_recovery());
 #elif defined(__APPLE__)
       if (mode == stream_mode_e::secondary) {
         return {{}, {}, "unsupported_platform"};
       }
-      return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets);
+      return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets, display_device::has_secondary_recovery());
 #else
       return {{}, {}, "unsupported_platform"};
 #endif
@@ -2302,6 +2302,7 @@ namespace nvhttp {
       if (current || !requested_mode) {
         return stream_request_t {{}, {}, std::move(current), false};
       }
+      display_device::flush_pending_revert();
       const auto mode = *requested_mode;
       const auto virtual_targets = mode == stream_mode_e::primary ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
       auto devices = display_device::enumerate_stream_devices();
@@ -2358,7 +2359,7 @@ namespace nvhttp {
       ticket.display_claim = display_device::prepare_stream_display(
         *request.mode,
         request.display,
-        display_device::stream_request_mode_t {ticket.width, ticket.height, ticket.fps}
+        display_device::stream_request_mode_t {ticket.width, ticket.height, ticket.fps, ticket.enable_hdr}
       );
       const auto capture_output = ticket.display_claim ? display_device::map_output_name(request.display.device_id) : std::string {};
       if (capture_output.empty() || video::probe_encoders(capture_output)) {
@@ -2380,6 +2381,9 @@ namespace nvhttp {
      */
     void stream_mode_list(const resp_https_t &response, bool clipboard_enabled) {
       const auto joining = rtsp_stream::current_capture_display().has_value();
+      if (!joining) {
+        display_device::flush_pending_revert();
+      }
       const auto virtual_targets = joining ? display_device::StringSet {} : display_device::enumerate_mttvdd_targets();
       auto devices = joining ? display_device::EnumeratedDeviceList {} : display_device::enumerate_stream_devices();
 #ifdef __APPLE__
@@ -2403,11 +2407,18 @@ namespace nvhttp {
       root.put("<xmlattr>.clipboard_version", clipboard_sync::PROTOCOL_VERSION);
       root.put("<xmlattr>.clipboard_enabled", clipboard_enabled ? 1 : 0);
       for (const auto &[id, mode] : stream_modes) {
-        const auto reason = joining ? std::string_view {} : mode_display(mode, devices, virtual_targets).reason;
+        const auto target = joining ? display_device::stream_display_t {} : mode_display(mode, devices, virtual_targets);
+        const auto reason = target.reason;
+        const bool available = reason.empty();
         auto &item = root.add_child("mode", pt::ptree {});
         item.put("<xmlattr>.id", std::string {id});
-        item.put("<xmlattr>.available", reason.empty() ? 1 : 0);
+        item.put("<xmlattr>.available", available ? 1 : 0);
         item.put("<xmlattr>.reason", std::string {reason});
+        item.put("<xmlattr>.is_virtual", (!joining && available && target.is_mttvdd) ? 1 : 0);
+        if (!joining && available && target.current_resolution && target.current_resolution->m_width > 0 && target.current_resolution->m_height > 0) {
+          item.put("<xmlattr>.width", target.current_resolution->m_width);
+          item.put("<xmlattr>.height", target.current_resolution->m_height);
+        }
       }
       std::ostringstream data;
       pt::write_xml(data, tree);
