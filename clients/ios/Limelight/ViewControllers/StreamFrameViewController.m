@@ -24,6 +24,7 @@
 #import "ManualVideoController.h"
 #import "HttpManager.h"
 #import "SLClipboardSyncManager.h"
+#import "SLMicForwarder.h"
 #import "OnScreenControlsEditorView.h"
 #import "SLNetworkRouter.h"
 #import "TailscaleState.h"
@@ -35,6 +36,116 @@ static BOOL StreamHasTextResponder(UIView *view) {
     for (UIView *child in view.subviews) if (StreamHasTextResponder(child)) return YES;
     return NO;
 }
+
+@interface SLMicHudButton : UIButton
+@end
+
+@implementation SLMicHudButton {
+    UIView *_dotView;
+    UIImageView *_iconView;
+    UILabel *_titleLabel;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.80];
+        self.layer.cornerRadius = 16.0;
+        self.layer.borderWidth = 0.75;
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+        self.accessibilityIdentifier = @"stream-mic-hud-button";
+
+        _dotView = [[UIView alloc] init];
+        _dotView.layer.cornerRadius = 3.5;
+        _dotView.userInteractionEnabled = NO;
+
+        _iconView = [[UIImageView alloc] init];
+        _iconView.contentMode = UIViewContentModeScaleAspectFit;
+        _iconView.userInteractionEnabled = NO;
+
+        _titleLabel = [[UILabel alloc] init];
+        _titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+        _titleLabel.textColor = UIColor.whiteColor;
+        _titleLabel.userInteractionEnabled = NO;
+
+        [self addSubview:_dotView];
+        [self addSubview:_iconView];
+        [self addSubview:_titleLabel];
+    }
+    return self;
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    CGRect expanded = CGRectInset(self.bounds, -6.0, -8.0);
+    return CGRectContainsPoint(expanded, point) || [super pointInside:point withEvent:event];
+}
+
+- (void)applySnapshot:(SLMicStatusSnapshot *)snap {
+    NSString *text = NSLocalizedStringFromTable(@"mic.hud.standby", @"StreamTarget", nil);
+    NSString *symbol = @"mic.fill";
+    UIColor *dotColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+    UIColor *tint = UIColor.whiteColor;
+    CGFloat alpha = 0.58;
+    UIColor *borderColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+
+    if (snap.uiState == SLMicUiStateDriverMissing) {
+        text = NSLocalizedStringFromTable(@"mic.hud.driver_missing", @"StreamTarget", nil);
+        symbol = @"exclamationmark.triangle.fill";
+        dotColor = UIColor.systemOrangeColor;
+        tint = UIColor.systemOrangeColor;
+        alpha = 0.88;
+        borderColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.55];
+    } else if (snap.uiState == SLMicUiStateError) {
+        text = NSLocalizedStringFromTable(@"mic.hud.error", @"StreamTarget", nil);
+        symbol = @"exclamationmark.triangle.fill";
+        dotColor = UIColor.systemRedColor;
+        tint = UIColor.systemRedColor;
+        alpha = 0.90;
+        borderColor = [UIColor.systemRedColor colorWithAlphaComponent:0.60];
+    } else if (snap.uiState == SLMicUiStateMuted || snap.muted) {
+        text = NSLocalizedStringFromTable(@"mic.hud.muted", @"StreamTarget", nil);
+        symbol = @"mic.slash.fill";
+        dotColor = UIColor.systemOrangeColor;
+        tint = UIColor.systemOrangeColor;
+        alpha = 0.85;
+        borderColor = [UIColor.systemOrangeColor colorWithAlphaComponent:0.50];
+    } else if (snap.capturing) {
+        text = NSLocalizedStringFromTable(@"mic.hud.live", @"StreamTarget", nil);
+        symbol = @"mic.fill";
+        dotColor = UIColor.systemGreenColor;
+        tint = [UIColor colorWithRed:155.0 / 255.0 green:213.0 / 255.0 blue:173.0 / 255.0 alpha:1.0];
+        alpha = 0.92;
+        borderColor = [UIColor.systemGreenColor colorWithAlphaComponent:0.65];
+    }
+
+    _dotView.backgroundColor = dotColor;
+    _iconView.image = [UIImage systemImageNamed:symbol];
+    _iconView.tintColor = tint;
+    _titleLabel.text = text;
+    _titleLabel.textColor = tint;
+    self.alpha = alpha;
+    self.layer.borderColor = borderColor.CGColor;
+    self.accessibilityLabel = [NSString stringWithFormat:@"%@: %@",
+        NSLocalizedStringFromTable(@"mic.title", @"StreamTarget", nil), text];
+    [self sizeToFit];
+}
+
+- (CGSize)sizeThatFits:(CGSize)size {
+    (void)size;
+    CGSize textSize = [_titleLabel sizeThatFits:CGSizeMake(160.0, 20.0)];
+    CGFloat width = ceil(10.0 + 7.0 + 5.0 + 15.0 + 5.0 + textSize.width + 12.0);
+    return CGSizeMake(MAX(76.0, width), 32.0);
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat h = self.bounds.size.height;
+    _dotView.frame = CGRectMake(10.0, floor((h - 7.0) * 0.5), 7.0, 7.0);
+    _iconView.frame = CGRectMake(CGRectGetMaxX(_dotView.frame) + 5.0, floor((h - 15.0) * 0.5), 15.0, 15.0);
+    CGFloat labelX = CGRectGetMaxX(_iconView.frame) + 5.0;
+    _titleLabel.frame = CGRectMake(labelX, 0.0, MAX(0.0, self.bounds.size.width - labelX - 10.0), h);
+}
+
+@end
 
 @interface UIScrollView (StreamScrollViewGestureDelegate)
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch;
@@ -119,6 +230,10 @@ static BOOL StreamHasTextResponder(UIView *view) {
     StreamWorkspaceViewController *_workspace;
     ManualVideoController *_manualVideoController;
     SLClipboardSyncManager *_clipboardSyncManager;
+    SLMicForwarder *_micForwarder;
+    SLMicHudButton *_micHudButton;
+    SLMicStatusSnapshot *_lastMicSnapshot;
+    BOOL _shownFirstAutoMicBanner;
     TailscaleRelayUpgradeController *_relayUpgradeController;
     BOOL _observingNetworkRouteForUpgrade;
     UIView *_streamNoticeBanner;
@@ -534,6 +649,15 @@ static BOOL StreamHasTextResponder(UIView *view) {
     _settingsSidebar.sendClipboardTextHandler = ^(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError)) {
         [weakSelf handleSendClipboardTextToHost:text completion:completion];
     };
+    _settingsSidebar.micModeChangedHandler = ^(SLMicMode mode) {
+        [weakSelf handleMicModeChanged:mode];
+    };
+    _settingsSidebar.micToggleMuteOrManualHandler = ^{
+        [weakSelf handleMicToggleMuteOrManual];
+    };
+    _settingsSidebar.micKeepBluetoothA2DPChangedHandler = ^(BOOL keepA2DP) {
+        [weakSelf handleMicKeepBluetoothA2DPChanged:keepA2DP];
+    };
     _settingsSidebar.visibilityChanged = ^(BOOL visible) {
         StreamFrameViewController *controller = weakSelf;
         if (controller) {
@@ -545,6 +669,10 @@ static BOOL StreamHasTextResponder(UIView *view) {
     _settingsFloatButton = [[StreamSettingsButton alloc] initWithFrame:CGRectZero];
     [_settingsFloatButton addTarget:self action:@selector(toggleStreamSettings) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:_settingsFloatButton];
+    _micHudButton = [[SLMicHudButton alloc] initWithFrame:CGRectZero];
+    _micHudButton.hidden = YES;
+    [_micHudButton addTarget:self action:@selector(handleMicToggleMuteOrManual) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_micHudButton];
     if (@available(iOS 27.1, *)) {
         // Hinge updates invalidate the custom layout; the geometry itself still
         // comes from the system's division reserved region.
@@ -681,11 +809,16 @@ static BOOL StreamHasTextResponder(UIView *view) {
     BOOL resumeOverlayVisible = (_resumeOverlayView != nil && !_resumeOverlayView.hidden);
     _settingsFloatButton.hidden = resumeOverlayVisible || _isEditingGamepadLayout || (_settingsSidebar.visible && (separate || bottomSheet || buttonArea.size.width < 76));
     if (!CGRectIsEmpty(buttonArea)) _settingsFloatButton.movementBounds = buttonArea;
+    [self layoutMicHudButtonInButtonArea:buttonArea
+                      resumeOverlayVisible:resumeOverlayVisible];
     if (_composeInputBar != nil && !_composeInputBar.hidden) {
         [self.view bringSubviewToFront:_composeInputBar];
     }
     if (_settingsSidebar.view && !bottomSheet) [self.view bringSubviewToFront:_settingsSidebar.view];
     [self layoutStreamNoticeBannerInVideoFrame:videoFrame];
+    if (!_micHudButton.hidden) {
+        [self.view bringSubviewToFront:_micHudButton];
+    }
     [self.view bringSubviewToFront:_settingsFloatButton];
     if (_layoutEditorView != nil) {
         _controlsSurface.hidden = YES;
@@ -732,6 +865,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     [_settingsSidebar showForHost:self.streamConfig.settingsHost frame:[self streamSidebarFrame] streaming:YES];
     [self updateManualVideoUI];
     [self updateClipboardUI];
+    [self updateMicUI];
     if (_settingsSidebar.visible) [_manualVideoController refresh];
     [self.view setNeedsLayout];
 }
@@ -990,14 +1124,20 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_composeInputBar]) {
         return NO;
     }
+    if (_micHudButton != nil && !_micHudButton.hidden &&
+        [touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_micHudButton]) {
+        return NO;
+    }
     return YES;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     if (_isEditingGamepadLayout || (_resumeOverlayView != nil && !_resumeOverlayView.hidden)) return NO;
-    // A drag starting on the docked button, compose bar, or an interactive virtual gamepad control must not trigger exit.
+    // A drag starting on the docked button, mic badge, compose bar, or an interactive virtual gamepad control must not trigger exit.
     if (gestureRecognizer == _exitSwipeRecognizer) {
         if ([touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_settingsFloatButton]) return NO;
+        if (_micHudButton != nil && !_micHudButton.hidden &&
+            [touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_micHudButton]) return NO;
         if (_composeInputBar != nil && !_composeInputBar.hidden &&
             [touch respondsToSelector:@selector(view)] && [touch.view isDescendantOfView:_composeInputBar]) return NO;
         if (_settingsSidebar.visible) return NO;
@@ -1286,6 +1426,110 @@ static BOOL StreamHasTextResponder(UIView *view) {
         isError = YES;
     }
     [_settingsSidebar updateClipboardSyncEnabled:enabled statusMessage:statusMessage isError:isError];
+}
+
+- (void)startMicForwarding {
+    if (_micForwarder != nil || self.streamConfig.host.length == 0 || self.streamConfig.serverCert.length == 0) {
+        return;
+    }
+    _shownFirstAutoMicBanner = NO;
+    SLMicForwarder *forwarder = [[SLMicForwarder alloc] initWithHostAddress:self.streamConfig.host
+                                                                  httpsPort:self.streamConfig.httpsPort
+                                                                 serverCert:self.streamConfig.serverCert
+                                                                remoteRoute:self.streamConfig.remoteRoute];
+    __weak typeof(self) weakSelf = self;
+    forwarder.statusChangedHandler = ^(SLMicStatusSnapshot *snapshot) {
+        StreamFrameViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        if (snapshot.firstAutoBanner && !strongSelf->_shownFirstAutoMicBanner) {
+            strongSelf->_shownFirstAutoMicBanner = YES;
+            [strongSelf showStreamNoticeToast:NSLocalizedStringFromTable(@"mic.toast.first_auto", @"StreamTarget", nil)];
+        }
+        [strongSelf updateMicUIWithSnapshot:snapshot];
+    };
+    _micForwarder = forwarder;
+    [forwarder start];
+    [self updateMicUI];
+}
+
+- (void)stopMicForwarding {
+    [_micForwarder stop];
+    _micForwarder = nil;
+    _shownFirstAutoMicBanner = NO;
+    [self updateMicUIWithSnapshot:nil];
+}
+
+- (void)handleMicModeChanged:(SLMicMode)mode {
+    [_micForwarder setMode:mode];
+    [self updateMicUI];
+}
+
+- (void)handleMicToggleMuteOrManual {
+    [_micForwarder toggleMuteOrManual];
+    [self updateMicUI];
+}
+
+- (void)handleMicKeepBluetoothA2DPChanged:(BOOL)keepA2DP {
+    [_micForwarder setKeepBluetoothA2DP:keepA2DP];
+}
+
+- (void)updateMicUI {
+    [self updateMicUIWithSnapshot:_micForwarder ? _micForwarder.statusSnapshot : nil];
+}
+
+- (void)updateMicUIWithSnapshot:(SLMicStatusSnapshot *)snapshot {
+    SLMicStatusSnapshot *previous = _lastMicSnapshot;
+    BOOL visualChanged = (previous == nil && snapshot != nil) ||
+                         (previous != nil && snapshot == nil) ||
+                         (previous != nil && snapshot != nil &&
+                          (previous.supported != snapshot.supported ||
+                           previous.hostEnabled != snapshot.hostEnabled ||
+                           previous.mode != snapshot.mode ||
+                           previous.uiState != snapshot.uiState ||
+                           previous.capturing != snapshot.capturing ||
+                           previous.muted != snapshot.muted ||
+                           previous.driverReady != snapshot.driverReady ||
+                           previous.errorReason != snapshot.errorReason));
+    _lastMicSnapshot = [snapshot copy];
+    [_settingsSidebar updateMicStatusSnapshot:snapshot];
+    if (visualChanged) {
+        if (_micHudButton != nil && snapshot != nil) {
+            [_micHudButton applySnapshot:snapshot];
+        }
+        [self.view setNeedsLayout];
+    }
+}
+
+- (void)layoutMicHudButtonInButtonArea:(CGRect)buttonArea resumeOverlayVisible:(BOOL)resumeOverlayVisible {
+    if (_micHudButton == nil) {
+        return;
+    }
+    SLMicStatusSnapshot *snap = _lastMicSnapshot ?: (_micForwarder ? _micForwarder.statusSnapshot : nil);
+    BOOL shouldShow = !resumeOverlayVisible &&
+                      !_isEditingGamepadLayout &&
+                      !_settingsSidebar.visible &&
+                      snap != nil &&
+                      snap.supported &&
+                      snap.hostEnabled &&
+                      snap.mode != SLMicModeOff &&
+                      !CGRectIsEmpty(buttonArea);
+    _micHudButton.hidden = !shouldShow;
+    if (!shouldShow) {
+        return;
+    }
+    CGSize micSize = [_micHudButton sizeThatFits:buttonArea.size];
+    BOOL settingsOnLeft = !_settingsFloatButton.hidden && (_settingsFloatButton.center.x < CGRectGetMidX(buttonArea));
+    CGFloat micX = settingsOnLeft
+        ? (CGRectGetMaxX(buttonArea) - micSize.width - 12.0)
+        : (CGRectGetMinX(buttonArea) + 12.0);
+    CGFloat micY = CGRectGetMinY(buttonArea) + 12.0;
+    CGRect candidate = CGRectMake(floor(micX), floor(micY), micSize.width, micSize.height);
+    if (_overlayView != nil && !_overlayView.hidden && CGRectIntersectsRect(candidate, _overlayView.frame)) {
+        candidate.origin.y = floor(CGRectGetMaxY(_overlayView.frame) + 8.0);
+    }
+    _micHudButton.frame = candidate;
 }
 
 - (void)relayBitrateCappedFromBitrate:(int)originalBitrateKbps toBitrate:(int)cappedBitrateKbps {
@@ -1821,6 +2065,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     [_manualVideoController cancel];
     _manualVideoController = nil;
     [self stopClipboardSync];
+    [self stopMicForwarding];
     [self teardownRelayUpgradeObserver];
     [_statsUpdateTimer invalidate];
     _statsUpdateTimer = nil;
@@ -1883,6 +2128,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [_statsUpdateTimer invalidate];
         _statsUpdateTimer = nil;
         [_clipboardSyncManager pause];
+        [_micForwarder pauseForBackground];
         [_streamMan pauseMediaForBackground];
     }
 
@@ -1895,6 +2141,9 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [_streamMan resumeMediaFromBackground];
         if (_connectionStarted && [SLClipboardSyncManager isClipboardSyncEnabled]) {
             [_clipboardSyncManager resume];
+        }
+        if (_connectionStarted) {
+            [_micForwarder resumeFromBackground];
         }
         [self applyLiveSettings];
         [self hideResumeOverlay];
@@ -2240,6 +2489,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
     [_composeInputBar clearDraft];
     [_manualVideoController cancel];
     [self stopClipboardSync];
+    [self stopMicForwarding];
     [self teardownRelayUpgradeObserver];
     [_settingsSidebar close];
     [_streamMan stopStream];
@@ -2319,6 +2569,9 @@ static BOOL StreamHasTextResponder(UIView *view) {
         [SLClipboardSyncManager isClipboardSyncEnabled]) {
         [_clipboardSyncManager resume];
     }
+    if (_backgroundStateMachine.state == SLStreamBackgroundStateActive && _connectionStarted) {
+        [_micForwarder resumeFromBackground];
+    }
 #endif
 }
 
@@ -2376,6 +2629,7 @@ static BOOL StreamHasTextResponder(UIView *view) {
         self->_connectionStarted = YES;
         [self startManualVideo];
         [self startClipboardSync];
+        [self startMicForwarding];
         [self setupRelayUpgradeObserverIfNeeded];
 #endif
         // Leave the spinner spinning until it's obscured by

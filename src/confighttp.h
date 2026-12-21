@@ -153,6 +153,20 @@ namespace confighttp {
   void setVirtualDisplay(const resp_https_t &response, const req_https_t &request);
 
   /**
+   * @brief Query Windows/macOS virtual microphone driver and endpoint readiness.
+   * @param response HTTP response object to populate.
+   * @param request HTTP request data from the client.
+   */
+  void getVirtualMic(const resp_https_t &response, const req_https_t &request);
+
+  /**
+   * @brief Trigger Windows Steam virtual microphone driver registration (`DiInstallDriverW`).
+   * @param response HTTP response object to populate.
+   * @param request HTTP request data from the client.
+   */
+  void setVirtualMic(const resp_https_t &response, const req_https_t &request);
+
+  /**
    * @brief Query the runtime remote-access overlay addresses registered with the host.
    * @param response HTTP response object to populate.
    * @param request HTTP request data from the client.
@@ -276,6 +290,32 @@ namespace confighttp {
   void saveApp(const resp_https_t &response, const req_https_t &request);
 
 #ifdef SUNSHINE_TESTS
+  /**
+   * @brief Provider hook returning virtual microphone status JSON for HTTP tests.
+   */
+  using virtual_mic_status_provider_t = std::function<nlohmann::json()>;
+
+  /**
+   * @brief Provider hook executing virtual microphone install and returning result JSON for HTTP tests.
+   */
+  using virtual_mic_install_provider_t = std::function<nlohmann::json()>;
+
+  /**
+   * @brief Override virtual microphone status/install providers for deterministic HTTP tests.
+   *
+   * @param status_provider Status JSON provider (may be empty to keep default).
+   * @param install_provider Install JSON provider (may be empty to keep default).
+   */
+  void set_virtual_mic_providers_for_testing(
+    virtual_mic_status_provider_t status_provider,
+    virtual_mic_install_provider_t install_provider
+  );
+
+  /**
+   * @brief Restore production virtual microphone status and install handlers after HTTP tests.
+   */
+  void reset_virtual_mic_providers_for_testing();
+
   /**
    * @brief Replace native permission statuses for deterministic HTTP tests.
    *

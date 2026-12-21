@@ -31,6 +31,11 @@ typedef struct {
 -(void) terminateWithCompletion:(dispatch_block_t)completion;
 -(void) pauseAudioForBackground;
 -(void) resumeAudioFromBackground;
+#if !TARGET_OS_TV
++(void) prepareAudioForSessionChange;
++(void) resumeAudioAfterSessionChange;
++(void) ensureAudioPlaybackResumedAfterSessionChange;
+#endif
 -(void) main;
 -(BOOL) getVideoStats:(video_stats_t*)stats;
 -(NSString*) getActiveCodecName;

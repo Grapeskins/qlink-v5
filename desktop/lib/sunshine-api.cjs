@@ -118,6 +118,7 @@ function readSettings(config) {
     audio: !BOOLEAN_DISABLED.has(String(config.stream_audio).toLowerCase()),
     adaptiveStreaming: !BOOLEAN_DISABLED.has(String(config.adaptive_streaming).toLowerCase()),
     clipboardSync: !BOOLEAN_DISABLED.has(String(config.clipboard_sync).toLowerCase()),
+    micForwarding: !BOOLEAN_DISABLED.has(String(config.mic_forwarding).toLowerCase()),
   };
 }
 
@@ -125,10 +126,11 @@ function mergeSettings(config, settings) {
   const encodingQualityPreset = settings?.encodingQualityPreset ?? 'auto';
   const adaptiveStreaming = settings?.adaptiveStreaming ?? true;
   const clipboardSync = settings?.clipboardSync ?? true;
+  const micForwarding = settings?.micForwarding ?? true;
   if (!settings || !ENCODERS.has(settings.encoder) || !QUALITY_PRESETS.has(encodingQualityPreset)
       || !FORMAT_MODES.has(settings.hevc) || !FORMAT_MODES.has(settings.av1)
       || typeof settings.audio !== 'boolean' || typeof adaptiveStreaming !== 'boolean'
-      || typeof clipboardSync !== 'boolean') {
+      || typeof clipboardSync !== 'boolean' || typeof micForwarding !== 'boolean') {
     throw new TypeError('串流设置无效。');
   }
   const mbps = settings.maxBitrateMbps;
@@ -150,6 +152,9 @@ function mergeSettings(config, settings) {
       : 'disabled',
     clipboard_sync: clipboardSync
       ? (Object.hasOwn(config, 'clipboard_sync') ? 'enabled' : undefined)
+      : 'disabled',
+    mic_forwarding: micForwarding
+      ? (Object.hasOwn(config, 'mic_forwarding') ? 'enabled' : undefined)
       : 'disabled',
   };
   const merged = Object.fromEntries(Object.entries(config).filter(([key]) => !CONFIG_METADATA.has(key)));
@@ -193,6 +198,26 @@ function normalizeVirtualDisplay(result) {
   };
 }
 
+function normalizeVirtualMic(result = {}) {
+  const endpointsReady = result.endpoints_ready === true || result.installed === true;
+  return {
+    platform: typeof result.platform === 'string' ? result.platform : '',
+    supported: result.supported === true,
+    steamInstalled: result.steam_installed === true,
+    driverInfFound: result.driver_inf_found === true,
+    endpointsReady,
+    renderEndpointReady: result.render_endpoint_ready === true,
+    captureEndpointReady: result.capture_endpoint_ready === true,
+    driverInfPath: typeof result.driver_inf_path === 'string' ? result.driver_inf_path : '',
+    installed: endpointsReady,
+    autoTrigger: result.auto_trigger === true,
+    ok: result.ok === true || result.status === true,
+    requiresElevation: result.requires_elevation === true,
+    win32Error: Number.isInteger(result.win32_error) ? result.win32_error : 0,
+    error: typeof result.error === 'string' ? result.error : '',
+  };
+}
+
 function createSunshineClient({ port, username, password, certificate }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new RangeError('Sunshine 管理端口无效。');
@@ -215,6 +240,7 @@ function createSunshineClient({ port, username, password, certificate }) {
   let hasDisplayEndpoint = true;
   let hasPermissionsEndpoint = true;
   let hasVirtualDisplayEndpoint = true;
+  let hasVirtualMicEndpoint = true;
   let hasRemoteAccessEndpoint = true;
 
   async function getConfig() {
@@ -489,6 +515,36 @@ function createSunshineClient({ port, username, password, certificate }) {
       }
       requireSuccess(result, '无法更新虚拟显示器设置。');
       return normalizeVirtualDisplay(result);
+    },
+
+    async getVirtualMic() {
+      if (!hasVirtualMicEndpoint) return null;
+      let result;
+      try {
+        result = await read('/api/virtual-mic');
+      } catch (error) {
+        if (!(error instanceof SunshineResponseError) || error.statusCode !== 404) throw error;
+        hasVirtualMicEndpoint = false;
+        return null;
+      }
+      requireSuccess(result, '无法读取虚拟麦克风状态。');
+      return normalizeVirtualMic(result);
+    },
+
+    async installVirtualMic() {
+      if (!hasVirtualMicEndpoint) return null;
+      let result;
+      try {
+        result = await write('/api/virtual-mic', 'POST', { action: 'install' }, PAIR_TIMEOUT_MS);
+      } catch (error) {
+        if (!(error instanceof SunshineResponseError) || error.statusCode !== 404) throw error;
+        hasVirtualMicEndpoint = false;
+        return null;
+      }
+      if (!result || (result.status !== true && typeof result.ok !== 'boolean')) {
+        throw new Error('无法安装虚拟麦克风驱动。');
+      }
+      return normalizeVirtualMic(result);
     },
 
     async setRemoteAccess(payload) {

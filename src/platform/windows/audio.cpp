@@ -24,6 +24,7 @@
 #include "src/logging.h"
 #include "src/platform/common.h"
 #include "utf_utils.h"
+#include "virtual_mic_host.h"
 
 // Must be the last included file
 // clang-format off
@@ -1645,6 +1646,7 @@ namespace platf {
     if (audio_ctrl.init() == 0) {
       audio_ctrl.reset_default_device();
     }
+    windows::virtual_mic::recover_default_input_device();
 
     return co_init;
   }

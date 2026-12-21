@@ -373,6 +373,7 @@ TEST_F(ConfigConsistencyTest, AllConfigOptionsExistInAllFiles) {
     "clipboard_sync",  // SideLantern desktop-managed bidirectional clipboard sync toggle
     "encoding_quality_preset",  // SideLantern desktop-managed host encoding quality preset
     "flags",  // Internal config flags, not user-configurable
+    "mic_forwarding",  // SideLantern desktop-managed client-to-host microphone forwarding toggle
     "virtual_display_sync_resolution"  // SideLantern desktop-managed virtual display resolution sync toggle
   };
 

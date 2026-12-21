@@ -59,10 +59,14 @@
 #include "httpcommon.h"
 #include "input.h"
 #include "logging.h"
+#include "mic_relay.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "platform/permissions.h"
+#ifdef _WIN32
+  #include "platform/windows/virtual_mic_host.h"
+#endif
 #include "process.h"
 #include "rtsp.h"
 #include "system_tray.h"
@@ -101,6 +105,8 @@ namespace confighttp {
     using license_status_provider_t = std::function<lvh::LicenseResult()>;  ///< Provider for the current libvirtualhid license status.
 #ifdef SUNSHINE_TESTS
     std::optional<nlohmann::json> permission_status_override;  ///< Deterministic permission statuses for HTTP tests.
+    virtual_mic_status_provider_t virtual_mic_status_override;  ///< Deterministic virtual mic status for HTTP tests.
+    virtual_mic_install_provider_t virtual_mic_install_override;  ///< Deterministic virtual mic install for HTTP tests.
 #endif
 #if defined(linux) || defined(__FreeBSD__) || defined(SUNSHINE_TESTS)
     using portal_token_path_provider_t = std::function<fs::path()>;  ///< Provider for the XDG Portal token path.
@@ -1717,6 +1723,143 @@ namespace confighttp {
   }
 
   namespace {
+    nlohmann::json virtual_mic_status_json() {
+#ifdef SUNSHINE_TESTS
+      if (virtual_mic_status_override) {
+        return virtual_mic_status_override();
+      }
+#endif
+#ifdef _WIN32
+      const auto st = platf::windows::virtual_mic::status();
+      return {
+        {"status", true},
+        {"platform", "win32"},
+        {"supported", true},
+        {"steam_installed", st.steam_installed},
+        {"driver_inf_found", st.driver_inf_found},
+        {"endpoints_ready", st.endpoints_ready},
+        {"render_endpoint_ready", st.render_endpoint_ready},
+        {"capture_endpoint_ready", st.capture_endpoint_ready},
+        {"driver_inf_path", st.driver_inf_path},
+        {"installed", st.endpoints_ready},
+        {"auto_trigger", st.endpoints_ready},
+      };
+#elif defined(__APPLE__)
+      const auto mic = mic_relay::global_service();
+      const bool ready = mic && mic->is_driver_ready();
+      const bool auto_trigger = mic && mic->supports_auto_trigger();
+      return {
+        {"status", true},
+        {"platform", "darwin"},
+        {"supported", true},
+        {"installed", ready},
+        {"endpoints_ready", ready},
+        {"auto_trigger", auto_trigger},
+      };
+#else
+      return {
+        {"status", true},
+        {"platform", SUNSHINE_PLATFORM},
+        {"supported", false},
+        {"installed", false},
+        {"endpoints_ready", false},
+        {"auto_trigger", false},
+      };
+#endif
+    }
+  }  // namespace
+
+  /**
+   * @brief Query host virtual microphone driver and endpoint readiness.
+   * @api_examples{/api/virtual-mic|:| GET|:| null}
+   */
+  void getVirtualMic(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+
+    send_response(response, virtual_mic_status_json());
+  }
+
+  /**
+   * @brief Trigger Windows Steam virtual microphone driver installation (`DiInstallDriverW`).
+   * @api_examples{/api/virtual-mic|:| POST|:| {"action":"install"}}
+   */
+  void setVirtualMic(const resp_https_t &response, const req_https_t &request) {
+    if (!authenticate(response, request)) {
+      return;
+    }
+    const auto client_id = get_client_id(request);
+    if (!validate_csrf_token(response, request, client_id)) {
+      return;
+    }
+    if (!check_content_type(response, request, "application/json")) {
+      return;
+    }
+
+    try {
+      const auto input = nlohmann::json::parse(request->content.string());
+      if (!input.is_object()) {
+        bad_request(response, "JSON object is required");
+        return;
+      }
+      if (!input.contains("action") || !input["action"].is_string() || input["action"].get<std::string_view>() != "install") {
+        bad_request(response, "action must be \"install\"");
+        return;
+      }
+
+#ifdef SUNSHINE_TESTS
+      if (virtual_mic_install_override) {
+        send_response(response, virtual_mic_install_override());
+        return;
+      }
+#endif
+#ifdef _WIN32
+      const auto result = platf::windows::virtual_mic::install_driver();
+      send_response(
+        response,
+        nlohmann::json {
+          {"status", result.ok},
+          {"ok", result.ok},
+          {"platform", "win32"},
+          {"supported", true},
+          {"requires_elevation", result.requires_elevation},
+          {"win32_error", result.win32_error},
+          {"error", result.error},
+          {"steam_installed", result.status.steam_installed},
+          {"driver_inf_found", result.status.driver_inf_found},
+          {"endpoints_ready", result.status.endpoints_ready},
+          {"render_endpoint_ready", result.status.render_endpoint_ready},
+          {"capture_endpoint_ready", result.status.capture_endpoint_ready},
+          {"driver_inf_path", result.status.driver_inf_path},
+          {"installed", result.status.endpoints_ready},
+          {"auto_trigger", result.status.endpoints_ready},
+        }
+      );
+#else
+      bad_request(response, "Virtual microphone driver installation via host API is only supported on Windows");
+#endif
+    } catch (const nlohmann::json::exception &) {
+      bad_request(response, "Invalid virtual mic request");
+    }
+  }
+
+#ifdef SUNSHINE_TESTS
+  void set_virtual_mic_providers_for_testing(
+    virtual_mic_status_provider_t status_provider,
+    virtual_mic_install_provider_t install_provider
+  ) {
+    virtual_mic_status_override = std::move(status_provider);
+    virtual_mic_install_override = std::move(install_provider);
+  }
+
+  void reset_virtual_mic_providers_for_testing() {
+    virtual_mic_status_override = {};
+    virtual_mic_install_override = {};
+  }
+#endif
+
+  namespace {
     bool is_valid_magic_dns(std::string_view value) {
       if (value.size() > 253) {
         return false;
@@ -2139,6 +2282,9 @@ namespace confighttp {
       const bool next_clipboard_sync = parse_bool_setting("clipboard_sync", true);
       config::stream.clipboard_sync.store(next_clipboard_sync, std::memory_order_release);
       clipboard_sync::global_service()->set_enabled(next_clipboard_sync);
+      const bool next_mic_forwarding = parse_bool_setting("mic_forwarding", true);
+      config::stream.mic_forwarding.store(next_mic_forwarding, std::memory_order_release);
+      mic_relay::global_service()->set_enabled(next_mic_forwarding);
       const bool next_vd_sync = parse_bool_setting("virtual_display_sync_resolution", true);
       config::video.virtual_display_sync_resolution.store(next_vd_sync, std::memory_order_release);
 
@@ -3092,6 +3238,8 @@ namespace confighttp {
     server.resource["^/api/displays$"]["GET"] = getDisplays;
     server.resource["^/api/virtual-display$"]["GET"] = getVirtualDisplay;
     server.resource["^/api/virtual-display$"]["POST"] = setVirtualDisplay;
+    server.resource["^/api/virtual-mic$"]["GET"] = getVirtualMic;
+    server.resource["^/api/virtual-mic$"]["POST"] = setVirtualMic;
     server.resource["^/api/remote-access$"]["GET"] = getRemoteAccess;
     server.resource["^/api/remote-access$"]["POST"] = setRemoteAccess;
     server.resource["^/api/clients/unpair$"]["POST"] = unpair;

@@ -29,6 +29,7 @@
 #include "entry_handler.h"
 #include "file_handler.h"
 #include "logging.h"
+#include "mic_relay.h"
 #include "nvhttp.h"
 #include "platform/common.h"
 #include "rtsp.h"
@@ -884,6 +885,7 @@ namespace config {
     true,  // dscp_tagging
     true,  // adaptive_streaming
     true,  // clipboard_sync
+    true,  // mic_forwarding
   };
 
   /**
@@ -2025,6 +2027,11 @@ namespace config {
     bool_f(vars, "clipboard_sync", clipboard_sync_enabled);
     stream.clipboard_sync.store(clipboard_sync_enabled);
     clipboard_sync::global_service()->set_enabled(clipboard_sync_enabled);
+
+    bool mic_forwarding_enabled = stream.mic_forwarding.load();
+    bool_f(vars, "mic_forwarding", mic_forwarding_enabled);
+    stream.mic_forwarding.store(mic_forwarding_enabled);
+    mic_relay::global_service()->set_enabled(mic_forwarding_enabled);
 
     path_f(vars, "file_apps", stream.file_apps);
 #ifndef __ANDROID__

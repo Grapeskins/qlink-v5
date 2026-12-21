@@ -229,6 +229,7 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
             [item.bottomAnchor constraintLessThanOrEqualToAnchor:button.bottomAnchor constant:-2],
             [item.leadingAnchor constraintEqualToAnchor:button.leadingAnchor constant:2],
             [item.trailingAnchor constraintEqualToAnchor:button.trailingAnchor constant:-2],
+            [label.widthAnchor constraintEqualToAnchor:item.widthAnchor],
             ]];
         NSLayoutConstraint *minHeight = [button.heightAnchor constraintGreaterThanOrEqualToConstant:72];
         minHeight.active = YES;
@@ -297,6 +298,9 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
         item.spacing = horizontal ? 2 : 6;
         UILabel *label = [item viewWithTag:102];
         label.numberOfLines = horizontal ? 1 : 2;
+        label.preferredMaxLayoutWidth = 0;
+        [label invalidateIntrinsicContentSize];
+        [item setNeedsLayout];
     }
     _scroll.scrollEnabled = !horizontal;
 }
@@ -531,6 +535,7 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
     _settings.remoteRoute = self.remoteRoute;
     _settings.onScreenControlsAvailable = self.onScreenControlsAvailable;
     _settings.clipboardSyncEnabled = self.clipboardSyncEnabled;
+    _settings.micStatusSnapshot = self.micStatusSnapshot;
     _settings.changeHandler = ^{ if (weakSelf.settingsChanged) weakSelf.settingsChanged(); };
     _settings.customizeGamepadLayoutHandler = ^{ if (weakSelf.customizeGamepadLayoutHandler) weakSelf.customizeGamepadLayoutHandler(); };
     _settings.bitrateInteractionStartedHandler = ^{ if (weakSelf.bitrateInteractionStartedHandler) weakSelf.bitrateInteractionStartedHandler(); };
@@ -545,6 +550,15 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
     };
     _settings.sendClipboardTextHandler = ^(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError)) {
         if (weakSelf.sendClipboardTextHandler) weakSelf.sendClipboardTextHandler(text, completion);
+    };
+    _settings.micModeChangedHandler = ^(SLMicMode mode) {
+        if (weakSelf.micModeChangedHandler) weakSelf.micModeChangedHandler(mode);
+    };
+    _settings.micToggleMuteOrManualHandler = ^{
+        if (weakSelf.micToggleMuteOrManualHandler) weakSelf.micToggleMuteOrManualHandler();
+    };
+    _settings.micKeepBluetoothA2DPChangedHandler = ^(BOOL keepA2DP) {
+        if (weakSelf.micKeepBluetoothA2DPChangedHandler) weakSelf.micKeepBluetoothA2DPChangedHandler(keepA2DP);
     };
     KeyboardShortcutsViewController *shortcuts = [[KeyboardShortcutsViewController alloc] initWithHostPlatform:_host.hostPlatform];
     shortcuts.title = SidebarText(@"sidebar.shortcuts");
@@ -809,6 +823,16 @@ static void SetPanelFramePreservingTransform(UIView *panel, CGRect frame) {
 - (void)updateClipboardSyncEnabled:(BOOL)enabled statusMessage:(NSString *)message isError:(BOOL)isError {
     _clipboardSyncEnabled = enabled;
     [_settings updateClipboardSyncEnabled:enabled statusMessage:message isError:isError];
+}
+
+- (void)setMicStatusSnapshot:(SLMicStatusSnapshot *)micStatusSnapshot {
+    _micStatusSnapshot = [micStatusSnapshot copy];
+    _settings.micStatusSnapshot = _micStatusSnapshot;
+}
+
+- (void)updateMicStatusSnapshot:(SLMicStatusSnapshot *)snapshot {
+    _micStatusSnapshot = [snapshot copy];
+    [_settings updateMicStatusSnapshot:snapshot];
 }
 
 - (void)updateManualVideoSettings:(ManualVideoSettings *)settings available:(BOOL)available updating:(BOOL)updating message:(NSString *)message {

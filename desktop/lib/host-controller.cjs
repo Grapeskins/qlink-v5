@@ -6,7 +6,8 @@ const defaultSettings = {
   av1: 'auto',
   audio: true,
   adaptiveStreaming: true,
-  clipboardSync: true
+  clipboardSync: true,
+  micForwarding: true
 };
 
 const DEFAULT_RECOVERY_DELAYS_MS = [3000, 10000, 30000, 30000, 30000];
@@ -535,6 +536,8 @@ function createHostController({
     getDisplays: () => current?.client.getDisplays?.(),
     getVirtualDisplay: () => current?.client.getVirtualDisplay?.(),
     setVirtualDisplay: payload => schedule(() => withClient(client => client.setVirtualDisplay(payload))),
+    getVirtualMic: () => current?.client.getVirtualMic?.(),
+    installVirtualMic: () => schedule(() => withClient(client => client.installVirtualMic())),
     setRemoteAccess: payload => {
       if (state.phase !== 'running' || !current?.client.setRemoteAccess) return Promise.resolve(null);
       return current.client.setRemoteAccess(payload);

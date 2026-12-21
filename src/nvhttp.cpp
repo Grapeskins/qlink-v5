@@ -47,6 +47,7 @@
 #include "httpcommon.h"
 #include "logging.h"
 #include "manual_video_settings.h"
+#include "mic_relay.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "platform/common.h"
@@ -2378,8 +2379,9 @@ namespace nvhttp {
      *
      * @param response HTTPS response object to write.
      * @param clipboard_enabled Live host clipboard synchronization toggle state.
+     * @param mic Microphone relay service advertising capability and driver readiness.
      */
-    void stream_mode_list(const resp_https_t &response, bool clipboard_enabled) {
+    void stream_mode_list(const resp_https_t &response, bool clipboard_enabled, const std::shared_ptr<mic_relay::service> &mic) {
       const auto joining = rtsp_stream::current_capture_display().has_value();
       if (!joining) {
         display_device::flush_pending_revert();
@@ -2406,6 +2408,10 @@ namespace nvhttp {
 #endif
       root.put("<xmlattr>.clipboard_version", clipboard_sync::PROTOCOL_VERSION);
       root.put("<xmlattr>.clipboard_enabled", clipboard_enabled ? 1 : 0);
+      root.put("<xmlattr>.mic_version", mic_relay::PROTOCOL_VERSION);
+      root.put("<xmlattr>.mic_enabled", (mic ? mic->is_enabled() : config::stream.mic_forwarding.load()) ? 1 : 0);
+      root.put("<xmlattr>.mic_driver_ready", (mic && mic->is_driver_ready()) ? 1 : 0);
+      root.put("<xmlattr>.mic_auto_trigger", (mic && mic->supports_auto_trigger()) ? 1 : 0);
       for (const auto &[id, mode] : stream_modes) {
         const auto target = joining ? display_device::stream_display_t {} : mode_display(mode, devices, virtual_targets);
         const auto reason = target.reason;
@@ -2773,8 +2779,13 @@ namespace nvhttp {
     /** @brief Register the shared authenticated routes for production and HTTPS tests.
      * @param server GameStream HTTPS listener.
      * @param clipboard Clipboard service whose atomic enabled state is advertised in stream-modes.
+     * @param mic Microphone relay service whose capabilities are advertised in stream-modes.
      */
-    void register_stream_routes(https_server_t &server, const std::shared_ptr<clipboard_sync::service> &clipboard) {
+    void register_stream_routes(
+      https_server_t &server,
+      const std::shared_ptr<clipboard_sync::service> &clipboard,
+      const std::shared_ptr<mic_relay::service> &mic
+    ) {
       auto host_audio = std::make_shared<bool>(false);
       const auto authenticated_stream_handler = [&server, &host_audio](auto handler) {
         return [&server, host_audio, handler](resp_https_t resp, req_https_t req) {
@@ -2788,8 +2799,8 @@ namespace nvhttp {
       server.resource["^/launch$"]["GET"] = authenticated_stream_handler(launch);
       server.resource["^/resume$"]["GET"] = authenticated_stream_handler(resume);
       server.resource["^/sidelantern/v1/stream-modes$"]["GET"] = authenticated_stream_handler(
-        [clipboard](bool &, const resp_https_t &response, const req_https_t &, const named_cert_t &) {
-          stream_mode_list(response, clipboard ? clipboard->is_enabled() : config::stream.clipboard_sync.load());
+        [clipboard, mic](bool &, const resp_https_t &response, const req_https_t &, const named_cert_t &) {
+          stream_mode_list(response, clipboard ? clipboard->is_enabled() : config::stream.clipboard_sync.load(), mic);
         }
       );
       server.resource["^/sidelantern/v1/manual-video$"]["GET"] = authenticated_stream_handler(
@@ -2802,6 +2813,77 @@ namespace nvhttp {
           manual_video(response, request, client, true);
         }
       );
+    }
+
+    /**
+     * @brief Write an HTTP JSON error on a non-upgraded `/sidelantern/v1/mic` request.
+     *
+     * @param response HTTPS response object to populate.
+     * @param status HTTP status code.
+     * @param json_body UTF-8 JSON error payload.
+     */
+    void write_mic_http_error(const resp_https_t &response, SimpleWeb::StatusCode status, std::string_view json_body) {
+      response->write(
+        status,
+        json_body,
+        {{"Content-Type", "application/json; charset=utf-8"}, {"Cache-Control", "no-store"}}
+      );
+      response->close_connection_after_response = true;
+    }
+
+    /**
+     * @brief Register paired HTTPS WebSocket upgrade and probe routes for microphone forwarding.
+     *
+     * @param server Paired GameStream HTTPS listener.
+     * @param mic Microphone relay service handling upgraded sessions.
+     */
+    void register_mic_routes(https_server_t &server, const std::shared_ptr<mic_relay::service> &mic) {
+      server.resource["^/sidelantern/v1/mic$"]["GET"] = [&server, mic](const resp_https_t &resp, const req_https_t &req) {
+        const auto client = authenticated_request_client(server, *req);
+        if (!client) {
+          write_mic_http_error(resp, SimpleWeb::StatusCode::client_error_unauthorized, R"({"error":"device_not_paired"})");
+          return;
+        }
+        if (!mic || !mic->is_enabled()) {
+          write_mic_http_error(resp, SimpleWeb::StatusCode::client_error_forbidden, R"({"error":"mic_disabled","enabled":false})");
+          return;
+        }
+        if (!rtsp_stream::has_active_session(client->uuid)) {
+          write_mic_http_error(resp, SimpleWeb::StatusCode::client_error_conflict, R"({"error":"no_active_stream"})");
+          return;
+        }
+        write_mic_http_error(resp, SimpleWeb::StatusCode::client_error_upgrade_required, R"({"error":"upgrade_required"})");
+      };
+
+      server.on_upgrade = [&server, mic](std::unique_ptr<SunshineHTTPS> &socket, const req_https_t &req) {
+        if (!req || req->path != "/sidelantern/v1/mic") {
+          mic_relay::write_http_error_and_close(std::move(socket), 404, "Not Found", R"({"error":"not_found"})");
+          return;
+        }
+        if (req->method != "GET") {
+          mic_relay::write_http_error_and_close(std::move(socket), 405, "Method Not Allowed", R"({"error":"method_not_allowed"})");
+          return;
+        }
+        const auto client = authenticated_request_client(server, *req);
+        if (!client) {
+          mic_relay::write_http_error_and_close(std::move(socket), 401, "Unauthorized", R"({"error":"device_not_paired"})");
+          return;
+        }
+        if (!mic || !mic->is_enabled()) {
+          mic_relay::write_http_error_and_close(std::move(socket), 403, "Forbidden", R"({"error":"mic_disabled","enabled":false})");
+          return;
+        }
+        if (!rtsp_stream::has_active_session(client->uuid)) {
+          mic_relay::write_http_error_and_close(std::move(socket), 409, "Conflict", R"({"error":"no_active_stream"})");
+          return;
+        }
+        std::string accept_key;
+        if (!mic_relay::validate_websocket_upgrade_headers(req->header, accept_key)) {
+          mic_relay::write_http_error_and_close(std::move(socket), 400, "Bad Request", R"({"error":"invalid_websocket_handshake"})");
+          return;
+        }
+        mic->accept_upgrade(std::move(socket), client->uuid, std::move(accept_key));
+      };
     }
 
     /**
@@ -3042,8 +3124,9 @@ namespace nvhttp {
     };
     https_server.resource["^/applist$"]["GET"] = applist;
     https_server.resource["^/appasset$"]["GET"] = appasset;
-    register_stream_routes(https_server, clipboard_sync::global_service());
+    register_stream_routes(https_server, clipboard_sync::global_service(), mic_relay::global_service());
     register_clipboard_routes(https_server, clipboard_sync::global_service());
+    register_mic_routes(https_server, mic_relay::global_service());
 #ifdef _WIN32
     register_file_routes(https_server, local_file_transfers());
 #endif
@@ -3085,6 +3168,7 @@ namespace nvhttp {
     // Wait for any event
     shutdown_event->view();
 
+    mic_relay::global_service()->close_active_session(1001, "host_shutdown");
     https_server.stop();
     http_server.stop();
 
@@ -3165,7 +3249,8 @@ namespace nvhttp {
       std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
       bool report_verified_client,
       [[maybe_unused]] const std::filesystem::path &file_transfer_settings,
-      std::shared_ptr<clipboard_sync::service> clipboard_service
+      std::shared_ptr<clipboard_sync::service> clipboard_service,
+      std::shared_ptr<mic_relay::service> mic_service
     ) {
       /**
        * @brief Expose the production HTTPS handler scope to lifetime regression tests.
@@ -3188,11 +3273,17 @@ namespace nvhttp {
             deny_clipboard(response);
             return;
           }
+          if (request->path == "/sidelantern/v1/mic") {
+            write_mic_http_error(response, SimpleWeb::StatusCode::client_error_unauthorized, R"({"error":"device_not_paired"})");
+            return;
+          }
           response->write(SimpleWeb::StatusCode::client_error_unauthorized);
         };
         auto active_clipboard = clipboard_service ? std::move(clipboard_service) : clipboard_sync::global_service();
-        register_stream_routes(*server, active_clipboard);
+        auto active_mic = mic_service ? std::move(mic_service) : mic_relay::global_service();
+        register_stream_routes(*server, active_clipboard, active_mic);
         register_clipboard_routes(*server, active_clipboard);
+        register_mic_routes(*server, active_mic);
         server->resource["^/serverinfo$"]["GET"] = serverinfo<SunshineHTTPS>;
   #ifdef _WIN32
         if (!file_transfer_settings.empty()) {

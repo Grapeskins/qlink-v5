@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import "ManualVideoSettings.h"
+#import "SLMicProtocol.h"
 
 @class TemporaryHost, SettingsViewController, KeyboardShortcut;
 
@@ -25,6 +26,10 @@
 @property (nonatomic, copy) void (^clipboardSyncChangedHandler)(BOOL enabled);
 @property (nonatomic, copy) void (^sendClipboardHandler)(void (^completion)(NSString *statusMessage, BOOL isError));
 @property (nonatomic, copy) void (^sendClipboardTextHandler)(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError));
+@property (nonatomic, strong) SLMicStatusSnapshot *micStatusSnapshot;
+@property (nonatomic, copy) void (^micModeChangedHandler)(SLMicMode mode);
+@property (nonatomic, copy) void (^micToggleMuteOrManualHandler)(void);
+@property (nonatomic, copy) void (^micKeepBluetoothA2DPChangedHandler)(BOOL keepA2DP);
 - (instancetype)initWithStoryboard:(UIStoryboard *)storyboard host:(TemporaryHost *)host;
 - (void)layoutSidebarInFrame:(CGRect)frame;
 - (void)placeDismissMaskInView:(UIView *)view excludingFrame:(CGRect)frame;
@@ -39,4 +44,5 @@
                           isError:(BOOL)isError
            confirmedBitrateBudget:(NSInteger)confirmedBitrateBudget;
 - (void)updateClipboardSyncEnabled:(BOOL)enabled statusMessage:(NSString *)message isError:(BOOL)isError;
+- (void)updateMicStatusSnapshot:(SLMicStatusSnapshot *)snapshot;
 @end

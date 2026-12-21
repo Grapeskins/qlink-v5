@@ -33,6 +33,7 @@
 #include <src/crypto.h>
 #include <src/file_handler.h>
 #include <src/httpcommon.h>
+#include <src/mic_relay.h>
 #include <src/network.h>
 #include <src/nvhttp.h>
 #include <src/process.h>
@@ -353,6 +354,8 @@ protected:
     server->resource["^/api/displays$"]["GET"] = confighttp::getDisplays;
     server->resource["^/api/virtual-display$"]["GET"] = confighttp::getVirtualDisplay;
     server->resource["^/api/virtual-display$"]["POST"] = confighttp::setVirtualDisplay;
+    server->resource["^/api/virtual-mic$"]["GET"] = confighttp::getVirtualMic;
+    server->resource["^/api/virtual-mic$"]["POST"] = confighttp::setVirtualMic;
     server->resource["^/api/config$"]["GET"] = confighttp::getConfig;
     server->resource["^/api/config$"]["POST"] = confighttp::saveConfig;
     server->resource["^/api/remote-access$"]["GET"] = confighttp::getRemoteAccess;
@@ -391,6 +394,7 @@ protected:
       server_thread.join();
     }
     confighttp::reset_virtual_input_license_status_provider_for_testing();
+    confighttp::reset_virtual_mic_providers_for_testing();
     confighttp::reset_permission_statuses_for_testing();
     confighttp::reset_portal_token_path_provider_for_testing();
 
@@ -2637,6 +2641,149 @@ TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesClipboardSyncToggle) {
   ASSERT_EQ(enable_resp->status_code, "200 OK");
   EXPECT_TRUE(config::stream.clipboard_sync.load());
   EXPECT_TRUE(clipboard_sync::global_service()->is_enabled());
+}
+
+/**
+ * @brief Verify `/api/config` persists `mic_forwarding` and updates `config::stream.mic_forwarding` and the global mic relay immediately.
+ */
+TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesMicForwardingToggle) {
+  const auto original_config_file = config::sunshine.config_file;
+  const bool original_mic_forwarding = config::stream.mic_forwarding.load();
+  const auto temp_config_file = std::filesystem::temp_directory_path() / "sunshine_test_mic_config.conf";
+  auto cleanup = util::fail_guard([&] {
+    config::sunshine.config_file = original_config_file;
+    config::stream.mic_forwarding.store(original_mic_forwarding);
+    mic_relay::global_service()->set_enabled(original_mic_forwarding);
+    std::error_code ec;
+    std::filesystem::remove(temp_config_file, ec);
+  });
+
+  {
+    std::ofstream out(temp_config_file);
+    ASSERT_TRUE(out.good());
+  }
+  config::sunshine.config_file = temp_config_file.string();
+  config::stream.mic_forwarding.store(true);
+  mic_relay::global_service()->set_enabled(true);
+
+  const auto headers = authenticated_json_headers();
+  const auto disable_resp = client->request(
+    "POST",
+    "/api/config",
+    nlohmann::json {{"mic_forwarding", "disabled"}}.dump(),
+    headers
+  );
+  ASSERT_EQ(disable_resp->status_code, "200 OK");
+  EXPECT_FALSE(config::stream.mic_forwarding.load());
+  EXPECT_FALSE(mic_relay::global_service()->is_enabled());
+
+  const auto get_disabled = client->request("GET", "/api/config", "", headers);
+  ASSERT_EQ(get_disabled->status_code, "200 OK");
+  EXPECT_EQ(nlohmann::json::parse(get_disabled->content.string()).at("mic_forwarding"), "disabled");
+
+  const auto enable_resp = client->request(
+    "POST",
+    "/api/config",
+    nlohmann::json {{"encoder", "auto"}}.dump(),
+    headers
+  );
+  ASSERT_EQ(enable_resp->status_code, "200 OK");
+  EXPECT_TRUE(config::stream.mic_forwarding.load());
+  EXPECT_TRUE(mic_relay::global_service()->is_enabled());
+}
+
+TEST_F(ConfigHttpTest, VirtualMicEndpointsRequireAuthCsrfAndReturnStatus) {
+  confighttp::set_virtual_mic_providers_for_testing(
+    []() {
+      return nlohmann::json {
+        {"status", true},
+        {"platform", "win32"},
+        {"supported", true},
+        {"steam_installed", true},
+        {"driver_inf_found", true},
+        {"endpoints_ready", false},
+        {"installed", false},
+        {"auto_trigger", false},
+      };
+    },
+    []() {
+      return nlohmann::json {
+        {"status", true},
+        {"ok", true},
+        {"platform", "win32"},
+        {"supported", true},
+        {"requires_elevation", false},
+        {"win32_error", 0},
+        {"error", ""},
+        {"steam_installed", true},
+        {"driver_inf_found", true},
+        {"endpoints_ready", true},
+        {"installed", true},
+        {"auto_trigger", true},
+      };
+    }
+  );
+
+  // Unauthenticated GET is rejected
+  const auto unauth = client->request("GET", "/api/virtual-mic");
+  ASSERT_EQ(unauth->status_code, "401 Unauthorized");
+
+  // Cross-origin POST without CSRF token is rejected
+  SimpleWeb::CaseInsensitiveMultimap no_csrf_headers;
+  no_csrf_headers.emplace("Authorization", create_auth_header("testuser", "testpass"));
+  no_csrf_headers.emplace("Content-Type", "application/json");
+  no_csrf_headers.emplace("Origin", "https://example.invalid");
+  const auto missing_csrf = client->request(
+    "POST",
+    "/api/virtual-mic",
+    nlohmann::json {{"action", "install"}}.dump(),
+    no_csrf_headers
+  );
+  ASSERT_EQ(missing_csrf->status_code, "400 Bad Request");
+  EXPECT_TRUE(missing_csrf->content.string().contains("Missing CSRF token"));
+
+  // Cross-origin POST with invalid CSRF token is rejected
+  no_csrf_headers.emplace("X-CSRF-Token", "invalid-token");
+  const auto bad_csrf = client->request(
+    "POST",
+    "/api/virtual-mic",
+    nlohmann::json {{"action", "install"}}.dump(),
+    no_csrf_headers
+  );
+  ASSERT_EQ(bad_csrf->status_code, "400 Bad Request");
+  EXPECT_TRUE(bad_csrf->content.string().contains("Invalid CSRF token"));
+
+  const auto headers = authenticated_json_headers();
+  const auto get_resp = client->request("GET", "/api/virtual-mic", "", headers);
+  ASSERT_EQ(get_resp->status_code, "200 OK");
+  const auto status_json = nlohmann::json::parse(get_resp->content.string());
+  EXPECT_EQ(status_json.at("platform"), "win32");
+  EXPECT_TRUE(status_json.at("steam_installed").get<bool>());
+  EXPECT_FALSE(status_json.at("endpoints_ready").get<bool>());
+
+  // Empty object or invalid action rejected
+  const auto empty_action = client->request("POST", "/api/virtual-mic", nlohmann::json::object().dump(), headers);
+  ASSERT_EQ(empty_action->status_code, "400 Bad Request");
+
+  const auto bad_action = client->request(
+    "POST",
+    "/api/virtual-mic",
+    nlohmann::json {{"action", "uninstall"}}.dump(),
+    headers
+  );
+  ASSERT_EQ(bad_action->status_code, "400 Bad Request");
+
+  // Valid install POST succeeds
+  const auto post_resp = client->request(
+    "POST",
+    "/api/virtual-mic",
+    nlohmann::json {{"action", "install"}}.dump(),
+    headers
+  );
+  ASSERT_EQ(post_resp->status_code, "200 OK");
+  const auto install_json = nlohmann::json::parse(post_resp->content.string());
+  EXPECT_TRUE(install_json.at("ok").get<bool>());
+  EXPECT_TRUE(install_json.at("endpoints_ready").get<bool>());
 }
 
 TEST(ConfigHttpBindAddressTest, BindsLoopbackForPcOriginWhenNoBindAddressConfigured) {

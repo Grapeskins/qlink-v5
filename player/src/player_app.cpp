@@ -619,6 +619,7 @@ namespace sidelantern::player {
     if (connection_started_.exchange(false, std::memory_order_acq_rel)) {
       LiStopConnection();
     }
+    mic_forwarder_.stop();
     streaming_.store(false, std::memory_order_release);
     g_active_player.store(nullptr, std::memory_order_release);
   }
@@ -650,6 +651,16 @@ namespace sidelantern::player {
           break;
         case IpcCommandType::SetStatsOverlay:
           show_stats_overlay_ = cmd.stats_overlay_enabled;
+          render_if_needed(true);
+          break;
+        case IpcCommandType::SetMicMode:
+          mic_forwarder_.set_mode(parse_mic_mode(cmd.mic_mode));
+          mic_hud_dirty_.store(true, std::memory_order_release);
+          render_if_needed(true);
+          break;
+        case IpcCommandType::ToggleMicMute:
+          mic_forwarder_.toggle_mute_or_manual();
+          mic_hud_dirty_.store(true, std::memory_order_release);
           render_if_needed(true);
           break;
         case IpcCommandType::Stop:
@@ -761,6 +772,13 @@ namespace sidelantern::player {
     if (hotkey == LocalHotkey::ToggleStatsOverlay) {
       release_pressed_keys();
       show_stats_overlay_ = !show_stats_overlay_;
+      render_if_needed(true);
+      return true;
+    }
+    if (hotkey == LocalHotkey::ToggleMic) {
+      release_pressed_keys();
+      mic_forwarder_.toggle_mute_or_manual();
+      mic_hud_dirty_.store(true, std::memory_order_release);
       render_if_needed(true);
       return true;
     }
@@ -1003,6 +1021,21 @@ namespace sidelantern::player {
           if (!streaming_.load(std::memory_order_acquire)) {
             return;
           }
+          if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !mouse_captured_ && window_ != nullptr && renderer_ != nullptr) {
+            int win_w = 0, win_h = 0, out_w = 0, out_h = 0;
+            SDL_GetWindowSize(window_, &win_w, &win_h);
+            SDL_GetCurrentRenderOutputSize(renderer_, &out_w, &out_h);
+            if (win_w > 0 && win_h > 0 && mic_hud_rect_.w > 0.0f && mic_hud_rect_.h > 0.0f) {
+              const float rx = ev.button.x * (static_cast<float>(out_w) / static_cast<float>(win_w));
+              const float ry = ev.button.y * (static_cast<float>(out_h) / static_cast<float>(win_h));
+              if (rx >= mic_hud_rect_.x && rx <= mic_hud_rect_.x + mic_hud_rect_.w && ry >= mic_hud_rect_.y && ry <= mic_hud_rect_.y + mic_hud_rect_.h) {
+                mic_forwarder_.toggle_mute_or_manual();
+                mic_hud_dirty_.store(true, std::memory_order_release);
+                render_if_needed(true);
+                return;
+              }
+            }
+          }
           if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !mouse_captured_ && !absolute_mouse_mode_) {
             mouse_captured_ = true;
             apply_input_grab();
@@ -1105,8 +1138,9 @@ namespace sidelantern::player {
 
     const bool current_hdr = hdr_active_.load(std::memory_order_acquire);
     const bool got_frame = video_decoder_.consume_latest_frame(render_frame_);
+    const bool mic_dirty = mic_hud_dirty_.exchange(false, std::memory_order_acq_rel);
     const bool hdr_changed = (texture_ != nullptr && texture_hdr_ != current_hdr);
-    if (!got_frame && !force_redraw && !hdr_changed) {
+    if (!got_frame && !force_redraw && !hdr_changed && !mic_dirty) {
       return;
     }
 
@@ -1202,8 +1236,9 @@ namespace sidelantern::player {
     // Measure client upload + draw submission time before HUD drawing and VSync present wait.
     if (got_frame) {
       const auto render_us = std::chrono::duration_cast<std::chrono::microseconds>(
-        std::chrono::steady_clock::now() - render_start
-      ).count();
+                               std::chrono::steady_clock::now() - render_start
+      )
+                               .count();
       if (render_us >= 0) {
         render_time_us_sum_ += static_cast<uint64_t>(render_us);
         render_time_samples_ += 1;
@@ -1233,6 +1268,7 @@ namespace sidelantern::player {
       metrics.is_10bit = video_decoder_.is_10bit();
       render_stats_overlay(renderer_, out_w, out_h, metrics);
     }
+    mic_hud_rect_ = render_mic_hud_pill(renderer_, out_w, out_h, mic_forwarder_.status());
     SDL_RenderPresent(renderer_);
   }
 
@@ -1470,12 +1506,33 @@ namespace sidelantern::player {
 
   void PlayerApp::cb_connection_started() {
     auto *self = g_active_player.load(std::memory_order_acquire);
-    if (self == nullptr) {
+    if (self == nullptr || self->shared_->stop_requested.load(std::memory_order_acquire)) {
       return;
     }
     std::fprintf(stderr, "[player] connection started\n");
     std::fflush(stderr);
     self->streaming_.store(true, std::memory_order_release);
+    if (!self->active_start_.client_cert_pem.empty() && !self->active_start_.client_key_pem.empty()) {
+      MicForwarderConfig mic_cfg;
+      mic_cfg.host_address = self->active_start_.host_address;
+      mic_cfg.https_port = self->active_start_.https_port;
+      mic_cfg.host_header = self->active_start_.host_header;
+      mic_cfg.client_cert_pem = self->active_start_.client_cert_pem;
+      mic_cfg.client_key_pem = self->active_start_.client_key_pem;
+      mic_cfg.server_cert_pem = self->active_start_.server_cert_pem;
+      mic_cfg.initial_mode = parse_mic_mode(self->active_start_.mic_mode);
+      auto shared_copy = self->shared_;
+      self->mic_forwarder_.start(
+        std::move(mic_cfg),
+        [self](bool duck) {
+          self->audio_player_.set_ducking(duck);
+        },
+        [self, shared_copy]() {
+          self->mic_hud_dirty_.store(true, std::memory_order_release);
+          push_sdl_wake_event(shared_copy);
+        }
+      );
+    }
     self->shared_->emitter->emit_state("streaming", "Streaming");
     push_sdl_wake_event(self->shared_);
   }
@@ -1488,6 +1545,7 @@ namespace sidelantern::player {
     std::fprintf(stderr, "[player] connection terminated (code=%d)\n", error_code);
     std::fflush(stderr);
     self->streaming_.store(false, std::memory_order_release);
+    self->audio_player_.set_ducking(false);
     if (!self->terminal_event_emitted_.exchange(true)) {
       if (error_code == ML_ERROR_GRACEFUL_TERMINATION) {
         self->shared_->emitter->emit_state("stopped", "Stream ended by host");

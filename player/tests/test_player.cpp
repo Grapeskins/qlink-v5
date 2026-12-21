@@ -2,9 +2,11 @@
  * @file player/tests/test_player.cpp
  * @brief Unit tests for sidelantern-player IPC, stream config, input mapping, and lifecycle.
  */
+#include "audio_player.h"
 #include "input_map.h"
 #include "ipc.h"
 #include "macos_key_capture_logic.h"
+#include "mic_forwarder.h"
 #include "player_app.h"
 #include "stats_overlay.h"
 #include "stream_config.h"
@@ -15,13 +17,29 @@
 #endif
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <nlohmann/json.hpp>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/rsa.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#ifndef _WIN32
+  #include <arpa/inet.h>
+  #include <netinet/in.h>
+  #include <sys/socket.h>
+  #include <unistd.h>
+#endif
 
 namespace {
 
@@ -1207,6 +1225,7 @@ namespace {
         char modifiers;
         char flags;
       };
+
       std::vector<SentEvent> sent;
       std::unordered_map<int, KeyMapping> pressed_keys;
       emit_capslock_tap_pulse([&](short key_code, char action, char modifiers, char flags) {
@@ -1367,13 +1386,598 @@ namespace {
     {
       MacosKeyCapture capture;
       CHECK(!capture.is_available());
-      const bool started = capture.start([](const CapturedKeyEvent &) {});
+      const bool started = capture.start([](const CapturedKeyEvent &) {
+      });
       CHECK(capture.is_available() == started);
       capture.set_active(true);
       capture.clear_intercepted_keys();
       capture.set_active(false);
       capture.stop();
       CHECK(!capture.is_available());
+    }
+#endif
+    if (g_failures == 0) {
+      std::cout << "PASS: macos_key_capture_logic\n";
+    }
+  }
+
+  /**
+   * @brief Verify MicForwarder protocol framing, stream-modes parsing, hold window, ducking, and mic IPC.
+   */
+  void test_mic_forwarding_and_ducking() {
+    // 1. Stream-modes XML capability parsing (stock Sunshine vs SideLantern host).
+    const auto stock_caps = parse_stream_modes_mic_caps(R"(<root status_code="200" version="1"></root>)");
+    CHECK(!stock_caps.supported);
+
+    const auto sl_caps = parse_stream_modes_mic_caps(
+      R"(<root status_code="200" mic_version="1" mic_enabled="1" mic_driver_ready="1" mic_auto_trigger="1"></root>)"
+    );
+    CHECK(sl_caps.supported);
+    CHECK(sl_caps.version == 1);
+    CHECK(sl_caps.enabled);
+    CHECK(sl_caps.driver_ready);
+    CHECK(sl_caps.auto_trigger);
+
+    // 2. Binary audio frame header & WebSocket client framing / server parser.
+    const auto frame = build_mic_audio_frame(kMicFlagVadSpeech, 0x0102, 0x01020304U, "opus");
+    CHECK(frame.size() == 12);
+    CHECK(static_cast<uint8_t>(frame[0]) == 0x11);
+    CHECK(static_cast<uint8_t>(frame[2]) == 0x01 && static_cast<uint8_t>(frame[3]) == 0x02);
+    CHECK(static_cast<uint8_t>(frame[4]) == 0x01 && static_cast<uint8_t>(frame[7]) == 0x04);
+
+    const auto masked = encode_client_ws_frame(0x2, frame, 0x11223344U);
+    CHECK(masked.size() == 2 + 4 + frame.size());
+    CHECK((static_cast<uint8_t>(masked[1]) & 0x80U) != 0);
+
+    CHECK(compute_client_ws_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+
+    // Fragmented unmasked server frame parser.
+    ClientWsParser parser;
+    std::vector<ClientWsParser::Message> msgs;
+    std::string frag1;
+    frag1.push_back(0x01);  // FIN=0, text
+    frag1.push_back(0x05);
+    frag1.append("hello");
+    std::string frag2;
+    frag2.push_back(static_cast<char>(0x80));  // FIN=1, continuation
+    frag2.push_back(0x06);
+    frag2.append("_world");
+    CHECK(parser.feed(frag1, msgs));
+    CHECK(msgs.empty());
+    CHECK(parser.feed(frag2, msgs));
+    CHECK(msgs.size() == 1);
+    CHECK(msgs[0].opcode == 0x1 && msgs[0].payload == "hello_world");
+
+    // 3. MicStateMachine Auto hold window, Manual toggle, Off, Mute, and ducking.
+    MicStateMachine sm(MicMode::Auto);
+    sm.set_host_caps(true, true, true, true);
+    sm.set_ws_connected(true);
+    const auto t0 = MicStateMachine::clock_t::now();
+    CHECK(!sm.evaluate_capture(t0));
+
+    sm.on_host_demand(true, 10000, t0);
+    CHECK(sm.evaluate_capture(t0));
+    auto snap = sm.snapshot(t0, 0.5f);
+    CHECK(snap.ui_state == MicUiState::DemandedActive);
+    CHECK(snap.ducking_active);
+    CHECK(snap.first_auto_banner);
+
+    // Demand stops -> remains capturing for 10s hold window, stops after hold expires.
+    sm.on_host_demand(false, 10000, t0 + std::chrono::milliseconds(500));
+    CHECK(sm.evaluate_capture(t0 + std::chrono::milliseconds(5000)));
+    CHECK(!sm.evaluate_capture(t0 + std::chrono::milliseconds(10500)));
+
+    // Mute suppresses capture while demand is active.
+    sm.on_host_demand(true, 10000, t0 + std::chrono::milliseconds(11000));
+    sm.toggle_mute_or_manual();
+    CHECK(!sm.evaluate_capture(t0 + std::chrono::milliseconds(11000)));
+    CHECK(sm.snapshot(t0 + std::chrono::milliseconds(11000)).ui_state == MicUiState::Muted);
+
+    // Manual mode toggles independently of host demand.
+    sm.set_mode(MicMode::Manual);
+    CHECK(!sm.evaluate_capture(t0 + std::chrono::milliseconds(12000)));
+    sm.toggle_mute_or_manual();
+    CHECK(sm.evaluate_capture(t0 + std::chrono::milliseconds(12000)));
+    CHECK(sm.snapshot(t0 + std::chrono::milliseconds(12000)).ui_state == MicUiState::ManualActive);
+
+    // Off mode disables capture completely.
+    sm.set_mode(MicMode::Off);
+    CHECK(!sm.evaluate_capture(t0 + std::chrono::milliseconds(12000)));
+    CHECK(sm.snapshot(t0 + std::chrono::milliseconds(12000)).ui_state == MicUiState::Disabled);
+
+    // 4. AudioPlayer auto-ducking gain ramp (-15 dB ~ 0.1778).
+    float gain = 1.0f;
+    for (int i = 0; i < 48000; ++i) {
+      gain = AudioPlayer::step_ducking_gain(gain, true, 48000);
+    }
+    CHECK(gain > 0.17f && gain < 0.185f);
+    for (int i = 0; i < 48000; ++i) {
+      gain = AudioPlayer::step_ducking_gain(gain, false, 48000);
+    }
+    CHECK(gain > 0.999f && gain <= 1.0f);
+
+    // 5. Hotkey & IPC commands for mic forwarding + secret cleansing.
+    CHECK(detect_local_hotkey(SDL_SCANCODE_M, SDL_KMOD_LCTRL | SDL_KMOD_LALT | SDL_KMOD_LSHIFT) == LocalHotkey::ToggleMic);
+
+    std::string line = R"({
+      "type":"start",
+      "hostAddress":"127.0.0.1",
+      "rtspSessionUrl":"rtsp://127.0.0.1:48010",
+      "riKeyHex":"0123456789ABCDEF0123456789ABCDEF",
+      "clientCertPem":"CERT",
+      "clientKeyPem":"SECRET_KEY_MATERIAL",
+      "serverCertPem":"SRV",
+      "hostHeader":"127.0.0.1:47984",
+      "micMode":"manual"
+    })";
+    IpcCommand cmd;
+    std::string code;
+    std::string msg;
+    CHECK(parse_ipc_command(line, cmd, code, msg));
+    CHECK(line.empty());
+    CHECK(cmd.start.client_cert_pem == "CERT");
+    CHECK(cmd.start.client_key_pem == "SECRET_KEY_MATERIAL");
+    CHECK(cmd.start.server_cert_pem == "SRV");
+    CHECK(cmd.start.host_header == "127.0.0.1:47984");
+    CHECK(cmd.start.mic_mode == "manual");
+
+    std::string set_mode_line = R"({"type":"set_mic_mode","mode":"off"})";
+    CHECK(parse_ipc_command(set_mode_line, cmd, code, msg));
+    CHECK(cmd.type == IpcCommandType::SetMicMode && cmd.mic_mode == "off");
+
+    std::string toggle_line = R"({"type":"toggle_mic_mute"})";
+    CHECK(parse_ipc_command(toggle_line, cmd, code, msg));
+    CHECK(cmd.type == IpcCommandType::ToggleMicMute);
+
+#ifndef _WIN32
+    // 6. Live mTLS HTTPS -> /sidelantern/v1/stream-modes -> WSS /sidelantern/v1/mic loopback via MicForwarder.
+    {
+      auto gen_pem_pair = [](const char *cn, std::string &cert_pem, std::string &key_pem) -> bool {
+        EVP_PKEY *pkey = EVP_RSA_gen(2048);
+        if (!pkey) {
+          return false;
+        }
+        X509 *x509 = X509_new();
+        ASN1_INTEGER_set(X509_get_serialNumber(x509), 1);
+        X509_gmtime_adj(X509_get_notBefore(x509), 0);
+        X509_gmtime_adj(X509_get_notAfter(x509), 31536000L);
+        X509_set_pubkey(x509, pkey);
+        X509_NAME *name = X509_NAME_new();
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>(cn), -1, -1, 0);
+        X509_set_subject_name(x509, name);
+        X509_set_issuer_name(x509, name);
+        X509_NAME_free(name);
+        X509_sign(x509, pkey, EVP_sha256());
+
+        BIO *cbio = BIO_new(BIO_s_mem());
+        PEM_write_bio_X509(cbio, x509);
+        char *cdata = nullptr;
+        const long clen = BIO_get_mem_data(cbio, &cdata);
+        cert_pem.assign(cdata, static_cast<size_t>(clen));
+        BIO_free(cbio);
+
+        BIO *kbio = BIO_new(BIO_s_mem());
+        PEM_write_bio_PrivateKey(kbio, pkey, nullptr, nullptr, 0, nullptr, nullptr);
+        char *kdata = nullptr;
+        const long klen = BIO_get_mem_data(kbio, &kdata);
+        key_pem.assign(kdata, static_cast<size_t>(klen));
+        BIO_free(kbio);
+
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
+        return true;
+      };
+
+      std::string srv_cert, srv_key, cli_cert, cli_key;
+      CHECK(gen_pem_pair("SideLantern Loopback Server", srv_cert, srv_key));
+      CHECK(gen_pem_pair("SideLantern Loopback Client", cli_cert, cli_key));
+
+      SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+      CHECK(ctx != nullptr);
+      BIO *sc_bio = BIO_new_mem_buf(srv_cert.data(), static_cast<int>(srv_cert.size()));
+      X509 *sx = PEM_read_bio_X509(sc_bio, nullptr, nullptr, nullptr);
+      SSL_CTX_use_certificate(ctx, sx);
+      X509_free(sx);
+      BIO_free(sc_bio);
+      BIO *sk_bio = BIO_new_mem_buf(srv_key.data(), static_cast<int>(srv_key.size()));
+      EVP_PKEY *sp = PEM_read_bio_PrivateKey(sk_bio, nullptr, nullptr, nullptr);
+      SSL_CTX_use_PrivateKey(ctx, sp);
+      EVP_PKEY_free(sp);
+      BIO_free(sk_bio);
+      SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, [](int, X509_STORE_CTX *) {
+        return 1;
+      });
+
+      const int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+      CHECK(listen_fd >= 0);
+      int yes = 1;
+      setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+      sockaddr_in addr {};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      addr.sin_port = 0;
+      CHECK(bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+      CHECK(listen(listen_fd, 4) == 0);
+      socklen_t addr_len = sizeof(addr);
+      CHECK(getsockname(listen_fd, reinterpret_cast<sockaddr *>(&addr), &addr_len) == 0);
+      const int port = ntohs(addr.sin_port);
+
+      // 6a. Empty server_cert_pem must fail closed without contacting any server.
+      {
+        MicForwarder fail_closed;
+        MicForwarderConfig bad_cfg;
+        bad_cfg.host_address = "127.0.0.1";
+        bad_cfg.https_port = port;
+        bad_cfg.client_cert_pem = cli_cert;
+        bad_cfg.client_key_pem = cli_key;
+        bad_cfg.server_cert_pem.clear();
+        std::atomic<int> bad_status_calls {0};
+        fail_closed.start(
+          std::move(bad_cfg),
+          [](bool) {
+          },
+          [&]() {
+            bad_status_calls.fetch_add(1);
+          }
+        );
+        SDL_Delay(60);
+        CHECK(!fail_closed.status().ws_connected);
+        CHECK(!fail_closed.status().supported);
+        fail_closed.stop();
+        // Only the final stop() notification should run; no probe or WS connection happened.
+        CHECK(bad_status_calls.load() <= 1);
+      }
+
+      std::atomic<bool> got_client_mic_state {false};
+      std::atomic<bool> saw_client_cert {false};
+      std::thread srv_thread([&]() {
+        auto make_server_ws_text = [](std::string_view payload) {
+          std::string out;
+          out.push_back(static_cast<char>(0x81));
+          if (payload.size() < 126) {
+            out.push_back(static_cast<char>(payload.size()));
+          } else {
+            out.push_back(static_cast<char>(126));
+            out.push_back(static_cast<char>((payload.size() >> 8) & 0xFF));
+            out.push_back(static_cast<char>(payload.size() & 0xFF));
+          }
+          out.append(payload);
+          return out;
+        };
+
+        // Connection 1: /sidelantern/v1/stream-modes, Connection 2: WSS /sidelantern/v1/mic.
+        for (int conn_idx = 0; conn_idx < 2; ++conn_idx) {
+          const int cfd = accept(listen_fd, nullptr, nullptr);
+          if (cfd < 0) {
+            break;
+          }
+          SSL *ssl = SSL_new(ctx);
+          SSL_set_fd(ssl, cfd);
+          if (SSL_accept(ssl) != 1) {
+            SSL_free(ssl);
+            close(cfd);
+            break;
+          }
+          X509 *peer = SSL_get1_peer_certificate(ssl);
+          if (peer) {
+            saw_client_cert.store(true);
+            X509_free(peer);
+          }
+
+          std::string req;
+          char rbuf[2048];
+          while (req.find("\r\n\r\n") == std::string::npos) {
+            const int n = SSL_read(ssl, rbuf, sizeof(rbuf));
+            if (n <= 0) {
+              break;
+            }
+            req.append(rbuf, static_cast<size_t>(n));
+          }
+
+          if (req.find("GET /sidelantern/v1/stream-modes") != std::string::npos) {
+            const std::string body =
+              R"(<?xml version="1.0"?><root status_code="200" mic_version="1" mic_enabled="1" mic_driver_ready="1" mic_auto_trigger="1"/>)";
+            const std::string resp =
+              "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            SSL_write(ssl, resp.data(), static_cast<int>(resp.size()));
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            close(cfd);
+            continue;
+          }
+
+          const auto key_pos = req.find("Sec-WebSocket-Key: ");
+          std::string ws_key;
+          if (key_pos != std::string::npos) {
+            const auto line_end = req.find("\r\n", key_pos);
+            ws_key = req.substr(key_pos + 19, line_end - (key_pos + 19));
+          }
+          const std::string accept_key = compute_client_ws_accept(ws_key);
+          const std::string hs =
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+            accept_key + "\r\n\r\n";
+          SSL_write(ssl, hs.data(), static_cast<int>(hs.size()));
+
+          const auto hello_f = make_server_ws_text(R"({"type":"hello","version":1,"driver_ready":true,"auto_trigger":true})");
+          const auto demand_f = make_server_ws_text(R"({"type":"mic_demand","active":true,"hold_hint_ms":10000})");
+          SSL_write(ssl, hello_f.data(), static_cast<int>(hello_f.size()));
+          SSL_write(ssl, demand_f.data(), static_cast<int>(demand_f.size()));
+
+          // Wait briefly for client's mic_state frame, then hold WSS open until client stops.
+          char ws_buf[2048];
+          while (true) {
+            const int n = SSL_read(ssl, ws_buf, sizeof(ws_buf));
+            if (n <= 0) {
+              break;
+            }
+            if (n > 6) {
+              const uint8_t b1 = static_cast<uint8_t>(ws_buf[1]);
+              const size_t plen = b1 & 0x7FU;
+              if ((b1 & 0x80U) != 0 && static_cast<size_t>(n) >= 6 + plen) {
+                std::string decoded(plen, '\0');
+                for (size_t i = 0; i < plen; ++i) {
+                  decoded[i] = static_cast<char>(static_cast<uint8_t>(ws_buf[6 + i]) ^ static_cast<uint8_t>(ws_buf[2 + (i & 3U)]));
+                }
+                if (decoded.find("mic_state") != std::string::npos) {
+                  got_client_mic_state.store(true);
+                }
+              }
+            }
+          }
+          SSL_shutdown(ssl);
+          SSL_free(ssl);
+          close(cfd);
+        }
+      });
+
+      MicForwarder forwarder;
+      MicForwarderConfig cfg;
+      cfg.host_address = "127.0.0.1";
+      cfg.https_port = port;
+      cfg.client_cert_pem = cli_cert;
+      cfg.client_key_pem = cli_key;
+      cfg.server_cert_pem = srv_cert;
+      cfg.initial_mode = MicMode::Auto;
+
+      std::atomic<int> status_updates {0};
+      forwarder.start(
+        std::move(cfg),
+        [](bool) {
+        },
+        [&]() {
+          status_updates.fetch_add(1);
+        }
+      );
+
+      for (int i = 0; i < 60 && !got_client_mic_state.load(); ++i) {
+        SDL_Delay(25);
+      }
+      const auto live_snap = forwarder.status();
+      CHECK(saw_client_cert.load());
+      CHECK(got_client_mic_state.load());
+      CHECK(live_snap.supported);
+      CHECK(live_snap.driver_ready);
+      CHECK(live_snap.auto_trigger);
+      // Audio subsystem is uninitialized in unit tests so SDL recording fails cleanly with UiState::Error & no ducking.
+      CHECK(live_snap.ui_state == MicUiState::Error);
+      CHECK(!live_snap.capturing);
+      CHECK(!live_snap.ducking_active);
+      CHECK(status_updates.load() > 0);
+
+      forwarder.stop();
+      srv_thread.join();
+      close(listen_fd);
+      SSL_CTX_free(ctx);
+    }
+
+    // 7. Security & state hardening: ClientWsParser fragmentation caps, capture-error HUD, and case-sensitive Sec-WebSocket-Accept.
+    {
+      const auto err_now = MicStateMachine::clock_t::now();
+      MicStateMachine err_sm(MicMode::Auto);
+      err_sm.set_host_caps(true, true, true, true);
+      err_sm.set_ws_connected(true);
+      err_sm.on_host_demand(true, 10000, err_now);
+      err_sm.set_capture_error(true);
+      const auto err_snap = err_sm.snapshot(err_now, 0.8f);
+      CHECK(err_snap.ui_state == MicUiState::Error);
+      CHECK(!err_snap.capturing);
+      CHECK(!err_snap.ducking_active);
+      CHECK(err_snap.input_level == 0.0f);
+      err_sm.set_capture_error(false);
+      CHECK(err_sm.snapshot(err_now, 0.5f).ui_state == MicUiState::DemandedActive);
+      CHECK(err_sm.snapshot(err_now, 0.5f).ducking_active);
+
+      ClientWsParser parser;
+      std::vector<ClientWsParser::Message> msgs;
+      // Reserved opcode 0x3 rejected.
+      CHECK(!parser.feed(std::string("\x83\x00", 2), msgs));
+      parser.reset();
+      // Fragmented control frame (!fin ping) rejected.
+      CHECK(!parser.feed(std::string("\x09\x00", 2), msgs));
+      parser.reset();
+      // Oversized control frame (126-byte ping) rejected.
+      std::string big_ping("\x89\x7E\x00\x7E", 4);
+      big_ping.append(126, 'p');
+      CHECK(!parser.feed(big_ping, msgs));
+      parser.reset();
+      // Fragmented continuation total > 65536 rejected.
+      std::string frag1("\x01\x7E", 2);
+      frag1.push_back(static_cast<char>((40000 >> 8) & 0xFF));
+      frag1.push_back(static_cast<char>(40000 & 0xFF));
+      frag1.append(40000, 'a');
+      std::string frag2("\x80\x7E", 2);
+      frag2.push_back(static_cast<char>((25537 >> 8) & 0xFF));
+      frag2.push_back(static_cast<char>(25537 & 0xFF));
+      frag2.append(25537, 'b');
+      CHECK(parser.feed(frag1, msgs));
+      CHECK(msgs.empty());
+      CHECK(!parser.feed(frag2, msgs));
+    }
+
+    // 8. Transient initial probe retry + case-sensitive Sec-WebSocket-Accept + disabled re-probe without deadlock.
+    {
+      auto gen_pem_pair = [](const char *cn, std::string &cert_pem, std::string &key_pem) -> bool {
+        EVP_PKEY *pkey = EVP_RSA_gen(2048);
+        if (!pkey) {
+          return false;
+        }
+        X509 *x509 = X509_new();
+        ASN1_INTEGER_set(X509_get_serialNumber(x509), 2);
+        X509_gmtime_adj(X509_get_notBefore(x509), 0);
+        X509_gmtime_adj(X509_get_notAfter(x509), 31536000L);
+        X509_set_pubkey(x509, pkey);
+        X509_NAME *name = X509_NAME_new();
+        X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>(cn), -1, -1, 0);
+        X509_set_subject_name(x509, name);
+        X509_set_issuer_name(x509, name);
+        X509_NAME_free(name);
+        X509_sign(x509, pkey, EVP_sha256());
+
+        BIO *cbio = BIO_new(BIO_s_mem());
+        PEM_write_bio_X509(cbio, x509);
+        char *cdata = nullptr;
+        const long clen = BIO_get_mem_data(cbio, &cdata);
+        cert_pem.assign(cdata, static_cast<size_t>(clen));
+        BIO_free(cbio);
+
+        BIO *kbio = BIO_new(BIO_s_mem());
+        PEM_write_bio_PrivateKey(kbio, pkey, nullptr, nullptr, 0, nullptr, nullptr);
+        char *kdata = nullptr;
+        const long klen = BIO_get_mem_data(kbio, &kdata);
+        key_pem.assign(kdata, static_cast<size_t>(klen));
+        BIO_free(kbio);
+
+        X509_free(x509);
+        EVP_PKEY_free(pkey);
+        return true;
+      };
+
+      std::string srv_cert, srv_key, cli_cert, cli_key;
+      CHECK(gen_pem_pair("SideLantern Retry Server", srv_cert, srv_key));
+      CHECK(gen_pem_pair("SideLantern Retry Client", cli_cert, cli_key));
+
+      SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+      CHECK(ctx != nullptr);
+      BIO *sc_bio = BIO_new_mem_buf(srv_cert.data(), static_cast<int>(srv_cert.size()));
+      X509 *sx = PEM_read_bio_X509(sc_bio, nullptr, nullptr, nullptr);
+      SSL_CTX_use_certificate(ctx, sx);
+      X509_free(sx);
+      BIO_free(sc_bio);
+      BIO *sk_bio = BIO_new_mem_buf(srv_key.data(), static_cast<int>(srv_key.size()));
+      EVP_PKEY *sp = PEM_read_bio_PrivateKey(sk_bio, nullptr, nullptr, nullptr);
+      SSL_CTX_use_PrivateKey(ctx, sp);
+      EVP_PKEY_free(sp);
+      BIO_free(sk_bio);
+      SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, [](int, X509_STORE_CTX *) {
+        return 1;
+      });
+
+      const int listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+      CHECK(listen_fd >= 0);
+      int yes = 1;
+      setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+      sockaddr_in addr {};
+      addr.sin_family = AF_INET;
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      addr.sin_port = 0;
+      CHECK(bind(listen_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0);
+      CHECK(listen(listen_fd, 4) == 0);
+      socklen_t addr_len = sizeof(addr);
+      CHECK(getsockname(listen_fd, reinterpret_cast<sockaddr *>(&addr), &addr_len) == 0);
+      const int port = ntohs(addr.sin_port);
+
+      std::atomic<bool> saw_bad_case_reject {false};
+      std::atomic<bool> connected_after_retry {false};
+      std::thread srv_thread([&]() {
+        // Conn 0: drop immediately (simulates transient initial probe failure).
+        // Conn 1: /stream-modes succeeds.
+        // Conn 2: WS upgrade with lowercased Sec-WebSocket-Accept (must be rejected!).
+        // Conn 3: WS upgrade with exact Sec-WebSocket-Accept (succeeds).
+        for (int idx = 0; idx < 4; ++idx) {
+          const int cfd = accept(listen_fd, nullptr, nullptr);
+          if (cfd < 0) {
+            break;
+          }
+          if (idx == 0) {
+            close(cfd);
+            continue;
+          }
+          SSL *ssl = SSL_new(ctx);
+          SSL_set_fd(ssl, cfd);
+          if (SSL_accept(ssl) != 1) {
+            SSL_free(ssl);
+            close(cfd);
+            continue;
+          }
+          std::string req;
+          char rbuf[2048];
+          while (req.find("\r\n\r\n") == std::string::npos) {
+            const int n = SSL_read(ssl, rbuf, sizeof(rbuf));
+            if (n <= 0) {
+              break;
+            }
+            req.append(rbuf, static_cast<size_t>(n));
+          }
+          if (req.find("GET /sidelantern/v1/stream-modes") != std::string::npos) {
+            const std::string body =
+              R"(<?xml version="1.0"?><root status_code="200" mic_version="1" mic_enabled="1" mic_driver_ready="1" mic_auto_trigger="1"/>)";
+            const std::string resp =
+              "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            SSL_write(ssl, resp.data(), static_cast<int>(resp.size()));
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            close(cfd);
+            continue;
+          }
+          const auto key_pos = req.find("Sec-WebSocket-Key: ");
+          std::string ws_key;
+          if (key_pos != std::string::npos) {
+            const auto line_end = req.find("\r\n", key_pos);
+            ws_key = req.substr(key_pos + 19, line_end - (key_pos + 19));
+          }
+          std::string accept_key = compute_client_ws_accept(ws_key);
+          if (idx == 2) {
+            for (char &ch : accept_key) {
+              ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            }
+            saw_bad_case_reject.store(true);
+          } else {
+            connected_after_retry.store(true);
+          }
+          const std::string hs =
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " +
+            accept_key + "\r\n\r\n";
+          SSL_write(ssl, hs.data(), static_cast<int>(hs.size()));
+          if (idx == 3) {
+            const std::string hello = "\x81\x10{\"type\":\"hello\"}";
+            SSL_write(ssl, hello.data(), static_cast<int>(hello.size()));
+            char tmp[256];
+            SSL_read(ssl, tmp, sizeof(tmp));
+          }
+          SSL_shutdown(ssl);
+          SSL_free(ssl);
+          close(cfd);
+        }
+      });
+
+      MicForwarder forwarder;
+      MicForwarderConfig cfg;
+      cfg.host_address = "127.0.0.1";
+      cfg.https_port = port;
+      cfg.client_cert_pem = cli_cert;
+      cfg.client_key_pem = cli_key;
+      cfg.server_cert_pem = srv_cert;
+      forwarder.start(std::move(cfg), {}, {});
+
+      for (int i = 0; i < 120 && !connected_after_retry.load(); ++i) {
+        SDL_Delay(25);
+      }
+      CHECK(saw_bad_case_reject.load());
+      CHECK(connected_after_retry.load());
+      forwarder.stop();
+      srv_thread.join();
+      close(listen_fd);
+      SSL_CTX_free(ctx);
     }
 #endif
   }
@@ -1396,6 +2000,7 @@ int main() {
   test_video_decoder_recovery();
   test_stats_overlay();
   test_macos_key_capture_logic();
+  test_mic_forwarding_and_ducking();
 
   if (g_failures == 0) {
     std::cout << "All sidelantern-player unit tests passed.\n";

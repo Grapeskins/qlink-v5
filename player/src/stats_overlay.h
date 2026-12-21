@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include "mic_forwarder.h"
+
 #include <cstdint>
 #include <SDL3/SDL.h>
 #include <string>
@@ -64,5 +66,16 @@ namespace sidelantern::player {
    * @param metrics Current performance metrics snapshot.
    */
   void render_stats_overlay(SDL_Renderer *renderer, int output_w, int output_h, const OverlayMetrics &metrics);
+
+  /**
+   * @brief Render the compact top-right microphone status pill when the host supports `/sidelantern/v1/mic`.
+   *
+   * @param renderer Active SDL3 renderer.
+   * @param output_w Current renderer output width in pixels.
+   * @param output_h Current renderer output height in pixels.
+   * @param status Current microphone forwarder snapshot.
+   * @return Rendered pill bounds in renderer output coordinates (empty rect when hidden).
+   */
+  SDL_FRect render_mic_hud_pill(SDL_Renderer *renderer, int output_w, int output_h, const MicStatusSnapshot &status);
 
 }  // namespace sidelantern::player

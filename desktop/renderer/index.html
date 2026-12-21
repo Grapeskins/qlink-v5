@@ -512,12 +512,34 @@
                     </div>
                     <label class="switch-label"><input type="checkbox" id="clipboard-sync" name="clipboardSync" checked><span data-i18n="enabled">启用</span></label>
                   </div>
+                  <div class="setting-row">
+                    <div>
+                      <div class="setting-title"><label for="mic-forwarding" data-i18n="micForwarding">麦克风转发</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="micForwardingTip">?</span></div>
+                      <p data-i18n="micForwardingHelp">串流时允许已连接客户端将麦克风音频转发到本机。</p>
+                    </div>
+                    <label class="switch-label"><input type="checkbox" id="mic-forwarding" name="micForwarding" checked><span data-i18n="enabled">启用</span></label>
+                  </div>
                   <div class="form-actions settings-section-actions">
                     <button type="submit" class="button primary" id="save-settings" disabled data-i18n="saveAndApply">保存并应用</button>
                     <p id="stream-feedback" class="muted" role="status" data-i18n="startServiceForSettings">启动服务后可读取和修改主机编码设置。</p>
                   </div>
                 </fieldset>
               </form>
+            </section>
+            <section class="card host-settings-section" id="host-virtual-mic-card" aria-labelledby="virtual-mic-title" hidden>
+              <div class="setting-row" id="virtual-mic-row">
+                <div>
+                  <div class="setting-title">
+                    <span class="setting-label" id="virtual-mic-title" data-i18n="virtualMicTitle">SideLantern 虚拟麦克风</span>
+                    <span class="badge" id="virtual-mic-badge" data-i18n="virtualMicNotInstalled">未安装</span>
+                  </div>
+                  <p id="virtual-mic-help" data-i18n="virtualMicHelp">macOS 虚拟输入驱动用于将客户端人声注入本机应用（如 Orca、微信、会议软件）。本机应用首次使用仍需在“系统设置 → 隐私与安全性 → 麦克风”中授权。</p>
+                  <p id="virtual-mic-feedback" class="inline-message" role="status" hidden></p>
+                </div>
+                <div class="inline-controls">
+                  <button type="button" class="button small" id="virtual-mic-action" data-i18n="virtualMicInstall">安装虚拟麦克风</button>
+                </div>
+              </div>
             </section>
           </div>
         </section>
@@ -600,6 +622,14 @@
               <div class="setting-row">
                 <div><div class="setting-title"><label for="client-clipboard-sync" data-i18n="clientClipboardSync">双向剪贴板同步</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientClipboardSyncTip">?</span></div><p data-i18n="clientClipboardSyncHelp">串流时在本机与远端主机之间自动同步复制的文本（支持串流中实时开关）。</p></div>
                 <label class="switch-label"><input type="checkbox" id="client-clipboard-sync" name="clipboardSync" checked><span data-i18n="enabled">启用</span></label>
+              </div>
+              <div class="setting-row">
+                <div><div class="setting-title"><label for="client-mic-mode" data-i18n="clientMicMode">麦克风转发</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientMicModeTip">?</span></div><p data-i18n="clientMicModeHelp">选择本机向 SideLantern 主机转发麦克风音频的触发方式（串流中可按 Ctrl+Alt+Shift+M 快捷静音/切换）。</p></div>
+                <select id="client-mic-mode" name="micMode">
+                  <option value="auto" data-i18n="clientMicModeAuto">按主机需求自动开启</option>
+                  <option value="manual" data-i18n="clientMicModeManual">手动开关</option>
+                  <option value="off" data-i18n="clientMicModeOff">关闭</option>
+                </select>
               </div>
               <div class="setting-row">
                 <div><div class="setting-title"><label for="client-mouse-mode" data-i18n="clientMouseMode">鼠标模式</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientMouseModeTip">?</span></div><p data-i18n="clientMouseModeHelp">相对模式适合游戏与全屏操作，绝对模式贴合桌面指针。</p></div>

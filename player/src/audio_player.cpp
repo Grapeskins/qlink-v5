@@ -4,6 +4,8 @@
  */
 #include "audio_player.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 
 namespace sidelantern::player {
@@ -12,6 +14,8 @@ namespace sidelantern::player {
 
     constexpr uint32_t kMaxAudioQueueMs = 80;
     constexpr int kMaxOpusFrameSamples = 5760;  // 120 ms at 48 kHz
+    constexpr float kDuckGain = 0.17782794f;  // -15 dB linear multiplier
+    constexpr float kDuckRampSeconds = 0.020f;  // 20 ms smooth ramp
 
   }  // namespace
 
@@ -44,7 +48,9 @@ namespace sidelantern::player {
     }
 
     channels_ = opus_config->channelCount;
+    sample_rate_ = opus_config->sampleRate;
     samples_per_frame_ = opus_config->samplesPerFrame > 0 ? opus_config->samplesPerFrame : 240;
+    current_gain_ = duck_active_.load(std::memory_order_acquire) ? kDuckGain : 1.0f;
     pcm_buffer_.resize(static_cast<size_t>(kMaxOpusFrameSamples) * static_cast<size_t>(channels_));
 
     SDL_AudioSpec spec {SDL_AUDIO_S16, channels_, opus_config->sampleRate};
@@ -93,8 +99,41 @@ namespace sidelantern::player {
       SDL_ClearAudioStream(stream_);
     }
 
+    const bool duck = duck_active_.load(std::memory_order_acquire);
+    if (duck || current_gain_ < 0.9999f) {
+      for (int i = 0; i < decoded_samples; ++i) {
+        current_gain_ = step_ducking_gain(current_gain_, duck, sample_rate_);
+        const size_t base = static_cast<size_t>(i) * static_cast<size_t>(channels_);
+        for (int ch = 0; ch < channels_; ++ch) {
+          const float scaled = static_cast<float>(pcm_buffer_[base + static_cast<size_t>(ch)]) * current_gain_;
+          pcm_buffer_[base + static_cast<size_t>(ch)] = static_cast<int16_t>(std::clamp(std::lround(scaled), -32768L, 32767L));
+        }
+      }
+    }
+
     const int byte_count = decoded_samples * channels_ * static_cast<int>(sizeof(int16_t));
     SDL_PutAudioStreamData(stream_, pcm_buffer_.data(), byte_count);
+  }
+
+  void AudioPlayer::set_ducking(bool duck_active) {
+    duck_active_.store(duck_active, std::memory_order_release);
+  }
+
+  bool AudioPlayer::is_ducking() const {
+    return duck_active_.load(std::memory_order_acquire);
+  }
+
+  float AudioPlayer::step_ducking_gain(float current_gain, bool duck_active, int sample_rate) {
+    const float target = duck_active ? kDuckGain : 1.0f;
+    const int rate = sample_rate > 0 ? sample_rate : 48000;
+    const float step = (1.0f - kDuckGain) / (static_cast<float>(rate) * kDuckRampSeconds);
+    if (current_gain > target) {
+      return std::max(target, current_gain - step);
+    }
+    if (current_gain < target) {
+      return std::min(target, current_gain + step);
+    }
+    return target;
   }
 
   void AudioPlayer::cleanup() {

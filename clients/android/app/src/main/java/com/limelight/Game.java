@@ -41,6 +41,9 @@ import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.nvstream.input.KeyboardPacket;
 import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.nvstream.mic.MicForwarder;
+import com.limelight.nvstream.mic.MicProtocol.MicMode;
+import com.limelight.nvstream.mic.MicStateMachine;
 import com.limelight.preferences.AppLanguageManager;
 import com.limelight.preferences.GlPreferences;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -51,6 +54,7 @@ import com.limelight.ui.GameGestures;
 import com.limelight.ui.ImeProxyView;
 import com.limelight.ui.KeyboardInputModePrefs;
 import com.limelight.ui.KeyboardShortcutBar;
+import com.limelight.ui.MicStatusBadgeView;
 import com.limelight.ui.SideLanternTheme;
 import com.limelight.ui.StreamSettingsButton;
 import com.limelight.ui.StreamSidebarOverlay;
@@ -65,6 +69,7 @@ import com.limelight.utils.SpinnerDialog;
 import com.limelight.utils.StreamOrientationHelper;
 import com.limelight.utils.UiHelper;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
 import android.app.Activity;
@@ -266,6 +271,11 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             startClipboardSyncManagerWithBaseline();
         }
     };
+
+    private static final int REQUEST_RECORD_AUDIO_PERMISSION = 1001;
+    private MicForwarder micForwarder;
+    private MicStatusBadgeView micStatusBadge;
+    private boolean isForegroundResumed = false;
 
     // Two-tier background continuity & serialized auto-resume state
     private final StreamBackgroundStateMachine backgroundStateMachine = new StreamBackgroundStateMachine();
@@ -705,6 +715,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
                 performanceOverlayView.setVisibility(View.GONE);
                 notificationOverlayView.setVisibility(View.GONE);
+                if (micStatusBadge != null) {
+                    micStatusBadge.setOverlaysHidden(true);
+                }
 
                 // Disable sensors while in PiP mode
                 controllerHandler.disableSensors();
@@ -731,6 +744,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 }
 
                 notificationOverlayView.setVisibility(requestedNotificationOverlayVisibility);
+                if (micStatusBadge != null) {
+                    micStatusBadge.setOverlaysHidden(false);
+                }
 
                 // Enable sensors again after exiting PiP
                 controllerHandler.enableSensors();
@@ -1328,11 +1344,16 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             composeInputBar.clearDraft();
         }
         stopClipboardSync();
+        stopMicForwarding();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        isForegroundResumed = true;
+        if (micForwarder != null) {
+            micForwarder.setForegroundActive(true);
+        }
         if (backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.ACTIVE) {
             startDirectUpgradeObservationIfNeeded();
             if (clipboardSyncManager != null) {
@@ -1343,6 +1364,10 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     @Override
     protected void onPause() {
+        isForegroundResumed = false;
+        if (micForwarder != null) {
+            micForwarder.setForegroundActive(false);
+        }
         clearSwallowedBackOrMenuKey();
         stopDirectUpgradeObservation(false);
         if (clipboardSyncManager != null) {
@@ -1369,6 +1394,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 || backgroundStateMachine.getState() == StreamBackgroundStateMachine.State.EXITING;
 
         if (realExit) {
+            stopMicForwarding();
             mainHandler.removeCallbacks(graceTimeoutRunnable);
             endOverlayBackgroundGrace(false);
             backgroundStateMachine.onUserExit();
@@ -1471,6 +1497,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         captureLocalClipboardBaselineHash();
         if (clipboardSyncManager != null) {
             clipboardSyncManager.pause();
+        }
+        if (micForwarder != null) {
+            micForwarder.setForegroundActive(false);
         }
 
         pendingGraceMediaResume = false;
@@ -2992,6 +3021,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             manualVideoController = null;
         }
         stopClipboardSync();
+        stopMicForwarding();
         if (connecting || connected) {
             connecting = connected = false;
             updatePipAutoEnter();
@@ -3300,6 +3330,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 // Start live manual-video controller when host supports it
                 startManualVideoController();
                 startClipboardSync();
+                startMicForwarding();
                 startDirectUpgradeObservationIfNeeded();
 
                 hideSystemUi(1000);
@@ -3880,6 +3911,21 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         }
         rootOverlayContainer.addView(settingsButton);
 
+        micStatusBadge = new MicStatusBadgeView(this);
+        if (!isTelevision) {
+            micStatusBadge.setOnClickListener(v -> {
+                if (micForwarder != null) {
+                    micForwarder.toggleMuteOrManual();
+                }
+            });
+        }
+        FrameLayout.LayoutParams micBadgeLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        micBadgeLp.topMargin = SideLanternTheme.dp(this, 12);
+        rootOverlayContainer.addView(micStatusBadge, micBadgeLp);
+
         // Right-edge sidebar overlay
         sidebarOverlay = new StreamSidebarOverlay(this, shortcutStore);
         sidebarOverlay.setHostPlatform(hostPlatform);
@@ -3984,6 +4030,24 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             @Override
             public void onStatisticsOverlayChanged(boolean enabled) {
                 applyStatisticsOverlay(enabled);
+            }
+
+            @Override
+            public void onMicModeSelected(MicMode mode) {
+                if (prefConfig != null) {
+                    prefConfig.micForwardingMode = mode;
+                }
+                PreferenceConfiguration.saveMicForwardingMode(Game.this, mode);
+                if (micForwarder != null) {
+                    micForwarder.setMode(mode);
+                }
+            }
+
+            @Override
+            public void onMicToggleMuteOrManual() {
+                if (micForwarder != null) {
+                    micForwarder.toggleMuteOrManual();
+                }
             }
 
             @Override
@@ -4319,6 +4383,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
 
     private void bringSideLanternOverlaysToFront() {
         // Keep SideLantern overlays above virtual controller
+        if (micStatusBadge != null) micStatusBadge.bringToFront();
         if (gamepadLayoutEditorOverlay != null) gamepadLayoutEditorOverlay.bringToFront();
         if (keyboardDockContainer != null) keyboardDockContainer.bringToFront();
         if (settingsButton != null) settingsButton.bringToFront();
@@ -4710,6 +4775,100 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         if (clipboardSyncManager != null) {
             clipboardSyncManager.stop();
             clipboardSyncManager = null;
+        }
+    }
+
+    private void startMicForwarding() {
+        stopMicForwarding();
+        if (conn == null || hostServerCert == null || hostAddress == null || prefConfig == null) {
+            return;
+        }
+
+        final int effectiveHttpsPort = conn.getHttpsPort();
+        final NvHTTP micHttp;
+        try {
+            micHttp = new NvHTTP(
+                    this,
+                    new ComputerDetails.AddressTuple(hostAddress, hostPort),
+                    effectiveHttpsPort,
+                    hostUniqueId,
+                    hostServerCert,
+                    PlatformBinding.getCryptoProvider(this));
+            if (isRemoteRoute) {
+                micHttp.setUseRemoteTimeouts(true);
+            }
+        } catch (java.io.IOException e) {
+            LimeLog.warning("Failed to initialize mic HTTP client: " + e.getMessage());
+            return;
+        }
+
+        MicMode initialMode = prefConfig.micForwardingMode != null
+                ? prefConfig.micForwardingMode
+                : MicMode.AUTO;
+
+        MicForwarder.PermissionRequester permissionRequester = new MicForwarder.PermissionRequester() {
+            @Override
+            public boolean hasRecordAudioPermission() {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                    return true;
+                }
+                return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            }
+
+            @Override
+            public void requestRecordAudioPermission() {
+                mainHandler.post(() -> {
+                    if (isFinishing() || isDestroyed() || micForwarder == null) {
+                        return;
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_RECORD_AUDIO_PERMISSION);
+                    } else if (micForwarder != null) {
+                        micForwarder.onPermissionResult(true);
+                    }
+                });
+            }
+        };
+
+        final MicForwarder[] createdRef = new MicForwarder[1];
+        MicForwarder created = MicForwarder.createAndroid(micHttp, initialMode, permissionRequester, snapshot ->
+                mainHandler.post(() -> {
+                    if (micForwarder != createdRef[0] || isFinishing() || isDestroyed()) {
+                        return;
+                    }
+                    if (micStatusBadge != null) {
+                        micStatusBadge.update(snapshot);
+                    }
+                    if (sidebarOverlay != null) {
+                        sidebarOverlay.updateMicState(snapshot);
+                    }
+                }));
+        createdRef[0] = created;
+        micForwarder = created;
+        created.start(isForegroundResumed);
+    }
+
+    private void stopMicForwarding() {
+        if (micForwarder != null) {
+            micForwarder.stop();
+            micForwarder = null;
+        }
+        if (micStatusBadge != null) {
+            micStatusBadge.update(null);
+        }
+        if (sidebarOverlay != null) {
+            sidebarOverlay.updateMicState(null);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_RECORD_AUDIO_PERMISSION && micForwarder != null) {
+            boolean granted = grantResults != null
+                    && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            micForwarder.onPermissionResult(granted);
         }
     }
 
@@ -5486,6 +5645,9 @@ public class Game extends Activity implements SurfaceHolder.Callback,
                 clipboardSyncManager.onWindowFocusGained();
             }
         }
+        if (micForwarder != null) {
+            micForwarder.setForegroundActive(isForegroundResumed);
+        }
         startDirectUpgradeObservationIfNeeded();
         hideSystemUi(300);
         LimeLog.info("Resumed live stream from Tier 1 background grace with zero reload");
@@ -5562,6 +5724,7 @@ public class Game extends Activity implements SurfaceHolder.Callback,
             manualVideoController = null;
         }
         stopClipboardSync();
+        stopMicForwarding();
         connecting = false;
         connected = false;
         updatePipAutoEnter();

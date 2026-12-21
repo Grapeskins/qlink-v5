@@ -25,6 +25,10 @@ NSString *StreamModeFailureMessage(NSString *reason) {
     BOOL _manualVideoSupported;
     BOOL _clipboardSupported;
     BOOL _clipboardEnabled;
+    NSInteger _micVersion;
+    BOOL _micEnabled;
+    BOOL _micDriverReady;
+    BOOL _micAutoTrigger;
 }
 
 - (void)parseData {
@@ -36,6 +40,10 @@ NSString *StreamModeFailureMessage(NSString *reason) {
     _manualVideoSupported = NO;
     _clipboardSupported = NO;
     _clipboardEnabled = NO;
+    _micVersion = 0;
+    _micEnabled = NO;
+    _micDriverReady = NO;
+    _micAutoTrigger = NO;
     self.statusCode = 0;
     self.statusMessage = NSLocalizedStringFromTable(@"target.error.discovery", @"StreamTarget", nil);
     NSXMLParser *parser = [[NSXMLParser alloc] initWithData:self.data ?: [NSData data]];
@@ -57,6 +65,14 @@ NSString *StreamModeFailureMessage(NSString *reason) {
         _manualVideoSupported = [attributes[@"manual_video_version"] isEqualToString:@"1"];
         _clipboardSupported = [attributes[@"clipboard_version"] isEqualToString:@"1"];
         _clipboardEnabled = [attributes[@"clipboard_enabled"] isEqualToString:@"1"];
+        NSString *micVersionStr = attributes[@"mic_version"];
+        if (micVersionStr.length > 0) {
+            NSInteger parsedMicVersion = [micVersionStr integerValue];
+            _micVersion = parsedMicVersion > 0 ? parsedMicVersion : 0;
+        }
+        _micEnabled = [attributes[@"mic_enabled"] isEqualToString:@"1"];
+        _micDriverReady = [attributes[@"mic_driver_ready"] isEqualToString:@"1"];
+        _micAutoTrigger = [attributes[@"mic_auto_trigger"] isEqualToString:@"1"];
         if (attributes[@"status_message"].length > 0) {
             self.statusMessage = attributes[@"status_message"];
         }
@@ -94,6 +110,18 @@ NSString *StreamModeFailureMessage(NSString *reason) {
 - (BOOL)supportsClipboard { return self.supportsDisplayModes && _clipboardSupported; }
 
 - (BOOL)clipboardEnabled { return self.supportsClipboard && _clipboardEnabled; }
+
+- (BOOL)supportsMicForwarding {
+    return _validDocument && _successStatus && self.statusCode == 200 && _micVersion > 0;
+}
+
+- (NSInteger)micVersion { return self.supportsMicForwarding ? _micVersion : 0; }
+
+- (BOOL)micEnabled { return self.supportsMicForwarding && _micEnabled; }
+
+- (BOOL)micDriverReady { return self.supportsMicForwarding && _micDriverReady; }
+
+- (BOOL)micAutoTrigger { return self.supportsMicForwarding && _micAutoTrigger; }
 
 static NSInteger StreamModeDimension(NSString *text) {
     if (text.length == 0 || text.length > 10) {

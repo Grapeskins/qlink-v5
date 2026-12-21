@@ -44,6 +44,7 @@
 #include "src/entry_handler.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
+#include "src/platform/macos/virtual_mic_host.h"
 #include "src/thread_safe.h"
 
 using namespace std::literals;
@@ -394,6 +395,7 @@ namespace platf {
   }
 
   std::unique_ptr<deinit_t> init() {
+    platf::macos::virtual_mic::recover_default_input_device();
     if (!screen_recording_granted()) {
       BOOST_LOG(error) << "No screen capture permission!"sv;
       BOOST_LOG(error) << "Please activate Sunshine in System Settings -> Privacy & Security -> Screen & System Audio Recording"sv;

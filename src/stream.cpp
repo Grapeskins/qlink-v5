@@ -27,6 +27,7 @@
 #include "input.h"
 #include "logging.h"
 #include "manual_video_settings.h"
+#include "mic_relay.h"
 #include "network.h"
 #include "nvenc/nvenc_config.h"
 #include "platform/common.h"
@@ -2574,6 +2575,7 @@ namespace stream {
           display_device::revert_configuration();
         }
 
+        mic_relay::global_service()->on_stream_stopped();
         platf::streaming_will_stop();
       }
 
@@ -2619,6 +2621,7 @@ namespace stream {
       // If this is the first session, invoke the platform callbacks
       if (++running_sessions == 1) {
         platf::streaming_will_start();
+        mic_relay::global_service()->on_stream_started();
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
         system_tray::update_tray_playing(proc::proc.get_last_run_app_name());
 #endif

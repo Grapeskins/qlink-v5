@@ -38,6 +38,7 @@
     _container.keyboardVisible = self.keyboardVisible;
     _container.bottomSheetMode = self.bottomSheetMode;
     _container.clipboardSyncEnabled = self.clipboardSyncEnabled;
+    _container.micStatusSnapshot = self.micStatusSnapshot;
     __weak typeof(self) weakSelf = self;
     _container.settingsChanged = ^{ if (weakSelf.settingsChanged) weakSelf.settingsChanged(); };
     _container.dismissHandler = ^{ [weakSelf close]; };
@@ -59,6 +60,15 @@
     };
     _container.sendClipboardTextHandler = ^(NSString *text, void (^completion)(NSString *statusMessage, BOOL isError)) {
         if (weakSelf.sendClipboardTextHandler) weakSelf.sendClipboardTextHandler(text, completion);
+    };
+    _container.micModeChangedHandler = ^(SLMicMode mode) {
+        if (weakSelf.micModeChangedHandler) weakSelf.micModeChangedHandler(mode);
+    };
+    _container.micToggleMuteOrManualHandler = ^{
+        if (weakSelf.micToggleMuteOrManualHandler) weakSelf.micToggleMuteOrManualHandler();
+    };
+    _container.micKeepBluetoothA2DPChangedHandler = ^(BOOL keepA2DP) {
+        if (weakSelf.micKeepBluetoothA2DPChangedHandler) weakSelf.micKeepBluetoothA2DPChangedHandler(keepA2DP);
     };
     [_parent addChildViewController:_container];
     _container.view.frame = _parent.view.bounds;
@@ -141,6 +151,16 @@
 - (void)updateClipboardSyncEnabled:(BOOL)enabled statusMessage:(NSString *)message isError:(BOOL)isError {
     _clipboardSyncEnabled = enabled;
     [_container updateClipboardSyncEnabled:enabled statusMessage:message isError:isError];
+}
+
+- (void)setMicStatusSnapshot:(SLMicStatusSnapshot *)micStatusSnapshot {
+    _micStatusSnapshot = [micStatusSnapshot copy];
+    _container.micStatusSnapshot = _micStatusSnapshot;
+}
+
+- (void)updateMicStatusSnapshot:(SLMicStatusSnapshot *)snapshot {
+    _micStatusSnapshot = [snapshot copy];
+    [_container updateMicStatusSnapshot:snapshot];
 }
 
 - (void)updateManualVideoSettings:(ManualVideoSettings *)settings available:(BOOL)available updating:(BOOL)updating message:(NSString *)message {

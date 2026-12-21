@@ -52,6 +52,9 @@
 - (NSURLSession *)newFileTransferSession;
 - (NSURL *)clipboardBaseURL;
 - (NSURLSession *)newClipboardSession;
+- (NSURL *)micWebSocketURL;
+- (SecIdentityRef)getClientCertificate;
+- (NSArray *)getCertificate:(SecIdentityRef)identity;
 - (NSURLRequest *)newClipboardGetRequestSince:(uint64_t)sinceRevision metaOnly:(BOOL)metaOnly;
 - (NSURLRequest *)newClipboardPutRequestWithText:(NSString *)text
                                 validationResult:(SLClipboardPayloadValidationResult *)validationOut;

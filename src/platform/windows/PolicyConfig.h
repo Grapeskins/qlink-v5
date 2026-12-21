@@ -60,7 +60,7 @@ public:
    *
    * @return HRESULT or platform status returned by the wrapped API.
    */
-  virtual HRESULT GetMixFormat(
+  virtual HRESULT STDMETHODCALLTYPE GetMixFormat(
     PCWSTR,
     WAVEFORMATEX **
   );

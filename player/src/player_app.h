@@ -8,6 +8,7 @@
 #include "input_map.h"
 #include "ipc.h"
 #include "macos_key_capture_logic.h"
+#include "mic_forwarder.h"
 #include "video_decoder.h"
 
 #if defined(__APPLE__)
@@ -299,6 +300,9 @@ namespace sidelantern::player {
     StartCommand active_start_;  ///< Active session parameters (kept alive for `SERVER_INFORMATION`).
     VideoDecoder video_decoder_;  ///< FFmpeg video decoder.
     AudioPlayer audio_player_;  ///< Opus + SDL3 audio player.
+    MicForwarder mic_forwarder_;  ///< mTLS WSS microphone forwarding client.
+    SDL_FRect mic_hud_rect_ {};  ///< Last rendered mic pill rect in renderer output coordinates.
+    std::atomic<bool> mic_hud_dirty_ {false};  ///< True when mic HUD state changed and needs redraw.
 
     SDL_Window *window_ = nullptr;  ///< Main SDL3 presentation window.
     SDL_Renderer *renderer_ = nullptr;  ///< Accelerated/vsync SDL3 renderer.

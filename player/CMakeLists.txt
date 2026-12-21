@@ -181,6 +181,7 @@ add_library(sidelantern_player_core STATIC
     src/stats_overlay.cpp
     src/video_decoder.cpp
     src/audio_player.cpp
+    src/mic_forwarder.cpp
     src/player_app.cpp
 )
 
@@ -203,6 +204,7 @@ target_link_libraries(sidelantern_player_core
         ${PLAYER_OPUS_TARGET}
         ${PLAYER_SDL3_TARGET}
         ${PLAYER_JSON_TARGET}
+        OpenSSL::SSL
         OpenSSL::Crypto
         Threads::Threads
 )
@@ -217,6 +219,10 @@ if(APPLE)
         "-framework CoreServices"
     )
 elseif(WIN32)
+    target_compile_definitions(sidelantern_player_core PUBLIC
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+    )
     target_link_libraries(sidelantern_player_core PUBLIC
         ws2_32
         winmm

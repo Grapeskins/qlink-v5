@@ -428,3 +428,45 @@ test('player controller preserves structured formatted error when process immedi
   assert.equal(controller.getState().error, '播放器异常退出（SIGSEGV）。');
 });
 
+test('player controller forwards mic mTLS fields and live setMicMode IPC command', async () => {
+  let spawnedProc = null;
+  const controller = createPlayerController({
+    binaryPath: '/opt/sidelantern/sidelantern-player',
+    existsSync: () => true,
+    spawn(_bin, args) {
+      spawnedProc = new FakePlayerProcess(args);
+      return spawnedProc;
+    }
+  });
+
+  await controller.start({
+    hostId: 'host-mic',
+    hostName: 'MacHost',
+    hostAddress: '127.0.0.1',
+    httpsPort: 47984,
+    rtspSessionUrl: 'rtsp://127.0.0.1:48010',
+    riKeyHex: '0123456789ABCDEF0123456789ABCDEF',
+    hostHeader: '100.64.0.5:47984',
+    clientCertPem: 'CLIENT_CERT',
+    clientKeyPem: 'CLIENT_KEY',
+    serverCertPem: 'SERVER_CERT',
+    micMode: 'manual'
+  });
+
+  const startCmd = spawnedProc.commands[0];
+  assert.equal(startCmd.hostHeader, '100.64.0.5:47984');
+  assert.equal(startCmd.clientCertPem, 'CLIENT_CERT');
+  assert.equal(startCmd.clientKeyPem, 'CLIENT_KEY');
+  assert.equal(startCmd.serverCertPem, 'SERVER_CERT');
+  assert.equal(startCmd.micMode, 'manual');
+
+  await controller.setMicMode('off');
+  const modeCmd = spawnedProc.commands[1];
+  assert.deepEqual(modeCmd, { type: 'set_mic_mode', mode: 'off' });
+
+  const stopPromise = controller.stop();
+  await new Promise(r => setImmediate(r));
+  spawnedProc.emit('exit', 0, null);
+  await stopPromise;
+});
+

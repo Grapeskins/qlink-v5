@@ -222,6 +222,8 @@ namespace sidelantern::player {
         return LocalHotkey::ToggleFullscreen;
       case SDL_SCANCODE_S:
         return LocalHotkey::ToggleStatsOverlay;
+      case SDL_SCANCODE_M:
+        return LocalHotkey::ToggleMic;
       default:
         return LocalHotkey::None;
     }

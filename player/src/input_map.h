@@ -27,6 +27,7 @@ namespace sidelantern::player {
     ToggleGrab,  ///< `Ctrl+Alt+Shift+Z`: toggle mouse/keyboard grab.
     ToggleFullscreen,  ///< `Ctrl+Alt+Shift+F`: toggle fullscreen window mode.
     ToggleStatsOverlay,  ///< `Ctrl+Alt+Shift+S`: toggle on-screen performance overlay HUD.
+    ToggleMic,  ///< `Ctrl+Alt+Shift+M`: toggle microphone mute or manual capture.
   };
 
   /**

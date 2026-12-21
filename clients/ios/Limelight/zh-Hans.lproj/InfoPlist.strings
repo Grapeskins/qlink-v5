@@ -1,0 +1,2 @@
+/* Localized versions of Info.plist keys */
+"NSMicrophoneUsageDescription" = "SideLantern 需要访问麦克风，以便在串流时将您的语音转发到主机电脑。";

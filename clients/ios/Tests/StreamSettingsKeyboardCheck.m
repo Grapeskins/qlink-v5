@@ -108,6 +108,16 @@ static UIViewController *FindControllerOfClass(UIViewController *root, Class tar
     return nil;
 }
 
+static UIView *FindViewByAccessibilityIdentifier(UIView *root, NSString *identifier) {
+    if (root == nil) return nil;
+    if ([root.accessibilityIdentifier isEqualToString:identifier]) return root;
+    for (UIView *child in root.subviews) {
+        UIView *found = FindViewByAccessibilityIdentifier(child, identifier);
+        if (found != nil) return found;
+    }
+    return nil;
+}
+
 static BOOL ViewHasKeyboardLayoutGuide(UIView *view) {
     for (UILayoutGuide *guide in view.layoutGuides) {
         if ([guide isKindOfClass:UIKeyboardLayoutGuide.class]) {
@@ -275,6 +285,82 @@ static void RunChecks(void) {
         ForceFullLayout(testWindow, container.view);
         Require(fabs(panel.frame.origin.x - 424.0) < 1.0 && fabs(panel.frame.size.height - 390.0) < 1.0,
                 [NSString stringWithFormat:@"Expected landscape sidebar (424,0,420,390), got %@", NSStringFromCGRect(panel.frame)]);
+
+        // Verify the in-stream mic A2DP switch and detail fit within card padding without squeezing/clipping.
+        UIView *micCard = FindViewByAccessibilityIdentifier(container.view, @"setting-mic-card");
+        UIView *clipboardCard = FindViewByAccessibilityIdentifier(container.view, @"setting-clipboard-card");
+        UIView *a2dpSwitch = FindViewByAccessibilityIdentifier(micCard, @"setting-mic-keep-a2dp");
+        UIView *a2dpDetail = FindViewByAccessibilityIdentifier(micCard, @"setting-mic-keep-a2dp-detail");
+        UIView *clipboardSwitch = FindViewByAccessibilityIdentifier(clipboardCard, @"setting-clipboard-sync");
+        Require(micCard != nil && clipboardCard != nil, @"Test3: missing mic or clipboard card");
+        Require(a2dpSwitch != nil && a2dpDetail != nil && clipboardSwitch != nil, @"Test3: missing mic A2DP or clipboard switch");
+        CGRect a2dpSwitchInCard = [a2dpSwitch convertRect:a2dpSwitch.bounds toView:micCard];
+        CGRect a2dpDetailInCard = [a2dpDetail convertRect:a2dpDetail.bounds toView:micCard];
+        CGRect clipboardSwitchInCard = [clipboardSwitch convertRect:clipboardSwitch.bounds toView:clipboardCard];
+        CGRect a2dpSwitchAlign = [a2dpSwitch alignmentRectForFrame:a2dpSwitchInCard];
+        CGRect clipboardSwitchAlign = [clipboardSwitch alignmentRectForFrame:clipboardSwitchInCard];
+        Require(a2dpSwitchInCard.size.width >= 48.0,
+                [NSString stringWithFormat:@"Test3: mic A2DP switch compressed horizontally: %.1f", a2dpSwitchInCard.size.width]);
+        Require(CGRectGetMaxX(a2dpSwitchAlign) <= CGRectGetWidth(micCard.bounds) - 13.5 &&
+                CGRectGetMaxX(a2dpSwitchInCard) <= CGRectGetWidth(micCard.bounds) - 10.0,
+                [NSString stringWithFormat:@"Test3: mic A2DP switch overflowed card edge (frameMaxX=%.1f, alignMaxX=%.1f, cardWidth=%.1f)",
+                 CGRectGetMaxX(a2dpSwitchInCard), CGRectGetMaxX(a2dpSwitchAlign), CGRectGetWidth(micCard.bounds)]);
+        Require(a2dpDetailInCard.size.height > 0 && CGRectGetMaxX(a2dpDetailInCard) <= CGRectGetWidth(micCard.bounds) - 13.5,
+                [NSString stringWithFormat:@"Test3: mic A2DP detail overflowed or collapsed (%@ in %.1f)",
+                 NSStringFromCGRect(a2dpDetailInCard), CGRectGetWidth(micCard.bounds)]);
+        Require(fabs(CGRectGetMaxX(a2dpSwitchAlign) - CGRectGetMaxX(clipboardSwitchAlign)) < 1.0 &&
+                fabs(CGRectGetMaxX(a2dpSwitchInCard) - CGRectGetMaxX(clipboardSwitchInCard)) < 1.0,
+                [NSString stringWithFormat:@"Test3: mic A2DP switch right edge (%.1f) misaligned with clipboard switch (%.1f)",
+                 CGRectGetMaxX(a2dpSwitchInCard), CGRectGetMaxX(clipboardSwitchInCard)]);
+
+        // Verify portrait -> landscape rotation keeps the right Tab Rail width (76pt) and label widths (>= 56pt, no 6pt 1-char collapse)
+        // even with iPhone landscape horizontal safe area insets (59pt).
+        container.additionalSafeAreaInsets = UIEdgeInsetsMake(0, 59, 21, 59);
+        testWindow.frame = CGRectMake(0, 0, 852, 393);
+        rootHost.view.frame = testWindow.bounds;
+        parentVC.view.frame = rootHost.view.bounds;
+        overlayParent.view.frame = rootHost.view.bounds;
+        [sidebar layoutInFrame:CGRectMake(432, 0, 420, 393)];
+        ForceFullLayout(testWindow, container.view);
+        Require(fabs(menu.view.frame.size.width - 76.0) < 0.5,
+                [NSString stringWithFormat:@"Test3: expected Tab Rail width 76 after portrait->landscape rotation, got %.1f",
+                 menu.view.frame.size.width]);
+        NSArray<UIButton *> *railButtons = [menu valueForKey:@"_buttons"];
+        Require(railButtons.count == 4, @"Test3: expected 4 Tab Rail buttons");
+        for (UIButton *railButton in railButtons) {
+            UILabel *tabLabel = [railButton viewWithTag:102];
+            Require(railButton.frame.size.width >= 60.0 && tabLabel != nil && tabLabel.frame.size.width >= 56.0,
+                    [NSString stringWithFormat:@"Test3: Tab Rail label collapsed after portrait->landscape rotation (btn=%@, lbl=%@)",
+                     NSStringFromCGRect(railButton.frame), NSStringFromCGRect(tabLabel.frame)]);
+        }
+        // Rotate back landscape -> portrait and verify horizontal bottom tabs restore cleanly, then restore 844x390 landscape for keyboard tests.
+        container.additionalSafeAreaInsets = UIEdgeInsetsZero;
+        testWindow.frame = CGRectMake(0, 0, 393, 852);
+        rootHost.view.frame = testWindow.bounds;
+        parentVC.view.frame = rootHost.view.bounds;
+        overlayParent.view.frame = rootHost.view.bounds;
+        sidebar.bottomSheetMode = YES;
+        [sidebar layoutInFrame:CGRectMake(0, 278, 393, 574)];
+        ForceFullLayout(testWindow, container.view);
+        for (UIButton *railButton in railButtons) {
+            UILabel *tabLabel = [railButton viewWithTag:102];
+            Require(railButton.frame.size.width >= 70.0 && fabs(railButton.frame.size.height - 44.0) < 1.0 && tabLabel.frame.size.width >= 65.0,
+                    [NSString stringWithFormat:@"Test3: horizontal bottom tab broken after landscape->portrait rotation (btn=%@, lbl=%@)",
+                     NSStringFromCGRect(railButton.frame), NSStringFromCGRect(tabLabel.frame)]);
+        }
+        testWindow.frame = CGRectMake(0, 0, 844, 390);
+        rootHost.view.frame = testWindow.bounds;
+        parentVC.view.frame = rootHost.view.bounds;
+        overlayParent.view.frame = rootHost.view.bounds;
+        sidebar.bottomSheetMode = NO;
+        [sidebar layoutInFrame:landscapeSidebarFrame];
+        ForceFullLayout(testWindow, container.view);
+        for (UIButton *railButton in railButtons) {
+            UILabel *tabLabel = [railButton viewWithTag:102];
+            Require(railButton.frame.size.width >= 60.0 && tabLabel.frame.size.width >= 56.0,
+                    [NSString stringWithFormat:@"Test3: Tab Rail label collapsed on second portrait->landscape rotation (btn=%@, lbl=%@)",
+                     NSStringFromCGRect(railButton.frame), NSStringFromCGRect(tabLabel.frame)]);
+        }
 
         CGRect landscapeKb = CGRectMake(0, 210, 844, 180);
         PostKeyboardNotification(UIKeyboardWillChangeFrameNotification, landscapeKb);

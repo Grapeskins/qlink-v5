@@ -458,6 +458,87 @@ public class NvHTTP {
     }
 
     /**
+     * Creates a fail-closed TrustManager that accepts ONLY the exact pinned host certificate.
+     */
+    public static X509TrustManager createFailClosedPinnedTrustManager(final X509Certificate pinnedServerCert) {
+        return new X509TrustManager() {
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] certs, String authType) {
+                throw new IllegalStateException("Should never be called");
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] certs, String authType) throws CertificateException {
+                if (pinnedServerCert == null || certs == null || certs.length == 0 || !pinnedServerCert.equals(certs[0])) {
+                    throw new CertificateException("Pinned server certificate mismatch");
+                }
+            }
+        };
+    }
+
+    /**
+     * Creates a fail-closed HostnameVerifier that accepts any host (including 127.0.0.1 overlay
+     * loopbacks) ONLY when the peer presents the exact pinned host certificate.
+     */
+    public static HostnameVerifier createFailClosedPinnedHostnameVerifier(final X509Certificate pinnedServerCert) {
+        return (hostname, session) -> {
+            if (pinnedServerCert == null || session == null) {
+                return false;
+            }
+            try {
+                Certificate[] certificates = session.getPeerCertificates();
+                return certificates != null && certificates.length >= 1 && pinnedServerCert.equals(certificates[0]);
+            } catch (SSLPeerUnverifiedException e) {
+                return false;
+            }
+        };
+    }
+
+    /**
+     * Creates an OkHttpClient for WSS /sidelantern/v1/mic with Proxy.NO_PROXY, client mTLS
+     * credentials, and fail-closed server certificate pinning.
+     */
+    public OkHttpClient createPinnedMicWebSocketClient() throws IOException {
+        if (serverCert == null || cryptoProvider == null
+                || cryptoProvider.getClientCertificate() == null
+                || cryptoProvider.getClientPrivateKey() == null
+                || keyManager == null) {
+            throw new IOException("Refusing mic WSS connection without pinned server cert and client mTLS credentials");
+        }
+        X509TrustManager pinnedTrustManager = createFailClosedPinnedTrustManager(serverCert);
+        HostnameVerifier pinnedHostnameVerifier = createFailClosedPinnedHostnameVerifier(serverCert);
+        int timeoutSeconds = getSideLanternTimeoutSeconds(useRemoteTimeouts);
+        try {
+            SSLContext sc = SSLContext.getInstance("TLS");
+            sc.init(new KeyManager[] { keyManager }, new TrustManager[] { pinnedTrustManager }, new SecureRandom());
+            return new OkHttpClient.Builder()
+                    .connectionPool(new ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+                    .proxy(Proxy.NO_PROXY)
+                    .fastFallback(false)
+                    .sslSocketFactory(sc.getSocketFactory(), pinnedTrustManager)
+                    .hostnameVerifier(pinnedHostnameVerifier)
+                    .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
+                    .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)
+                    .readTimeout(0, TimeUnit.MILLISECONDS)
+                    .pingInterval(15, TimeUnit.SECONDS)
+                    .build();
+        } catch (NoSuchAlgorithmException | KeyManagementException e) {
+            throw new IOException("Failed to initialize pinned mTLS SSLContext", e);
+        }
+    }
+
+    public HttpUrl getMicWebSocketUrl() throws IOException {
+        return getHttpsUrl(true).newBuilder()
+                .addPathSegments("sidelantern/v1/mic")
+                .build();
+    }
+
+    /**
      * Creates an OkHttpClient configured with this host's pinned server certificate
      * and client mutual-TLS certificate for SideLantern HTTPS API endpoints.
      */

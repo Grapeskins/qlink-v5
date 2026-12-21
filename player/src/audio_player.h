@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <Limelight.h>
 #include <mutex>
@@ -49,6 +50,30 @@ namespace sidelantern::player {
     void decode_and_play(const char *sample_data, int sample_length);
 
     /**
+     * @brief Enable or disable smooth -15 dB playback ducking while client microphone capture is active.
+     *
+     * @param duck_active True to duck playback volume; false to smoothly restore full gain.
+     */
+    void set_ducking(bool duck_active);
+
+    /**
+     * @brief Return whether playback audio ducking is currently requested.
+     *
+     * @return True when ducking is active.
+     */
+    [[nodiscard]] bool is_ducking() const;
+
+    /**
+     * @brief Compute one step of smooth ducking gain update (exposed for deterministic unit tests).
+     *
+     * @param current_gain Current linear gain in `[0.1778, 1.0]`.
+     * @param duck_active Target ducking state.
+     * @param sample_rate Playback sample rate in Hz.
+     * @return Updated linear gain for the next sample.
+     */
+    static float step_ducking_gain(float current_gain, bool duck_active, int sample_rate);
+
+    /**
      * @brief Stop playback, destroy the SDL3 audio stream, and destroy the Opus decoder.
      */
     void cleanup();
@@ -65,6 +90,9 @@ namespace sidelantern::player {
     int channels_ = 2;  ///< Output channel count.
     int samples_per_frame_ = 240;  ///< Expected decoded samples per channel per packet.
     uint32_t max_queued_bytes_ = 0;  ///< Upper latency bound (~80 ms of PCM) before queue reset.
+    int sample_rate_ = 48000;  ///< Active playback sample rate in Hz.
+    std::atomic<bool> duck_active_ {false};  ///< True while mic capture requests playback ducking.
+    float current_gain_ = 1.0f;  ///< Smoothed linear playback gain applied before queuing PCM.
     std::vector<int16_t> pcm_buffer_;  ///< Reusable interleaved S16 PCM decode buffer.
   };
 

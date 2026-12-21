@@ -557,6 +557,20 @@ if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then
   relocate_target "$PLAYER_BIN_DEST" "@loader_path/Frameworks" "$PLAYER_FRAMEWORKS_DIR" "$PLAYER_BIN"
 fi
 
+DRIVER_SRC=""
+if [[ -d "$ENGINE_APP/Contents/Resources/drivers/SideLanternMic.driver" ]]; then
+  DRIVER_SRC="$ENGINE_APP/Contents/Resources/drivers/SideLanternMic.driver"
+elif [[ -d "$REPO_DIR/cmake-build-sidelantern/SideLanternMic.driver" ]]; then
+  DRIVER_SRC="$REPO_DIR/cmake-build-sidelantern/SideLanternMic.driver"
+fi
+DRIVER_DEST="$APP_BUNDLE/Contents/Resources/drivers/SideLanternMic.driver"
+if [[ -n "$DRIVER_SRC" ]]; then
+  echo "Staging SideLanternMic.driver..."
+  require_arm64 "$DRIVER_SRC/Contents/MacOS/SideLanternMic"
+  mkdir -p "$APP_BUNDLE/Contents/Resources/drivers"
+  ditto "$DRIVER_SRC" "$DRIVER_DEST"
+fi
+
 strip_stale_rpaths() {
   local target="$1"
   local bundle_root="$2"
@@ -755,6 +769,10 @@ if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then
   verify_bundle_macho "player" "$PLAYER_DEST" "$PLAYER_DEST" "${player_relocated_list[@]}"
   verify_relocated_list+=("${player_relocated_list[@]}")
 fi
+if [[ -f "$DRIVER_DEST/Contents/MacOS/SideLanternMic" ]]; then
+  strip_stale_rpaths "$DRIVER_DEST/Contents/MacOS/SideLanternMic" "$DRIVER_DEST" "$DRIVER_DEST/Contents/MacOS"
+  verify_bundle_macho "virtual-mic-driver" "$DRIVER_DEST" "$DRIVER_DEST/Contents/MacOS" "$DRIVER_DEST/Contents/MacOS/SideLanternMic"
+fi
 
 version_gt() {
   local lhs="$1"
@@ -804,6 +822,9 @@ for helper_name in \
 done
 if [[ -f "$APP_BUNDLE/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework" ]]; then
   minos_check_list+=("$APP_BUNDLE/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework")
+fi
+if [[ -f "$DRIVER_DEST/Contents/MacOS/SideLanternMic" ]]; then
+  minos_check_list+=("$DRIVER_DEST/Contents/MacOS/SideLanternMic")
 fi
 
 for binary in "${minos_check_list[@]}"; do
@@ -954,6 +975,10 @@ if [[ "$INCLUDE_PLAYER" -eq 1 ]]; then
     codesign_item "$dylib"
   done
   codesign_item "$PLAYER_BIN_DEST" "$SCRIPT_DIR/entitlements-engine.plist"
+fi
+
+if [[ -d "$DRIVER_DEST" ]]; then
+  codesign_item "$DRIVER_DEST"
 fi
 
 if [[ -d "$APP_BUNDLE/Contents/Frameworks" ]]; then

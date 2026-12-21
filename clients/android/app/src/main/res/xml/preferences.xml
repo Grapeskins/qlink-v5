@@ -81,6 +81,13 @@
             android:title="@string/title_checkbox_enable_audiofx"
             android:summary="@string/summary_checkbox_enable_audiofx"
             android:defaultValue="false" />
+        <ListPreference
+            android:key="list_mic_forwarding_mode"
+            android:title="@string/sl_settings_mic_mode_title"
+            android:summary="@string/sl_settings_mic_mode_summary"
+            android:entries="@array/mic_forwarding_mode_names"
+            android:entryValues="@array/mic_forwarding_mode_values"
+            android:defaultValue="auto" />
     </PreferenceCategory>
 
     <!-- 3. Input & Touch -->

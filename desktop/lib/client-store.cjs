@@ -20,6 +20,7 @@ const VALID_CODECS = ['auto', 'h264', 'hevc', 'av1'];
 const VALID_DISPLAY_MODES = ['primary', 'secondary', 'extend'];
 const VALID_MOUSE_MODES = ['relative', 'absolute'];
 const VALID_WINDOW_MODES = ['windowed', 'fullscreen'];
+const VALID_MIC_MODES = ['auto', 'manual', 'off'];
 const VALID_ROUTES = ['lan', 'tailscale', 'remote', 'manual'];
 
 function isOverlayRoute(route) {
@@ -209,6 +210,7 @@ const DEFAULT_STREAM_SETTINGS = Object.freeze({
   displayMode: 'primary',
   captureSystemKeys: false,
   clipboardSync: true,
+  micMode: 'auto',
   showStatsOverlay: false,
   mouseMode: 'relative',
   windowMode: 'windowed',
@@ -275,6 +277,10 @@ function validateStreamSettings(input, base = DEFAULT_STREAM_SETTINGS) {
   if (!VALID_WINDOW_MODES.includes(merged.windowMode)) {
     throw new Error(`无效的窗口模式：${merged.windowMode}`);
   }
+  const micMode = merged.micMode === undefined ? DEFAULT_STREAM_SETTINGS.micMode : merged.micMode;
+  if (!VALID_MIC_MODES.includes(micMode)) {
+    throw new Error(`无效的麦克风模式：${micMode}`);
+  }
   return {
     resolution,
     fps,
@@ -285,6 +291,7 @@ function validateStreamSettings(input, base = DEFAULT_STREAM_SETTINGS) {
     displayMode: merged.displayMode,
     captureSystemKeys: Boolean(merged.captureSystemKeys),
     clipboardSync: merged.clipboardSync === undefined ? DEFAULT_STREAM_SETTINGS.clipboardSync : Boolean(merged.clipboardSync),
+    micMode,
     showStatsOverlay: Boolean(merged.showStatsOverlay),
     mouseMode: merged.mouseMode,
     windowMode: merged.windowMode,

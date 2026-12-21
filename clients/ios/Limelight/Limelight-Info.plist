@@ -58,6 +58,8 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>SideLantern uses the local network to connect to your PC for streaming.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SideLantern uses the microphone to forward your voice to the host PC during streaming.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

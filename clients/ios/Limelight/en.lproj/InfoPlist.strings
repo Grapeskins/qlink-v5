@@ -1,2 +1,3 @@
 /* Localized versions of Info.plist keys */
+"NSMicrophoneUsageDescription" = "SideLantern uses the microphone to forward your voice to the host PC during streaming.";
 

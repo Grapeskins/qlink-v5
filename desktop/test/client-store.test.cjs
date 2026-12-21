@@ -526,3 +526,19 @@ test('removeHost removes target and all legacy same-uniqueId duplicates and clea
   assert.equal(afterRemove.hosts[0].id, 'other-host');
   assert.equal(afterRemove.recentHostId, null);
 });
+
+test('validateStreamSettings handles micMode defaults, valid modes, and rejects invalid values', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sidelantern-mic-mode-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = createClientStore({ dataDirectory: dir });
+  const initial = await store.load();
+  assert.equal(initial.streamSettings.micMode, 'auto');
+
+  const updated = await store.updateStreamSettings({ micMode: 'manual' });
+  assert.equal(updated.streamSettings.micMode, 'manual');
+
+  const disabled = await store.updateStreamSettings({ micMode: 'off' });
+  assert.equal(disabled.streamSettings.micMode, 'off');
+
+  await assert.rejects(store.updateStreamSettings({ micMode: 'always_on' }), /无效的麦克风模式/);
+});

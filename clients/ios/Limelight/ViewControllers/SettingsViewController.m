@@ -59,6 +59,12 @@
     NSString *_clipboardStatusMessage;
     BOOL _clipboardStatusIsError;
     NSUInteger _clipboardFeedbackGeneration;
+    UISegmentedControl *_micModeSelector;
+    UISwitch *_keepBluetoothA2DPSwitch;
+    UIButton *_micToggleButton;
+    UILabel *_micBadgeLabel;
+    UILabel *_micStatusLabel;
+    UIView *_micCardView;
 }
 
 @dynamic overrideUserInterfaceStyle;
@@ -108,6 +114,35 @@ static UIColor *SettingsPineAccentColor(void) {
         }
         return [UIColor colorWithRed:32.0 / 255.0 green:98.0 / 255.0 blue:71.0 / 255.0 alpha:1.0];
     }];
+}
+
+/**
+ * @brief Build a horizontal settings header row pairing a wrappable label with a fixed-width UISwitch.
+ */
+static UIStackView *CreateSettingsSwitchHeader(UILabel *label, UISwitch *toggle) {
+    label.numberOfLines = 0;
+    [label setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [label setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [toggle setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [toggle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[label, toggle]];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 12;
+    return row;
+}
+
+/**
+ * @brief Build a secondary footnote label beneath a settings row.
+ */
+static UILabel *CreateSettingsDetailLabel(NSString *text) {
+    UILabel *detail = [[UILabel alloc] init];
+    detail.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    detail.adjustsFontForContentSizeCategory = YES;
+    detail.numberOfLines = 0;
+    detail.textColor = UIColor.secondaryLabelColor;
+    detail.text = text;
+    return detail;
 }
 
 -(int)getSliderValueForBitrate:(NSInteger)bitrate {
@@ -655,10 +690,12 @@ static UIColor *SettingsPineAccentColor(void) {
         pendingLabel = nil;
     }
     if (!self.streaming) {
+        [self appendPreStreamMicRows];
         [self appendPreStreamClipboardRow];
     }
     [self refreshVisibleSettingRows];
     if (self.streaming) {
+        [stack addArrangedSubview:[self buildInStreamMicCard]];
         [stack addArrangedSubview:[self buildInStreamClipboardCard]];
     }
     _originalSettingsY = nil;
@@ -719,7 +756,9 @@ static UIColor *SettingsPineAccentColor(void) {
             if (control == self.resolutionSelector || control == self.framerateSelector ||
                 control == self.bitrateSlider || control == _remoteBitrateSlider || control == self.codecSelector || control == self.hdrSelector) {
                 [buckets[0] addObject:row];
-            } else if (control == self.audioOnPCSelector) {
+            } else if (control == self.audioOnPCSelector ||
+                       control == _micModeSelector ||
+                       control == _keepBluetoothA2DPSwitch) {
                 [buckets[1] addObject:row];
             } else if (control == self.touchModeSelector || control == self.onscreenControlSelector ||
                        control == self.multiControllerSelector || control == self.swapABXYButtonsSelector) {
@@ -959,12 +998,333 @@ static UIColor *SettingsPineAccentColor(void) {
     }
 }
 
+- (void)appendPreStreamMicRows {
+    NSString *modeTitle = NSLocalizedStringFromTable(@"mic.mode.title", @"StreamTarget", nil);
+    UILabel *modeLabel = [[UILabel alloc] init];
+    modeLabel.text = modeTitle;
+    modeLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    modeLabel.adjustsFontForContentSizeCategory = YES;
+    modeLabel.numberOfLines = 0;
+    modeLabel.textColor = UIColor.labelColor;
+
+    _micModeSelector = [[UISegmentedControl alloc] initWithItems:@[
+        NSLocalizedStringFromTable(@"mic.mode.auto", @"StreamTarget", nil),
+        NSLocalizedStringFromTable(@"mic.mode.manual", @"StreamTarget", nil),
+        NSLocalizedStringFromTable(@"mic.mode.off", @"StreamTarget", nil),
+    ]];
+    _micModeSelector.selectedSegmentIndex = (NSInteger)SLMicLoadModePreference(nil);
+    [_micModeSelector addTarget:self action:@selector(micModeSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+
+    SettingsChoiceView *modeChoice = [[SettingsChoiceView alloc] initWithControl:_micModeSelector
+                                                                           label:modeTitle
+                                                                      identifier:@"setting-mic-mode"];
+    modeChoice.translatesAutoresizingMaskIntoConstraints = NO;
+    [modeChoice addTarget:self action:@selector(refreshSettingsChoices) forControlEvents:UIControlEventValueChanged];
+    [_settingsChoices addObject:modeChoice];
+
+    UILabel *modeEffect = [[UILabel alloc] init];
+    modeEffect.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    modeEffect.adjustsFontForContentSizeCategory = YES;
+    modeEffect.numberOfLines = 0;
+    modeEffect.textColor = UIColor.systemGreenColor;
+    modeEffect.text = NSLocalizedStringFromTable(@"settings.effect.live_available", @"StreamTarget", nil);
+    modeEffect.accessibilityIdentifier = @"setting-mic-mode-effect";
+
+    UIStackView *modeRow = [[UIStackView alloc] initWithArrangedSubviews:@[modeLabel, modeChoice, modeEffect]];
+    modeRow.axis = UILayoutConstraintAxisVertical;
+    modeRow.spacing = 10;
+    [_allSettingRows addObject:modeRow];
+    [_rowControls setObject:_micModeSelector forKey:modeRow];
+
+    UILabel *a2dpLabel = [[UILabel alloc] init];
+    a2dpLabel.text = NSLocalizedStringFromTable(@"mic.keep_a2dp.title", @"StreamTarget", nil);
+    a2dpLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    a2dpLabel.adjustsFontForContentSizeCategory = YES;
+    a2dpLabel.textColor = UIColor.labelColor;
+
+    _keepBluetoothA2DPSwitch = [[UISwitch alloc] init];
+    _keepBluetoothA2DPSwitch.onTintColor = SettingsPineAccentColor();
+    _keepBluetoothA2DPSwitch.on = SLMicLoadKeepBluetoothA2DPPreference(nil);
+    _keepBluetoothA2DPSwitch.accessibilityIdentifier = @"setting-mic-keep-a2dp";
+    _keepBluetoothA2DPSwitch.accessibilityLabel = a2dpLabel.text;
+    [_keepBluetoothA2DPSwitch addTarget:self action:@selector(micKeepBluetoothA2DPSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+
+    UIStackView *a2dpHeader = CreateSettingsSwitchHeader(a2dpLabel, _keepBluetoothA2DPSwitch);
+    UILabel *a2dpDetail = CreateSettingsDetailLabel(NSLocalizedStringFromTable(@"mic.keep_a2dp.detail", @"StreamTarget", nil));
+
+    UIStackView *a2dpRow = [[UIStackView alloc] initWithArrangedSubviews:@[a2dpHeader, a2dpDetail]];
+    a2dpRow.axis = UILayoutConstraintAxisVertical;
+    a2dpRow.spacing = 8;
+    [_allSettingRows addObject:a2dpRow];
+    [_rowControls setObject:_keepBluetoothA2DPSwitch forKey:a2dpRow];
+}
+
+- (UIView *)buildInStreamMicCard {
+    UIView *card = [[UIView alloc] init];
+    card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+    card.layer.cornerRadius = 14;
+    card.clipsToBounds = YES;
+    card.accessibilityIdentifier = @"setting-mic-card";
+    _micCardView = card;
+
+    UILabel *titleLabel = [[UILabel alloc] init];
+    titleLabel.text = NSLocalizedStringFromTable(@"mic.title", @"StreamTarget", nil);
+    titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    titleLabel.adjustsFontForContentSizeCategory = YES;
+    titleLabel.numberOfLines = 0;
+    titleLabel.textColor = UIColor.labelColor;
+    [titleLabel setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [titleLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    _micBadgeLabel = [[UILabel alloc] init];
+    _micBadgeLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+    _micBadgeLabel.adjustsFontForContentSizeCategory = YES;
+    _micBadgeLabel.textAlignment = NSTextAlignmentCenter;
+    _micBadgeLabel.layer.cornerRadius = 8;
+    _micBadgeLabel.clipsToBounds = YES;
+    _micBadgeLabel.accessibilityIdentifier = @"setting-mic-badge";
+    [_micBadgeLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [_micBadgeLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, _micBadgeLabel]];
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentCenter;
+    header.spacing = 10;
+
+    _micModeSelector = [[UISegmentedControl alloc] initWithItems:@[
+        NSLocalizedStringFromTable(@"mic.mode.auto", @"StreamTarget", nil),
+        NSLocalizedStringFromTable(@"mic.mode.manual", @"StreamTarget", nil),
+        NSLocalizedStringFromTable(@"mic.mode.off", @"StreamTarget", nil),
+    ]];
+    _micModeSelector.selectedSegmentIndex = (NSInteger)SLMicLoadModePreference(nil);
+    [_micModeSelector addTarget:self action:@selector(micModeSegmentChanged:) forControlEvents:UIControlEventValueChanged];
+
+    SettingsChoiceView *modeChoice = [[SettingsChoiceView alloc] initWithControl:_micModeSelector
+                                                                           label:NSLocalizedStringFromTable(@"mic.mode.title", @"StreamTarget", nil)
+                                                                      identifier:@"setting-mic-mode"];
+    modeChoice.translatesAutoresizingMaskIntoConstraints = NO;
+    [modeChoice addTarget:self action:@selector(refreshSettingsChoices) forControlEvents:UIControlEventValueChanged];
+    [_settingsChoices addObject:modeChoice];
+
+    _micToggleButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *btnConfig = [UIButtonConfiguration tintedButtonConfiguration];
+    btnConfig.title = NSLocalizedStringFromTable(@"mic.action.mute", @"StreamTarget", nil);
+    btnConfig.image = [UIImage systemImageNamed:@"mic.fill"];
+    btnConfig.imagePadding = 6;
+    btnConfig.contentInsets = NSDirectionalEdgeInsetsMake(10, 12, 10, 12);
+    UIColor *pineAccent = SettingsPineAccentColor();
+    btnConfig.baseForegroundColor = pineAccent;
+    btnConfig.baseBackgroundColor = pineAccent;
+    btnConfig.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *attributes) {
+        NSMutableDictionary *updated = [attributes mutableCopy];
+        updated[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        return updated;
+    };
+    _micToggleButton.configuration = btnConfig;
+    _micToggleButton.accessibilityIdentifier = @"setting-mic-toggle";
+    [_micToggleButton.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    [_micToggleButton addTarget:self action:@selector(micToggleButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+    UILabel *a2dpLabel = [[UILabel alloc] init];
+    a2dpLabel.text = NSLocalizedStringFromTable(@"mic.keep_a2dp.title", @"StreamTarget", nil);
+    a2dpLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    a2dpLabel.adjustsFontForContentSizeCategory = YES;
+    a2dpLabel.textColor = UIColor.labelColor;
+
+    _keepBluetoothA2DPSwitch = [[UISwitch alloc] init];
+    _keepBluetoothA2DPSwitch.onTintColor = pineAccent;
+    _keepBluetoothA2DPSwitch.on = SLMicLoadKeepBluetoothA2DPPreference(nil);
+    _keepBluetoothA2DPSwitch.accessibilityIdentifier = @"setting-mic-keep-a2dp";
+    _keepBluetoothA2DPSwitch.accessibilityLabel = a2dpLabel.text;
+    [_keepBluetoothA2DPSwitch addTarget:self action:@selector(micKeepBluetoothA2DPSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+
+    UIStackView *a2dpHeader = CreateSettingsSwitchHeader(a2dpLabel, _keepBluetoothA2DPSwitch);
+    UILabel *a2dpDetail = CreateSettingsDetailLabel(NSLocalizedStringFromTable(@"mic.keep_a2dp.detail", @"StreamTarget", nil));
+    a2dpDetail.accessibilityIdentifier = @"setting-mic-keep-a2dp-detail";
+
+    UIStackView *a2dpRow = [[UIStackView alloc] initWithArrangedSubviews:@[a2dpHeader, a2dpDetail]];
+    a2dpRow.axis = UILayoutConstraintAxisVertical;
+    a2dpRow.spacing = 4;
+
+    _micStatusLabel = [[UILabel alloc] init];
+    _micStatusLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    _micStatusLabel.adjustsFontForContentSizeCategory = YES;
+    _micStatusLabel.numberOfLines = 0;
+    _micStatusLabel.textColor = UIColor.secondaryLabelColor;
+    _micStatusLabel.accessibilityIdentifier = @"setting-mic-status";
+
+    UIStackView *cardStack = [[UIStackView alloc] initWithArrangedSubviews:@[header, modeChoice, _micToggleButton, a2dpRow, _micStatusLabel]];
+    cardStack.translatesAutoresizingMaskIntoConstraints = NO;
+    cardStack.axis = UILayoutConstraintAxisVertical;
+    cardStack.spacing = 12;
+    [card addSubview:cardStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [cardStack.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+        [cardStack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
+        [cardStack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [cardStack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+    ]];
+
+    [self applyMicStatusSnapshotToViews];
+    return card;
+}
+
+- (void)micModeSegmentChanged:(UISegmentedControl *)sender {
+    SLMicMode mode = SLMicModeAuto;
+    if (sender.selectedSegmentIndex == 1) {
+        mode = SLMicModeManual;
+    } else if (sender.selectedSegmentIndex == 2) {
+        mode = SLMicModeOff;
+    }
+    SLMicSaveModePreference(mode, nil);
+    if (self.micModeChangedHandler != nil) {
+        self.micModeChangedHandler(mode);
+    }
+}
+
+- (void)micKeepBluetoothA2DPSwitchChanged:(UISwitch *)sender {
+    SLMicSaveKeepBluetoothA2DPPreference(sender.isOn, nil);
+    if (self.micKeepBluetoothA2DPChangedHandler != nil) {
+        self.micKeepBluetoothA2DPChangedHandler(sender.isOn);
+    }
+}
+
+- (void)micToggleButtonTapped:(UIButton *)sender {
+    (void)sender;
+    if (self.micToggleMuteOrManualHandler != nil) {
+        self.micToggleMuteOrManualHandler();
+    }
+}
+
+- (void)setMicStatusSnapshot:(SLMicStatusSnapshot *)micStatusSnapshot {
+    _micStatusSnapshot = [micStatusSnapshot copy];
+    if (self.isViewLoaded && self.streaming) {
+        [self applyMicStatusSnapshotToViews];
+    }
+}
+
+- (void)updateMicStatusSnapshot:(SLMicStatusSnapshot *)snapshot {
+    self.micStatusSnapshot = snapshot;
+}
+
+- (void)applyMicStatusSnapshotToViews {
+    if (_micCardView == nil) {
+        return;
+    }
+    SLMicStatusSnapshot *snap = _micStatusSnapshot;
+    SLMicMode activeMode = snap ? snap.mode : SLMicLoadModePreference(nil);
+    if (_micModeSelector.selectedSegmentIndex != (NSInteger)activeMode) {
+        _micModeSelector.selectedSegmentIndex = (NSInteger)activeMode;
+        [self refreshSettingsChoices];
+    }
+    BOOL keepA2DP = SLMicLoadKeepBluetoothA2DPPreference(nil);
+    if (_keepBluetoothA2DPSwitch != nil && _keepBluetoothA2DPSwitch.isOn != keepA2DP) {
+        [_keepBluetoothA2DPSwitch setOn:keepA2DP animated:NO];
+    }
+
+    NSString *badgeText = NSLocalizedStringFromTable(@"mic.hud.standby", @"StreamTarget", nil);
+    UIColor *badgeColor = UIColor.secondaryLabelColor;
+    NSString *statusText = NSLocalizedStringFromTable(activeMode == SLMicModeManual ? @"mic.status.standby_manual" : @"mic.status.standby_auto", @"StreamTarget", nil);
+    UIColor *statusColor = UIColor.secondaryLabelColor;
+
+    NSString *buttonTitle = NSLocalizedStringFromTable(@"mic.action.mute", @"StreamTarget", nil);
+    NSString *buttonSymbol = @"mic.slash";
+    UIColor *buttonTint = SettingsPineAccentColor();
+    BOOL buttonEnabled = YES;
+
+    if (snap == nil || !snap.supported) {
+        badgeText = NSLocalizedStringFromTable(@"mic.mode.off", @"StreamTarget", nil);
+        statusText = NSLocalizedStringFromTable(@"mic.status.unavailable", @"StreamTarget", nil);
+        buttonEnabled = NO;
+    } else if (!snap.hostEnabled) {
+        badgeText = NSLocalizedStringFromTable(@"mic.mode.off", @"StreamTarget", nil);
+        statusText = NSLocalizedStringFromTable(@"mic.status.host_disabled", @"StreamTarget", nil);
+        buttonEnabled = NO;
+    } else if (snap.mode == SLMicModeOff) {
+        badgeText = NSLocalizedStringFromTable(@"mic.mode.off", @"StreamTarget", nil);
+        statusText = NSLocalizedStringFromTable(@"mic.status.off", @"StreamTarget", nil);
+        buttonTitle = NSLocalizedStringFromTable(@"mic.action.enable_manual", @"StreamTarget", nil);
+        buttonSymbol = @"mic.fill";
+    } else if (snap.uiState == SLMicUiStateDriverMissing) {
+        badgeText = NSLocalizedStringFromTable(@"mic.hud.driver_missing", @"StreamTarget", nil);
+        badgeColor = UIColor.systemOrangeColor;
+        statusText = NSLocalizedStringFromTable(@"mic.status.driver_missing", @"StreamTarget", nil);
+        statusColor = UIColor.systemOrangeColor;
+        buttonEnabled = NO;
+    } else if (snap.uiState == SLMicUiStateError) {
+        badgeText = NSLocalizedStringFromTable(@"mic.hud.error", @"StreamTarget", nil);
+        badgeColor = UIColor.systemRedColor;
+        statusText = NSLocalizedStringFromTable(
+            snap.errorReason == SLMicErrorReasonPermissionDenied ? @"mic.status.permission_denied" : @"mic.status.capture_failed",
+            @"StreamTarget",
+            nil);
+        statusColor = UIColor.systemRedColor;
+        buttonTitle = NSLocalizedStringFromTable(
+            snap.mode == SLMicModeManual ? @"mic.action.start" : @"mic.action.unmute",
+            @"StreamTarget",
+            nil);
+        buttonSymbol = @"mic.fill";
+    } else if (snap.uiState == SLMicUiStateMuted) {
+        badgeText = NSLocalizedStringFromTable(@"mic.hud.muted", @"StreamTarget", nil);
+        badgeColor = UIColor.systemOrangeColor;
+        statusText = NSLocalizedStringFromTable(@"mic.status.muted", @"StreamTarget", nil);
+        statusColor = UIColor.systemOrangeColor;
+        buttonTitle = NSLocalizedStringFromTable(@"mic.action.unmute", @"StreamTarget", nil);
+        buttonSymbol = @"mic.fill";
+        buttonTint = UIColor.systemOrangeColor;
+    } else if (snap.capturing) {
+        badgeText = NSLocalizedStringFromTable(@"mic.hud.live", @"StreamTarget", nil);
+        badgeColor = UIColor.systemGreenColor;
+        statusText = NSLocalizedStringFromTable(
+            snap.uiState == SLMicUiStateManualActive ? @"mic.status.live_manual" : @"mic.status.live_auto",
+            @"StreamTarget",
+            nil);
+        statusColor = SettingsPineAccentColor();
+        buttonTitle = NSLocalizedStringFromTable(
+            snap.mode == SLMicModeManual ? @"mic.action.stop" : @"mic.action.mute",
+            @"StreamTarget",
+            nil);
+        buttonSymbol = snap.mode == SLMicModeManual ? @"stop.circle.fill" : @"mic.slash.fill";
+        buttonTint = UIColor.systemRedColor;
+    } else {
+        badgeText = NSLocalizedStringFromTable(@"mic.hud.standby", @"StreamTarget", nil);
+        if (snap.mode == SLMicModeManual) {
+            buttonTitle = NSLocalizedStringFromTable(@"mic.action.start", @"StreamTarget", nil);
+            buttonSymbol = @"mic.fill";
+        } else {
+            buttonTitle = NSLocalizedStringFromTable(snap.muted ? @"mic.action.unmute" : @"mic.action.mute", @"StreamTarget", nil);
+            buttonSymbol = snap.muted ? @"mic.fill" : @"mic.slash";
+            if (snap.muted) {
+                badgeText = NSLocalizedStringFromTable(@"mic.hud.muted", @"StreamTarget", nil);
+                badgeColor = UIColor.systemOrangeColor;
+                statusText = NSLocalizedStringFromTable(@"mic.status.muted", @"StreamTarget", nil);
+                statusColor = UIColor.systemOrangeColor;
+                buttonTint = UIColor.systemOrangeColor;
+            }
+        }
+    }
+
+    _micBadgeLabel.text = [NSString stringWithFormat:@"  %@  ", badgeText];
+    _micBadgeLabel.textColor = badgeColor;
+    _micBadgeLabel.backgroundColor = [badgeColor colorWithAlphaComponent:0.16];
+
+    _micStatusLabel.text = statusText;
+    _micStatusLabel.textColor = statusColor;
+
+    UIButtonConfiguration *updatedConfig = _micToggleButton.configuration;
+    updatedConfig.title = buttonTitle;
+    updatedConfig.image = [UIImage systemImageNamed:buttonSymbol];
+    updatedConfig.baseForegroundColor = buttonTint;
+    updatedConfig.baseBackgroundColor = buttonTint;
+    _micToggleButton.configuration = updatedConfig;
+    _micToggleButton.enabled = buttonEnabled;
+}
+
 - (void)appendPreStreamClipboardRow {
     UILabel *titleLabel = [[UILabel alloc] init];
     titleLabel.text = NSLocalizedStringFromTable(@"clipboard.title", @"StreamTarget", nil);
     titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     titleLabel.adjustsFontForContentSizeCategory = YES;
-    titleLabel.numberOfLines = 0;
     titleLabel.textColor = UIColor.labelColor;
 
     _clipboardSyncSwitch = [[UISwitch alloc] init];
@@ -973,12 +1333,8 @@ static UIColor *SettingsPineAccentColor(void) {
     _clipboardSyncSwitch.accessibilityIdentifier = @"setting-clipboard-sync";
     _clipboardSyncSwitch.accessibilityLabel = titleLabel.text;
     [_clipboardSyncSwitch addTarget:self action:@selector(clipboardSyncSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-    [_clipboardSyncSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, _clipboardSyncSwitch]];
-    header.axis = UILayoutConstraintAxisHorizontal;
-    header.alignment = UIStackViewAlignmentCenter;
-    header.spacing = 12;
+    UIStackView *header = CreateSettingsSwitchHeader(titleLabel, _clipboardSyncSwitch);
 
     UILabel *effect = [[UILabel alloc] init];
     effect.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
@@ -1006,7 +1362,6 @@ static UIColor *SettingsPineAccentColor(void) {
     titleLabel.text = NSLocalizedStringFromTable(@"clipboard.title", @"StreamTarget", nil);
     titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     titleLabel.adjustsFontForContentSizeCategory = YES;
-    titleLabel.numberOfLines = 0;
     titleLabel.textColor = UIColor.labelColor;
 
     _clipboardSyncSwitch = [[UISwitch alloc] init];
@@ -1015,12 +1370,8 @@ static UIColor *SettingsPineAccentColor(void) {
     _clipboardSyncSwitch.accessibilityIdentifier = @"setting-clipboard-sync";
     _clipboardSyncSwitch.accessibilityLabel = titleLabel.text;
     [_clipboardSyncSwitch addTarget:self action:@selector(clipboardSyncSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-    [_clipboardSyncSwitch setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[titleLabel, _clipboardSyncSwitch]];
-    header.axis = UILayoutConstraintAxisHorizontal;
-    header.alignment = UIStackViewAlignmentCenter;
-    header.spacing = 12;
+    UIStackView *header = CreateSettingsSwitchHeader(titleLabel, _clipboardSyncSwitch);
 
     UILabel *descriptionLabel = [[UILabel alloc] init];
     descriptionLabel.text = NSLocalizedStringFromTable(@"clipboard.description", @"StreamTarget", nil);

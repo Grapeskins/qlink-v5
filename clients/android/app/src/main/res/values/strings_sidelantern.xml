@@ -351,4 +351,31 @@
     <string name="sl_bg_reconnect_failed">Could not reconnect to the stream.</string>
     <string name="sl_bg_retry">Retry</string>
     <string name="sl_bg_exit_stream">Exit Stream</string>
+
+    <!-- Microphone Forwarding -->
+    <string name="sl_settings_mic">Microphone</string>
+    <string name="sl_settings_mic_mode_title">Microphone Forwarding</string>
+    <string name="sl_settings_mic_mode_summary">Forward this device\'s microphone to the host while streaming</string>
+    <string name="sl_mic_mode_auto">Auto</string>
+    <string name="sl_mic_mode_manual">Manual</string>
+    <string name="sl_mic_mode_off">Off</string>
+    <string name="sl_mic_action_mute">Mute Mic</string>
+    <string name="sl_mic_action_unmute">Unmute Mic</string>
+    <string name="sl_mic_action_start">Start Mic</string>
+    <string name="sl_mic_action_stop">Stop Mic</string>
+    <string name="sl_mic_action_grant_permission">Grant Mic Permission</string>
+    <string name="sl_mic_status_recording_auto">Recording (host app active)</string>
+    <string name="sl_mic_status_recording_manual">Recording (manual)</string>
+    <string name="sl_mic_status_muted">Muted</string>
+    <string name="sl_mic_status_idle_auto">Standby · opens when host requests mic</string>
+    <string name="sl_mic_status_idle_manual">Standby · tap Start Mic to talk</string>
+    <string name="sl_mic_status_host_disabled">Disabled in host settings</string>
+    <string name="sl_mic_status_driver_unavailable">Host virtual mic driver unavailable</string>
+    <string name="sl_mic_status_permission_required">Microphone permission required</string>
+    <string name="sl_mic_status_error">Microphone unavailable on this device</string>
+    <string name="sl_mic_badge_live">Mic Live</string>
+    <string name="sl_mic_badge_muted">Mic Muted</string>
+    <string name="sl_mic_badge_driver_unavailable">Host Mic Unavailable</string>
+    <string name="sl_mic_badge_permission">Mic Permission Needed</string>
+    <string name="sl_mic_badge_error">Mic Unavailable</string>
 </resources>

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <Limelight.h>
 
@@ -337,6 +338,155 @@ namespace sidelantern::player {
 
     SDL_SetRenderClipRect(renderer, had_clip ? &prev_clip : nullptr);
     SDL_SetRenderDrawBlendMode(renderer, prev_blend);
+  }
+
+  SDL_FRect render_mic_hud_pill(SDL_Renderer *renderer, int output_w, int output_h, const MicStatusSnapshot &status) {
+    if (renderer == nullptr || output_w <= 0 || output_h <= 0 || !status.supported) {
+      return SDL_FRect {0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    std::string label;
+    uint8_t bg_r = 16, bg_g = 20, bg_b = 26, bg_a = 178;
+    uint8_t border_r = 255, border_g = 255, border_b = 255, border_a = 56;
+    uint8_t fg_r = 218, fg_g = 228, fg_b = 236, fg_a = 235;
+
+    switch (status.ui_state) {
+      case MicUiState::Unavailable:
+        return SDL_FRect {0.0f, 0.0f, 0.0f, 0.0f};
+      case MicUiState::Disabled:
+        label = "MIC OFF";
+        fg_r = 154;
+        fg_g = 166;
+        fg_b = 178;
+        break;
+      case MicUiState::Muted:
+        label = "MIC MUTED";
+        bg_r = 56;
+        bg_g = 38;
+        bg_b = 12;
+        bg_a = 210;
+        border_r = 255;
+        border_g = 186;
+        border_b = 64;
+        border_a = 180;
+        fg_r = 255;
+        fg_g = 214;
+        fg_b = 120;
+        break;
+      case MicUiState::Error:
+        label = "MIC ERR";
+        bg_r = 68;
+        bg_g = 18;
+        bg_b = 18;
+        bg_a = 216;
+        border_r = 248;
+        border_g = 96;
+        border_b = 96;
+        border_a = 195;
+        fg_r = 255;
+        fg_g = 186;
+        fg_b = 186;
+        break;
+      case MicUiState::DemandedActive:
+        label = status.first_auto_banner ? "MIC LIVE (CTRL+ALT+SHIFT+M)" : "MIC LIVE";
+        bg_r = 14;
+        bg_g = 48;
+        bg_b = 30;
+        bg_a = 214;
+        border_r = 68;
+        border_g = 214;
+        border_b = 132;
+        border_a = 195;
+        fg_r = 184;
+        fg_g = 255;
+        fg_b = 212;
+        break;
+      case MicUiState::ManualActive:
+        label = "MIC ON";
+        bg_r = 16;
+        bg_g = 44;
+        bg_b = 58;
+        bg_a = 214;
+        border_r = 86;
+        border_g = 196;
+        border_b = 255;
+        border_a = 195;
+        fg_r = 200;
+        fg_g = 240;
+        fg_b = 255;
+        break;
+      case MicUiState::Idle:
+        if (!status.driver_ready) {
+          label = "MIC NO DRV";
+        } else if (status.mode == MicMode::Manual) {
+          label = "MIC MANUAL";
+        } else {
+          label = "MIC AUTO";
+        }
+        break;
+    }
+
+    const int scale = (output_h >= 1440) ? 3 : 2;
+    const int margin = 12 * scale;
+    const int pad_x = 8 * scale;
+    const int pad_y = 5 * scale;
+    const int dot_size = 4 * scale;
+    const int dot_w = status.capturing ? (dot_size + 4 * scale) : 0;
+    const int meter_bars = status.capturing ? 5 : 0;
+    const int meter_w = meter_bars > 0 ? (meter_bars * 3 + (meter_bars - 1) * 2 + 6) * scale : 0;
+    const int text_w = static_cast<int>(label.size()) * GLYPH_ADV * scale;
+    const int pill_w = std::min(dot_w + text_w + meter_w + pad_x * 2, std::max(0, output_w - margin * 2));
+    const int pill_h = GLYPH_H * scale + pad_y * 2;
+    if (pill_w <= 0 || pill_h <= 0) {
+      return SDL_FRect {0.0f, 0.0f, 0.0f, 0.0f};
+    }
+
+    const SDL_FRect pill {
+      static_cast<float>(output_w - margin - pill_w),
+      static_cast<float>(margin),
+      static_cast<float>(pill_w),
+      static_cast<float>(pill_h),
+    };
+
+    SDL_BlendMode prev_blend = SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawBlendMode(renderer, &prev_blend);
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+
+    SDL_SetRenderDrawColor(renderer, bg_r, bg_g, bg_b, bg_a);
+    SDL_RenderFillRect(renderer, &pill);
+    SDL_SetRenderDrawColor(renderer, border_r, border_g, border_b, border_a);
+    SDL_RenderRect(renderer, &pill);
+
+    const int dot_y = margin + (pill_h - dot_size) / 2;
+    if (status.capturing) {
+      SDL_SetRenderDrawColor(renderer, 74, 232, 138, 245);
+      const SDL_FRect dot {static_cast<float>(pill.x + pad_x), static_cast<float>(dot_y), static_cast<float>(dot_size), static_cast<float>(dot_size)};
+      SDL_RenderFillRect(renderer, &dot);
+    }
+
+    const int text_x = static_cast<int>(pill.x) + pad_x + dot_w;
+    SDL_SetRenderDrawColor(renderer, fg_r, fg_g, fg_b, fg_a);
+    draw_text(renderer, text_x, margin + pad_y, scale, label);
+
+    if (meter_bars > 0) {
+      const int meter_x = text_x + text_w + 6 * scale;
+      const int active_bars = static_cast<int>(std::lround(std::clamp(status.input_level, 0.0f, 1.0f) * static_cast<float>(meter_bars)));
+      for (int b = 0; b < meter_bars; ++b) {
+        const int bar_h = (3 + b) * scale;
+        const int bar_x = meter_x + b * 5 * scale;
+        const int bar_y = margin + pad_y + (GLYPH_H * scale - bar_h);
+        if (b < active_bars) {
+          SDL_SetRenderDrawColor(renderer, 90, 245, 150, 250);
+        } else {
+          SDL_SetRenderDrawColor(renderer, 120, 150, 140, 110);
+        }
+        const SDL_FRect bar {static_cast<float>(bar_x), static_cast<float>(bar_y), static_cast<float>(3 * scale), static_cast<float>(bar_h)};
+        SDL_RenderFillRect(renderer, &bar);
+      }
+    }
+
+    SDL_SetRenderDrawBlendMode(renderer, prev_blend);
+    return pill;
   }
 
 }  // namespace sidelantern::player

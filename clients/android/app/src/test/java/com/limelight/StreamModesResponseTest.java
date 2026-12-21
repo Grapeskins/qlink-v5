@@ -121,5 +121,48 @@ public class StreamModesResponseTest {
         StreamModesResponse disabledResp = new StreamModesResponse(200, disabledXml);
         assertTrue(disabledResp.supportsClipboardSync());
         assertFalse(disabledResp.isClipboardSyncEnabled());
+        assertFalse(disabledResp.supportsMicForwarding());
+    }
+
+    @Test
+    public void parsesMicForwardingCapabilityAttributes() {
+        String micReadyXml =
+                "<root status_code=\"200\" version=\"1\" mic_version=\"1\""
+                        + " mic_enabled=\"1\" mic_driver_ready=\"1\" mic_auto_trigger=\"1\">"
+                        + "<mode id=\"primary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"secondary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"extend\" available=\"1\" reason=\"\"/>"
+                        + "</root>";
+        StreamModesResponse readyResp = new StreamModesResponse(200, micReadyXml);
+        assertTrue(readyResp.supportsMicForwarding());
+        assertEquals(1, readyResp.getMicVersion());
+        assertTrue(readyResp.isMicEnabled());
+        assertTrue(readyResp.isMicDriverReady());
+        assertTrue(readyResp.isMicAutoTriggerSupported());
+
+        String micDisabledDriverMissingXml =
+                "<root status_code=\"200\" version=\"1\" mic_version=\"1\""
+                        + " mic_enabled=\"0\" mic_driver_ready=\"0\" mic_auto_trigger=\"0\">"
+                        + "<mode id=\"primary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"secondary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"extend\" available=\"1\" reason=\"\"/>"
+                        + "</root>";
+        StreamModesResponse disabledResp = new StreamModesResponse(200, micDisabledDriverMissingXml);
+        assertTrue(disabledResp.supportsMicForwarding());
+        assertFalse(disabledResp.isMicEnabled());
+        assertFalse(disabledResp.isMicDriverReady());
+        assertFalse(disabledResp.isMicAutoTriggerSupported());
+
+        String unsupportedMicVersionXml =
+                "<root status_code=\"200\" version=\"1\" mic_version=\"2\""
+                        + " mic_enabled=\"1\" mic_driver_ready=\"1\" mic_auto_trigger=\"1\">"
+                        + "<mode id=\"primary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"secondary\" available=\"1\" reason=\"\"/>"
+                        + "<mode id=\"extend\" available=\"1\" reason=\"\"/>"
+                        + "</root>";
+        StreamModesResponse v2Resp = new StreamModesResponse(200, unsupportedMicVersionXml);
+        assertEquals(2, v2Resp.getMicVersion());
+        assertFalse(v2Resp.supportsMicForwarding());
+        assertFalse(v2Resp.isMicEnabled());
     }
 }

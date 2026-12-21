@@ -115,6 +115,7 @@ namespace sidelantern::player {
 
   StartCommand::~StartCommand() {
     secure_zero(ri_key.data(), ri_key.size());
+    cleanse_string(client_key_pem);
   }
 
   void secure_zero(void *ptr, size_t len) {
@@ -212,6 +213,33 @@ namespace sidelantern::player {
       return true;
     }
 
+    if (type == "set_mic_mode") {
+      if (!parsed.contains("mode") || !parsed["mode"].is_string()) {
+        error_code = "INVALID_COMMAND";
+        error_message = "set_mic_mode requires string field 'mode'.";
+        return false;
+      }
+      std::string mode = parsed["mode"].get<std::string>();
+      std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+      });
+      if (mode != "auto" && mode != "manual" && mode != "off") {
+        error_code = "INVALID_COMMAND";
+        error_message = "Unsupported mic mode: " + mode;
+        return false;
+      }
+      out = IpcCommand {};
+      out.type = IpcCommandType::SetMicMode;
+      out.mic_mode = std::move(mode);
+      return true;
+    }
+
+    if (type == "toggle_mic_mute") {
+      out = IpcCommand {};
+      out.type = IpcCommandType::ToggleMicMute;
+      return true;
+    }
+
     if (type != "start") {
       error_code = "UNKNOWN_COMMAND";
       error_message = "Unsupported command type: " + type;
@@ -256,10 +284,24 @@ namespace sidelantern::player {
       return false;
     }
 
-    if (!read_optional_int(parsed, "httpPort", 47989, cmd.start.http_port) || !read_optional_int(parsed, "httpsPort", 47984, cmd.start.https_port) || !read_optional_int(parsed, "serverCodecModeSupport", 0, cmd.start.server_codec_mode_support) || !read_optional_int(parsed, "width", 1920, cmd.start.width) || !read_optional_int(parsed, "height", 1080, cmd.start.height) || !read_optional_int(parsed, "fps", 60, cmd.start.fps) || !read_optional_int(parsed, "bitrateKbps", 20000, cmd.start.bitrate_kbps) || !read_optional_int(parsed, "packetSize", 0, cmd.start.packet_size) || !read_optional_string(parsed, "route", "auto", cmd.start.route) || !read_optional_string(parsed, "appVersion", "7.1.431.-1", cmd.start.app_version) || !read_optional_string(parsed, "gfeVersion", "3.23.0.74", cmd.start.gfe_version) || !read_optional_string(parsed, "codec", "auto", cmd.start.codec) || !read_optional_bool(parsed, "hdr", false, cmd.start.hdr) || !read_optional_string(parsed, "mouseMode", "relative", cmd.start.mouse_mode) || !read_optional_string(parsed, "title", "SideLantern", cmd.start.title) || !read_optional_bool(parsed, "captureSystemKeys", false, cmd.start.capture_system_keys) || !read_optional_bool(parsed, "showStatsOverlay", false, cmd.start.show_stats_overlay) || !read_optional_bool(parsed, "fullscreen", false, cmd.start.fullscreen)) {
+    if (!read_optional_int(parsed, "httpPort", 47989, cmd.start.http_port) || !read_optional_int(parsed, "httpsPort", 47984, cmd.start.https_port) || !read_optional_int(parsed, "serverCodecModeSupport", 0, cmd.start.server_codec_mode_support) || !read_optional_int(parsed, "width", 1920, cmd.start.width) || !read_optional_int(parsed, "height", 1080, cmd.start.height) || !read_optional_int(parsed, "fps", 60, cmd.start.fps) || !read_optional_int(parsed, "bitrateKbps", 20000, cmd.start.bitrate_kbps) || !read_optional_int(parsed, "packetSize", 0, cmd.start.packet_size) || !read_optional_string(parsed, "route", "auto", cmd.start.route) || !read_optional_string(parsed, "appVersion", "7.1.431.-1", cmd.start.app_version) || !read_optional_string(parsed, "gfeVersion", "3.23.0.74", cmd.start.gfe_version) || !read_optional_string(parsed, "codec", "auto", cmd.start.codec) || !read_optional_bool(parsed, "hdr", false, cmd.start.hdr) || !read_optional_string(parsed, "mouseMode", "relative", cmd.start.mouse_mode) || !read_optional_string(parsed, "title", "SideLantern", cmd.start.title) || !read_optional_bool(parsed, "captureSystemKeys", false, cmd.start.capture_system_keys) || !read_optional_bool(parsed, "showStatsOverlay", false, cmd.start.show_stats_overlay) || !read_optional_bool(parsed, "fullscreen", false, cmd.start.fullscreen) || !read_optional_string(parsed, "hostHeader", "", cmd.start.host_header) || !read_optional_string(parsed, "clientCertPem", "", cmd.start.client_cert_pem) || !read_optional_string(parsed, "clientKeyPem", "", cmd.start.client_key_pem) || !read_optional_string(parsed, "serverCertPem", "", cmd.start.server_cert_pem) || !read_optional_string(parsed, "micMode", "auto", cmd.start.mic_mode)) {
       error_code = "INVALID_START_PARAMS";
       error_message = "One or more start command fields have an invalid type.";
       return false;
+    }
+    if (auto key_it = parsed.find("clientKeyPem"); key_it != parsed.end() && key_it->is_string()) {
+      cleanse_string(key_it->get_ref<std::string &>());
+    }
+    std::transform(
+      cmd.start.mic_mode.begin(),
+      cmd.start.mic_mode.end(),
+      cmd.start.mic_mode.begin(),
+      [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+      }
+    );
+    if (cmd.start.mic_mode.empty() || (cmd.start.mic_mode != "auto" && cmd.start.mic_mode != "manual" && cmd.start.mic_mode != "off")) {
+      cmd.start.mic_mode = "auto";
     }
 
     if (auto it = parsed.find("riKeyId"); it != parsed.end() && !it->is_null()) {

@@ -420,5 +420,13 @@ public class MoonBridge {
 
     public static native boolean guessControllerHasShareButton(int vendorId, int productId);
 
+    public static native long nativeCreateMicOpusEncoder(int sampleRate, int channels, int bitrate);
+
+    public static native int nativeEncodeMicOpusFrame(long handle, short[] pcm, int pcmOffset, int frameSamples, byte[] outBuffer);
+
+    public static native void nativeResetMicOpusEncoder(long handle);
+
+    public static native void nativeDestroyMicOpusEncoder(long handle);
+
     public static native void init();
 }

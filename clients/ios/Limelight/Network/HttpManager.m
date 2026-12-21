@@ -375,6 +375,17 @@
     return [NSURL URLWithString:_baseHTTPSURL];
 }
 
+- (NSURL *)micWebSocketURL {
+    if (_serverCert.length == 0 || ![self ensureHttpsUrlPopulated:NO]) return nil;
+    NSURLComponents *components = [NSURLComponents componentsWithString:_baseHTTPSURL];
+    if (components == nil || components.host.length == 0) return nil;
+    components.scheme = @"wss";
+    components.path = @"/sidelantern/v1/mic";
+    components.query = nil;
+    components.fragment = nil;
+    return components.URL;
+}
+
 - (NSURLSession *)newClipboardSession {
     NSURLSessionConfiguration *configuration = [HttpManager ephemeralDirectSessionConfiguration];
     configuration.URLCache = nil;
@@ -429,9 +440,9 @@
 
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task willPerformHTTPRedirection:(NSHTTPURLResponse *)response
     newRequest:(NSURLRequest *)request completionHandler:(void (^)(NSURLRequest *))completionHandler {
-    // Keep paired SideLantern file transfer and clipboard payloads on the paired HTTPS endpoint.
+    // Keep paired SideLantern file transfer, clipboard, and mic payloads on the paired HTTPS endpoint.
     NSString *path = task.originalRequest.URL.path;
-    BOOL blockRedirect = [path hasPrefix:@"/sidelantern/v1/files"] || [path hasPrefix:@"/sidelantern/v1/clipboard"];
+    BOOL blockRedirect = [path hasPrefix:@"/sidelantern/v1/files"] || [path hasPrefix:@"/sidelantern/v1/clipboard"] || [path hasPrefix:@"/sidelantern/v1/mic"];
     completionHandler(blockRedirect ? nil : request);
 }
 

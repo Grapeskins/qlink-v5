@@ -9,6 +9,7 @@
 #import "Connection.h"
 #import "Utils.h"
 #if !TARGET_OS_TV
+#import "SLMicForwarder.h"
 #import "SLNetworkRouter.h"
 #endif
 
@@ -63,11 +64,56 @@ static os_unfair_lock videoStatsLock = OS_UNFAIR_LOCK_INIT;
 
 static SDL_AudioDeviceID audioDevice;
 static OPUS_MULTISTREAM_CONFIGURATION audioConfig;
+static BOOL hasAudioConfig = NO;
+static BOOL audioSubsystemInitialized = NO;
 static void* audioBuffer;
 static int audioFrameSize;
 static const int kMaxPendingAudioDurationMs = 80;
-static os_unfair_lock audioStateLock = OS_UNFAIR_LOCK_INIT;
 static _Atomic BOOL audioBackgroundPaused = NO;
+static _Atomic BOOL audioSessionTransitioning = NO;
+
+static NSLock* SLAudioLifecycleLock(void)
+{
+    static NSLock* sharedAudioLock = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sharedAudioLock = [[NSLock alloc] init];
+    });
+    return sharedAudioLock;
+}
+
+static void SLRestorePlaybackAudioSession(NSString *context)
+{
+    NSError *categoryError = nil;
+    if (![[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
+                                                 mode:AVAudioSessionModeDefault
+                                              options:AVAudioSessionCategoryOptionMixWithOthers
+                                                error:&categoryError]) {
+        Log(LOG_W, @"Failed to restore AVAudioSession Playback/Default (%@): %@", context, categoryError);
+    }
+    NSError *activeError = nil;
+    if (![[AVAudioSession sharedInstance] setActive:YES error:&activeError]) {
+        Log(LOG_W, @"Failed to activate AVAudioSession (%@): %@", context, activeError);
+    }
+}
+
+static SDL_AudioDeviceID SLOpenAudioDeviceLocked(void)
+{
+    if (!audioSubsystemInitialized || !hasAudioConfig) {
+        return 0;
+    }
+#if !TARGET_OS_TV
+    SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, [SLMicForwarder isAudioCaptureActive] ? "playandrecord" : "playback");
+#endif
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = audioConfig.sampleRate;
+    want.format = AUDIO_S16;
+    want.channels = audioConfig.channelCount;
+    want.samples = audioConfig.samplesPerFrame;
+    audioDevice = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    return audioDevice;
+}
 
 static VideoDecoderRenderer* renderer;
 
@@ -333,35 +379,31 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
 int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)
 {
     int err;
-    SDL_AudioSpec want, have;
-    
+    NSLock *lock = SLAudioLifecycleLock();
+
+    [lock lock];
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
         Log(LOG_E, @"Failed to initialize audio subsystem: %s\n", SDL_GetError());
+        [lock unlock];
         return -1;
     }
-        
-    SDL_zero(want);
-    want.freq = opusConfig->sampleRate;
-    want.format = AUDIO_S16;
-    want.channels = opusConfig->channelCount;
-    want.samples = opusConfig->samplesPerFrame;
+    audioSubsystemInitialized = YES;
+    audioConfig = *opusConfig;
+    hasAudioConfig = YES;
+    audioFrameSize = opusConfig->samplesPerFrame * sizeof(short) * opusConfig->channelCount;
 
-    SDL_AudioDeviceID openedDevice = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    SDL_AudioDeviceID openedDevice = SLOpenAudioDeviceLocked();
     if (openedDevice == 0) {
         Log(LOG_E, @"Failed to open audio device: %s\n", SDL_GetError());
+        [lock unlock];
         ArCleanup();
         return -1;
     }
 
-    os_unfair_lock_lock(&audioStateLock);
-    audioDevice = openedDevice;
-    os_unfair_lock_unlock(&audioStateLock);
-
-    audioConfig = *opusConfig;
-    audioFrameSize = opusConfig->samplesPerFrame * sizeof(short) * opusConfig->channelCount;
     audioBuffer = SDL_malloc(audioFrameSize);
     if (audioBuffer == NULL) {
         Log(LOG_E, @"Failed to allocate audio frame buffer");
+        [lock unlock];
         ArCleanup();
         return -1;
     }
@@ -374,39 +416,47 @@ int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, v
                                                   &err);
     if (opusDecoder == NULL) {
         Log(LOG_E, @"Failed to create Opus decoder");
+        [lock unlock];
         ArCleanup();
         return -1;
     }
+    [lock unlock];
 
     // Disable lowering volume of other audio streams (SDL sets AVAudioSessionCategoryOptionDuckOthers by default)
-    [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
-    [[AVAudioSession sharedInstance] setActive:YES error:nil];
+#if !TARGET_OS_TV
+    if ([SLMicForwarder isAudioCaptureActive]) {
+        [SLMicForwarder reapplyActiveAudioSessionCategoryIfNeeded];
+    } else {
+        SLRestorePlaybackAudioSession(@"ArInit");
+    }
+#else
+    SLRestorePlaybackAudioSession(@"ArInit");
+#endif
 
     // Start playback unless already paused for background grace
-    os_unfair_lock_lock(&audioStateLock);
-    SDL_AudioDeviceID activeDevice = audioDevice;
-    os_unfair_lock_unlock(&audioStateLock);
-    if (activeDevice != 0) {
-        SDL_PauseAudioDevice(activeDevice, atomic_load(&audioBackgroundPaused) ? 1 : 0);
+    [lock lock];
+    if (audioDevice != 0) {
+        SDL_PauseAudioDevice(audioDevice, (atomic_load(&audioBackgroundPaused) || atomic_load(&audioSessionTransitioning)) ? 1 : 0);
     }
+    [lock unlock];
 
     return 0;
 }
 
 void ArCleanup(void)
 {
+    NSLock *lock = SLAudioLifecycleLock();
+    [lock lock];
+    atomic_store(&audioSessionTransitioning, NO);
+    hasAudioConfig = NO;
     if (opusDecoder != NULL) {
         opus_multistream_decoder_destroy(opusDecoder);
         opusDecoder = NULL;
     }
 
-    os_unfair_lock_lock(&audioStateLock);
-    SDL_AudioDeviceID deviceToClose = audioDevice;
-    audioDevice = 0;
-    os_unfair_lock_unlock(&audioStateLock);
-
-    if (deviceToClose != 0) {
-        SDL_CloseAudioDevice(deviceToClose);
+    if (audioDevice != 0) {
+        SDL_CloseAudioDevice(audioDevice);
+        audioDevice = 0;
     }
 
     if (audioBuffer != NULL) {
@@ -414,14 +464,18 @@ void ArCleanup(void)
         audioBuffer = NULL;
     }
 
-    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    if (audioSubsystemInitialized) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        audioSubsystemInitialized = NO;
+    }
+    [lock unlock];
 }
 
 void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
 {
     int decodeLen;
 
-    if (atomic_load(&audioBackgroundPaused)) {
+    if (atomic_load(&audioBackgroundPaused) || atomic_load(&audioSessionTransitioning)) {
         return;
     }
 
@@ -434,35 +488,36 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
     decodeLen = opus_multistream_decode(opusDecoder, (unsigned char *)sampleData, sampleLength,
                                         (short*)audioBuffer, audioConfig.samplesPerFrame, 0);
     if (decodeLen > 0) {
-        if (atomic_load(&audioBackgroundPaused)) {
+        if (atomic_load(&audioBackgroundPaused) || atomic_load(&audioSessionTransitioning)) {
             return;
         }
+        NSLock *lock = SLAudioLifecycleLock();
         // Provide backpressure on the queue to ensure too many frames don't build up
         // in SDL's audio queue.
-        while (!atomic_load(&audioBackgroundPaused) && audioFrameSize > 0) {
-            os_unfair_lock_lock(&audioStateLock);
+        while (!atomic_load(&audioBackgroundPaused) && !atomic_load(&audioSessionTransitioning) && audioFrameSize > 0) {
+            [lock lock];
             SDL_AudioDeviceID queuedDevice = audioDevice;
-            os_unfair_lock_unlock(&audioStateLock);
-            if (queuedDevice == 0 || SDL_GetQueuedAudioSize(queuedDevice) / (Uint32)audioFrameSize <= 10) {
+            Uint32 queuedBytes = (queuedDevice != 0) ? SDL_GetQueuedAudioSize(queuedDevice) : 0;
+            [lock unlock];
+            if (queuedDevice == 0 || queuedBytes / (Uint32)audioFrameSize <= 10) {
                 break;
             }
             SDL_Delay(1);
         }
 
-        if (atomic_load(&audioBackgroundPaused)) {
+        if (atomic_load(&audioBackgroundPaused) || atomic_load(&audioSessionTransitioning)) {
             return;
         }
 
-        os_unfair_lock_lock(&audioStateLock);
-        SDL_AudioDeviceID activeDevice = audioDevice;
-        if (activeDevice != 0 && !atomic_load(&audioBackgroundPaused)) {
-            if (SDL_QueueAudio(activeDevice,
+        [lock lock];
+        if (audioDevice != 0 && !atomic_load(&audioBackgroundPaused) && !atomic_load(&audioSessionTransitioning)) {
+            if (SDL_QueueAudio(audioDevice,
                                audioBuffer,
                                sizeof(short) * decodeLen * audioConfig.channelCount) < 0) {
                 Log(LOG_E, @"Failed to queue audio sample: %s\n", SDL_GetError());
             }
         }
-        os_unfair_lock_unlock(&audioStateLock);
+        [lock unlock];
     }
 }
 
@@ -541,13 +596,13 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
         return;
     }
     atomic_store(&audioBackgroundPaused, YES);
-    os_unfair_lock_lock(&audioStateLock);
-    SDL_AudioDeviceID activeDevice = audioDevice;
-    os_unfair_lock_unlock(&audioStateLock);
-    if (activeDevice != 0) {
-        SDL_PauseAudioDevice(activeDevice, 1);
-        SDL_ClearQueuedAudio(activeDevice);
+    NSLock *lock = SLAudioLifecycleLock();
+    [lock lock];
+    if (audioDevice != 0) {
+        SDL_PauseAudioDevice(audioDevice, 1);
+        SDL_ClearQueuedAudio(audioDevice);
     }
+    [lock unlock];
 }
 
 -(void) resumeAudioFromBackground
@@ -560,27 +615,102 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     if (!isActive) {
         return;
     }
-    os_unfair_lock_lock(&audioStateLock);
-    SDL_AudioDeviceID activeDevice = audioDevice;
-    os_unfair_lock_unlock(&audioStateLock);
-    if (activeDevice != 0) {
-        NSError *categoryError = nil;
-        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
-                                         withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                                               error:&categoryError];
-        if (categoryError != nil) {
-            Log(LOG_W, @"Failed to restore AVAudioSession category on foreground resume: %@", categoryError);
+
+    NSLock *lock = SLAudioLifecycleLock();
+    [lock lock];
+    if (audioSubsystemInitialized && hasAudioConfig) {
+        if (audioDevice == 0 && !atomic_load(&audioSessionTransitioning)) {
+            SLOpenAudioDeviceLocked();
         }
-        NSError *activeError = nil;
-        [[AVAudioSession sharedInstance] setActive:YES error:&activeError];
-        if (activeError != nil) {
-            Log(LOG_W, @"Failed to reactivate AVAudioSession on foreground resume: %@", activeError);
+        if (audioDevice != 0 && !atomic_load(&audioSessionTransitioning)) {
+            SDL_ClearQueuedAudio(audioDevice);
+            SDL_PauseAudioDevice(audioDevice, 0);
         }
-        SDL_ClearQueuedAudio(activeDevice);
-        SDL_PauseAudioDevice(activeDevice, 0);
     }
     atomic_store(&audioBackgroundPaused, NO);
+    [lock unlock];
+
+#if !TARGET_OS_TV
+    if ([SLMicForwarder isAudioCaptureActive]) {
+        [SLMicForwarder reapplyActiveAudioSessionCategoryIfNeeded];
+    } else {
+        SLRestorePlaybackAudioSession(@"resumeAudioFromBackground");
+    }
+#else
+    SLRestorePlaybackAudioSession(@"resumeAudioFromBackground");
+#endif
 }
+
+#if !TARGET_OS_TV
++(void) prepareAudioForSessionChange
+{
+    atomic_store(&audioSessionTransitioning, YES);
+    NSLock *lock = SLAudioLifecycleLock();
+    [lock lock];
+    if (audioDevice != 0) {
+        SDL_CloseAudioDevice(audioDevice);
+        audioDevice = 0;
+    }
+    [lock unlock];
+}
+
++(void) resumeAudioAfterSessionChange
+{
+    NSLock *lock = SLAudioLifecycleLock();
+    [lock lock];
+    BOOL reopened = NO;
+    if (audioSubsystemInitialized && hasAudioConfig && !atomic_load(&audioBackgroundPaused)) {
+        if (audioDevice == 0) {
+            reopened = (SLOpenAudioDeviceLocked() != 0);
+        }
+        if (audioDevice != 0) {
+            SDL_ClearQueuedAudio(audioDevice);
+            SDL_PauseAudioDevice(audioDevice, 0);
+        }
+    }
+    atomic_store(&audioSessionTransitioning, NO);
+    [lock unlock];
+    if (reopened) {
+        if ([SLMicForwarder isAudioCaptureActive]) {
+            [SLMicForwarder reapplyActiveAudioSessionCategoryIfNeeded];
+        } else {
+            SLRestorePlaybackAudioSession(@"resumeAudioAfterSessionChange");
+        }
+    }
+}
+
++(void) ensureAudioPlaybackResumedAfterSessionChange
+{
+    if (atomic_load(&audioBackgroundPaused) || atomic_load(&audioSessionTransitioning)) {
+        return;
+    }
+    NSLock *lock = SLAudioLifecycleLock();
+    [lock lock];
+    BOOL reopened = NO;
+    if (!atomic_load(&audioBackgroundPaused) &&
+        !atomic_load(&audioSessionTransitioning) &&
+        audioSubsystemInitialized &&
+        hasAudioConfig) {
+        if (audioDevice != 0) {
+            SDL_CloseAudioDevice(audioDevice);
+            audioDevice = 0;
+        }
+        reopened = (SLOpenAudioDeviceLocked() != 0);
+        if (audioDevice != 0) {
+            SDL_ClearQueuedAudio(audioDevice);
+            SDL_PauseAudioDevice(audioDevice, 0);
+        }
+    }
+    [lock unlock];
+    if (reopened) {
+        if ([SLMicForwarder isAudioCaptureActive]) {
+            [SLMicForwarder reapplyActiveAudioSessionCategoryIfNeeded];
+        } else {
+            SLRestorePlaybackAudioSession(@"ensureAudioPlaybackResumedAfterSessionChange");
+        }
+    }
+}
+#endif
 
 -(void) terminate
 {

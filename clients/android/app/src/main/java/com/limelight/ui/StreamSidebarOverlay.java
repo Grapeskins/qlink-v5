@@ -27,6 +27,9 @@ import com.limelight.binding.input.KeyboardShortcut;
 import com.limelight.binding.input.KeyboardShortcutStore;
 import com.limelight.nvstream.ManualVideoController;
 import com.limelight.nvstream.http.ManualVideoSettings;
+import com.limelight.nvstream.mic.MicProtocol.MicMode;
+import com.limelight.nvstream.mic.MicProtocol.MicUiState;
+import com.limelight.nvstream.mic.MicStateMachine.StatusSnapshot;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.utils.UiHelper;
 
@@ -59,6 +62,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         void onOnScreenControlsChanged(boolean enabled);
         void onCustomizeGamepadLayout();
         void onStatisticsOverlayChanged(boolean enabled);
+        default void onMicModeSelected(MicMode mode) {}
+        default void onMicToggleMuteOrManual() {}
         void onTriggerShortcut(KeyboardShortcut shortcut);
         void onShortcutEditorOpened();
     }
@@ -131,6 +136,10 @@ public class StreamSidebarOverlay extends FrameLayout {
     private final LinearLayout touchModeRow;
     private final LinearLayout oscGroup;
     private final LinearLayout oscRow;
+    private final LinearLayout micGroup;
+    private final LinearLayout micModeRow;
+    private final TextView micActionButton;
+    private final TextView micStatusView;
     private final LinearLayout statsRow;
 
     private int activeTab = TAB_STREAM;
@@ -145,6 +154,7 @@ public class StreamSidebarOverlay extends FrameLayout {
     private int touchMode = PreferenceConfiguration.TOUCH_MODE_TRACKPAD;
     private boolean oscEnabled = false;
     private boolean statsEnabled = false;
+    private StatusSnapshot micSnapshot = null;
     private boolean updatingSeekBar = false;
     private String lastErrorNoticeKey = null;
     private int navBottomInset = 0;
@@ -533,6 +543,45 @@ public class StreamSidebarOverlay extends FrameLayout {
             oscGroup.setVisibility(GONE);
         }
         settingsBody.addView(oscGroup);
+
+        // Microphone Forwarding (shown only when host supports /sidelantern/v1/mic)
+        micGroup = new LinearLayout(context);
+        micGroup.setOrientation(LinearLayout.VERTICAL);
+        micGroup.setVisibility(GONE);
+        TvFocusHelper.allowChildFocusOverflow(micGroup);
+        micGroup.addView(makeSectionLabel(context.getString(R.string.sl_settings_mic)));
+
+        micModeRow = new LinearLayout(context);
+        micModeRow.setOrientation(LinearLayout.HORIZONTAL);
+        TvFocusHelper.allowChildFocusOverflow(micModeRow);
+        micGroup.addView(micModeRow);
+
+        micActionButton = new TextView(context);
+        micActionButton.setTextSize(13);
+        micActionButton.setTypeface(null, Typeface.BOLD);
+        micActionButton.setGravity(Gravity.CENTER);
+        micActionButton.setMaxLines(1);
+        micActionButton.setEllipsize(TextUtils.TruncateAt.END);
+        micActionButton.setPadding(dp(10), dp(10), dp(10), dp(10));
+        micActionButton.setOnClickListener(v -> {
+            if (callbacks != null) {
+                callbacks.onMicToggleMuteOrManual();
+            }
+        });
+        TvFocusHelper.applyFocusRing(micActionButton, 8f);
+        TvFocusHelper.setFocusKey(micActionButton, "sidebar:mic:toggle");
+        LinearLayout.LayoutParams micBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        micBtnLp.topMargin = dp(8);
+        micGroup.addView(micActionButton, micBtnLp);
+
+        micStatusView = new TextView(context);
+        micStatusView.setTextSize(12);
+        micStatusView.setPadding(dp(2), dp(6), dp(2), 0);
+        micGroup.addView(micStatusView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        settingsBody.addView(micGroup);
 
         // Statistics Overlay
         settingsBody.addView(makeSectionLabel(context.getString(R.string.sl_settings_statistics)));
@@ -942,6 +991,11 @@ public class StreamSidebarOverlay extends FrameLayout {
         rebuildControlToggles();
     }
 
+    public void updateMicState(StatusSnapshot snapshot) {
+        this.micSnapshot = snapshot;
+        rebuildMicSection();
+    }
+
     private void selectTab(int tab) {
         if (isTelevision) {
             tab = TAB_STREAM;
@@ -1166,6 +1220,112 @@ public class StreamSidebarOverlay extends FrameLayout {
         soLp.leftMargin = dp(6);
         statsRow.addView(stOn, soLp);
         restoreContainerFocusIfNeeded(statsRow, prevStatsFocusKey);
+    }
+
+    private void rebuildMicSection() {
+        if (micSnapshot == null || !micSnapshot.supported) {
+            micGroup.setVisibility(GONE);
+            return;
+        }
+        String prevFocusKey = isOpen() ? TvFocusHelper.captureFocusKey(micGroup) : null;
+        micGroup.setVisibility(VISIBLE);
+
+        Context ctx = getContext();
+        MicMode activeMode = micSnapshot.mode != null ? micSnapshot.mode : MicMode.AUTO;
+        micModeRow.removeAllViews();
+        MicMode[] modes = new MicMode[]{MicMode.AUTO, MicMode.MANUAL, MicMode.OFF};
+        int[] labels = new int[]{R.string.sl_mic_mode_auto, R.string.sl_mic_mode_manual, R.string.sl_mic_mode_off};
+        for (int i = 0; i < modes.length; i++) {
+            final MicMode m = modes[i];
+            TextView chip = makeOptionChip(
+                    ctx.getString(labels[i]),
+                    activeMode == m,
+                    "sidebar:mic:" + m.getWireValue());
+            chip.setOnClickListener(v -> {
+                if (activeMode != m && callbacks != null) {
+                    callbacks.onMicModeSelected(m);
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            if (i > 0) lp.leftMargin = dp(6);
+            micModeRow.addView(chip, lp);
+        }
+
+        MicUiState uiState = micSnapshot.uiState;
+        if (!micSnapshot.hostEnabled || activeMode == MicMode.OFF || uiState == MicUiState.DRIVER_UNAVAILABLE) {
+            micActionButton.setVisibility(GONE);
+        } else if (uiState == MicUiState.PERMISSION_REQUIRED) {
+            micActionButton.setVisibility(VISIBLE);
+            micActionButton.setText(R.string.sl_mic_action_grant_permission);
+            int gold = SideLanternTheme.accentGold(ctx);
+            micActionButton.setTextColor(gold);
+            micActionButton.setBackground(SideLanternTheme.roundedRectBordered(
+                    SideLanternTheme.withAlpha(gold, 0x22),
+                    SideLanternTheme.withAlpha(gold, 0x66),
+                    dp(1), dp(8)));
+            TvFocusHelper.attachFocusRingDrawable(micActionButton, 8f, false);
+        } else if (activeMode == MicMode.MANUAL) {
+            micActionButton.setVisibility(VISIBLE);
+            boolean active = micSnapshot.capturing;
+            micActionButton.setText(active ? R.string.sl_mic_action_stop : R.string.sl_mic_action_start);
+            int accent = active ? SideLanternTheme.dangerRed(ctx) : SideLanternTheme.accent(ctx);
+            micActionButton.setTextColor(accent);
+            micActionButton.setBackground(SideLanternTheme.roundedRectBordered(
+                    SideLanternTheme.withAlpha(accent, 0x1F),
+                    SideLanternTheme.withAlpha(accent, 0x66),
+                    dp(1), dp(8)));
+            TvFocusHelper.attachFocusRingDrawable(micActionButton, 8f, false);
+        } else {
+            micActionButton.setVisibility(VISIBLE);
+            boolean muted = micSnapshot.muted;
+            micActionButton.setText(muted ? R.string.sl_mic_action_unmute : R.string.sl_mic_action_mute);
+            int color = muted ? SideLanternTheme.accentGold(ctx) : SideLanternTheme.textPrimary(ctx);
+            micActionButton.setTextColor(color);
+            micActionButton.setBackground(SideLanternTheme.roundedRectBordered(
+                    SideLanternTheme.surface(ctx),
+                    muted ? SideLanternTheme.withAlpha(color, 0x66) : SideLanternTheme.divider(ctx),
+                    dp(1), dp(8)));
+            TvFocusHelper.attachFocusRingDrawable(micActionButton, 8f, false);
+        }
+
+        int statusRes = 0;
+        int statusColor = SideLanternTheme.textSecondary(ctx);
+        if (!micSnapshot.hostEnabled) {
+            statusRes = R.string.sl_mic_status_host_disabled;
+            statusColor = SideLanternTheme.accentGold(ctx);
+        } else if (uiState == MicUiState.DRIVER_UNAVAILABLE) {
+            statusRes = R.string.sl_mic_status_driver_unavailable;
+            statusColor = SideLanternTheme.accentGold(ctx);
+        } else if (uiState == MicUiState.PERMISSION_REQUIRED) {
+            statusRes = R.string.sl_mic_status_permission_required;
+            statusColor = SideLanternTheme.accentGold(ctx);
+        } else if (uiState == MicUiState.ERROR) {
+            statusRes = R.string.sl_mic_status_error;
+            statusColor = SideLanternTheme.dangerRed(ctx);
+        } else if (uiState == MicUiState.MUTED || (activeMode == MicMode.AUTO && micSnapshot.muted)) {
+            statusRes = R.string.sl_mic_status_muted;
+            statusColor = SideLanternTheme.dangerRed(ctx);
+        } else if (uiState == MicUiState.DEMANDED_ACTIVE) {
+            statusRes = R.string.sl_mic_status_recording_auto;
+            statusColor = SideLanternTheme.accent(ctx);
+        } else if (uiState == MicUiState.MANUAL_ACTIVE) {
+            statusRes = R.string.sl_mic_status_recording_manual;
+            statusColor = SideLanternTheme.accent(ctx);
+        } else if (activeMode == MicMode.AUTO) {
+            statusRes = R.string.sl_mic_status_idle_auto;
+        } else if (activeMode == MicMode.MANUAL) {
+            statusRes = R.string.sl_mic_status_idle_manual;
+        }
+
+        if (statusRes != 0) {
+            micStatusView.setVisibility(VISIBLE);
+            micStatusView.setText(statusRes);
+            micStatusView.setTextColor(statusColor);
+        } else {
+            micStatusView.setVisibility(GONE);
+        }
+
+        restoreContainerFocusIfNeeded(micGroup, prevFocusKey);
     }
 
     private void restoreContainerFocusIfNeeded(ViewGroup container, String prevFocusKey) {

@@ -441,7 +441,12 @@ function createPlayerController({
         showStatsOverlay,
         mouseMode: options.mouseMode === 'absolute' ? 'absolute' : 'relative',
         fullscreen: Boolean(options.fullscreen),
-        title: options.title || options.hostName || 'SideLantern'
+        title: options.title || options.hostName || 'SideLantern',
+        ...(options.hostHeader ? { hostHeader: options.hostHeader } : {}),
+        ...(options.clientCertPem ? { clientCertPem: options.clientCertPem } : {}),
+        ...(options.clientKeyPem ? { clientKeyPem: options.clientKeyPem } : {}),
+        ...(options.serverCertPem ? { serverCertPem: options.serverCertPem } : {}),
+        micMode: ['auto', 'manual', 'off'].includes(options.micMode) ? options.micMode : 'auto'
       };
       sendCommand(startCommand);
       return { ...state };
@@ -461,6 +466,14 @@ function createPlayerController({
       update({ showStatsOverlay: next });
       if (child) {
         sendCommand({ type: 'set_stats_overlay', enabled: next });
+      }
+      return { ...state };
+    }),
+
+    setMicMode: (mode) => schedule(async () => {
+      const next = ['auto', 'manual', 'off'].includes(mode) ? mode : 'auto';
+      if (child) {
+        sendCommand({ type: 'set_mic_mode', mode: next });
       }
       return { ...state };
     }),

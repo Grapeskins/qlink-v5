@@ -420,6 +420,9 @@ jobs:
           if [[ -f "${APP_BUNDLE}/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework" ]]; then
             check_targets+=("${APP_BUNDLE}/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework")
           fi
+          if [[ -f "${APP_BUNDLE}/Contents/Resources/drivers/SideLanternMic.driver/Contents/MacOS/SideLanternMic" ]]; then
+            check_targets+=("${APP_BUNDLE}/Contents/Resources/drivers/SideLanternMic.driver/Contents/MacOS/SideLanternMic")
+          fi
 
           shopt -s nullglob
           check_targets+=(

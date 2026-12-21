@@ -13,6 +13,8 @@ contextBridge.exposeInMainWorld('sideLantern', {
   saveSettings: value => invoke('saveSettings', value),
   setHostPort: value => invoke('setHostPort', value),
   applyVirtualDisplay: value => invoke('applyVirtualDisplay', value),
+  installVirtualMic: () => invoke('installVirtualMic'),
+  uninstallVirtualMic: () => invoke('uninstallVirtualMic'),
   setRemoteAccessEnabled: value => invoke('setRemoteAccessEnabled', value),
   loginRemoteAccess: () => invoke('loginRemoteAccess'),
   logoutRemoteAccess: () => invoke('logoutRemoteAccess'),

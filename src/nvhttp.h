@@ -32,6 +32,10 @@
 namespace clipboard_sync {
   class service;
 }  // namespace clipboard_sync
+
+namespace mic_relay {
+  class service;
+}  // namespace mic_relay
 #endif
 
 /**
@@ -466,7 +470,8 @@ namespace nvhttp {
       std::shared_ptr<SimpleWeb::ScopeRunner> &handler_scope,
       bool report_verified_client = false,
       const std::filesystem::path &file_transfer_settings = {},
-      std::shared_ptr<clipboard_sync::service> clipboard_service = {}
+      std::shared_ptr<clipboard_sync::service> clipboard_service = {},
+      std::shared_ptr<mic_relay::service> mic_service = {}
     );
 
     /**

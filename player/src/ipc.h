@@ -39,6 +39,11 @@ namespace sidelantern::player {
     std::string mouse_mode = "relative";  ///< Mouse capture mode (`"relative"` or `"absolute"`).
     bool fullscreen = false;  ///< Whether to open the SDL window in fullscreen desktop mode.
     std::string title = "SideLantern";  ///< SDL window title.
+    std::string host_header;  ///< Optional HTTP Host header for overlay proxy routing.
+    std::string client_cert_pem;  ///< Paired client TLS certificate PEM for `/sidelantern/v1/mic`.
+    std::string client_key_pem;  ///< Paired client TLS private key PEM (scrubbed on destruction).
+    std::string server_cert_pem;  ///< Pinned host TLS certificate PEM.
+    std::string mic_mode = "auto";  ///< Client microphone forwarding mode (`"auto"`, `"manual"`, or `"off"`).
 
     /**
      * @brief Securely cleanse the binary AES key on destruction.
@@ -53,6 +58,8 @@ namespace sidelantern::player {
     Start,  ///< Start streaming with the provided `StartCommand`.
     SetCaptureKeys,  ///< Dynamically toggle keyboard grab (`SDL_SetWindowKeyboardGrab`).
     SetStatsOverlay,  ///< Dynamically toggle the on-screen performance overlay HUD.
+    SetMicMode,  ///< Dynamically update client microphone forwarding mode (`"auto"`, `"manual"`, `"off"`).
+    ToggleMicMute,  ///< Dynamically toggle mute or manual microphone capture.
     Stop,  ///< Gracefully stop streaming and exit.
   };
 
@@ -64,6 +71,7 @@ namespace sidelantern::player {
     StartCommand start;  ///< Start payload when `type == IpcCommandType::Start`.
     bool capture_keys_enabled = false;  ///< Capture flag when `type == IpcCommandType::SetCaptureKeys`.
     bool stats_overlay_enabled = false;  ///< Overlay flag when `type == IpcCommandType::SetStatsOverlay`.
+    std::string mic_mode = "auto";  ///< Mode string when `type == IpcCommandType::SetMicMode`.
   };
 
   /**

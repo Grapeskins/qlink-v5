@@ -92,6 +92,9 @@
 		AABB00232026121800000006 /* SLClipboardProtocol.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000002 /* SLClipboardProtocol.m */; };
 		AABB00232026121800000007 /* SLClipboardSyncManager.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000004 /* SLClipboardSyncManager.m */; };
 		AABB00232026121800000008 /* SLClipboardSyncManager.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00232026121800000004 /* SLClipboardSyncManager.m */; };
+		AABB00262026122000000005 /* SLMicProtocol.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00262026122000000002 /* SLMicProtocol.m */; };
+		AABB00262026122000000006 /* SLMicProtocol.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00262026122000000002 /* SLMicProtocol.m */; };
+		AABB00262026122000000007 /* SLMicForwarder.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00262026122000000004 /* SLMicForwarder.m */; };
 		AABB00242026121800000003 /* SLStreamBackgroundStateMachine.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00242026121800000002 /* SLStreamBackgroundStateMachine.m */; };
 		AABB00242026121800000004 /* SLStreamBackgroundStateMachine.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00242026121800000002 /* SLStreamBackgroundStateMachine.m */; };
 		AABB00182026121100000003 /* VirtualGamepadLayout.m in Sources */ = {isa = PBXBuildFile; fileRef = AABB00182026121100000002 /* VirtualGamepadLayout.m */; };
@@ -315,6 +318,10 @@
 		AABB00232026121800000002 /* SLClipboardProtocol.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLClipboardProtocol.m; sourceTree = "<group>"; };
 		AABB00232026121800000003 /* SLClipboardSyncManager.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLClipboardSyncManager.h; sourceTree = "<group>"; };
 		AABB00232026121800000004 /* SLClipboardSyncManager.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLClipboardSyncManager.m; sourceTree = "<group>"; };
+		AABB00262026122000000001 /* SLMicProtocol.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLMicProtocol.h; sourceTree = "<group>"; };
+		AABB00262026122000000002 /* SLMicProtocol.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLMicProtocol.m; sourceTree = "<group>"; };
+		AABB00262026122000000003 /* SLMicForwarder.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLMicForwarder.h; sourceTree = "<group>"; };
+		AABB00262026122000000004 /* SLMicForwarder.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLMicForwarder.m; sourceTree = "<group>"; };
 		AABB00242026121800000001 /* SLStreamBackgroundStateMachine.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SLStreamBackgroundStateMachine.h; sourceTree = "<group>"; };
 		AABB00242026121800000002 /* SLStreamBackgroundStateMachine.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SLStreamBackgroundStateMachine.m; sourceTree = "<group>"; };
 		AABB00092026112000000001 /* ManualVideoController.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = ManualVideoController.h; sourceTree = "<group>"; };
@@ -394,6 +401,7 @@
 		FB290CF719B2C406004C83CF /* CoreData.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreData.framework; path = System/Library/Frameworks/CoreData.framework; sourceTree = SDKROOT; };
 		FB290CFB19B2C406004C83CF /* Limelight-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Limelight-Info.plist"; sourceTree = "<group>"; };
 		FB290CFD19B2C406004C83CF /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		AABB00262026122000000008 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = zh-Hans; path = zh-Hans.lproj/InfoPlist.strings; sourceTree = "<group>"; };
 		FB290CFF19B2C406004C83CF /* main.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = main.m; sourceTree = "<group>"; };
 		FB290D0119B2C406004C83CF /* Limelight-Prefix.pch */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = "Limelight-Prefix.pch"; sourceTree = "<group>"; };
 		FB290D0219B2C406004C83CF /* AppDelegate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AppDelegate.h; sourceTree = "<group>"; };
@@ -877,6 +885,10 @@
 				AABB00232026121800000002 /* SLClipboardProtocol.m */,
 				AABB00232026121800000003 /* SLClipboardSyncManager.h */,
 				AABB00232026121800000004 /* SLClipboardSyncManager.m */,
+				AABB00262026122000000001 /* SLMicProtocol.h */,
+				AABB00262026122000000002 /* SLMicProtocol.m */,
+				AABB00262026122000000003 /* SLMicForwarder.h */,
+				AABB00262026122000000004 /* SLMicForwarder.m */,
 				AABB00172026120800000001 /* TailscaleState.h */,
 				AABB00172026120800000002 /* TailscaleState.m */,
 				AABB00172026120800000004 /* TailscaleManager.h */,
@@ -1170,6 +1182,7 @@
 				AABB00082026112000000004 /* ManualVideoSettings.m in Sources */,
 				AABB00232026121800000006 /* SLClipboardProtocol.m in Sources */,
 				AABB00232026121800000008 /* SLClipboardSyncManager.m in Sources */,
+				AABB00262026122000000006 /* SLMicProtocol.m in Sources */,
 				AABB00242026121800000004 /* SLStreamBackgroundStateMachine.m in Sources */,
 				AABB00252026121800000004 /* SLTextInputSender.m in Sources */,
 				AABB0001202611200000000F /* StreamTargetPreferences.m in Sources */,
@@ -1250,6 +1263,8 @@
 				AABB00082026112000000003 /* ManualVideoSettings.m in Sources */,
 				AABB00232026121800000005 /* SLClipboardProtocol.m in Sources */,
 				AABB00232026121800000007 /* SLClipboardSyncManager.m in Sources */,
+				AABB00262026122000000005 /* SLMicProtocol.m in Sources */,
+				AABB00262026122000000007 /* SLMicForwarder.m in Sources */,
 				AABB00242026121800000003 /* SLStreamBackgroundStateMachine.m in Sources */,
 				AABB00172026120800000003 /* TailscaleState.m in Sources */,
 				AABB00172026120800000006 /* TailscaleManager.m in Sources */,
@@ -1378,6 +1393,7 @@
 			isa = PBXVariantGroup;
 			children = (
 				FB290CFD19B2C406004C83CF /* en */,
+				AABB00262026122000000008 /* zh-Hans */,
 			);
 			name = InfoPlist.strings;
 			sourceTree = "<group>";
