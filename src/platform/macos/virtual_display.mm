@@ -6,6 +6,7 @@
 // platform includes
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 
 // standard includes
 #include <algorithm>
@@ -87,7 +88,8 @@ namespace platf::macos::virtual_display {
 
     /** @brief Global state for the single SideLantern-owned macOS virtual display. */
     struct manager_state_t {
-      std::mutex mutex;  ///< Serializes virtual display lifecycle and status queries.
+      std::mutex op_mutex;  ///< Serializes public lifecycle transitions (`enable`, `update_mode`, `disable`).
+      std::mutex mutex;  ///< Leaf mutex guarding state fields shared with WindowServer's `terminationHandler` and status queries.
       CGVirtualDisplay *display {nil};  ///< Retained CGVirtualDisplay instance while active.
       dispatch_queue_t queue {nullptr};  ///< Dedicated serial queue for WindowServer callbacks.
       std::uint32_t display_id {0};  ///< CoreGraphics ID of the active virtual display.
@@ -116,13 +118,20 @@ namespace platf::macos::virtual_display {
              mode.refresh_rate >= MIN_VIRTUAL_REFRESH && mode.refresh_rate <= MAX_VIRTUAL_REFRESH;
     }
 
-    std::optional<mode_t> read_active_cg_mode(std::uint32_t display_id) {
+    std::optional<mode_t> read_active_cg_mode(std::uint32_t display_id, std::optional<unsigned int> fallback_refresh = std::nullopt) {
       if (display_id == 0 || !CGDisplayIsActive(display_id)) {
         return std::nullopt;
       }
       CGDisplayModeRef cg_mode = CGDisplayCopyDisplayMode(display_id);
       if (!cg_mode) {
-        return std::nullopt;
+        // While mirrored on macOS 27.2.1+, CGDisplayCopyDisplayMode can return nullptr even though
+        // CGDisplayPixelsWide/High report the exact virtual resolution.
+        const auto width = static_cast<unsigned int>(CGDisplayPixelsWide(display_id));
+        const auto height = static_cast<unsigned int>(CGDisplayPixelsHigh(display_id));
+        if (width == 0 || height == 0) {
+          return std::nullopt;
+        }
+        return mode_t {width, height, fallback_refresh.value_or(DEFAULT_MODE.refresh_rate)};
       }
       auto width = static_cast<unsigned int>(CGDisplayModeGetPixelWidth(cg_mode));
       auto height = static_cast<unsigned int>(CGDisplayModeGetPixelHeight(cg_mode));
@@ -135,7 +144,7 @@ namespace platf::macos::virtual_display {
       if (width == 0 || height == 0) {
         return std::nullopt;
       }
-      const auto refresh = raw_rate > 1.0 ? static_cast<unsigned int>(std::llround(raw_rate)) : 60U;
+      const auto refresh = raw_rate > 1.0 ? static_cast<unsigned int>(std::llround(raw_rate)) : fallback_refresh.value_or(DEFAULT_MODE.refresh_rate);
       return mode_t {width, height, refresh};
     }
 
@@ -160,6 +169,22 @@ namespace platf::macos::virtual_display {
       settings.modes = mode_list;
       [mode_list release];
       return settings;
+    }
+
+    bool is_display_in_online_list(std::uint32_t display_id) {
+      if (display_id == 0) {
+        return false;
+      }
+      std::uint32_t count = 0;
+      if (CGGetOnlineDisplayList(0, nullptr, &count) != kCGErrorSuccess || count == 0) {
+        return false;
+      }
+      std::vector<CGDirectDisplayID> ids(count);
+      if (CGGetOnlineDisplayList(count, ids.data(), &count) != kCGErrorSuccess || count == 0) {
+        return false;
+      }
+      ids.resize(count);
+      return std::ranges::find(ids, display_id) != ids.end();
     }
 
     bool wait_for_display_active(std::uint32_t display_id) {
@@ -209,6 +234,14 @@ namespace platf::macos::virtual_display {
             const CGError err = CGDisplaySetDisplayMode(display_id, match, nullptr);
             CFRelease(modes_ref);
             if (err == kCGErrorSuccess) {
+              // Wait briefly for CoreGraphics to publish the switched mode on macOS 27.2.1+.
+              const auto confirm_deadline = std::chrono::steady_clock::now() + 500ms;
+              while (std::chrono::steady_clock::now() < confirm_deadline) {
+                if (const auto active = read_active_cg_mode(display_id, target.refresh_rate); active && active->width == target.width && active->height == target.height) {
+                  return true;
+                }
+                std::this_thread::sleep_for(25ms);
+              }
               return true;
             }
             BOOST_LOG(warning) << "CGDisplaySetDisplayMode failed for virtual display "sv << display_id << ": "sv << err;
@@ -218,7 +251,78 @@ namespace platf::macos::virtual_display {
         }
         std::this_thread::sleep_for(50ms);
       }
+      // While mirrored, CGDisplayCopyDisplayMode/AllDisplayModes may be unavailable even though
+      // CoreGraphics reports the exact pixel dimensions on the active virtual display.
+      if (CGDisplayIsActive(display_id) && CGDisplayIsInMirrorSet(display_id)) {
+        const auto width = static_cast<unsigned int>(CGDisplayPixelsWide(display_id));
+        const auto height = static_cast<unsigned int>(CGDisplayPixelsHigh(display_id));
+        if (width == target.width && height == target.height) {
+          BOOST_LOG(debug) << "Mirrored virtual display "sv << display_id
+                           << " reports matching pixel dimensions "sv << width << 'x' << height
+                           << " without explicit CGDisplayMode switch."sv;
+          return true;
+        }
+      }
       return false;
+    }
+
+    /**
+     * @brief Tear down the active virtual display and wait for WindowServer removal.
+     *
+     * Caller must hold `state().op_mutex` and must NOT hold `state().mutex`.
+     *
+     * @return True after teardown completes.
+     */
+    bool disable_locked() {
+      std::uint32_t old_id = 0;
+      CGVirtualDisplay *old_display = nil;
+      {
+        std::lock_guard lock {state().mutex};
+        ++state().generation;
+        if (state().display) {
+          old_id = state().display_id;
+          old_display = state().display;
+          state().display = nil;
+          state().display_id = 0;
+          state().current_mode.reset();
+        }
+      }
+
+      if (old_display) {
+        @autoreleasepool {
+          [old_display release];
+        }
+        BOOST_LOG(info) << "Disabled macOS virtual display (CGDirectDisplayID="sv << old_id << ")"sv;
+      }
+
+      if (old_id != 0 && is_display_in_online_list(old_id)) {
+        // Hold display-sleep prevention while polling async WindowServer teardown.
+        // Check CGGetOnlineDisplayList instead of CGDisplayIsOnline because CGDisplayIsOnline
+        // can stay non-zero for seconds after macOS 27.2.1 removes the virtual display.
+        IOPMAssertionID assertion = kIOPMNullAssertionID;
+        const IOReturn rc = IOPMAssertionCreateWithName(
+          kIOPMAssertPreventUserIdleDisplaySleep,
+          kIOPMAssertionLevelOn,
+          CFSTR("SideLantern virtual display teardown"),
+          &assertion
+        );
+        const auto start = std::chrono::steady_clock::now();
+        const auto deadline = start + 2000ms;
+        while (is_display_in_online_list(old_id) && std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::sleep_for(50ms);
+        }
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        if (is_display_in_online_list(old_id)) {
+          BOOST_LOG(warning) << "Timed out after "sv << elapsed_ms
+                             << "ms waiting for macOS virtual display "sv << old_id << " to leave online display list."sv;
+        } else {
+          BOOST_LOG(debug) << "macOS virtual display "sv << old_id << " went offline in "sv << elapsed_ms << "ms."sv;
+        }
+        if (rc == kIOReturnSuccess && assertion != kIOPMNullAssertionID) {
+          (void) IOPMAssertionRelease(assertion);
+        }
+      }
+      return true;
     }
   }  // namespace
 
@@ -312,7 +416,8 @@ namespace platf::macos::virtual_display {
     if (state().display && state().display_id != 0) {
       result.enabled = true;
       result.display_id = state().display_id;
-      result.current_mode = read_active_cg_mode(state().display_id).or_else([&] {
+      const auto fallback_refresh = state().current_mode ? std::optional {state().current_mode->refresh_rate} : std::nullopt;
+      result.current_mode = read_active_cg_mode(state().display_id, fallback_refresh).or_else([&] {
         return state().current_mode;
       });
     }
@@ -341,7 +446,9 @@ namespace platf::macos::virtual_display {
         return false;
       }
 
+      std::lock_guard op_lock {state().op_mutex};
       std::uint32_t display_id {0};
+      CGVirtualDisplay *failed_display = nil;
       {
         std::lock_guard lock {state().mutex};
         CGVirtualDisplaySettings *settings = build_settings(classes, mode);
@@ -380,12 +487,20 @@ namespace platf::macos::virtual_display {
             descriptor.whitePoint = CGPointMake(0.3127, 0.3290);
           }
           descriptor.terminationHandler = ^(id, id) {
-            std::lock_guard handler_lock {state().mutex};
-            if (state().generation == expected_generation && state().display) {
-              [state().display release];
-              state().display = nil;
-              state().display_id = 0;
-              state().current_mode.reset();
+            CGVirtualDisplay *terminated_display = nil;
+            {
+              std::lock_guard handler_lock {state().mutex};
+              if (state().generation == expected_generation && state().display) {
+                terminated_display = state().display;
+                state().display = nil;
+                state().display_id = 0;
+                state().current_mode.reset();
+              }
+            }
+            if (terminated_display) {
+              @autoreleasepool {
+                [terminated_display release];
+              }
             }
           };
 
@@ -400,21 +515,24 @@ namespace platf::macos::virtual_display {
           const BOOL applied = [created applySettings:settings];
           [settings release];
           if (!applied || created.displayID == 0) {
-            [created release];
+            failed_display = created;
             BOOST_LOG(error) << "Failed to apply initial settings to macOS CGVirtualDisplay."sv;
-            return false;
+          } else {
+            state().display = created;
+            state().display_id = created.displayID;
+            state().current_mode = mode;
+            display_id = created.displayID;
           }
-
-          state().display = created;
-          state().display_id = created.displayID;
-          state().current_mode = mode;
-          display_id = created.displayID;
         }
+      }
+      if (failed_display) {
+        [failed_display release];
+        return false;
       }
 
       if (!wait_for_display_active(display_id)) {
         BOOST_LOG(error) << "Timed out waiting for macOS virtual display "sv << display_id << " to become active."sv;
-        disable();
+        disable_locked();
         return false;
       }
 
@@ -442,6 +560,7 @@ namespace platf::macos::virtual_display {
         return false;
       }
 
+      std::lock_guard op_lock {state().op_mutex};
       std::uint32_t display_id {0};
       {
         std::lock_guard lock {state().mutex};
@@ -480,18 +599,7 @@ namespace platf::macos::virtual_display {
   }
 
   bool disable() {
-    @autoreleasepool {
-      std::lock_guard lock {state().mutex};
-      ++state().generation;
-      if (state().display) {
-        const auto old_id = state().display_id;
-        [state().display release];
-        state().display = nil;
-        state().display_id = 0;
-        state().current_mode.reset();
-        BOOST_LOG(info) << "Disabled macOS virtual display (CGDirectDisplayID="sv << old_id << ")"sv;
-      }
-    }
-    return true;
+    std::lock_guard op_lock {state().op_mutex};
+    return disable_locked();
   }
 }  // namespace platf::macos::virtual_display

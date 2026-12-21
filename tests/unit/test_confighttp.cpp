@@ -31,6 +31,7 @@
 #include <src/config.h>
 #include <src/confighttp.h>
 #include <src/crypto.h>
+#include <src/display_device.h>
 #include <src/file_handler.h>
 #include <src/httpcommon.h>
 #include <src/mic_relay.h>
@@ -2399,6 +2400,30 @@ TEST_F(ConfigHttpTest, VirtualDisplayEndpointsRequireAuthenticationAndHandleRequ
   auto save_cfg = client->request("POST", "/api/config", R"({"virtual_display_sync_resolution":"false"})", headers);
   ASSERT_EQ(save_cfg->status_code, "200 OK");
   EXPECT_FALSE(config::video.virtual_display_sync_resolution.load());
+
+#if defined(__APPLE__) || defined(_WIN32)
+  // Mid-activation / launch claim must reject both disable and enable/mode mutations with HTTP 409 stream_active
+  // even before any RTSP session is registered in rtsp_stream::active_sessions().
+  {
+    auto claim = display_device::prepare_stream_display(
+      display_device::stream_mode_e::primary,
+      {.device_id = "main", .display_name = "main"}
+    );
+    ASSERT_NE(claim, nullptr);
+
+    auto blocked_disable = client->request("POST", "/api/virtual-display", R"({"enabled":false})", headers);
+    ASSERT_EQ(blocked_disable->status_code, "409 Conflict");
+    const auto disable_json = nlohmann::json::parse(blocked_disable->content.string());
+    EXPECT_EQ(disable_json.at("status"), false);
+    EXPECT_EQ(disable_json.at("error"), "stream_active");
+
+    auto blocked_enable = client->request("POST", "/api/virtual-display", R"({"enabled":true,"width":1920,"height":1080,"refreshRate":60})", headers);
+    ASSERT_EQ(blocked_enable->status_code, "409 Conflict");
+    const auto enable_json = nlohmann::json::parse(blocked_enable->content.string());
+    EXPECT_EQ(enable_json.at("status"), false);
+    EXPECT_EQ(enable_json.at("error"), "stream_active");
+  }
+#endif
 }
 
 TEST_F(ConfigHttpTest, RemoteAccessEndpointsValidateAndUpdateState) {

@@ -1608,47 +1608,47 @@ namespace confighttp {
 
       if (has_enabled) {
 #ifdef __APPLE__
-        const bool enabled = input["enabled"].get<bool>();
-        if (!enabled) {
-          const auto active_id = platf::macos::virtual_display::active_display_id();
-          const auto capture_output = video::active_capture_output();
-          const bool in_use = active_id && !rtsp_stream::active_sessions().empty() &&
-                              (capture_output == std::to_string(*active_id) ||
-                               display_device::stream_display_claimed() ||
-                               config::video.output_name == platf::macos::virtual_display::VIRTUAL_DISPLAY_ID);
-          if (in_use) {
+        display_device::virtual_display_request_t req;
+        req.enabled = input["enabled"].get<bool>();
+
+        if (req.enabled && (input.contains("width") || input.contains("height") || input.contains("refreshRate"))) {
+          const auto valid_uint = [](const nlohmann::json &value) {
+            return value.is_number_unsigned() && value.get<std::uint64_t>() <= std::numeric_limits<unsigned int>::max();
+          };
+          if (!input.contains("width") || !input.contains("height") || !valid_uint(input["width"]) || !valid_uint(input["height"]) || (input.contains("refreshRate") && !valid_uint(input["refreshRate"]))) {
+            bad_request(response, "Invalid virtual display mode");
+            return;
+          }
+          req.width = input["width"].get<unsigned int>();
+          req.height = input["height"].get<unsigned int>();
+          if (input.contains("refreshRate")) {
+            req.refresh_rate = input["refreshRate"].get<unsigned int>();
+          }
+        }
+
+        const bool stream_active = !rtsp_stream::active_sessions().empty();
+        const auto capture_output = video::active_capture_output();
+        const auto result = display_device::set_macos_virtual_display(
+          req,
+          config::video.output_name,
+          stream_active,
+          capture_output
+        );
+        if (!result.ok) {
+          if (result.http_status == 409) {
             SimpleWeb::CaseInsensitiveMultimap headers;
             headers.emplace("Content-Type", "application/json");
             headers.emplace("X-Frame-Options", "DENY");
             headers.emplace("Content-Security-Policy", "frame-ancestors 'none';");
             response->write(
               SimpleWeb::StatusCode::client_error_conflict,
-              nlohmann::json {{"status", false}, {"error", "stream_active"}}.dump(),
+              nlohmann::json {{"status", false}, {"error", result.error.empty() ? "stream_active" : result.error}}.dump(),
               headers
             );
             return;
           }
-          platf::macos::virtual_display::disable();
-        } else {
-          std::optional<platf::macos::virtual_display::mode_t> requested_mode;
-          if (input.contains("width") || input.contains("height") || input.contains("refreshRate")) {
-            if (!input.contains("width") || !input.contains("height") || !input["width"].is_number_unsigned() || !input["height"].is_number_unsigned() || (input.contains("refreshRate") && !input["refreshRate"].is_number_unsigned())) {
-              bad_request(response, "Invalid virtual display mode");
-              return;
-            }
-            requested_mode = platf::macos::virtual_display::mode_t {
-              input["width"].get<unsigned int>(),
-              input["height"].get<unsigned int>(),
-              input.contains("refreshRate") ? input["refreshRate"].get<unsigned int>() : platf::macos::virtual_display::DEFAULT_MODE.refresh_rate,
-            };
-          } else if (const auto existing = platf::macos::virtual_display::status().current_mode) {
-            requested_mode = existing;
-          }
-
-          if (!platf::macos::virtual_display::enable(requested_mode)) {
-            bad_request(response, "Failed to apply virtual display configuration");
-            return;
-          }
+          bad_request(response, result.error.empty() ? "Failed to apply virtual display configuration" : result.error);
+          return;
         }
 #elif defined(_WIN32)
         display_device::virtual_display_request_t req;

@@ -6,6 +6,7 @@
 
 // standard includes
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -395,6 +396,44 @@ namespace display_device {
    * @return Result indicating success or a structured HTTP error code and reason.
    */
   [[nodiscard]] virtual_display_apply_result_t set_windows_virtual_display(
+    const virtual_display_request_t &request,
+    std::string_view configured_output = {},
+    bool stream_active = false,
+    std::string_view active_capture_output = {}
+  );
+
+  /** @brief Evaluate whether a macOS virtual display mutation must be blocked by active streams, display claims, or secondary sessions.
+   *
+   * Rejects all mutations (disable, enable, or mode change) with HTTP 409 `stream_active` when
+   * `display_claimed` or `secondary_display_active` is true — independently of `stream_active` —
+   * to prevent races during `prepare_stream_display()` before RTSP sessions are populated.
+   * Also rejects mutations when an active RTSP stream is currently using the macOS virtual display.
+   *
+   * @param active_display_id Active macOS virtual `CGDirectDisplayID`, or `std::nullopt` when disabled.
+   * @param configured_output Configured `output_name` from Sunshine settings.
+   * @param stream_active True when at least one RTSP streaming session is currently active.
+   * @param active_capture_output Platform display name currently being captured by an active stream.
+   * @param display_claimed True when an explicit SideLantern stream display mode or launch preparation holds the capture claim.
+   * @param secondary_display_active True when a macOS secondary mirror-and-dim session is currently active.
+   * @return Error result (`http_status = 409`, `error = "stream_active"`) when the mutation must be rejected, or `std::nullopt` when safe to proceed.
+   */
+  [[nodiscard]] std::optional<virtual_display_apply_result_t> check_macos_virtual_display_mutation_guard(
+    std::optional<std::uint32_t> active_display_id,
+    std::string_view configured_output,
+    bool stream_active,
+    std::string_view active_capture_output,
+    bool display_claimed,
+    bool secondary_display_active
+  );
+
+  /** @brief Enable, disable, or change the mode of the macOS `CGVirtualDisplay` while serializing against stream preparation.
+   * @param request Requested state and optional display mode.
+   * @param configured_output Configured `output_name` from Sunshine settings.
+   * @param stream_active True when at least one RTSP streaming session is currently active.
+   * @param active_capture_output Platform display name currently being captured by an active stream.
+   * @return Result indicating success or a structured HTTP error code and reason.
+   */
+  [[nodiscard]] virtual_display_apply_result_t set_macos_virtual_display(
     const virtual_display_request_t &request,
     std::string_view configured_output = {},
     bool stream_active = false,

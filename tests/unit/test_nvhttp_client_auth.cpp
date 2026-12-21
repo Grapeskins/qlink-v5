@@ -28,6 +28,9 @@
 #include <src/manual_video_settings.h>
 #include <src/nvhttp.h>
 #include <src/platform/common.h>
+#ifdef __APPLE__
+  #include <src/platform/macos/virtual_display.h>
+#endif
 #include <src/rtsp.h>
 #include <src/stream_congestion.h>
 
@@ -231,7 +234,16 @@ TEST_F(ClientAuthorizationTest, InterleavedHttpsRequestsUseTheirOwnPairedIdentit
   }
   EXPECT_NE(modes.find("is_virtual=\""), std::string::npos) << modes;
 #ifdef __APPLE__
-  EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+  if (platf::macos::virtual_display::is_available()) {
+    EXPECT_EQ(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\""), std::string::npos) << modes;
+    if (modes.find("<mode id=\"primary\" available=\"1\"") != std::string::npos) {
+      EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"1\" reason=\"\" is_virtual=\"1\"/>"), std::string::npos) << modes;
+    } else {
+      EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"secondary_display_unavailable\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+    }
+  } else {
+    EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+  }
 #endif
   for (const auto *path : {"/launch?sidelantern_mode=invalid", "/resume?sidelantern_mode=invalid"}) {
     const auto rejected = request_mode(path).second;

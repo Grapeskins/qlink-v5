@@ -273,6 +273,13 @@ namespace platf {
           display.width = pixel_width;
           display.height = pixel_height;
         }
+      } else {
+        const auto pixel_width = static_cast<int>(CGDisplayPixelsWide(display_id));
+        const auto pixel_height = static_cast<int>(CGDisplayPixelsHigh(display_id));
+        if (pixel_width > 0 && pixel_height > 0) {
+          display.width = pixel_width;
+          display.height = pixel_height;
+        }
       }
     }
   }  // namespace

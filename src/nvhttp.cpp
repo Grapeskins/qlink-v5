@@ -53,6 +53,7 @@
 #include "platform/common.h"
 #ifdef __APPLE__
   #include "platform/macos/lock_screen.h"
+  #include "platform/macos/virtual_display.h"
 #endif
 #include "process.h"
 #include "rtsp.h"
@@ -2252,7 +2253,32 @@ namespace nvhttp {
       return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets, display_device::has_secondary_recovery());
 #elif defined(__APPLE__)
       if (mode == stream_mode_e::secondary) {
-        return {{}, {}, "unsupported_platform"};
+        const auto virtual_id = std::string {platf::macos::virtual_display::VIRTUAL_DISPLAY_ID};
+        if (!virtual_targets.contains(virtual_id)) {
+          return {.reason = "unsupported_platform"};
+        }
+        if (!has_active_primary_display(devices)) {
+          return {.reason = "secondary_display_unavailable"};
+        }
+        const auto target_it = std::ranges::find(devices, platf::macos::virtual_display::VIRTUAL_DISPLAY_ID, &display_device::EnumeratedDevice::m_device_id);
+        std::string display_name;
+        std::optional<display_device::Resolution> current_resolution;
+        bool needs_activation = true;
+        if (target_it != devices.end() && target_it->m_info) {
+          display_name = target_it->m_display_name;
+          needs_activation = false;
+          if (target_it->m_info->m_resolution.m_width > 0 && target_it->m_info->m_resolution.m_height > 0) {
+            current_resolution = target_it->m_info->m_resolution;
+          }
+        }
+        return {
+          virtual_id,
+          std::move(display_name),
+          {},
+          needs_activation,
+          true,
+          current_resolution
+        };
       }
       return display_device::select_stream_display(mode, devices, config::video.output_name, virtual_targets, display_device::has_secondary_recovery());
 #else

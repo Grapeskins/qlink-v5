@@ -285,6 +285,25 @@ TEST(MacosVirtualDisplayTest, ExtendStreamDynamicallyMatchesClientModeAndRestore
     EXPECT_TRUE(platf::macos::virtual_display::disable());
     EXPECT_FALSE(platf::macos::virtual_display::update_mode({1920, 1080, 60}));
     EXPECT_FALSE(platf::macos::virtual_display::active_display_id().has_value());
+
+    // Case 6: Concurrent enable/update_mode/disable/status calls serialize cleanly without deadlock or crash.
+    {
+      std::jthread t_enable([&] {
+        (void) platf::macos::virtual_display::enable(platf::macos::virtual_display::mode_t {1920, 1080, 60});
+        (void) platf::macos::virtual_display::update_mode({2560, 1440, 60});
+      });
+      std::jthread t_disable([&] {
+        (void) platf::macos::virtual_display::disable();
+      });
+      std::jthread t_status([&] {
+        for (int i = 0; i < 10; ++i) {
+          (void) platf::macos::virtual_display::status();
+          (void) platf::macos::virtual_display::active_display_id();
+        }
+      });
+    }
+    EXPECT_TRUE(platf::macos::virtual_display::disable());
+    EXPECT_FALSE(platf::macos::virtual_display::active_display_id().has_value());
   }};
   platf::run_background_event_loop(finished);
 }

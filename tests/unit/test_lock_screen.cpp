@@ -522,9 +522,15 @@ TEST(MacOsLockScreenTest, ValidateStreamRequestDoesNotWakeForInvalidOrUnsupporte
     boost::property_tree::ptree tree;
     const auto result = nvhttp::test_support::validate_stream_request({{"sidelantern_mode", "secondary"}}, tree);
     EXPECT_FALSE(result.accepted);
-    EXPECT_EQ(tree.get<int>("root.<xmlattr>.status_code"), 501);
-    EXPECT_EQ(tree.get<std::string>("root.sidelantern_reason"), "unsupported_platform");
-    EXPECT_EQ(wake_count.load(), 0);
+    if (platf::macos::virtual_display::is_available()) {
+      EXPECT_EQ(tree.get<int>("root.<xmlattr>.status_code"), 503);
+      EXPECT_EQ(tree.get<std::string>("root.sidelantern_reason"), "secondary_display_unavailable");
+      EXPECT_EQ(wake_count.load(), 1);
+    } else {
+      EXPECT_EQ(tree.get<int>("root.<xmlattr>.status_code"), 501);
+      EXPECT_EQ(tree.get<std::string>("root.sidelantern_reason"), "unsupported_platform");
+      EXPECT_EQ(wake_count.load(), 0);
+    }
   }
 }
 
@@ -665,25 +671,31 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
     return response->content.string();
   };
 
-  // Passive /sidelantern/v1/stream-modes probe while asleep reports primary (and extend) available without waking.
+  // Passive /sidelantern/v1/stream-modes probe while asleep reports primary (and extend/secondary) available without waking.
   {
     const auto modes = request_get("/sidelantern/v1/stream-modes");
     EXPECT_NE(modes.find("status_code=\"200\""), std::string::npos) << modes;
     EXPECT_NE(modes.find("<mode id=\"primary\" available=\"1\" reason=\"\" is_virtual=\"0\""), std::string::npos) << modes;
-    EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+    if (platf::macos::virtual_display::is_available()) {
+      EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"1\" reason=\"\" is_virtual=\"1\"/>"), std::string::npos) << modes;
+    } else {
+      EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+    }
     EXPECT_NE(modes.find("<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"0\""), std::string::npos) << modes;
     EXPECT_EQ(wake_count.load(), 0);
   }
 
-  // Single asleep built-in display without configured output_name reports primary available and extend according to virtual display availability.
+  // Single asleep built-in display without configured output_name reports primary available and extend/secondary according to virtual display availability.
   {
     single_display_only.store(true);
     config::video.output_name.clear();
     const auto modes = request_get("/sidelantern/v1/stream-modes");
     EXPECT_NE(modes.find("<mode id=\"primary\" available=\"1\" reason=\"\" is_virtual=\"0\""), std::string::npos) << modes;
     if (platf::macos::virtual_display::is_available()) {
+      EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"1\" reason=\"\" is_virtual=\"1\"/>"), std::string::npos) << modes;
       EXPECT_NE(modes.find("<mode id=\"extend\" available=\"1\" reason=\"\" is_virtual=\"1\"/>"), std::string::npos) << modes;
     } else {
+      EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\" is_virtual=\"0\"/>"), std::string::npos) << modes;
       EXPECT_NE(modes.find("<mode id=\"extend\" available=\"0\" reason=\"secondary_display_unavailable\" is_virtual=\"0\"/>"), std::string::npos) << modes;
     }
     EXPECT_EQ(wake_count.load(), 0);
@@ -691,11 +703,16 @@ TEST_F(LockScreenHttpsTest, LaunchResumeAndStreamModesHandleAsleepDisplayCleanly
     config::video.output_name = "edid-ext";
   }
 
-  // Headless Mac with zero online physical displays still reports primary and extend unavailable.
+  // Headless Mac with zero online physical displays still reports primary, secondary, and extend unavailable.
   {
     headless.store(true);
     const auto modes = request_get("/sidelantern/v1/stream-modes");
     EXPECT_NE(modes.find("<mode id=\"primary\" available=\"0\" reason=\"primary_display_unavailable\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+    if (platf::macos::virtual_display::is_available()) {
+      EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"secondary_display_unavailable\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+    } else {
+      EXPECT_NE(modes.find("<mode id=\"secondary\" available=\"0\" reason=\"unsupported_platform\" is_virtual=\"0\"/>"), std::string::npos) << modes;
+    }
     EXPECT_NE(modes.find("<mode id=\"extend\" available=\"0\" reason=\"secondary_display_unavailable\" is_virtual=\"0\"/>"), std::string::npos) << modes;
     EXPECT_EQ(wake_count.load(), 0);
     headless.store(false);
