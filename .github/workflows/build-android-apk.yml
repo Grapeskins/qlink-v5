@@ -1,0 +1,260 @@
+---
+name: Build SideLantern Android APK
+permissions: {}
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: build-android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  EASYTIER_MOBILE_VERSION: 'easytier-mobile-v0.1.0'
+  EASYTIER_MOBILE_ANDROID_ARCHIVE: 'easytier-mobile-android-jniLibs.zip'
+  EASYTIER_MOBILE_ANDROID_SHA256: '8d3fa6b64e6a98595c034630c55a1df3abf0ee2c3d18ec554fc795fceb50a40a'
+
+jobs:
+  build_android_apk:
+    name: Android Release APK (nonRoot)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Initialize Android Submodules
+        run: |
+          set -euo pipefail
+          git submodule update --init --recursive -- \
+            clients/android/app/src/main/jni/moonlight-core/moonlight-common-c
+          test -f clients/android/app/src/main/jni/moonlight-core/moonlight-common-c/src/Limelight.h
+          test -f clients/android/app/src/main/jni/moonlight-core/moonlight-common-c/enet/peer.c
+          test -f clients/android/app/src/main/jni/moonlight-core/moonlight-common-c/nanors/rs.c
+
+      - name: Setup JDK
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3  # v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@48b5f213c81028ace310571dc5ec0fbbca0b2947  # v4
+
+      - name: Ensure Android SDK Licenses and NDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "${SDKMANAGER}" ]]; then
+            SDKMANAGER="$(command -v sdkmanager || true)"
+          fi
+          if [[ -z "${SDKMANAGER}" || ! -x "${SDKMANAGER}" ]]; then
+            echo "Error: Android sdkmanager not found under ${SDK_ROOT}." >&2
+            exit 1
+          fi
+
+          NDK_VERSION="$(sed -nE 's/^[[:space:]]*ndkVersion[[:space:]]+["'\'']([^"'\'']+)["'\''].*/\1/p' clients/android/app/build.gradle | head -n 1)"
+          if [[ -z "${NDK_VERSION}" ]]; then
+            echo "Error: Failed to parse ndkVersion from clients/android/app/build.gradle." >&2
+            exit 1
+          fi
+
+          echo "Required Android NDK: ${NDK_VERSION}"
+          set +o pipefail
+          yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1
+          set -o pipefail
+
+          if [[ ! -d "${SDK_ROOT}/ndk/${NDK_VERSION}" ]]; then
+            echo "Installing missing Android NDK: ndk;${NDK_VERSION}"
+            "${SDKMANAGER}" --install "ndk;${NDK_VERSION}"
+          else
+            echo "Required Android NDK (${NDK_VERSION}) is already installed."
+          fi
+
+          test -d "${SDK_ROOT}/ndk/${NDK_VERSION}"
+
+      - name: Stage EasyTier Mobile JNI Libraries
+        run: |
+          set -euo pipefail
+          DOWNLOAD_URL="https://github.com/Xu-Perry/SideLantern/releases/download/${EASYTIER_MOBILE_VERSION}/${EASYTIER_MOBILE_ANDROID_ARCHIVE}"
+          TMP_DIR="$(mktemp -d "${RUNNER_TEMP}/easytier-mobile.XXXXXX")"
+          trap 'rm -rf "${TMP_DIR}"' EXIT
+          TMP_ZIP="${TMP_DIR}/${EASYTIER_MOBILE_ANDROID_ARCHIVE}"
+
+          echo "Downloading ${DOWNLOAD_URL}..."
+          curl -fsSL --retry 3 --retry-delay 2 "${DOWNLOAD_URL}" -o "${TMP_ZIP}"
+
+          ACTUAL_SHA256="$(sha256sum "${TMP_ZIP}" | awk '{print $1}')"
+          if [[ "${ACTUAL_SHA256}" != "${EASYTIER_MOBILE_ANDROID_SHA256}" ]]; then
+            echo "Error: SHA-256 mismatch for ${EASYTIER_MOBILE_ANDROID_ARCHIVE}" >&2
+            echo "  expected: ${EASYTIER_MOBILE_ANDROID_SHA256}" >&2
+            echo "  actual:   ${ACTUAL_SHA256}" >&2
+            exit 1
+          fi
+
+          EXTRACT_DIR="${TMP_DIR}/extracted"
+          mkdir -p "${EXTRACT_DIR}"
+          unzip -q "${TMP_ZIP}" -d "${EXTRACT_DIR}"
+
+          JNILIBS_DIR="clients/android/app/src/main/jniLibs"
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            SRC_SO="${EXTRACT_DIR}/${abi}/libeasytier_mobile.so"
+            if [[ ! -s "${SRC_SO}" ]]; then
+              echo "Error: Expected native library missing or empty: ${SRC_SO}" >&2
+              exit 1
+            fi
+            mkdir -p "${JNILIBS_DIR}/${abi}"
+            cp -f "${SRC_SO}" "${JNILIBS_DIR}/${abi}/libeasytier_mobile.so"
+          done
+
+          ls -lh "${JNILIBS_DIR}"/*/libeasytier_mobile.so
+          sha256sum "${JNILIBS_DIR}"/*/libeasytier_mobile.so
+
+      - name: Decode Release Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [[ -z "${ANDROID_KEYSTORE_BASE64}" ]] && missing+=("ANDROID_KEYSTORE_BASE64")
+          [[ -z "${ANDROID_KEYSTORE_PASSWORD}" ]] && missing+=("ANDROID_KEYSTORE_PASSWORD")
+          [[ -z "${ANDROID_KEY_ALIAS}" ]] && missing+=("ANDROID_KEY_ALIAS")
+          [[ -z "${ANDROID_KEY_PASSWORD}" ]] && missing+=("ANDROID_KEY_PASSWORD")
+          if (( ${#missing[@]} > 0 )); then
+            echo "Error: Missing required GitHub Actions signing secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+          KEYSTORE_PATH="${RUNNER_TEMP}/sidelantern-release.keystore"
+          umask 077
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"
+          chmod 600 "${KEYSTORE_PATH}"
+          if [[ ! -s "${KEYSTORE_PATH}" ]]; then
+            echo "Error: Decoded Android release keystore is empty." >&2
+            exit 1
+          fi
+          echo "SIDELANTERN_RELEASE_STORE_FILE=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
+
+      - name: Build Signed Android Release APK
+        working-directory: clients/android
+        env:
+          SIDELANTERN_REQUIRE_RELEASE_SIGNING: '1'
+          SIDELANTERN_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          SIDELANTERN_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SIDELANTERN_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew assembleNonRootRelease --stacktrace
+
+      - name: Cleanup Temporary Release Keystore
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/sidelantern-release.keystore"
+
+      - name: Verify Signed APK and Stage Artifact
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BUILD_TOOLS_DIR=""
+          for candidate in $(find "${SDK_ROOT}/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V); do
+            if [[ -x "${candidate}/apksigner" && -x "${candidate}/aapt2" ]]; then
+              BUILD_TOOLS_DIR="${candidate}"
+            fi
+          done
+          if [[ -z "${BUILD_TOOLS_DIR}" ]]; then
+            echo "Error: Could not find Android build-tools directory containing apksigner and aapt2 under ${SDK_ROOT}/build-tools." >&2
+            exit 1
+          fi
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          AAPT2="${BUILD_TOOLS_DIR}/aapt2"
+          echo "Using build-tools from ${BUILD_TOOLS_DIR}"
+
+          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]+["'\'']([^"'\'']+)["'\''].*/\1/p' clients/android/app/build.gradle | head -n 1)"
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=?[[:space:]]*([0-9]+).*/\1/p' clients/android/app/build.gradle | head -n 1)"
+          if [[ -z "${VERSION_NAME}" || -z "${VERSION_CODE}" ]]; then
+            echo "Error: Failed to parse versionName ('${VERSION_NAME}') or versionCode ('${VERSION_CODE}') from clients/android/app/build.gradle." >&2
+            exit 1
+          fi
+
+          APK_SRC="clients/android/app/build/outputs/apk/nonRoot/release/SideLantern-nonRoot-release.apk"
+          if [[ ! -s "${APK_SRC}" ]]; then
+            echo "Error: Expected signed release APK not found at ${APK_SRC}" >&2
+            ls -la clients/android/app/build/outputs/apk/nonRoot/release/ || true
+            exit 1
+          fi
+
+          echo "Verifying APK signature with apksigner..."
+          APKSIGNER_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${APK_SRC}")"
+          echo "${APKSIGNER_OUT}"
+          if ! grep -Eq 'certificate SHA-256 digest: [0-9a-f]{64}' <<< "${APKSIGNER_OUT}"; then
+            echo "Error: apksigner output did not contain a signer certificate SHA-256 digest." >&2
+            exit 1
+          fi
+
+          echo "Verifying APK metadata and permissions with aapt2..."
+          BADGING="$("${AAPT2}" dump badging "${APK_SRC}")"
+          PACKAGE_LINE="$(grep '^package:' <<< "${BADGING}" | head -n 1)"
+          echo "${PACKAGE_LINE}"
+          if ! grep -q "name='com.sidelantern'" <<< "${PACKAGE_LINE}"; then
+            echo "Error: Expected package name 'com.sidelantern', got: ${PACKAGE_LINE}" >&2
+            exit 1
+          fi
+          if ! grep -q "versionCode='${VERSION_CODE}'" <<< "${PACKAGE_LINE}"; then
+            echo "Error: Expected versionCode '${VERSION_CODE}', got: ${PACKAGE_LINE}" >&2
+            exit 1
+          fi
+          if ! grep -q "versionName='${VERSION_NAME}'" <<< "${PACKAGE_LINE}"; then
+            echo "Error: Expected versionName '${VERSION_NAME}', got: ${PACKAGE_LINE}" >&2
+            exit 1
+          fi
+          if ! grep -q "uses-permission: name='android.permission.RECORD_AUDIO'" <<< "${BADGING}"; then
+            echo "Error: Expected android.permission.RECORD_AUDIO permission in APK manifest." >&2
+            exit 1
+          fi
+          echo "Verified package com.sidelantern (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}) and RECORD_AUDIO permission."
+
+          echo "Verifying native libraries packaged inside APK..."
+          APK_ENTRIES="$(unzip -Z1 "${APK_SRC}")"
+          for expected_lib in \
+            lib/arm64-v8a/libmoonlight-core.so \
+            lib/arm64-v8a/libeasytier_mobile.so \
+            lib/armeabi-v7a/libeasytier_mobile.so \
+            lib/x86_64/libeasytier_mobile.so \
+            lib/arm64-v8a/libgojni.so \
+            lib/armeabi-v7a/libgojni.so \
+            lib/x86_64/libgojni.so; do
+            if ! grep -Fxq "${expected_lib}" <<< "${APK_ENTRIES}"; then
+              echo "Error: Missing expected native library in APK: ${expected_lib}" >&2
+              exit 1
+            fi
+          done
+          echo "All expected native libraries verified inside APK."
+
+          DIST_DIR="clients/android/dist"
+          APK_NAME="SideLantern-${VERSION_NAME}-android.apk"
+          rm -rf "${DIST_DIR}"
+          mkdir -p "${DIST_DIR}"
+          cp -f "${APK_SRC}" "${DIST_DIR}/${APK_NAME}"
+          (
+            cd "${DIST_DIR}"
+            sha256sum "${APK_NAME}" > SHA256SUMS-android.txt
+            sha256sum -c SHA256SUMS-android.txt
+            ls -lh "${APK_NAME}" SHA256SUMS-android.txt
+            cat SHA256SUMS-android.txt
+          )
+
+      - name: Upload Android Release APK Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sidelantern-android-apk
+          path: |
+            clients/android/dist/SideLantern-*-android.apk
+            clients/android/dist/SHA256SUMS-android.txt
+          if-no-files-found: error
+          retention-days: 14
