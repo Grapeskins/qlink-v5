@@ -4,16 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>SideLantern — 低延迟远程桌面、游戏串流与无线副屏</title>
-  <meta name="description" content="SideLantern 是面向 Windows、macOS、iOS / iPadOS 与 Android / Android TV 的一体化低延迟远程桌面、游戏串流与无线扩展副屏套件。内置远程组网，开箱即连，开源免费。">
+  <meta name="description" content="SideLantern 是面向 Windows、macOS、iOS / iPadOS 与 Android / Android TV 的一体化低延迟远程桌面、游戏串流与无线扩展副屏套件。内置远程组网与跨端麦克风透传，开箱即连，开源免费。">
   <meta property="og:title" content="SideLantern — 低延迟远程桌面、游戏串流与无线副屏">
-  <meta property="og:description" content="Windows、macOS、iOS / iPadOS 与 Android / Android TV 全端互通，内置远程直连与无线扩展副屏。">
+  <meta property="og:description" content="Windows、macOS、iOS / iPadOS 与 Android / Android TV 全端互通，内置远程直连、无线扩展副屏与跨端麦克风透传。">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://sidelantern.com/">
   <link rel="canonical" href="https://sidelantern.com/">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
-  <link rel="stylesheet" href="./styles.css?v=3">
+  <link rel="stylesheet" href="./styles.css?v=4">
   <script src="./releases.js?v=6" defer></script>
-  <script src="./app.js?v=3" defer></script>
+  <script src="./app.js?v=4" defer></script>
 </head>
 <body>
   <svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" class="svg-defs" aria-hidden="true">
@@ -32,6 +32,7 @@
     <symbol id="i-phone" viewBox="0 0 24 24"><rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18h3"/></symbol>
     <symbol id="i-android" viewBox="0 0 24 24"><path d="M5 11a7 7 0 0 1 14 0v5a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-5ZM8.5 5.2 7 3m8.5 2.2L17 3"/><circle cx="9.5" cy="10" r="0.8" fill="currentColor"/><circle cx="14.5" cy="10" r="0.8" fill="currentColor"/></symbol>
     <symbol id="i-tv" viewBox="0 0 24 24"><rect x="2.5" y="5" width="19" height="12.5" rx="2"/><path d="M8 20.5h8"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="11" rx="3"/><path d="M5 10.5a7 7 0 0 0 14 0M12 17.5V21m-3.5 0h7"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.2 4.2L19 7"/></symbol>
   </svg>
 
@@ -88,6 +89,7 @@
             <span><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><em style="font-style:normal" data-i18n="heroMeta1"></em></span>
             <span><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><em style="font-style:normal" data-i18n="heroMeta2"></em></span>
             <span><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><em style="font-style:normal" data-i18n="heroMeta3"></em></span>
+            <span><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg><em style="font-style:normal" data-i18n="heroMeta4"></em></span>
           </div>
         </div>
 
@@ -197,16 +199,41 @@
             <span class="feature-scope" data-i18n="f6Scope"></span>
           </article>
         </div>
-        <article class="tv-spotlight glow-card reveal" style="--delay:80ms">
-          <div class="feature-icon tv-spotlight-icon"><svg class="icon"><use href="#i-tv"/></svg></div>
-          <div class="tv-spotlight-body">
-            <div class="tv-spotlight-head">
+        <article class="feature-spotlight mic-spotlight glow-card reveal" style="--delay:60ms">
+          <div class="feature-icon spotlight-icon"><svg class="icon"><use href="#i-mic"/></svg></div>
+          <div class="spotlight-body">
+            <div class="spotlight-head">
+              <h3 data-i18n="micTitle">跨端麦克风透传与远程语音输入</h3>
+              <span class="spotlight-pill" data-i18n="micBadge">全新特性</span>
+            </div>
+            <p data-i18n="micDesc"></p>
+          </div>
+          <span class="spotlight-scope" data-i18n="micScope"></span>
+          <div class="spotlight-highlights">
+            <div class="spotlight-point">
+              <strong data-i18n="micPoint1Title"></strong>
+              <span data-i18n="micPoint1Desc"></span>
+            </div>
+            <div class="spotlight-point">
+              <strong data-i18n="micPoint2Title"></strong>
+              <span data-i18n="micPoint2Desc"></span>
+            </div>
+            <div class="spotlight-point">
+              <strong data-i18n="micPoint3Title"></strong>
+              <span data-i18n="micPoint3Desc"></span>
+            </div>
+          </div>
+        </article>
+        <article class="feature-spotlight tv-spotlight glow-card reveal" style="--delay:120ms">
+          <div class="feature-icon spotlight-icon"><svg class="icon"><use href="#i-tv"/></svg></div>
+          <div class="spotlight-body">
+            <div class="spotlight-head">
               <h3 data-i18n="tvTitle">Android TV 客厅大屏体验</h3>
-              <span class="tv-pill" data-i18n="tvBadge">全新适配</span>
+              <span class="spotlight-pill" data-i18n="tvBadge">TV 适配</span>
             </div>
             <p data-i18n="tvDesc"></p>
           </div>
-          <span class="tv-spotlight-scope" data-i18n="tvScope"></span>
+          <span class="spotlight-scope" data-i18n="tvScope"></span>
         </article>
       </div>
     </section>
@@ -297,6 +324,10 @@
           <details class="faq-item reveal" style="--delay:200ms">
             <summary data-i18n="q5"></summary>
             <div class="faq-body" data-i18n-html="a5"></div>
+          </details>
+          <details class="faq-item reveal" style="--delay:250ms">
+            <summary data-i18n="q6"></summary>
+            <div class="faq-body" data-i18n-html="a6"></div>
           </details>
         </div>
       </div>
