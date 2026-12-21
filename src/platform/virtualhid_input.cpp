@@ -511,6 +511,13 @@ namespace platf::virtualhid {
     }
 
     void cancel_all_touches(client_context_t &context) {
+#ifdef _WIN32
+      if (context.windows_touch) {
+        context.windows_touch->cancel_all();
+        context.active_touches.clear();
+        return;
+      }
+#endif
       if (!context.touch) {
         return;
       }
@@ -527,7 +534,8 @@ namespace platf::virtualhid {
       input_context_t {lvh::BackendKind::platform_default} {}
 
   input_context_t::input_context_t(lvh::BackendKind backend):
-      runtime {create_runtime(backend)} {
+      runtime {create_runtime(backend)},
+      backend {backend} {
     if (!runtime) {
       BOOST_LOG(warning) << "Unable to create libvirtualhid runtime"sv;
       return;
@@ -592,12 +600,20 @@ namespace platf::virtualhid {
 
   client_context_t::client_context_t(input_context_t &input):
       global {&input} {
+#ifdef _WIN32
+    const bool use_windows_touch = global->backend != lvh::BackendKind::fake;
+    if (use_windows_touch) {
+      windows_touch = windows::synthetic_touch_device_t::create();
+    }
+#else
+    constexpr bool use_windows_touch = false;
+#endif
     if (!global->runtime) {
       return;
     }
 
     const auto &capabilities = global->runtime->capabilities();
-    if (capabilities.supports_touchscreen) {
+    if (!use_windows_touch && capabilities.supports_touchscreen) {
       lvh::CreateTouchscreenOptions options;
       options.profile = lvh::profiles::touchscreen();
       apply_target_seat(options.profile);
@@ -969,6 +985,31 @@ namespace platf::virtualhid {
   }
 
   void touch_update(client_context_t &context, const touch_port_t &touch_port, const touch_input_t &touch) {
+#ifdef _WIN32
+    if (context.windows_touch) {
+      context.windows_touch->submit(touch_port, touch);
+      switch (touch.eventType) {
+        case LI_TOUCH_EVENT_CANCEL_ALL:
+          context.active_touches.clear();
+          break;
+        case LI_TOUCH_EVENT_UP:
+        case LI_TOUCH_EVENT_CANCEL:
+        case LI_TOUCH_EVENT_HOVER_LEAVE:
+          context.active_touches.erase(static_cast<std::int32_t>(touch.pointerId));
+          break;
+        case LI_TOUCH_EVENT_HOVER:
+        case LI_TOUCH_EVENT_DOWN:
+        case LI_TOUCH_EVENT_MOVE:
+          if (static_cast<std::int32_t>(touch.pointerId) >= 0) {
+            context.active_touches.insert(static_cast<std::int32_t>(touch.pointerId));
+          }
+          break;
+        default:
+          break;
+      }
+      return;
+    }
+#endif
     if (!context.touch) {
       return;
     }

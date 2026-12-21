@@ -2374,6 +2374,13 @@ namespace input {
     reset_mouse_buttons();
     reset_keyboard_keys();
     reset_gamepads(input);
+    if (input && input->client_context) {
+      platf::touch_update(
+        input->client_context.get(),
+        {},
+        platf::touch_input_t {.eventType = LI_TOUCH_EVENT_CANCEL_ALL}
+      );
+    }
   }
 
   /**

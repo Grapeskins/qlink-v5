@@ -17,6 +17,9 @@
 
 // local includes
 #include "src/platform/common.h"
+#ifdef _WIN32
+  #include "src/platform/windows/synthetic_touch.h"
+#endif
 
 namespace platf::virtualhid {
 
@@ -62,6 +65,7 @@ namespace platf::virtualhid {
     void update_mouse_viewport(const touch_port_t &touch_port);
 
     std::unique_ptr<lvh::Runtime> runtime;  ///< libvirtualhid runtime.
+    lvh::BackendKind backend = lvh::BackendKind::platform_default;  ///< Requested libvirtualhid backend kind.
     std::unique_ptr<lvh::Keyboard> keyboard;  ///< Shared virtual keyboard.
     std::unique_ptr<lvh::Mouse> mouse;  ///< Shared virtual mouse.
     lvh::PointerViewport mouse_desktop;  ///< Virtual-desktop bounds used to create the shared mouse.
@@ -82,6 +86,9 @@ namespace platf::virtualhid {
 
     input_context_t *global = nullptr;  ///< Shared global input context.
     std::unique_ptr<lvh::Touchscreen> touch;  ///< Per-client touchscreen.
+#ifdef _WIN32
+    std::unique_ptr<windows::synthetic_touch_device_t> windows_touch;  ///< SideLantern-owned Windows synthetic touchscreen.
+#endif
     std::unique_ptr<lvh::PenTablet> pen;  ///< Per-client pen tablet.
     std::set<std::int32_t> active_touches;  ///< Active touchscreen contacts.
     std::set<lvh::PenButton> pressed_pen_buttons;  ///< Active pen tablet buttons.
