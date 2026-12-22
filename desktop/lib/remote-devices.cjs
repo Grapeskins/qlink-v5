@@ -387,7 +387,8 @@ function mergeRemoteDevices({
       const alreadySaved = Boolean(findExisting(key, peerUniqueId));
       const osNorm = normalizePlatform(peer.os);
       const isDesktopPeer = osNorm === 'macos' || osNorm === 'windows' || osNorm === 'linux';
-      if (!peer.sideLanternHost && !alreadySaved && !isDesktopPeer) continue;
+      const isEasyTierMember = providerId === 'easytier' && Boolean(peer.online);
+      if (!peer.sideLanternHost && !alreadySaved && !isDesktopPeer && !isEasyTierMember) continue;
 
       const connectionMode = typeof peer.connectionMode === 'string' ? peer.connectionMode : '';
       const directIpFamily = connectionMode === 'direct' ? normalizeDirectIpFamily(peer.directIpFamily) : '';
