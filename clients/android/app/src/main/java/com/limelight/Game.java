@@ -430,6 +430,32 @@ public class Game extends Activity implements SurfaceHolder.Callback,
         notificationOverlayView = findViewById(R.id.notificationOverlay);
 
         performanceOverlayView = findViewById(R.id.performanceOverlay);
+        if (performanceOverlayView != null) {
+            performanceOverlayView.setOnClickListener(v -> {
+                ViewGroup.LayoutParams rawLp = v.getLayoutParams();
+                if (rawLp instanceof FrameLayout.LayoutParams) {
+                    FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) rawLp;
+                    boolean currentlyRight = (lp.gravity & Gravity.END) == Gravity.END || (lp.gravity & Gravity.RIGHT) == Gravity.RIGHT;
+                    int marginPx = Math.round(10f * getResources().getDisplayMetrics().density);
+                    if (currentlyRight) {
+                        lp.gravity = Gravity.TOP | Gravity.START;
+                        lp.setMarginStart(marginPx);
+                        lp.setMarginEnd(0);
+                        lp.leftMargin = marginPx;
+                        lp.rightMargin = 0;
+                        performanceOverlayView.setGravity(Gravity.START);
+                    } else {
+                        lp.gravity = Gravity.TOP | Gravity.END;
+                        lp.setMarginStart(0);
+                        lp.setMarginEnd(marginPx);
+                        lp.leftMargin = 0;
+                        lp.rightMargin = marginPx;
+                        performanceOverlayView.setGravity(Gravity.END);
+                    }
+                    v.setLayoutParams(lp);
+                }
+            });
+        }
 
         inputCaptureProvider = InputCaptureManager.getInputCaptureProvider(this, this);
 

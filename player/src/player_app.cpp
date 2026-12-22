@@ -775,6 +775,16 @@ namespace sidelantern::player {
       render_if_needed(true);
       return true;
     }
+    if (show_stats_overlay_ &&
+        scancode == SDL_SCANCODE_P &&
+        (effective_mod & SDL_KMOD_CTRL) != 0 &&
+        (effective_mod & SDL_KMOD_ALT) != 0 &&
+        (effective_mod & SDL_KMOD_SHIFT) != 0) {
+      release_pressed_keys();
+      stats_overlay_top_left_ = !stats_overlay_top_left_;
+      render_if_needed(true);
+      return true;
+    }
     if (hotkey == LocalHotkey::ToggleMic) {
       release_pressed_keys();
       mic_forwarder_.toggle_mute_or_manual();
@@ -1244,6 +1254,7 @@ namespace sidelantern::player {
         render_time_samples_ += 1;
       }
     }
+    mic_hud_rect_ = render_mic_hud_pill(renderer_, out_w, out_h, mic_forwarder_.status());
     if (show_stats_overlay_) {
       OverlayMetrics metrics;
       metrics.width = last_stats_.width > 0 ? last_stats_.width : (texture_width_ > 0 ? texture_width_ : active_start_.width);
@@ -1266,9 +1277,12 @@ namespace sidelantern::player {
       metrics.hardware_decode = video_decoder_.using_hardware();
       metrics.hdr_active = current_hdr;
       metrics.is_10bit = video_decoder_.is_10bit();
+      metrics.anchor_top_left = stats_overlay_top_left_;
+      metrics.top_offset = (!stats_overlay_top_left_ && mic_hud_rect_.h > 0.0f)
+        ? static_cast<int>(mic_hud_rect_.h) + 8
+        : 0;
       render_stats_overlay(renderer_, out_w, out_h, metrics);
     }
-    mic_hud_rect_ = render_mic_hud_pill(renderer_, out_w, out_h, mic_forwarder_.status());
     SDL_RenderPresent(renderer_);
   }
 

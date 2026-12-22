@@ -93,7 +93,7 @@ def resolveGitCommit = {
 def gitCommit = resolveGitCommit().replace('\\', '\\\\').replace('"', '\\"')
 
 base {
-    archivesName = "SideLantern"
+    archivesName = "QLink"
 }
 
 android {
@@ -107,8 +107,8 @@ android {
         minSdk 21
         targetSdk 36
 
-        versionName "0.0.5-rc.2"
-        versionCode = 324
+        versionName = (System.getenv('QLINK_ANDROID_VERSION_NAME') ?: '5.0.0').trim()
+        versionCode = (System.getenv('QLINK_ANDROID_VERSION_CODE') ?: '50000').trim().toInteger()
 
         buildConfigField "String", "GIT_COMMIT", "\"${gitCommit}\""
 
@@ -135,7 +135,7 @@ android {
                 }
             }
 
-            applicationId "com.sidelantern.root"
+            applicationId "com.qlink.mobile.root"
             dimension "root"
             buildConfigField "boolean", "ROOT_BUILD", "true"
         }
@@ -147,7 +147,7 @@ android {
                 }
             }
 
-            applicationId "com.sidelantern"
+            applicationId "com.qlink.mobile"
             dimension "root"
             buildConfigField "boolean", "ROOT_BUILD", "false"
         }
@@ -197,15 +197,15 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix ".debug"
-            resValue "string", "app_label", "SideLantern (Debug)"
-            resValue "string", "app_label_root", "SideLantern (Root Debug)"
+            resValue "string", "app_label", "QLink (Debug)"
+            resValue "string", "app_label_root", "QLink (Root Debug)"
         }
         release {
             if (hasReleaseSigning) {
                 signingConfig signingConfigs.release
             }
-            resValue "string", "app_label", "SideLantern"
-            resValue "string", "app_label_root", "SideLantern (Root)"
+            resValue "string", "app_label", "QLink"
+            resValue "string", "app_label_root", "QLink (Root)"
 
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
@@ -226,93 +226,6 @@ android {
     }
 }
 
-def tsnetMobileVersion = 'tsnet-mobile-v0.4.1'
-def tsnetMobileSha256 = '9004f8460385cd7e73ed725595d15b52cf46d336c184939dc72250c878ddd545'
-def tsnetMobileAar = file('libs/tsnet-mobile.aar')
-
-def fetchTsnetMobileAar = tasks.register('fetchTsnetMobileAar') {
-    group = 'build setup'
-    description = 'Downloads and verifies the prebuilt tsnet-mobile.aar if absent or outdated.'
-    outputs.file(tsnetMobileAar)
-    outputs.upToDateWhen {
-        if (!tsnetMobileAar.exists()) {
-            return false
-        }
-        def md = java.security.MessageDigest.getInstance('SHA-256')
-        tsnetMobileAar.withInputStream { is ->
-            byte[] buf = new byte[65536]
-            int n
-            while ((n = is.read(buf)) != -1) {
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().collect { String.format('%02x', it) }.join('') == tsnetMobileSha256
-    }
-
-    doLast {
-        def computeSha256 = { File f ->
-            def md = java.security.MessageDigest.getInstance('SHA-256')
-            f.withInputStream { is ->
-                byte[] buf = new byte[65536]
-                int n
-                while ((n = is.read(buf)) != -1) {
-                    md.update(buf, 0, n)
-                }
-            }
-            return md.digest().collect { String.format('%02x', it) }.join('')
-        }
-
-        if (tsnetMobileAar.exists() && computeSha256(tsnetMobileAar) == tsnetMobileSha256) {
-            logger.lifecycle("tsnet-mobile.aar already present and verified (${tsnetMobileSha256.take(12)}...); skipping download.")
-            return
-        }
-
-        def baseUrl = (project.findProperty('TSNET_DOWNLOAD_BASE_URL')
-                ?: System.getenv('TSNET_DOWNLOAD_BASE_URL')
-                ?: "https://github.com/Xu-Perry/SideLantern/releases/download/${tsnetMobileVersion}").toString().replaceAll('/+$', '')
-        def downloadUrl = "${baseUrl}/tsnet-mobile.aar"
-
-        tsnetMobileAar.parentFile.mkdirs()
-        def tmpFile = new File(tsnetMobileAar.parentFile, 'tsnet-mobile.aar.tmp')
-        if (tmpFile.exists()) {
-            tmpFile.delete()
-        }
-
-        logger.lifecycle("Downloading ${downloadUrl} -> ${tsnetMobileAar}...")
-        def client = java.net.http.HttpClient.newBuilder()
-                .followRedirects(java.net.http.HttpClient.Redirect.NORMAL)
-                .connectTimeout(java.time.Duration.ofSeconds(30))
-                .build()
-        def request = java.net.http.HttpRequest.newBuilder()
-                .uri(URI.create(downloadUrl))
-                .timeout(java.time.Duration.ofMinutes(5))
-                .GET()
-                .build()
-        def response = client.send(request, java.net.http.HttpResponse.BodyHandlers.ofFile(tmpFile.toPath()))
-        if (response.statusCode() != 200) {
-            tmpFile.delete()
-            throw new GradleException("Failed to download tsnet-mobile.aar from ${downloadUrl}: HTTP ${response.statusCode()}")
-        }
-
-        def actualSha256 = computeSha256(tmpFile)
-        if (actualSha256 != tsnetMobileSha256) {
-            tmpFile.delete()
-            throw new GradleException("SHA-256 mismatch for tsnet-mobile.aar from ${downloadUrl}: expected ${tsnetMobileSha256}, got ${actualSha256}")
-        }
-
-        java.nio.file.Files.move(
-                tmpFile.toPath(),
-                tsnetMobileAar.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING
-        )
-        logger.lifecycle("Verified and installed ${tsnetMobileAar} (${actualSha256.take(12)}...).")
-    }
-}
-
-tasks.named('preBuild') {
-    dependsOn(fetchTsnetMobileAar)
-}
-
 def validateReleaseSigning = tasks.register('validateReleaseSigning') {
     group = 'verification'
     description = 'Validates release signing credentials when SIDELANTERN_REQUIRE_RELEASE_SIGNING=1 is set.'
@@ -331,9 +244,6 @@ tasks.configureEach { task ->
 }
 
 dependencies {
-    implementation files(tsnetMobileAar) {
-        builtBy fetchTsnetMobileAar
-    }
     implementation 'org.bouncycastle:bcprov-jdk18on:1.85.2'
     implementation 'org.bouncycastle:bcpkix-jdk18on:1.85'
     implementation 'org.jcodec:jcodec:0.2.5'

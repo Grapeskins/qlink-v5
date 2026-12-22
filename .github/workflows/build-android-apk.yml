@@ -1,9 +1,12 @@
 ---
-name: Build SideLantern Android APK
+name: Build QLink Android APK
 permissions: {}
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
 
 concurrency:
   group: build-android-apk-${{ github.ref }}
@@ -19,7 +22,7 @@ jobs:
     name: Android Release APK (nonRoot)
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -147,8 +150,13 @@ jobs:
           SIDELANTERN_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           SIDELANTERN_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           SIDELANTERN_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          QLINK_ANDROID_VERSION_NAME: '5.0.0'
         run: |
           set -euo pipefail
+          export QLINK_ANDROID_VERSION_CODE="$((50000 + GITHUB_RUN_NUMBER))"
+          echo "QLINK_ANDROID_VERSION_CODE=${QLINK_ANDROID_VERSION_CODE}" >> "${GITHUB_ENV}"
+          echo "QLINK_ANDROID_VERSION_NAME=${QLINK_ANDROID_VERSION_NAME}" >> "${GITHUB_ENV}"
+          echo "Building Android APK versionName=${QLINK_ANDROID_VERSION_NAME} versionCode=${QLINK_ANDROID_VERSION_CODE}"
           ./gradlew assembleNonRootRelease --stacktrace
 
       - name: Cleanup Temporary Release Keystore
@@ -175,14 +183,10 @@ jobs:
           AAPT2="${BUILD_TOOLS_DIR}/aapt2"
           echo "Using build-tools from ${BUILD_TOOLS_DIR}"
 
-          VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]+["'\'']([^"'\'']+)["'\''].*/\1/p' clients/android/app/build.gradle | head -n 1)"
-          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=?[[:space:]]*([0-9]+).*/\1/p' clients/android/app/build.gradle | head -n 1)"
-          if [[ -z "${VERSION_NAME}" || -z "${VERSION_CODE}" ]]; then
-            echo "Error: Failed to parse versionName ('${VERSION_NAME}') or versionCode ('${VERSION_CODE}') from clients/android/app/build.gradle." >&2
-            exit 1
-          fi
+          VERSION_NAME="${QLINK_ANDROID_VERSION_NAME:-5.0.0}"
+          VERSION_CODE="${QLINK_ANDROID_VERSION_CODE:-$((50000 + GITHUB_RUN_NUMBER))}"
 
-          APK_SRC="clients/android/app/build/outputs/apk/nonRoot/release/SideLantern-nonRoot-release.apk"
+          APK_SRC="clients/android/app/build/outputs/apk/nonRoot/release/QLink-nonRoot-release.apk"
           if [[ ! -s "${APK_SRC}" ]]; then
             echo "Error: Expected signed release APK not found at ${APK_SRC}" >&2
             ls -la clients/android/app/build/outputs/apk/nonRoot/release/ || true
@@ -201,8 +205,8 @@ jobs:
           BADGING="$("${AAPT2}" dump badging "${APK_SRC}")"
           PACKAGE_LINE="$(grep '^package:' <<< "${BADGING}" | head -n 1)"
           echo "${PACKAGE_LINE}"
-          if ! grep -q "name='com.sidelantern'" <<< "${PACKAGE_LINE}"; then
-            echo "Error: Expected package name 'com.sidelantern', got: ${PACKAGE_LINE}" >&2
+          if ! grep -q "name='com.qlink.mobile'" <<< "${PACKAGE_LINE}"; then
+            echo "Error: Expected package name 'com.qlink.mobile', got: ${PACKAGE_LINE}" >&2
             exit 1
           fi
           if ! grep -q "versionCode='${VERSION_CODE}'" <<< "${PACKAGE_LINE}"; then
@@ -217,7 +221,7 @@ jobs:
             echo "Error: Expected android.permission.RECORD_AUDIO permission in APK manifest." >&2
             exit 1
           fi
-          echo "Verified package com.sidelantern (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}) and RECORD_AUDIO permission."
+          echo "Verified package com.qlink.mobile (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}) and RECORD_AUDIO permission."
 
           echo "Verifying native libraries packaged inside APK..."
           APK_ENTRIES="$(unzip -Z1 "${APK_SRC}")"
@@ -225,22 +229,26 @@ jobs:
             lib/arm64-v8a/libmoonlight-core.so \
             lib/arm64-v8a/libeasytier_mobile.so \
             lib/armeabi-v7a/libeasytier_mobile.so \
-            lib/x86_64/libeasytier_mobile.so \
-            lib/arm64-v8a/libgojni.so \
-            lib/armeabi-v7a/libgojni.so \
-            lib/x86_64/libgojni.so; do
+            lib/x86_64/libeasytier_mobile.so; do
             if ! grep -Fxq "${expected_lib}" <<< "${APK_ENTRIES}"; then
               echo "Error: Missing expected native library in APK: ${expected_lib}" >&2
               exit 1
             fi
           done
+          if grep -Eq 'lib/.+/libgojni\.so' <<< "${APK_ENTRIES}"; then
+            echo "Error: Unexpected Tailscale libgojni.so found in EasyTier-only APK." >&2
+            exit 1
+          fi
           echo "All expected native libraries verified inside APK."
 
           DIST_DIR="clients/android/dist"
-          APK_NAME="SideLantern-${VERSION_NAME}-android.apk"
+          APK_NAME="QLink-Mobile-arm64.apk"
           rm -rf "${DIST_DIR}"
           mkdir -p "${DIST_DIR}"
           cp -f "${APK_SRC}" "${DIST_DIR}/${APK_NAME}"
+          APK_SHA256="$(sha256sum "${DIST_DIR}/${APK_NAME}" | awk '{print $1}')"
+          APK_SIZE="$(stat -c%s "${DIST_DIR}/${APK_NAME}")"
+          RELEASE_TAG="v${VERSION_NAME}"
           (
             cd "${DIST_DIR}"
             sha256sum "${APK_NAME}" > SHA256SUMS-android.txt
@@ -248,13 +256,79 @@ jobs:
             ls -lh "${APK_NAME}" SHA256SUMS-android.txt
             cat SHA256SUMS-android.txt
           )
+          {
+            echo "RELEASE_TAG=${RELEASE_TAG}"
+            echo "APK_NAME=${APK_NAME}"
+            echo "APK_SHA256=${APK_SHA256}"
+            echo "APK_SIZE=${APK_SIZE}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Generate and Publish Release Assets (APK + version.json)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="clients/android/dist"
+          VERSION_JSON="${DIST_DIR}/version.json"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${APK_NAME}"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release download "${RELEASE_TAG}" -p "version.json" -O "${VERSION_JSON}" 2>/dev/null || true
+          else
+            if ! gh release create "${RELEASE_TAG}" \
+              --title "QLink ${QLINK_ANDROID_VERSION_NAME}" \
+              --notes "QLink v${QLINK_ANDROID_VERSION_NAME} automated release."; then
+              gh release view "${RELEASE_TAG}" >/dev/null 2>&1
+              gh release download "${RELEASE_TAG}" -p "version.json" -O "${VERSION_JSON}" 2>/dev/null || true
+            fi
+          fi
+
+          python3 - "${VERSION_JSON}" "${QLINK_ANDROID_VERSION_NAME}" "${QLINK_ANDROID_VERSION_CODE}" "${APK_NAME}" "${APK_SHA256}" "${APK_SIZE}" "${DOWNLOAD_URL}" <<'PY'
+          import datetime, json, os, sys
+          path, version, version_code, filename, sha256, size, url = sys.argv[1:]
+          data = {}
+          if os.path.isfile(path):
+            try:
+              with open(path, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                  data = loaded
+            except Exception:
+              data = {}
+          now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+          data['version'] = version
+          data['versionCode'] = int(version_code)
+          data['sha256'] = sha256
+          data['size'] = int(size)
+          data['updatedAt'] = now
+          data['android'] = {
+            'version': version,
+            'versionCode': int(version_code),
+            'filename': filename,
+            'sha256': sha256,
+            'size': int(size),
+            'downloadUrl': url,
+            'updatedAt': now,
+          }
+          with open(path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write('\n')
+          PY
+          cat "${VERSION_JSON}"
+
+          gh release upload "${RELEASE_TAG}" \
+            "${DIST_DIR}/${APK_NAME}" \
+            "${DIST_DIR}/SHA256SUMS-android.txt" \
+            "${VERSION_JSON}" \
+            --clobber
 
       - name: Upload Android Release APK Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: sidelantern-android-apk
+          name: qlink-android-apk
           path: |
-            clients/android/dist/SideLantern-*-android.apk
+            clients/android/dist/QLink-Mobile-arm64.apk
             clients/android/dist/SHA256SUMS-android.txt
+            clients/android/dist/version.json
           if-no-files-found: error
           retention-days: 14

@@ -24,9 +24,6 @@ import com.limelight.network.MeshRoute;
 import com.limelight.network.NetworkRouter;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
-import com.sidelantern.tsnet.tsnetmobile.Client;
-import com.sidelantern.tsnet.tsnetmobile.EventListener;
-import com.sidelantern.tsnet.tsnetmobile.Tsnetmobile;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -118,6 +115,16 @@ public final class TailscaleManager {
     private final AtomicBoolean networkCallbackRegistered = new AtomicBoolean(false);
     private final AtomicInteger startedActivities = new AtomicInteger(0);
 
+    private static final class Client {
+        void start() {}
+        void stop() {}
+        void login() {}
+        void logout() {}
+        void refreshPeers() {}
+        void setTarget(String ip, long port) {}
+        String getStateJSON() { return "{\"phase\":\"stopped\"}"; }
+    }
+
     private Client client;
     private boolean started = false;
     private volatile TailscaleState state = TailscaleState.stopped();
@@ -194,7 +201,7 @@ public final class TailscaleManager {
     }
 
     public boolean isEnabled() {
-        return prefs.getBoolean(KEY_ENABLED, false);
+        return false;
     }
 
     public TailscaleState getState() {
@@ -542,15 +549,11 @@ public final class TailscaleManager {
     }
 
     public void setEnabled(boolean enabled) {
-        prefs.edit().putBoolean(KEY_ENABLED, enabled).apply();
+        prefs.edit().putBoolean(KEY_ENABLED, false).apply();
         executor.execute(() -> {
-            if (enabled) {
-                ensureStartedLocked();
-            } else {
-                needsRecovery = false;
-                clearAllTailscaleRoutes();
-                stopLocked();
-            }
+            needsRecovery = false;
+            clearAllTailscaleRoutes();
+            stopLocked();
         });
     }
 
@@ -1335,49 +1338,16 @@ public final class TailscaleManager {
                 }
             }
 
-            Method setIfaces = Tsnetmobile.class.getMethod("setAndroidInterfaces", String.class, String.class, String.class);
-            setIfaces.invoke(null, ifaces.toString(), defaultIfName, defaultGateway);
+            // QLink v5.0 is EasyTier-only; tsnet-mobile Go runtime is intentionally omitted.
         } catch (Throwable t) {
             LimeLog.warning("syncAndroidNetworkInterfaces skipped: " + t.getMessage());
         }
     }
 
     private void ensureStartedLocked() {
-        registerNetworkCallbackIfNeeded();
-        syncAndroidNetworkInterfaces();
         synchronized (clientLock) {
-            if (started && client != null
-                    && !TailscaleState.PHASE_STOPPED.equals(state.phase)
-                    && !TailscaleState.PHASE_ERROR.equals(state.phase)) {
-                return;
-            }
-            try {
-                if (client == null) {
-                    File stateDir = new File(appContext.getFilesDir(), "tailscale");
-                    if (!stateDir.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        stateDir.mkdirs();
-                    }
-                    String hostname = TailscaleState.formatClientHostname(Build.MODEL);
-                    EventListener listener = stateJSON -> {
-                        TailscaleState parsed = TailscaleState.parse(stateJSON);
-                        activeTargetIp = parsed.targetIp;
-                        activeTargetBasePort = parsed.targetBasePort;
-                        if (parsed.targetIp.isEmpty()) {
-                            activeTargetUuid = null;
-                        }
-                        publishState(parsed);
-                    };
-                    client = Tsnetmobile.newClient(stateDir.getAbsolutePath(), hostname, listener);
-                }
-                client.start();
-                started = true;
-                publishState(TailscaleState.parse(client.getStateJSON()));
-            } catch (Exception e) {
-                started = false;
-                LimeLog.warning("Failed to start embedded Tailscale: " + e.getMessage());
-                publishState(TailscaleState.errorState(e.getMessage()));
-            }
+            started = false;
+            publishState(TailscaleState.stopped());
         }
     }
 

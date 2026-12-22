@@ -133,14 +133,14 @@ try {
     Copy-Item -LiteralPath $electron -Destination $appExecutable
     & $ResourceEditor $appExecutable `
         --set-icon $appIcon `
-        --set-version-string 'ProductName' 'SideLantern' `
-        --set-version-string 'FileDescription' 'SideLantern' `
-        --set-version-string 'CompanyName' 'SideLantern' `
+        --set-version-string 'ProductName' 'QLink' `
+        --set-version-string 'FileDescription' 'QLink' `
+        --set-version-string 'CompanyName' 'QLink' `
         --set-version-string 'OriginalFilename' 'SideLantern.exe'
     if ($LASTEXITCODE -ne 0) { throw 'SideLantern.exe could not be branded with the application icon and metadata.' }
     $branding = (Get-Item -LiteralPath $appExecutable).VersionInfo
-    if ($branding.ProductName -ne 'SideLantern' -or $branding.FileDescription -ne 'SideLantern' -or
-        $branding.CompanyName -ne 'SideLantern' -or $branding.OriginalFilename -ne 'SideLantern.exe') {
+    if ($branding.ProductName -ne 'QLink' -or $branding.FileDescription -ne 'QLink' -or
+        $branding.CompanyName -ne 'QLink' -or $branding.OriginalFilename -ne 'SideLantern.exe') {
         throw 'SideLantern.exe branding metadata did not apply.'
     }
     $electronResources = Join-Path $ElectronDirectory 'resources'
@@ -232,9 +232,9 @@ try {
     }
     [System.IO.File]::WriteAllLines($cleanup, [string[]](@('!macro DeletePayload') + $commands + $removeDirectories + '!macroend'), $encoder)
 
-    $setup = Join-Path $output "SideLantern-$($package.version)-win-x64-setup.exe"
+    $setup = Join-Path $output "QLink-$($package.version)-win-x64-setup.exe"
     $version = ($package.version -split '[-+]')[0] + '.0'
-    $argsForNsis = @('/V3', "/DPRODUCT_VERSION=$($package.version)", "/DVERSION_NUMBER=$version",
+    $argsForNsis = @('/V3', '/INPUTCHARSET', 'UTF8', "/DPRODUCT_VERSION=$($package.version)", "/DVERSION_NUMBER=$version",
         "/DPAYLOAD=$payload", "/DPAYLOAD_CLEANUP=$cleanup", "/DSETUP_EXE=$setup", "/DAPP_ICON=$appIcon")
     if (-not $WithoutViGEmBus) { $argsForNsis += "/DVIGEM_SETUP=$ViGEmBusInstaller" }
     if ($VirtualDisplayArchive) { $argsForNsis += "/DVDD_PACKAGE=$driverPackage" }

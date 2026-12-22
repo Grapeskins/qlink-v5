@@ -1,16 +1,19 @@
 ---
-name: Build SideLantern Windows Installer
+name: Build QLink Windows Installer
 permissions: {}
 
 on:
   workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
 
 jobs:
   build_windows_installer:
     name: Windows x64 Installer
     runs-on: windows-2022
     permissions:
-      contents: read
+      contents: write
     env:
       CCACHE_MAXSIZE: '2G'
       CCACHE_COMPRESS: 'true'
@@ -70,45 +73,6 @@ jobs:
         shell: pwsh
         working-directory: desktop
         run: npm test
-
-      - name: Cache Embedded Tailscale Binary
-        id: tsnet_bin_cache
-        uses: actions/cache@v4
-        with:
-          path: desktop/native/tsnet/bin/side-lantern-tsnet.exe
-          key: tsnet-bin-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/native/tsnet/go.mod', 'desktop/native/tsnet/go.sum', 'desktop/native/tsnet/**/*.go') }}
-
-      - name: Setup Go
-        if: steps.tsnet_bin_cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: desktop/native/tsnet/go.mod
-          cache-dependency-path: desktop/native/tsnet/go.sum
-
-      - name: Test and Build Embedded Tailscale (side-lantern-tsnet.exe)
-        if: steps.tsnet_bin_cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        working-directory: desktop/native/tsnet
-        run: |
-          $ErrorActionPreference = 'Stop'
-          go test ./...
-          New-Item -ItemType Directory -Path 'bin' -Force | Out-Null
-          $env:CGO_ENABLED = '0'
-          $env:GOOS = 'windows'
-          $env:GOARCH = 'amd64'
-          go build -mod=readonly -trimpath -ldflags='-s -w' -o 'bin/side-lantern-tsnet.exe' .
-
-      - name: Verify Embedded Tailscale Binary
-        shell: pwsh
-        env:
-          TSNET_CACHE_HIT: ${{ steps.tsnet_bin_cache.outputs.cache-hit }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $bin = 'desktop\native\tsnet\bin\side-lantern-tsnet.exe'
-          if (-not (Test-Path -LiteralPath $bin -PathType Leaf) -or (Get-Item -LiteralPath $bin).Length -eq 0) {
-            throw "Expected side-lantern-tsnet.exe binary missing or empty: $bin"
-          }
-          Write-Host "Verified $bin (cache-hit=$env:TSNET_CACHE_HIT, size=$((Get-Item -LiteralPath $bin).Length) bytes)"
 
       - name: Cache Embedded EasyTier Binary
         id: easytier_bin_cache
@@ -190,9 +154,9 @@ jobs:
             -DSUNSHINE_ENABLE_TRAY=OFF \
             -DSUNSHINE_BUILD_WIX_PACKAGE=OFF \
             -DSUNSHINE_ASSETS_DIR=assets \
-            -DSUNSHINE_PUBLISHER_NAME="SideLantern" \
-            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Xu-Perry/SideLantern" \
-            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Xu-Perry/SideLantern/issues"
+            -DSUNSHINE_PUBLISHER_NAME="QLink" \
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Grapeskins/qlink-v5" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Grapeskins/qlink-v5/issues"
 
           ninja -C build
           ccache --show-stats
@@ -358,7 +322,7 @@ jobs:
             Copy-Item -LiteralPath (Join-Path $cacheDir $name) -Destination (Join-Path $toolsDir $name) -Force
           }
 
-      - name: Build SideLantern Windows Setup Installer
+      - name: Build QLink Windows Setup Installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -376,7 +340,6 @@ jobs:
           & .\desktop\installer\build.ps1 `
             -ElectronDirectory (Join-Path $toolsDir 'electron-win32-x64') `
             -EngineDirectory (Join-Path $PWD 'build\sunshine-stage') `
-            -TsnetExecutable (Join-Path $PWD 'desktop\native\tsnet\bin\side-lantern-tsnet.exe') `
             -EasytierExecutable (Join-Path $PWD 'desktop\native\easytier\bin\side-lantern-easytier.exe') `
             -PlayerExecutable (Join-Path $PWD 'cmake-build-player\stage\sidelantern-player.exe') `
             -Makensis $makensis `
@@ -386,23 +349,89 @@ jobs:
             -VirtualDisplayArchive (Join-Path $toolsDir 'VirtualDisplayDriver-x86.Driver.Only.zip') `
             -VirtualDisplayLicense (Join-Path $toolsDir 'MttVDD-25.7.23-LICENSE')
 
-          $setupFiles = Get-ChildItem -LiteralPath $outputDir -Filter 'SideLantern-*-win-x64-setup.exe' -File
+          $setupFiles = Get-ChildItem -LiteralPath $outputDir -Filter 'QLink-*-win-x64-setup.exe' -File
           if ($setupFiles.Count -eq 0) {
-            throw 'No SideLantern setup executable was produced.'
+            throw 'No QLink setup executable was produced.'
           }
-          $checksumLines = foreach ($f in $setupFiles) {
-            $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($f.Name)"
-          }
-          $checksumLines | Set-Content -LiteralPath (Join-Path $outputDir 'SHA256SUMS-windows.txt') -Encoding ascii
+          $setupFile = $setupFiles[0]
+          $setupHash = (Get-FileHash -LiteralPath $setupFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $setupSize = $setupFile.Length
+          $pkg = Get-Content -LiteralPath 'desktop\package.json' -Raw | ConvertFrom-Json
+          $version = $pkg.version
+          $releaseTag = "v$version"
+
+          "$setupHash  $($setupFile.Name)" | Set-Content -LiteralPath (Join-Path $outputDir 'SHA256SUMS-windows.txt') -Encoding ascii
           Get-Content -LiteralPath (Join-Path $outputDir 'SHA256SUMS-windows.txt')
+
+          "QLINK_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_TAG=$releaseTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SETUP_NAME=$($setupFile.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SETUP_SHA256=$setupHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SETUP_SIZE=$setupSize" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Generate and Publish Release Assets (Installer + version.json)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outputDir = Join-Path $PWD 'desktop\dist\windows'
+          $versionJsonPath = Join-Path $outputDir 'version.json'
+          $downloadUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$($env:RELEASE_TAG)/$($env:SETUP_NAME)"
+
+          & gh release view $env:RELEASE_TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            & gh release download $env:RELEASE_TAG -p 'version.json' -O $versionJsonPath *> $null
+          } else {
+            & gh release create $env:RELEASE_TAG `
+              --title "QLink $($env:QLINK_VERSION)" `
+              --notes "QLink v$($env:QLINK_VERSION) automated release."
+            if ($LASTEXITCODE -ne 0) {
+              & gh release view $env:RELEASE_TAG *> $null
+              if ($LASTEXITCODE -ne 0) { throw 'Failed to create GitHub Release.' }
+              & gh release download $env:RELEASE_TAG -p 'version.json' -O $versionJsonPath *> $null
+            }
+          }
+
+          $manifest = [ordered]@{}
+          if (Test-Path -LiteralPath $versionJsonPath -PathType Leaf) {
+            try {
+              $existing = Get-Content -LiteralPath $versionJsonPath -Raw | ConvertFrom-Json
+              foreach ($prop in $existing.PSObject.Properties) {
+                $manifest[$prop.Name] = $prop.Value
+              }
+            } catch {
+              $manifest = [ordered]@{}
+            }
+          }
+          $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          $manifest['version'] = $env:QLINK_VERSION
+          $manifest['updatedAt'] = $now
+          $manifest['windows'] = [ordered]@{
+            version     = $env:QLINK_VERSION
+            filename    = $env:SETUP_NAME
+            sha256      = $env:SETUP_SHA256
+            size        = [int64]$env:SETUP_SIZE
+            downloadUrl = $downloadUrl
+            updatedAt   = $now
+          }
+          $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $versionJsonPath -Encoding utf8
+          Get-Content -LiteralPath $versionJsonPath
+
+          & gh release upload $env:RELEASE_TAG `
+            (Join-Path $outputDir $env:SETUP_NAME) `
+            (Join-Path $outputDir 'SHA256SUMS-windows.txt') `
+            $versionJsonPath `
+            --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to upload Windows release assets.' }
 
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: sidelantern-windows-installer
+          name: qlink-windows-installer
           path: |
-            desktop/dist/windows/SideLantern-*-win-x64-setup.exe
+            desktop/dist/windows/QLink-*-win-x64-setup.exe
             desktop/dist/windows/SHA256SUMS-windows.txt
+            desktop/dist/windows/version.json
           if-no-files-found: error
           retention-days: 14

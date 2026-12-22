@@ -795,3 +795,57 @@ test('createEasyTierController normalizes and propagates peer uniqueId', async (
 
   await controller.teardown();
 });
+
+test('createEasyTierController syncs Windows lockscreen bootConfigPath with type=start on save, setHosting port change, and load', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'qlink-et-boot-'));
+  const bootConfigPath = path.join(dir, 'programdata', 'easytier-boot.json');
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const spawned = [];
+  const controller = createEasyTierController({
+    binaryPath: '/fake/side-lantern-easytier',
+    stateDirectory: path.join(dir, 'state'),
+    bootConfigPath,
+    port: 47989,
+    hostname: 'WinPC',
+    spawnProcess: () => {
+      const proc = createMockChild();
+      spawned.push(proc);
+      return proc;
+    }
+  });
+
+  await controller.setCustomPeers(['tcp://node.example.com:11010']);
+  await controller.setEnabled(true);
+
+  const boot1 = JSON.parse(await fs.readFile(bootConfigPath, 'utf8'));
+  assert.equal(boot1.enabled, true);
+  assert.equal(boot1.type, 'start');
+  assert.equal(boot1.basePort, 47989);
+  assert.deepEqual(boot1.peers, ['tcp://node.example.com:11010']);
+
+  await controller.setHosting(true, 48989);
+  const boot2 = JSON.parse(await fs.readFile(bootConfigPath, 'utf8'));
+  assert.equal(boot2.basePort, 48989);
+  assert.equal(boot2.type, 'start');
+
+  await controller.teardown();
+
+  // Remove boot config and verify load() re-creates it for existing enabled configs
+  await fs.rm(bootConfigPath, { force: true });
+  const reloaded = createEasyTierController({
+    binaryPath: '/fake/side-lantern-easytier',
+    stateDirectory: path.join(dir, 'state'),
+    bootConfigPath,
+    port: 48989,
+    hostname: 'WinPC',
+    spawnProcess: () => createMockChild()
+  });
+  await reloaded.load();
+  const boot3 = JSON.parse(await fs.readFile(bootConfigPath, 'utf8'));
+  assert.equal(boot3.enabled, true);
+  assert.equal(boot3.type, 'start');
+  assert.equal(boot3.basePort, 48989);
+
+  await reloaded.teardown();
+});

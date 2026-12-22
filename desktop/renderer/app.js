@@ -723,6 +723,11 @@ function renderTailscaleSummaryCard(snapshot) {
   const available = ts.available === true;
   const enabled = ts.enabled === true;
   const phase = ts.phase || 'stopped';
+  card.hidden = !available;
+  const tsFilterBtn = filterButtons.find((btn) => btn.dataset.filter === 'tailscale');
+  if (tsFilterBtn) tsFilterBtn.hidden = !available;
+  const tsLogBtn = logSourceButtons.find((btn) => btn.dataset.logSource === 'tsnet');
+  if (tsLogBtn) tsLogBtn.hidden = !available;
 
   const statusPill = byId('tailscale-summary-status');
   if (statusPill) {

@@ -163,6 +163,7 @@ function decodeInviteToken(raw) {
 function createEasyTierController({
   binaryPath,
   stateDirectory,
+  bootConfigPath = '',
   port,
   hostname = 'SideLantern',
   initialHostingEnabled,
@@ -548,6 +549,30 @@ function createEasyTierController({
     });
   }
 
+  async function syncBootConfig() {
+    if (typeof bootConfigPath !== 'string' || !bootConfigPath.trim()) return;
+    try {
+      const bootDir = path.dirname(bootConfigPath);
+      await fs.mkdir(bootDir, { recursive: true });
+      const bootPayload = {
+        enabled: Boolean(config.enabled && config.networkName && config.networkSecret && config.customPeers.length > 0),
+        type: 'start',
+        networkName: config.networkName,
+        networkSecret: config.networkSecret,
+        peers: [...config.customPeers],
+        hostname: formattedHostname,
+        basePort: currentPort,
+        hostingEnabled: true,
+        stateDir: path.join(bootDir, 'easytier-state')
+      };
+      const bootTmp = `${bootConfigPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      await fs.writeFile(bootTmp, JSON.stringify(bootPayload), { mode: 0o600 });
+      await fs.rename(bootTmp, bootConfigPath);
+    } catch (err) {
+      emitLog(`failed to sync lockscreen boot config: ${err?.message || err}`);
+    }
+  }
+
   async function saveConfig() {
     await fs.mkdir(stateDirectory, { recursive: true });
     const temporaryFile = `${configFile}.${crypto.randomBytes(4).toString('hex')}.tmp`;
@@ -559,6 +584,7 @@ function createEasyTierController({
     };
     await fs.writeFile(temporaryFile, JSON.stringify(payload, null, 2), { mode: 0o600 });
     await fs.rename(temporaryFile, configFile);
+    await syncBootConfig();
   }
 
   async function loadConfig() {
@@ -798,6 +824,7 @@ function createEasyTierController({
         await saveConfig();
         syncConfigToState();
       } else if (config.enabled && available) {
+        await syncBootConfig();
         await startHelper();
       }
       return state;
@@ -826,8 +853,13 @@ function createEasyTierController({
     setHosting: (enabled, overrideBasePort) => schedule(async () => {
       explicitHostingConfigured = true;
       desiredHostingEnabled = Boolean(enabled);
+      let portChanged = false;
       if (Number.isInteger(overrideBasePort) && overrideBasePort >= 1029 && overrideBasePort <= 65514) {
+        portChanged = currentPort !== overrideBasePort;
         currentPort = overrideBasePort;
+      }
+      if (portChanged && config.enabled) {
+        await syncBootConfig();
       }
       update({ hostingEnabled: desiredHostingEnabled });
       if (child) {

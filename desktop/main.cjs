@@ -54,7 +54,7 @@ let hostPort = resolveActiveHostPort({
 });
 const rendererFile = path.join(__dirname, 'renderer', 'index.html');
 const pairingPopupFile = path.join(__dirname, 'renderer', 'pairing-popup.html');
-const defaultPreferences = {theme: 'system', launchAtLogin: false, pairingPopupEnabled: true};
+const defaultPreferences = {theme: 'system', launchAtLogin: true, pairingPopupEnabled: true};
 const smoke = process.argv.includes('--smoke-test');
 const execFileAsync = promisify(execFile);
 const convertCoverImage = isMac
@@ -91,8 +91,8 @@ let pendingInitialEasyTierWarmup = false;
 const lastWarmupByIp = new Map();
 let powerMonitorRegistered = false;
 
-app.setName('SideLantern');
-app.setAppUserModelId('com.sidelantern.desktop');
+app.setName('QLink');
+app.setAppUserModelId('com.qlink.desktop');
 if (installed && process.platform === 'win32') {
   const localProfile = path.join(process.env.LOCALAPPDATA ?? app.getPath('appData'), 'SideLantern');
   mkdirSync(localProfile, {recursive: true});
@@ -204,7 +204,7 @@ const tsnetBinary = isMac
         : (process.env.SIDELANTERN_TSNET_BIN || path.join(__dirname, 'native', 'tsnet', 'bin', 'side-lantern-tsnet.exe')))
     : '';
 const tailscaleProvider = createTailscaleProvider({
-  available: (isMac || isWin) && existsSync(tsnetBinary),
+  available: false,
   binaryPath: tsnetBinary,
   stateDirectory: path.join(dataDir, 'tailscale'),
   port: hostPort,
@@ -250,6 +250,9 @@ const easytierProvider = createEasyTierProvider({
   available: (isMac || isWin) && existsSync(easytierBinary),
   binaryPath: easytierBinary,
   stateDirectory: path.join(dataDir, 'easytier'),
+  bootConfigPath: isWin && installed
+    ? path.join(process.env.PROGRAMDATA || 'C:\\ProgramData', 'QLink', 'easytier-boot.json')
+    : '',
   port: hostPort,
   hostname: formatEasyTierHostname(os.hostname()),
   initialHostingEnabled: false,
@@ -280,7 +283,7 @@ const easytierProvider = createEasyTierProvider({
 });
 
 const networkRouter = createNetworkRouter({
-  providers: [tailscaleProvider, easytierProvider]
+  providers: [easytierProvider]
 });
 
 function getKnownOverlayHostIpsByProvider() {
@@ -513,7 +516,7 @@ function state() {
   const showExplicitPort = hostPort !== DEFAULT_HOST_PORT || !installed;
   const displayAddress = ts.phase === 'running' && ts.ip ? (showExplicitPort ? `${ts.ip}:${hostPort}` : ts.ip) : '';
   const easytierDisplayAddress = et.phase === 'running' && et.ip ? (showExplicitPort ? `${et.ip}:${hostPort}` : et.ip) : '';
-  const localDeviceName = os.hostname().replace(/\.local\.?$/i, '') || 'SideLantern';
+  const localDeviceName = os.hostname().replace(/\.local\.?$/i, '') || 'QLink';
   return {
     ...host.getState(),
     macAppPath: getMacAppBundlePath(),
@@ -682,12 +685,25 @@ async function setAllowRemoteControl(enabled) {
 }
 
 async function loadPreferences() {
-  const defaultLanguage = languageFromWindows(app.getPreferredSystemLanguages());
+  const defaultLanguage = 'zh-CN';
   preferences = {...defaultPreferences, language: defaultLanguage};
+  let isFirstRun = false;
   try {
     preferences = validatePreferences(JSON.parse(await fs.readFile(preferencesFile, 'utf8')), defaultLanguage);
   } catch (error) {
-    if (error.code !== 'ENOENT') console.error('Could not read application preferences:', error.message);
+    if (error.code === 'ENOENT') {
+      isFirstRun = true;
+    } else {
+      console.error('Could not read application preferences:', error.message);
+    }
+  }
+  if (isFirstRun && installed && preferences.launchAtLogin && isWin) {
+    try {
+      const args = process.defaultApp ? [__dirname, '--tray'] : ['--tray'];
+      app.setLoginItemSettings({openAtLogin: true, path: process.execPath, args});
+    } catch (error) {
+      console.error('Could not enable default login item:', error.message);
+    }
   }
   nativeTheme.themeSource = preferences.theme;
   hostPort = resolveActiveHostPort({
@@ -1746,7 +1762,7 @@ async function createWindow() {
   const view = new BrowserWindow({
     width: 1120, height: 800, minWidth: 680, minHeight: 560, show: false,
     ...(isMac ? {} : {icon: path.join(__dirname, 'assets', 'app.ico')}),
-    title: 'SideLantern', autoHideMenuBar: true, backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b211e' : '#f5f7f4',
+    title: 'QLink', autoHideMenuBar: true, backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b211e' : '#f5f7f4',
     webPreferences: {preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false}
   });
   window = view;
@@ -1801,7 +1817,7 @@ function createTray() {
   const icon = nativeImage.createFromPath(path.join(__dirname, 'assets', isMac ? 'trayTemplate.png' : 'tray.png'));
   if (isMac) icon.setTemplateImage(true);
   tray = new Tray(icon);
-  tray.setToolTip('SideLantern');
+  tray.setToolTip('QLink');
   tray.on('click', openDesktop);
   updateTrayMenu();
 }
@@ -1816,7 +1832,7 @@ function updateTrayMenu() {
   if (pendingPairings.length > 0) {
     tray.setToolTip(translate(lang, 'trayPairingTooltip', { count: pendingPairings.length }));
   } else {
-    tray.setToolTip(hosting ? 'SideLantern · Host Ready' : 'SideLantern');
+    tray.setToolTip(hosting ? 'QLink · 主机就绪' : 'QLink');
   }
   const pairingItems = pendingPairings.slice(0, 5).map(pairing => ({
     label: translate(lang, 'trayPairingItem', {

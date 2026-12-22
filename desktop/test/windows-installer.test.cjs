@@ -62,7 +62,7 @@ test('NSIS Finish page offers a default-checked de-elevated launch option skippe
   assert.ok(langIdx > finishIdx, 'MUI_PAGE_FINISH must precede MUI_LANGUAGE');
 
   assert.match(nsi, /^!define MUI_FINISHPAGE_RUN$/m);
-  assert.match(nsi, /^!define MUI_FINISHPAGE_RUN_TEXT "Launch SideLantern"$/m);
+  assert.match(nsi, /^!define MUI_FINISHPAGE_RUN_TEXT "启动 QLink"$/m);
   assert.match(nsi, /^!define MUI_FINISHPAGE_RUN_FUNCTION LaunchSideLantern$/m);
   assert.doesNotMatch(nsi, /MUI_FINISHPAGE_RUN_NOTCHECKED/);
 
@@ -258,14 +258,25 @@ test('Windows desktop executable branding replaces Electron version metadata bef
   const rcedit = buildScript.match(/& \$ResourceEditor \$appExecutable[\s\S]*?if \(\$LASTEXITCODE -ne 0\)/);
   assert.ok(rcedit, 'rcedit invocation must exist in build.ps1');
   assert.match(rcedit[0], /--set-icon \$appIcon/);
-  assert.match(rcedit[0], /--set-version-string 'ProductName' 'SideLantern'/);
-  assert.match(rcedit[0], /--set-version-string 'FileDescription' 'SideLantern'/);
-  assert.match(rcedit[0], /--set-version-string 'CompanyName' 'SideLantern'/);
+  assert.match(rcedit[0], /--set-version-string 'ProductName' 'QLink'/);
+  assert.match(rcedit[0], /--set-version-string 'FileDescription' 'QLink'/);
+  assert.match(rcedit[0], /--set-version-string 'CompanyName' 'QLink'/);
   assert.match(rcedit[0], /--set-version-string 'OriginalFilename' 'SideLantern\.exe'/);
   assert.doesNotMatch(rcedit[0], /GitHub/);
   assert.match(buildScript, /\$branding = \(Get-Item -LiteralPath \$appExecutable\)\.VersionInfo/);
-  assert.match(buildScript, /\$branding\.ProductName -ne 'SideLantern'/);
-  assert.match(buildScript, /\$branding\.FileDescription -ne 'SideLantern'/);
-  assert.match(buildScript, /\$branding\.CompanyName -ne 'SideLantern'/);
+  assert.match(buildScript, /\$branding\.ProductName -ne 'QLink'/);
+  assert.match(buildScript, /\$branding\.FileDescription -ne 'QLink'/);
+  assert.match(buildScript, /\$branding\.CompanyName -ne 'QLink'/);
   assert.match(buildScript, /\$branding\.OriginalFilename -ne 'SideLantern\.exe'/);
+});
+
+test('SetupSupport registers and cleans up QLink-EasyTier-Boot SYSTEM lockscreen boot task', () => {
+  assert.match(setupSupport, /private const string BootTaskName = "QLink-EasyTier-Boot";/);
+  assert.match(setupSupport, /case "easytier-boot": RunEasyTierBoot\(\); return 0;/);
+  assert.match(setupSupport, /RegisterEasyTierBootTask\(\);/);
+  assert.match(setupSupport, /RemoveEasyTierBootTask\(\);/);
+  assert.match(setupSupport, /"\/SC", "ONSTART", "\/RU", "SYSTEM", "\/RL", "HIGHEST"/);
+  assert.match(setupSupport, /"\/End", "\/TN", BootTaskName/);
+  assert.match(setupSupport, /IsDesktopAppRunning\(\)/);
+  assert.match(buildScript, /'\/INPUTCHARSET', 'UTF8'/);
 });

@@ -23,10 +23,8 @@ jobs:
       contents: read
     outputs:
       desktop: ${{ steps.filter.outputs.desktop }}
-      go: ${{ steps.filter.outputs.go }}
       rust: ${{ steps.filter.outputs.rust }}
       android: ${{ steps.filter.outputs.android }}
-      macos_cpp: ${{ steps.filter.outputs.macos_cpp }}
       windows_cpp: ${{ steps.filter.outputs.windows_cpp }}
     steps:
       - name: Checkout (PR Diff)
@@ -45,10 +43,10 @@ jobs:
           set -euo pipefail
 
           emit_all_true() {
-            for area in desktop go rust android macos_cpp windows_cpp; do
+            for area in desktop rust android windows_cpp; do
               echo "${area}=true" >> "${GITHUB_OUTPUT}"
             done
-            echo "Running all CI jobs (desktop=true go=true rust=true android=true macos_cpp=true windows_cpp=true)"
+            echo "Running all CI jobs (desktop=true rust=true android=true windows_cpp=true)"
           }
 
           if [[ "${EVENT_NAME}" != "pull_request" ]]; then
@@ -77,10 +75,8 @@ jobs:
           fi
 
           desktop=false
-          go=false
           rust=false
           android=false
-          macos_cpp=false
           windows_cpp=false
 
           while IFS= read -r file; do
@@ -99,12 +95,6 @@ jobs:
             esac
 
             case "${file}" in
-              desktop/native/tsnet/*|desktop/native/tsnet-mobile/*)
-                go=true
-                ;;
-            esac
-
-            case "${file}" in
               desktop/native/easytier/*|desktop/native/easytier-mobile/*)
                 rust=true
                 ;;
@@ -118,14 +108,7 @@ jobs:
 
             case "${file}" in
               src/*|src_assets/*|player/*|tests/*|cmake/*|CMakeLists.txt|package-lock.cmake|third-party/*|desktop/package.json|.gitmodules|sunshine.*|LICENSE)
-                macos_cpp=true
                 windows_cpp=true
-                ;;
-            esac
-
-            case "${file}" in
-              packaging/linux/Arch/PKGBUILD|packaging/linux/flatpak/modules/boost.json|packaging/linux/flatpak/scripts/additional-install.sh|packaging/linux/copr/Sunshine.spec|scripts/linux_build.sh|scripts/macos_build.sh|docs/building.md|docs/configuration.md|docs/getting_started.md|docs/troubleshooting.md)
-                macos_cpp=true
                 ;;
             esac
 
@@ -138,14 +121,12 @@ jobs:
 
           {
             echo "desktop=${desktop}"
-            echo "go=${go}"
             echo "rust=${rust}"
             echo "android=${android}"
-            echo "macos_cpp=${macos_cpp}"
             echo "windows_cpp=${windows_cpp}"
           } >> "${GITHUB_OUTPUT}"
 
-          echo "Detected changed CI areas: desktop=${desktop} go=${go} rust=${rust} android=${android} macos_cpp=${macos_cpp} windows_cpp=${windows_cpp}"
+          echo "Detected changed CI areas: desktop=${desktop} rust=${rust} android=${android} windows_cpp=${windows_cpp}"
 
   desktop-tests:
     name: Desktop (Electron) Tests
@@ -171,33 +152,6 @@ jobs:
           set -euo pipefail
           npm ci
           npm test
-
-  go-tests:
-    name: Go (tsnet & tsnet-mobile) Tests
-    needs: changes
-    if: needs.changes.outputs.go == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Setup Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff  # v5
-        with:
-          go-version-file: desktop/native/tsnet/go.mod
-          cache-dependency-path: |
-            desktop/native/tsnet/go.sum
-            desktop/native/tsnet-mobile/go.sum
-
-      - name: Test tsnet
-        working-directory: desktop/native/tsnet
-        run: go test -mod=readonly -race ./...
-
-      - name: Test tsnet-mobile
-        working-directory: desktop/native/tsnet-mobile
-        run: go test -mod=readonly -race ./...
 
   easytier-tests:
     name: Rust (side-lantern-easytier) Tests (${{ matrix.os }})
@@ -314,138 +268,6 @@ jobs:
         working-directory: clients/android
         run: ./gradlew testNonRootDebugUnitTest --stacktrace
 
-  macos-build-and-test:
-    name: macOS Host & Player Build / Tests
-    needs: changes
-    if: needs.changes.outputs.macos_cpp == 'true'
-    runs-on: macos-15
-    permissions:
-      contents: read
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '15.0'
-      CCACHE_MAXSIZE: '2G'
-      CCACHE_COMPRESS: 'true'
-      CCACHE_SLOPPINESS: 'time_macros'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          submodules: recursive
-
-      - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
-        with:
-          node-version: '24'
-
-      - name: Cache Homebrew Downloads
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/Homebrew/downloads
-          key: brew-downloads-v1-ci-macos-15-${{ runner.arch }}-${{ hashFiles('.github/workflows/ci.yml') }}
-          restore-keys: |
-            brew-downloads-v1-ci-macos-15-${{ runner.arch }}-
-
-      - name: Install Homebrew Dependencies
-        timeout-minutes: 10
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: '1'
-          HOMEBREW_NO_INSTALL_CLEANUP: '1'
-          HOMEBREW_NO_INSTALL_UPGRADE: '1'
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
-        run: |
-          set -euo pipefail
-          brew install \
-            boost \
-            ccache \
-            cmake \
-            miniupnpc \
-            ninja \
-            nlohmann-json \
-            openssl@4 \
-            opus \
-            pkgconf \
-            sdl3
-
-      - name: Cache ccache
-        uses: actions/cache@v4
-        with:
-          path: ~/.ccache
-          key: ccache-v1-ci-macos-build-and-test-macos-15-${{ runner.os }}-${{ runner.arch }}-minos-${{ env.MACOSX_DEPLOYMENT_TARGET }}-${{ github.sha }}
-          restore-keys: |
-            ccache-v1-ci-macos-build-and-test-macos-15-${{ runner.os }}-${{ runner.arch }}-minos-${{ env.MACOSX_DEPLOYMENT_TARGET }}-
-
-      - name: Build and Test Host Engine (arm64, -Werror)
-        run: |
-          set -euo pipefail
-          export CCACHE_DIR="${HOME}/.ccache"
-          mkdir -p "${CCACHE_DIR}"
-          ccache --zero-stats
-
-          icu4c_formula="$(brew deps boost | awk '!found && /^icu4c/ { f = $0; found = 1 } END { print (found ? f : "icu4c") }')"
-          icu4c_root="$(brew --prefix "${icu4c_formula}")"
-          openssl_root="$(brew --prefix openssl@4)"
-          opus_root="$(brew --prefix opus)"
-
-          export CPPFLAGS="${CPPFLAGS:+${CPPFLAGS} }-I${icu4c_root}/include"
-          export LDFLAGS="${LDFLAGS:+${LDFLAGS} }-L${icu4c_root}/lib"
-          export LIBRARY_PATH="${icu4c_root}/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}"
-          export BUILD_VERSION="$(node -p "require('./desktop/package.json').version")"
-          export BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
-          export COMMIT="${GITHUB_SHA}"
-
-          cmake \
-            -B cmake-build-ci \
-            -G Ninja \
-            -S . \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DBUILD_DOCS=OFF \
-            -DBUILD_TESTS=ON \
-            -DBUILD_WERROR=ON \
-            -DSUNSHINE_ENABLE_TRAY=OFF \
-            -DICU_ROOT="${icu4c_root}" \
-            -DOPENSSL_ROOT_DIR="${openssl_root}" \
-            -DOpus_ROOT_DIR="${opus_root}" \
-            -DSUNSHINE_PUBLISHER_NAME="SideLantern" \
-            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Xu-Perry/SideLantern" \
-            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Xu-Perry/SideLantern/issues"
-
-          echo "::add-matcher::.github/matchers/gcc.json"
-          cmake --build cmake-build-ci --target sunshine test_sunshine -j "$(sysctl -n hw.ncpu)"
-          echo "::remove-matcher owner=gcc::"
-          ccache --show-stats
-
-          (cd cmake-build-ci/tests && ./test_sunshine --gtest_color=yes)
-
-      - name: Build and Test Native Player (arm64)
-        run: |
-          set -euo pipefail
-          export CCACHE_DIR="${HOME}/.ccache"
-          mkdir -p "${CCACHE_DIR}"
-          ccache --zero-stats
-
-          cmake \
-            -S player \
-            -B cmake-build-player \
-            -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET}" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@4)"
-
-          cmake --build cmake-build-player -j "$(sysctl -n hw.ncpu)"
-          ccache --show-stats
-          ctest --test-dir cmake-build-player --output-on-failure
-
   windows-build:
     name: Windows x64 Host & Player Build
     needs: changes
@@ -559,9 +381,9 @@ jobs:
             -DSUNSHINE_ENABLE_TRAY=OFF \
             -DSUNSHINE_BUILD_WIX_PACKAGE=OFF \
             -DSUNSHINE_ASSETS_DIR=assets \
-            -DSUNSHINE_PUBLISHER_NAME="SideLantern" \
-            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Xu-Perry/SideLantern" \
-            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Xu-Perry/SideLantern/issues"
+            -DSUNSHINE_PUBLISHER_NAME="QLink" \
+            -DSUNSHINE_PUBLISHER_WEBSITE="https://github.com/Grapeskins/qlink-v5" \
+            -DSUNSHINE_PUBLISHER_ISSUE_URL="https://github.com/Grapeskins/qlink-v5/issues"
 
           echo "::add-matcher::.github/matchers/gcc.json"
           ninja -C cmake-build-ci sunshine

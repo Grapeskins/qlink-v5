@@ -15,6 +15,7 @@ using Microsoft.Win32;
 internal static class SetupSupport
 {
     private const string ServiceName = "SideLanternService";
+    private const string BootTaskName = "QLink-EasyTier-Boot";
     private const string SetupKey = @"SOFTWARE\SideLantern";
     private const string SetupIdentifier = "SideLantern.Windows.x64";
     private const string FirewallGroup = "SideLantern Windows Host";
@@ -40,6 +41,8 @@ internal static class SetupSupport
     private static readonly string EnginePath = Path.Combine(InstallPath, "resources", "engine", "sunshine.exe");
     private static readonly string TsnetPath = Path.Combine(InstallPath, "resources", "engine", "side-lantern-tsnet.exe");
     private static readonly string EasytierPath = Path.Combine(InstallPath, "resources", "engine", "side-lantern-easytier.exe");
+    private static readonly string BootConfigPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "QLink", "easytier-boot.json");
     private static readonly string SetupPath = Path.Combine(InstallPath, "resources", "SetupSupport.exe");
     private static readonly string ViGemInstaller = Path.Combine(InstallPath, "resources", "ViGEmBusSetup.exe");
 
@@ -318,6 +321,85 @@ internal static class SetupSupport
     {
         int code = Run(Path.Combine(Environment.SystemDirectory, "sc.exe"), 15000, args);
         if (code != 0) throw new Win32Exception(code, "Windows service command " + args[0] + " failed (" + code + ").");
+    }
+
+    private static void RegisterEasyTierBootTask()
+    {
+        string schtasks = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+        string taskRun = Quote(SetupPath) + " easytier-boot";
+        int code = Run(schtasks, 15000, "/Create", "/TN", BootTaskName, "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F", "/TR", taskRun);
+        if (code != 0) throw new Win32Exception(code, "Failed to register " + BootTaskName + " boot task (" + code + ").");
+    }
+
+    private static void RemoveEasyTierBootTask()
+    {
+        string schtasks = Path.Combine(Environment.SystemDirectory, "schtasks.exe");
+        Run(schtasks, 15000, "/End", "/TN", BootTaskName);
+        Run(schtasks, 15000, "/Delete", "/TN", BootTaskName, "/F");
+    }
+
+    private static bool IsDesktopAppRunning()
+    {
+        foreach (var process in Process.GetProcessesByName("SideLantern"))
+        {
+            using (process)
+            {
+                try
+                {
+                    if (String.Equals(process.MainModule.FileName, AppPath, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void RunEasyTierBoot()
+    {
+        if (!File.Exists(EasytierPath) || !File.Exists(BootConfigPath)) return;
+        if (IsDesktopAppRunning()) return;
+        string raw = File.ReadAllText(BootConfigPath, Encoding.UTF8).Trim();
+        if (String.IsNullOrWhiteSpace(raw)) return;
+        if (raw.IndexOf("\"enabled\":true", StringComparison.OrdinalIgnoreCase) < 0 &&
+            raw.IndexOf("\"enabled\": true", StringComparison.OrdinalIgnoreCase) < 0)
+            return;
+        string singleLine = raw.Replace("\r", " ").Replace("\n", " ");
+        var psi = new ProcessStartInfo(EasytierPath)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            WorkingDirectory = Path.GetDirectoryName(EasytierPath)
+        };
+        using (var proc = Process.Start(psi))
+        {
+            if (proc == null) return;
+            proc.StandardInput.WriteLine(singleLine);
+            proc.StandardInput.Flush();
+            while (!proc.WaitForExit(3000))
+            {
+                if (IsDesktopAppRunning())
+                {
+                    try
+                    {
+                        proc.StandardInput.WriteLine("{\"type\":\"stop\"}");
+                        proc.StandardInput.Flush();
+                        proc.StandardInput.Close();
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    if (!proc.WaitForExit(3000))
+                    {
+                        try { proc.Kill(); } catch (Exception) {}
+                    }
+                    return;
+                }
+            }
+        }
     }
 
     private static string ServiceCommand(string sid)
@@ -610,7 +692,7 @@ internal static class SetupSupport
         RuleOwnership easytierTcpRuleState = InspectAppRule(rules, EasytierTcpRule, EasytierPath, isUpgrade);
         RuleOwnership desktopMdnsRuleState = InspectAppRule(rules, DesktopMdnsRule, AppPath, isUpgrade);
         RuleOwnership desktopMdnsBlockRuleState = InspectAppRule(rules, DesktopMdnsBlockRule, AppPath, isUpgrade);
-        bool createdService = false, createdTcp = false, createdUdp = false, createdTsnet = false,
+        bool createdService = false, createdBootTask = false, createdTcp = false, createdUdp = false, createdTsnet = false,
             createdEasytierUdp = false, createdEasytierTcp = false,
             createdDesktopMdns = false, createdDesktopMdnsBlock = false, createdMarker = false;
         try
@@ -635,6 +717,11 @@ internal static class SetupSupport
             }
             // LC is QUERY_STATUS and RP is START. Only SYSTEM and Administrators have full control.
             Sc("sdset", ServiceName, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;" + owner + ")");
+            if (File.Exists(EasytierPath))
+            {
+                RegisterEasyTierBootTask();
+                createdBootTask = true;
+            }
             if (tcpRuleState != RuleOwnership.OwnedExact)
             {
                 if (tcpRuleState == RuleOwnership.OwnedStale)
@@ -704,6 +791,7 @@ internal static class SetupSupport
             if (createdTsnet) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, TsnetUdpRule));
             if (createdUdp) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, UdpRule));
             if (createdTcp) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, TcpRule));
+            if (createdBootTask) rolledBack &= TryCleanup(RemoveEasyTierBootTask);
             if (createdService) rolledBack &= TryCleanup(() => Sc("delete", ServiceName));
             if (rolledBack && createdMarker)
                 rolledBack = TryCleanup(() => Registry.LocalMachine.DeleteSubKey(SetupKey, false));
@@ -766,6 +854,7 @@ internal static class SetupSupport
             }
             Sc("delete", ServiceName);
         }
+        RemoveEasyTierBootTask();
         StopProcessesUnder(InstallPath, "side-lantern-tsnet");
         StopProcessesUnder(InstallPath, "side-lantern-easytier");
         if (tcpRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, TcpRule);
@@ -1024,6 +1113,7 @@ internal static class SetupSupport
                 case "install": Install(); return 0;
                 case "uninstall": Uninstall(); return 0;
                 case "launch-app": LaunchApp(); return 0;
+                case "easytier-boot": RunEasyTierBoot(); return 0;
                 case "vigem-status": return ViGemBusStatus();
                 case "vigem": return InstallViGemBus();
                 case "vdd-status": return InstallVirtualDisplay.Status();

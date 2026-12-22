@@ -7,14 +7,14 @@ RequestExecutionLevel admin
 !include "x64.nsh"
 !include "${PAYLOAD_CLEANUP}"
 
-Name "SideLantern"
+Name "QLink"
 OutFile "${SETUP_EXE}"
 InstallDir "$PROGRAMFILES64\SideLantern"
 VIProductVersion "${VERSION_NUMBER}"
-VIAddVersionKey /LANG=1033 "ProductName" "SideLantern"
-VIAddVersionKey /LANG=1033 "ProductVersion" "${PRODUCT_VERSION}"
-VIAddVersionKey /LANG=1033 "FileVersion" "${PRODUCT_VERSION}"
-VIAddVersionKey /LANG=1033 "FileDescription" "SideLantern Windows Setup"
+VIAddVersionKey /LANG=2052 "ProductName" "QLink"
+VIAddVersionKey /LANG=2052 "ProductVersion" "${PRODUCT_VERSION}"
+VIAddVersionKey /LANG=2052 "FileVersion" "${PRODUCT_VERSION}"
+VIAddVersionKey /LANG=2052 "FileDescription" "QLink Windows 安装程序"
 SetCompressor /SOLID lzma
 
 Var InstallMutex
@@ -35,11 +35,12 @@ Var DirectoryPageText
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN
-!define MUI_FINISHPAGE_RUN_TEXT "Launch SideLantern"
+!define MUI_FINISHPAGE_RUN_TEXT "启动 QLink"
 !define MUI_FINISHPAGE_RUN_FUNCTION LaunchSideLantern
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
 !macro AcquireSetupMutex
@@ -54,7 +55,7 @@ Var DirectoryPageText
 !macroend
 
 !macro RegisterUninstaller
-  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "SideLantern"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "QLink"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${PRODUCT_VERSION}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\SideLantern.exe"
@@ -167,8 +168,9 @@ Section "SideLantern host" HostComponent
     Goto installFailed
   ${EndIf}
 
-  CreateDirectory "$SMPROGRAMS\SideLantern"
-  CreateShortCut "$SMPROGRAMS\SideLantern\SideLantern.lnk" "$INSTDIR\SideLantern.exe"
+  CreateDirectory "$SMPROGRAMS\QLink"
+  CreateShortCut "$SMPROGRAMS\QLink\QLink.lnk" "$INSTDIR\SideLantern.exe"
+  CreateShortCut "$DESKTOP\QLink.lnk" "$INSTDIR\SideLantern.exe"
   !insertmacro RegisterUninstaller
   Goto installDone
 
@@ -314,6 +316,9 @@ Section "Uninstall"
     Abort "SideLantern could not be uninstalled. Exit SideLantern from the tray and see the Setup detail log."
   ${EndIf}
   DeleteRegKey HKLM "${UNINSTALL_KEY}"
+  Delete "$SMPROGRAMS\QLink\QLink.lnk"
+  RMDir "$SMPROGRAMS\QLink"
+  Delete "$DESKTOP\QLink.lnk"
   Delete "$SMPROGRAMS\SideLantern\SideLantern.lnk"
   RMDir "$SMPROGRAMS\SideLantern"
   Delete "$INSTDIR\resources\ViGEmBusSetup.exe"

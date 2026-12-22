@@ -292,15 +292,19 @@ namespace sidelantern::player {
     if (panel_w <= 0 || panel_h <= 0) {
       return;
     }
+    const int panel_x = metrics.anchor_top_left
+      ? margin
+      : std::max(margin, output_w - margin - panel_w);
+    const int panel_y = std::min(margin + std::max(0, metrics.top_offset), std::max(margin, output_h - margin - panel_h));
     const SDL_FRect panel {
-      static_cast<float>(margin),
-      static_cast<float>(margin),
+      static_cast<float>(panel_x),
+      static_cast<float>(panel_y),
       static_cast<float>(panel_w),
       static_cast<float>(panel_h),
     };
     const SDL_Rect panel_clip {
-      margin,
-      margin,
+      panel_x,
+      panel_y,
       panel_w,
       panel_h,
     };
@@ -323,7 +327,7 @@ namespace sidelantern::player {
     SDL_SetRenderClipRect(renderer, &panel_clip);
 
     const bool loss_alert = metrics.frame_loss_pct >= 1.0 || metrics.stall_detected;
-    int y = margin + pad_y;
+    int y = panel_y + pad_y;
     for (size_t i = 0; i < lines.size(); ++i) {
       if (i + 1 == lines.size()) {
         SDL_SetRenderDrawColor(renderer, 176, 194, 206, 215);
@@ -332,7 +336,7 @@ namespace sidelantern::player {
       } else {
         SDL_SetRenderDrawColor(renderer, 236, 245, 240, 245);
       }
-      draw_text(renderer, margin + pad_x, y, scale, lines[i]);
+      draw_text(renderer, panel_x + pad_x, y, scale, lines[i]);
       y += LINE_ADV * scale;
     }
 

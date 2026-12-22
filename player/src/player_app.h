@@ -318,6 +318,7 @@ namespace sidelantern::player {
 
     bool capture_system_keys_ = false;  ///< Current `captureSystemKeys` setting.
     bool show_stats_overlay_ = false;  ///< Current `showStatsOverlay` HUD visibility flag.
+    bool stats_overlay_top_left_ = false;  ///< `false` (default) = top-right; `true` = top-left.
     bool absolute_mouse_mode_ = false;  ///< `true` when configured for absolute mouse mode.
     bool mouse_captured_ = false;  ///< Current relative mouse capture toggle.
     bool window_focused_ = false;  ///< `true` while the SDL player window holds input focus.

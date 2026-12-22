@@ -37,6 +37,8 @@ namespace sidelantern::player {
     bool hardware_decode = false;  ///< `true` when hardware decoding is active.
     bool hdr_active = false;  ///< `true` when host HDR10 output mode is active.
     bool is_10bit = false;  ///< `true` when decoding a 10-bit (P010) video stream.
+    bool anchor_top_left = false;  ///< `false` (default) anchors HUD to top-right; `true` anchors to top-left.
+    int top_offset = 0;  ///< Optional vertical pixel offset to avoid overlapping top-right pills.
   };
 
   /**

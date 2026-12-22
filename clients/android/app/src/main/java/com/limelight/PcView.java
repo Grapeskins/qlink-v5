@@ -36,6 +36,7 @@ import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.ui.DeviceBrowserPrefs;
 import com.limelight.ui.SideLanternTheme;
 import com.limelight.ui.TvFocusHelper;
+import com.limelight.easytier.EasyTierDialog;
 import com.limelight.easytier.EasyTierManager;
 import com.limelight.easytier.EasyTierProvider;
 import com.limelight.easytier.EasyTierState;
@@ -581,12 +582,12 @@ public class PcView extends Activity {
             remoteBtn.addView(tsDot, tsDotLp);
         }
         TextView remoteTv = new TextView(this);
-        remoteTv.setText(R.string.sl_ts_title);
+        remoteTv.setText(R.string.sl_et_title);
         remoteTv.setTextColor(blue);
         remoteTv.setTextSize(13);
         remoteTv.setTypeface(null, Typeface.BOLD);
         remoteBtn.addView(remoteTv);
-        remoteBtn.setOnClickListener(v -> TailscaleDialog.show(this, managerBinder, computer -> {
+        remoteBtn.setOnClickListener(v -> EasyTierDialog.show(this, managerBinder, computer -> {
             updateComputer(computer);
             if (computer.pairState == PairState.PAIRED) {
                 doAppList(computer, false, false);
