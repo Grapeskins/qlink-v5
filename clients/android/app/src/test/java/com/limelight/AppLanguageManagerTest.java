@@ -89,13 +89,13 @@ public class AppLanguageManagerTest {
 
     @Test
     public void formatBuildSummaryIncludesAppVersionAndCommit() {
-        assertEquals("SideLantern 0.0.4-rc.1 (319) · 40fc06041",
+        assertEquals("QLink 0.0.4-rc.1 (319) · 40fc06041",
                 AppLanguageManager.formatBuildSummary("0.0.4-rc.1", 319, "40fc06041"));
-        assertEquals("SideLantern 0.0.4-rc.1 (319) · 40fc06041-dirty",
+        assertEquals("QLink 0.0.4-rc.1 (319) · 40fc06041-dirty",
                 AppLanguageManager.formatBuildSummary("0.0.4-rc.1", 319, " 40fc06041-dirty "));
-        assertEquals("SideLantern 0.0.4-rc.1 (319) · unknown",
+        assertEquals("QLink 0.0.4-rc.1 (319) · unknown",
                 AppLanguageManager.formatBuildSummary("0.0.4-rc.1", 319, ""));
-        assertEquals("SideLantern 0.0.4-rc.1 (319) · unknown",
+        assertEquals("QLink 0.0.4-rc.1 (319) · unknown",
                 AppLanguageManager.formatBuildSummary("0.0.4-rc.1", 319, null));
     }
 }

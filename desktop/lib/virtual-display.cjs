@@ -114,14 +114,14 @@ function createVirtualDisplay({
       ...(enabled && managed.outputId ? {outputId: managed.outputId} : {}),
       ...(typeof managed.syncResolution === 'boolean' ? {syncResolution: managed.syncResolution} : {}),
       reason: enabled
-        ? 'SideLantern 虚拟副屏已启用，可在串流设置或支持无线副屏的客户端中选择。'
+        ? 'QLink 虚拟副屏已启用，可在串流设置或支持无线副屏的客户端中选择。'
         : 'macOS 虚拟显示器已就绪，可在此手动启用，或由支持无线副屏的客户端按需自动启用。'
     };
   }
 
   function windowsManagedReason(managed, enabled, controllable) {
     if (enabled && controllable) {
-      return 'SideLantern 虚拟副屏已启用，可在串流设置或支持无线副屏的客户端中选择。';
+      return 'QLink 虚拟副屏已启用，可在串流设置或支持无线副屏的客户端中选择。';
     }
     if (!enabled && controllable) {
       return 'Windows 虚拟显示器已就绪，可在此手动启用，或由支持无线副屏的客户端按需自动启用。';
@@ -245,7 +245,7 @@ function createVirtualDisplay({
       if (typeof setManagedDisplay === 'function' && (platform === 'win32' || (!probe && platform === 'darwin'))) {
         return setManagedDisplay(payload);
       }
-      const error = new Error('SideLantern 无法更改由系统或其他应用管理的虚拟显示器。');
+      const error = new Error('QLink 无法更改由系统或其他应用管理的虚拟显示器。');
       error.code = 'DISPLAY_NOT_OWNED';
       throw error;
     },

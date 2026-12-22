@@ -141,7 +141,7 @@ test('managed macOS virtual display reports modes, output ID when enabled, and d
   assert.equal(active.enabled, true);
   assert.equal(active.outputId, 'macos-virtual-sidelantern');
   assert.deepEqual(active.outputs[0].mode, firstMode);
-  assert.match(active.reason, /SideLantern 虚拟副屏已启用/);
+  assert.match(active.reason, /QLink 虚拟副屏已启用/);
 });
 
 test('managed Windows virtual display reports ready/active states, modes, and delegates apply', async () => {
@@ -195,7 +195,7 @@ test('managed Windows virtual display reports ready/active states, modes, and de
   assert.deepEqual(active.modes, [firstMode, secondMode]);
   assert.deepEqual(active.outputs[0].mode, secondMode);
   assert.equal(active.outputs[0].windowsName, String.raw`\\.\DISPLAY2`);
-  assert.match(active.reason, /SideLantern 虚拟副屏已启用/);
+  assert.match(active.reason, /QLink 虚拟副屏已启用/);
 
   await adapter.apply({enabled: false});
   const disabled = await adapter.getStatus();

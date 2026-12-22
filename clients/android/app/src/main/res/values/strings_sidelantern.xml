@@ -47,12 +47,12 @@
     <string name="sl_target_secondary_title">Secondary Display Only</string>
     <string name="sl_target_secondary_detail">Stream the secondary display and turn off the primary display.</string>
     <string name="sl_target_wireless_title">Wireless Extended Display</string>
-    <string name="sl_target_legacy">This host does not support secondary display modes. Enter Desktop uses its existing stream configuration; secondary-only and wireless display require a compatible SideLantern host.</string>
+    <string name="sl_target_legacy">This host does not support secondary display modes. Enter Desktop uses its existing stream configuration; secondary-only and wireless display require a compatible QLink host.</string>
     <string name="sl_target_error_discovery">Could not verify this host\'s display modes. Check the connection and pairing, then try again.</string>
     <string name="sl_target_error_unknown_mode">The host does not recognize this display mode. Check that the client and host versions are compatible.</string>
     <string name="sl_target_error_capture_busy">The host is already streaming. Try again after the active stream ends; it will not be interrupted.</string>
     <string name="sl_target_error_primary_display_unavailable">The primary display is unavailable. Check the host\'s display settings.</string>
-    <string name="sl_target_error_secondary_display_unavailable">No secondary display is configured. Set up an extended display and select it in SideLantern on the host.</string>
+    <string name="sl_target_error_secondary_display_unavailable">No secondary display is configured. Set up an extended display and select it in QLink on the host.</string>
     <string name="sl_target_error_other_displays_active">Turning off the primary display requires exactly two active displays: the primary and selected secondary display.</string>
     <string name="sl_target_error_display_preparation_failed">The host could not prepare this display for streaming. Check its display and encoder settings.</string>
     <string name="sl_target_error_unsupported_platform">This host platform does not support these display modes.</string>
@@ -218,7 +218,7 @@
     <string name="sl_ts_title">Remote Access</string>
     <string name="sl_ts_dialog_title">Remote Access (Tailscale)</string>
     <string name="sl_ts_enable">Enable Remote Access</string>
-    <string name="sl_ts_enable_hint">Connect to your SideLantern hosts over Tailscale without system VPN permissions.</string>
+    <string name="sl_ts_enable_hint">Connect to your QLink hosts over Tailscale without system VPN permissions.</string>
     <string name="sl_ts_status_stopped">Stopped</string>
     <string name="sl_ts_status_starting">Starting…</string>
     <string name="sl_ts_status_recovering">Reconnecting…</string>
@@ -231,11 +231,11 @@
     <string name="sl_ts_refresh_peers">Refresh</string>
     <string name="sl_ts_peers_header">Tailnet Devices</string>
     <string name="sl_ts_peers_empty">No Tailnet devices found yet.</string>
-    <string name="sl_ts_peer_sidelantern_badge">SideLantern</string>
+    <string name="sl_ts_peer_sidelantern_badge">QLink</string>
     <string name="sl_ts_peer_offline">Offline</string>
     <string name="sl_ts_peer_connecting">Connecting to %1$s…</string>
     <string name="sl_ts_reconnecting_host">Reconnecting to %1$s…</string>
-    <string name="sl_ts_peer_connect_failed">Could not reach %1$s over Tailscale. Make sure SideLantern is running on the host.</string>
+    <string name="sl_ts_peer_connect_failed">Could not reach %1$s over Tailscale. Make sure QLink is running on the host.</string>
     <string name="sl_ts_auth_url_invalid">Unable to open Tailscale sign-in link.</string>
     <string name="sl_ts_mode_direct">P2P Direct</string>
     <string name="sl_ts_mode_relay">DERP Relay</string>
@@ -261,7 +261,7 @@
     <string name="sl_et_online_peers_count">%1$d online peer(s)</string>
     <string name="sl_et_paste_invite">Paste Invite Token (sl-et://v1/…)</string>
     <string name="sl_et_paste_invite_title">Import Invite Token</string>
-    <string name="sl_et_paste_invite_hint">Paste the sl-et://v1/… invite token copied from SideLantern Desktop.</string>
+    <string name="sl_et_paste_invite_hint">Paste the sl-et://v1/… invite token copied from QLink Desktop.</string>
     <string name="sl_et_import">Import &amp; Connect</string>
     <string name="sl_et_import_success">Invite token imported. Connecting to EasyTier…</string>
     <string name="sl_et_import_failed">Invalid invite token: %1$s</string>
@@ -279,14 +279,14 @@
     <string name="sl_et_regenerate_confirm_msg">A new network name and secret will be created. Other devices will need the updated invite token to reconnect.</string>
     <string name="sl_et_credentials_regenerated">EasyTier credentials regenerated.</string>
     <string name="sl_et_peers_header">EasyTier Devices</string>
-    <string name="sl_et_peers_empty">No SideLantern devices discovered on this EasyTier network yet.</string>
+    <string name="sl_et_peers_empty">No QLink devices discovered on this EasyTier network yet.</string>
     <string name="sl_et_mode_direct">P2P Direct</string>
     <string name="sl_et_mode_direct_ipv6">Direct (IPv6)</string>
     <string name="sl_et_mode_direct_rtt">Direct · %1$d ms</string>
     <string name="sl_et_mode_direct_ipv6_rtt">Direct IPv6 · %1$d ms</string>
     <string name="sl_et_mode_relay">Node Relay</string>
     <string name="sl_et_mode_relay_rtt">Relay · %1$d ms</string>
-    <string name="sl_et_peer_connect_failed">Could not reach %1$s over EasyTier. Make sure SideLantern is running on the host.</string>
+    <string name="sl_et_peer_connect_failed">Could not reach %1$s over EasyTier. Make sure QLink is running on the host.</string>
     <string name="sl_et_connect_via_easytier">Connect via EasyTier</string>
     <string name="sl_et_network_info">Network: %1$s</string>
 

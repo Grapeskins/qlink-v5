@@ -42,7 +42,7 @@ function createUnavailableController() {
       phase: 'stopped',
       ip: '',
       dnsName: '',
-      hostname: 'SideLantern',
+      hostname: 'QLink',
       connectionMode: '',
       directIpFamily: '',
       wgPort: 0,

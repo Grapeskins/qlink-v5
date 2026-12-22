@@ -151,6 +151,6 @@ public final class AppLanguageManager {
         String safeCommit = (gitCommit != null && !gitCommit.trim().isEmpty())
                 ? gitCommit.trim()
                 : "unknown";
-        return "SideLantern " + versionDisplay + " · " + safeCommit;
+        return "QLink " + versionDisplay + " · " + safeCommit;
     }
 }

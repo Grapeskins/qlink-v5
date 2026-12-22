@@ -289,7 +289,7 @@ function createPlayerController({
 
     start: (options) => schedule(async () => {
       if (!isAvailable()) {
-        const error = new Error('原生播放器（sidelantern-player）尚未安装或构建。');
+        const error = new Error('原生播放器尚未安装或构建。');
         error.code = 'PLAYER_BINARY_MISSING';
         update({ phase: 'error', error: error.message });
         throw error;

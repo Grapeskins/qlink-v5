@@ -107,8 +107,8 @@ android {
         minSdk 21
         targetSdk 36
 
-        versionName = (System.getenv('QLINK_ANDROID_VERSION_NAME') ?: '5.0.0').trim()
-        versionCode = (System.getenv('QLINK_ANDROID_VERSION_CODE') ?: '50000').trim().toInteger()
+        versionName = (System.getenv('QLINK_ANDROID_VERSION_NAME') ?: '5.0.1').trim()
+        versionCode = (System.getenv('QLINK_ANDROID_VERSION_CODE') ?: '50001').trim().toInteger()
 
         buildConfigField "String", "GIT_COMMIT", "\"${gitCommit}\""
 

@@ -304,7 +304,7 @@ public class ClipboardSyncManager {
             return false;
         }
         try {
-            clipboardManager.setPrimaryClip(ClipData.newPlainText("SideLantern", text));
+            clipboardManager.setPrimaryClip(ClipData.newPlainText("QLink", text));
             return true;
         } catch (RuntimeException e) {
             return false;

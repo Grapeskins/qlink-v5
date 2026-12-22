@@ -51,7 +51,7 @@ public final class DiagnosticsLogExporter {
 
     private static final String TRANSFERS_DIR_NAME = "SideLanternTransfers";
     private static final String DIAGNOSTICS_DIR_NAME = "diagnostics";
-    private static final String FILE_PREFIX = "sidelantern-android-";
+    private static final String FILE_PREFIX = "qlink-android-";
     private static final String FILE_SUFFIX = ".log";
 
     private static final String REDACTED = "[REDACTED]";
@@ -273,8 +273,8 @@ public final class DiagnosticsLogExporter {
             device = "unknown";
         }
 
-        sb.append("=== SideLantern Android Diagnostics ===\n");
-        sb.append("App: SideLantern\n");
+        sb.append("=== QLink Android Diagnostics ===\n");
+        sb.append("App: QLink\n");
         sb.append("Version: ").append(versionDisplay).append('\n');
         sb.append("Git Commit: ").append(nonEmptyOr(BuildConfig.GIT_COMMIT, "unknown")).append('\n');
         sb.append("Android: ").append(nonEmptyOr(Build.VERSION.RELEASE, "unknown"))

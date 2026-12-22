@@ -109,7 +109,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $EngineDirectory 'assets\apps.json')
 }
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $output = (Resolve-Path -LiteralPath $OutputDirectory).Path
-$stageDirectory = Join-Path $output ('.sidelantern-stage-' + [guid]::NewGuid().ToString('N'))
+$stageDirectory = Join-Path $output ('.qlink-stage-' + [guid]::NewGuid().ToString('N'))
 $payload = Join-Path $stageDirectory 'payload'
 $resources = Join-Path $payload 'resources'
 $app = Join-Path $resources 'app'
@@ -129,19 +129,19 @@ try {
     foreach ($item in Get-ChildItem -LiteralPath $ElectronDirectory -Force) {
         if ($item.Name -notin @('electron.exe', 'resources')) { Copy-BundleItem $item $payload }
     }
-    $appExecutable = Join-Path $payload 'SideLantern.exe'
+    $appExecutable = Join-Path $payload 'QLink.exe'
     Copy-Item -LiteralPath $electron -Destination $appExecutable
     & $ResourceEditor $appExecutable `
         --set-icon $appIcon `
         --set-version-string 'ProductName' 'QLink' `
         --set-version-string 'FileDescription' 'QLink' `
         --set-version-string 'CompanyName' 'QLink' `
-        --set-version-string 'OriginalFilename' 'SideLantern.exe'
-    if ($LASTEXITCODE -ne 0) { throw 'SideLantern.exe could not be branded with the application icon and metadata.' }
+        --set-version-string 'OriginalFilename' 'QLink.exe'
+    if ($LASTEXITCODE -ne 0) { throw 'QLink.exe could not be branded with the application icon and metadata.' }
     $branding = (Get-Item -LiteralPath $appExecutable).VersionInfo
     if ($branding.ProductName -ne 'QLink' -or $branding.FileDescription -ne 'QLink' -or
-        $branding.CompanyName -ne 'QLink' -or $branding.OriginalFilename -ne 'SideLantern.exe') {
-        throw 'SideLantern.exe branding metadata did not apply.'
+        $branding.CompanyName -ne 'QLink' -or $branding.OriginalFilename -ne 'QLink.exe') {
+        throw 'QLink.exe branding metadata did not apply.'
     }
     $electronResources = Join-Path $ElectronDirectory 'resources'
     if (Test-Path -LiteralPath $electronResources -PathType Container) {
@@ -212,12 +212,12 @@ try {
         & (Join-Path $desktop 'native\service\build.ps1') -OutFile (Join-Path $resources 'SideLanternService.exe')
         if ($LASTEXITCODE -ne 0) { throw 'SideLanternService could not be built.' }
     }
-    & $compiler /nologo /platform:x64 /target:exe "/out:$(Join-Path $resources 'ProbeVirtualDisplay.exe')" (Join-Path $desktop 'native\ProbeVirtualDisplay.cs')
+    & $compiler /nologo /codepage:65001 /platform:x64 /target:exe "/out:$(Join-Path $resources 'ProbeVirtualDisplay.exe')" (Join-Path $desktop 'native\ProbeVirtualDisplay.cs')
     if ($LASTEXITCODE -ne 0) { throw 'ProbeVirtualDisplay could not be built.' }
-    & $compiler /nologo /platform:x64 /target:exe /main:SetupSupport /r:System.ServiceProcess.dll /r:Microsoft.CSharp.dll `
+    & $compiler /nologo /codepage:65001 /platform:x64 /target:exe /main:SetupSupport /r:System.ServiceProcess.dll /r:Microsoft.CSharp.dll `
         "/out:$(Join-Path $resources 'SetupSupport.exe')" (Join-Path $PSScriptRoot 'SetupSupport.cs') (Join-Path $PSScriptRoot 'InstallVirtualDisplay.cs') `
         (Join-Path $desktop 'native\ProtectedInstallPath.cs') (Join-Path $desktop 'native\ProbeVirtualDisplay.cs')
-    if ($LASTEXITCODE -ne 0) { throw 'SideLantern Setup helper could not be built.' }
+    if ($LASTEXITCODE -ne 0) { throw 'QLink Setup helper could not be built.' }
 
     $cleanup = Join-Path $stageDirectory 'payload-cleanup.nsh'
     $files = Get-ChildItem -LiteralPath $payload -File -Recurse

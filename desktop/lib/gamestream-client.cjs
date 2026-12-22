@@ -365,7 +365,7 @@ async function pairHost(endpoint, identity, pin, options = {}) {
     throw new Error('Pairing PIN must be exactly 4 digits.');
   }
 
-  const deviceName = (options.deviceName || os.hostname() || 'SideLantern').slice(0, 64);
+  const deviceName = (options.deviceName || os.hostname() || 'QLink').slice(0, 64);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const pinTimeoutMs = options.pinTimeoutMs ?? DEFAULT_PAIR_PIN_TIMEOUT_MS;
   const salt = crypto.randomBytes(16);

@@ -600,7 +600,7 @@ function state() {
     remoteDevices: getMergedRemoteDevices(),
     player: player.getState(),
     platform: process.platform,
-    hostname: 'SideLantern',
+    hostname: 'QLink',
     localDeviceName,
     address: address ? (showExplicitPort ? `${address}:${hostPort}` : address) : '',
     hostPort,
@@ -859,7 +859,7 @@ async function openLogs() {
 
 async function exportLogs() {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
-  const defaultFileName = `SideLantern-diagnostics-${stamp}.txt`;
+  const defaultFileName = `QLink-diagnostics-${stamp}.txt`;
   let defaultDir = dataDir;
   try {
     defaultDir = app.getPath('downloads') || app.getPath('documents') || dataDir;
@@ -1210,7 +1210,7 @@ function registerIpc() {
           }
         }
         const result = await gamestream.pairHost(pairEndpoint, identity, pin, {
-          deviceName: os.hostname().replace(/\.local\.?$/i, '') || 'SideLantern',
+          deviceName: os.hostname().replace(/\.local\.?$/i, '') || 'QLink',
           signal: controller.signal
         });
         await clientStore.markHostPaired(saved.id, {
@@ -1897,7 +1897,7 @@ function updateApplicationMenu() {
   }
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     {
-      label: 'SideLantern',
+      label: 'QLink',
       submenu: [
         {label: translate(preferences.language, 'trayOpen'), click: openDesktop},
         {type: 'separator'},
@@ -2077,7 +2077,7 @@ process.on('unhandledRejection', reason => {
 
 if (!app.requestSingleInstanceLock()) {
   if (requestsMigration(process.argv)) {
-    console.error('请先从托盘完全退出 SideLantern，再运行迁移。');
+    console.error('请先从托盘完全退出 QLink，再运行迁移。');
     app.exit(1);
   } else app.quit();
 } else {

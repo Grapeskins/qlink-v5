@@ -26,12 +26,12 @@ function formatEasyTierHostname(rawHostname) {
   const trimmed = typeof rawHostname === 'string'
     ? rawHostname.trim().replace(/\.local\.?$/i, '').replace(/\.+$/, '')
     : '';
-  const base = trimmed || 'SideLantern';
+  const base = trimmed || 'QLink';
   if (base.toLowerCase().endsWith(EASYTIER_HOSTNAME_SUFFIX) || base.toLowerCase().endsWith('-sl-desktop')) {
     return base.slice(0, MAX_DNS_LABEL_LENGTH);
   }
   const maxPrefixLength = MAX_DNS_LABEL_LENGTH - EASYTIER_HOSTNAME_SUFFIX.length;
-  const prefix = base.slice(0, maxPrefixLength).replace(/-+$/, '') || 'SideLantern';
+  const prefix = base.slice(0, maxPrefixLength).replace(/-+$/, '') || 'QLink';
   return `${prefix}${EASYTIER_HOSTNAME_SUFFIX}`;
 }
 
@@ -165,7 +165,7 @@ function createEasyTierController({
   stateDirectory,
   bootConfigPath = '',
   port,
-  hostname = 'SideLantern',
+  hostname = 'QLink',
   initialHostingEnabled,
   spawn = defaultSpawn,
   onChange = () => {},

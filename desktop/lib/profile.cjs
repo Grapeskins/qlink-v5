@@ -114,7 +114,7 @@ async function prepareProfile({source, target, port, storage, installed = false,
   const sourceDirectory = await fs.realpath(path.resolve(source));
   const root = await resolveDirectory(path.resolve(target));
   if (containsPath(sourceDirectory, root) || containsPath(root, sourceDirectory)) {
-    throw new Error('SideLantern 测试配置必须位于独立目录。');
+    throw new Error('QLink 测试配置必须位于独立目录。');
   }
   const isMac = platform === 'darwin';
   if (!isMac && platform !== 'win32') {

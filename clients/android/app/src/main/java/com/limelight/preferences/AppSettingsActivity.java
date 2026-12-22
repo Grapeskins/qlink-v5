@@ -184,7 +184,7 @@ public class AppSettingsActivity extends Activity {
 
         aboutCard.addView(createInfoRow(
                 getString(R.string.sl_app_settings_app_name),
-                "SideLantern",
+                "QLink",
                 false,
                 primary,
                 secondary,
@@ -466,7 +466,7 @@ public class AppSettingsActivity extends Activity {
                 BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE, BuildConfig.GIT_COMMIT);
         ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
         if (clipboard != null) {
-            clipboard.setPrimaryClip(ClipData.newPlainText("SideLantern Build", summary));
+            clipboard.setPrimaryClip(ClipData.newPlainText("QLink Build", summary));
             Toast.makeText(this, getString(R.string.sl_app_settings_build_copied, summary), Toast.LENGTH_SHORT).show();
         }
     }

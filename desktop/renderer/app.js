@@ -363,7 +363,7 @@ function isDeviceAvailable(device, snapshot) {
 
 function renderDevicesDashboard(snapshot) {
   const devices = Array.isArray(snapshot.remoteDevices) ? snapshot.remoteDevices : [];
-  const localName = snapshot.localDeviceName || snapshot.hostname || 'SideLantern';
+  const localName = snapshot.localDeviceName || snapshot.hostname || 'QLink';
   const localOs = platformLabel(snapshot.platform);
   setText('sidebar-local-name', localName);
   setText('sidebar-local-meta', t('localMachineMeta', { os: localOs }));
@@ -806,7 +806,7 @@ function renderHost(snapshot) {
     portBadge.hidden = !nonDefault;
     if (nonDefault) portBadge.textContent = t('hostCustomPortBadge', { port: activePort });
   }
-  setText('hostname', snapshot.localDeviceName || snapshot.hostname || 'SideLantern');
+  setText('hostname', snapshot.localDeviceName || snapshot.hostname || 'QLink');
   setText('address-value', snapshot.address || '');
   byId('host-address').hidden = !snapshot.address;
   const remoteAddress = [

@@ -169,7 +169,7 @@ test('createDiagnosticsLog redacts streamed secrets, rotates files at maxBytes, 
   assert.ok(exported.bytes > 0);
 
   const report = await fs.readFile(bundlePath, 'utf8');
-  assert.match(report, /=== SideLantern Diagnostic Report ===/);
+  assert.match(report, /=== QLink Diagnostic Report ===/);
   assert.match(report, /appVersion: 0\.1\.0/);
   assert.match(report, /=== \[desktop\]/);
   assert.match(report, /=== \[player\]/);

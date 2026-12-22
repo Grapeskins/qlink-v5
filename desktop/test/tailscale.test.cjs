@@ -43,8 +43,8 @@ test('formatTailscaleHostname appends -sl-server and strips .local suffix', () =
   assert.equal(formatTailscaleHostname('MacBook-Pro.local'), 'MacBook-Pro-sl-server');
   assert.equal(formatTailscaleHostname('StudioMac'), 'StudioMac-sl-server');
   assert.equal(formatTailscaleHostname('StudioMac-sl-server'), 'StudioMac-sl-server');
-  assert.equal(formatTailscaleHostname(''), 'SideLantern-sl-server');
-  assert.equal(formatTailscaleHostname(undefined), 'SideLantern-sl-server');
+  assert.equal(formatTailscaleHostname(''), 'QLink-sl-server');
+  assert.equal(formatTailscaleHostname(undefined), 'QLink-sl-server');
   const longHost = formatTailscaleHostname('a'.repeat(70));
   assert.equal(longHost.length, 63);
   assert.ok(longHost.endsWith('-sl-server'));

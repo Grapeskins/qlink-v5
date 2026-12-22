@@ -103,24 +103,24 @@ internal static class ProtectedInstallPath
     private static string LocalPath(string path)
     {
         if (String.IsNullOrWhiteSpace(path) || path.Length < 4 || path[1] != ':' || path[2] != '\\' || path.IndexOf(':', 2) >= 0 || path.IndexOf('/') >= 0)
-            throw new IOException("Choose a folder on a fixed local NTFS volume.");
+            throw new IOException("请选择本地固定 NTFS 磁盘上的文件夹。");
         string full = Path.GetFullPath(path);
         if (!String.Equals(full, path, StringComparison.OrdinalIgnoreCase) || full.EndsWith("\\", StringComparison.Ordinal) || full.Length < 4 || full.Length > 160)
-            throw new IOException("Choose a normal installation folder with a shorter, fully qualified path.");
+            throw new IOException("请选择更短且格式规范的完整安装路径。");
         foreach (var component in full.Substring(3).Split('\\'))
         {
             if (component.Length == 0 || component.TrimEnd(' ', '.') != component)
-                throw new IOException("Choose a folder name without trailing spaces or periods.");
+                throw new IOException("安装路径中的文件夹名称不能以空格或句点结尾。");
         }
         string root = Path.GetPathRoot(full);
         var device = new StringBuilder(2048);
         var drive = new DriveInfo(root);
         if (drive.DriveType != DriveType.Fixed || !String.Equals(drive.DriveFormat, "NTFS", StringComparison.OrdinalIgnoreCase) ||
             QueryDosDevice(root.Substring(0, 2), device, device.Capacity) == 0 || !device.ToString().StartsWith(@"\Device\HarddiskVolume", StringComparison.OrdinalIgnoreCase))
-            throw new IOException("Choose a folder on a fixed local NTFS volume.");
+            throw new IOException("请选择本地固定 NTFS 磁盘上的文件夹。");
         string windows = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
         if (String.Equals(full, windows, StringComparison.OrdinalIgnoreCase) || full.StartsWith(windows + "\\", StringComparison.OrdinalIgnoreCase))
-            throw new IOException("Choose a folder outside the Windows directory.");
+            throw new IOException("请不要安装到 Windows 系统目录中。");
         return full;
     }
 
@@ -142,24 +142,24 @@ internal static class ProtectedInstallPath
             return;
         }
         if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
-            throw new IOException("Installation paths cannot use junctions, links, or mount points.");
+            throw new IOException("安装路径不能包含符号链接、联接点或挂载点。");
     }
 
     private static void CheckDirectory(string path)
     {
         var attributes = File.GetAttributes(path);
         if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
-            throw new IOException("Installation paths cannot use junctions, links, or mount points.");
+            throw new IOException("安装路径不能包含符号链接、联接点或挂载点。");
 
         var security = Directory.GetAccessControl(path, AccessControlSections.Access | AccessControlSections.Owner);
         if (!Trusted((SecurityIdentifier)security.GetOwner(typeof(SecurityIdentifier))))
-            throw new IOException("The installation folder must be owned by an administrator or system account.");
+            throw new IOException("安装文件夹必须归管理员或系统账户所有。");
         var forbidden = (uint)(RedirectRights | FileSystemRights.Write) | GenericWriteOrAll;
         foreach (FileSystemAccessRule rule in security.GetAccessRules(true, true, typeof(SecurityIdentifier)))
         {
             if (rule.AccessControlType == AccessControlType.Allow && (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 &&
                 !Trusted((SecurityIdentifier)rule.IdentityReference) && (unchecked((uint)rule.FileSystemRights) & forbidden) != 0)
-                throw new IOException("A regular user can modify this installation folder.");
+                throw new IOException("普通用户拥有此安装文件夹的修改权限，存在安全风险。");
         }
     }
 
@@ -174,7 +174,7 @@ internal static class ProtectedInstallPath
         using (var entries = Directory.EnumerateFileSystemEntries(path).GetEnumerator())
         {
             if (entries.MoveNext())
-                throw new IOException("Choose a new or empty folder. To upgrade an existing SideLantern installation, run Setup against its registered folder.");
+                throw new IOException("请选择一个新建或空文件夹。如需升级已安装的 QLink，请在原注册目录执行安装。");
         }
     }
 
@@ -198,7 +198,7 @@ internal static class ProtectedInstallPath
             if (!GetFileInformationByHandle(handle, out info))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
             if ((info.FileAttributes & (FileAttributeDirectory | FileAttributeReparsePoint)) != FileAttributeDirectory)
-                throw new IOException("Choose a new or empty installation folder. Junctions, links, and existing files cannot be used.");
+                throw new IOException("请选择新建或空文件夹，不能使用符号链接、联接点或已有文件。");
 
             string sddl = security.GetSecurityDescriptorSddlForm(AccessControlSections.Owner | AccessControlSections.Access);
             uint sdSize;
@@ -239,7 +239,7 @@ internal static class ProtectedInstallPath
         catch (FileNotFoundException) { return full; }
         catch (DirectoryNotFoundException) { return full; }
         if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
-            throw new IOException("Choose a new or empty installation folder. Junctions, links, and existing files cannot be used.");
+            throw new IOException("请选择新建或空文件夹，不能使用符号链接、联接点或已有文件。");
         EnsureEmpty(full);
         return full;
     }

@@ -353,7 +353,7 @@ namespace sidelantern::player {
       flags |= SDL_WINDOW_FULLSCREEN;
     }
 
-    const std::string base_title = cmd.title.empty() ? "SideLantern" : cmd.title;
+    const std::string base_title = cmd.title.empty() ? "QLink" : cmd.title;
     const std::string window_title = base_title + " [Ctrl+Alt+Shift+Z: Mouse | Q: Quit | S: HUD]";
     window_ = SDL_CreateWindow(window_title.c_str(), win_w, win_h, flags);
     if (window_ == nullptr) {

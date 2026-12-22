@@ -12,12 +12,12 @@ const serviceRejected = 'SIDE_LANTERN_SERVICE_REJECTED';
 const execute = promisify(execFile);
 
 async function startWindowsService() {
-  if (process.platform !== 'win32') throw new Error('The SideLantern service requires Windows.');
+  if (process.platform !== 'win32') throw new Error('The QLink service requires Windows.');
   const sc = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'sc.exe');
   try {
     await execute(sc, ['start', serviceName], {windowsHide: true, timeout: 10000});
   } catch (error) {
-    if (error.code !== 1056 && error.code !== 1061) throw new Error(`Unable to start the SideLantern service (${error.code}).`);
+    if (error.code !== 1056 && error.code !== 1061) throw new Error(`Unable to start the QLink service (${error.code}).`);
   }
 }
 
@@ -25,7 +25,7 @@ function openConnection(connect, timeout) {
   return new Promise((resolve, reject) => {
     const socket = connect(pipeName);
     const timer = setTimeout(() => {
-      socket.destroy(new Error('Timed out connecting to the SideLantern service.'));
+      socket.destroy(new Error('Timed out connecting to the QLink service.'));
     }, timeout);
     socket.once('error', error => {
       clearTimeout(timer);
@@ -46,7 +46,7 @@ async function startSession(socket, port, timeout) {
   let stopping;
   const greeting = Promise.withResolvers();
   const exit = Promise.withResolvers();
-  const startup = setTimeout(() => finish(disconnected, 'Timed out starting the SideLantern engine.'), timeout);
+  const startup = setTimeout(() => finish(disconnected, 'Timed out starting the QLink engine.'), timeout);
 
   function finish(code, message) {
     if (complete) return;
@@ -54,7 +54,7 @@ async function startSession(socket, port, timeout) {
     clearTimeout(startup);
     failure = code;
     if (!started) {
-      const error = new Error(message ?? `SideLantern service rejected the desktop (${code}).`);
+      const error = new Error(message ?? `QLink service rejected the desktop (${code}).`);
       if (typeof code === 'number') {
         error.code = serviceRejected;
         error.serviceErrorCode = code;
@@ -84,10 +84,10 @@ async function startSession(socket, port, timeout) {
       } else if (started && /^EXIT [0-9]{1,10}$/.test(line)) {
         finish(Number(line.slice(5)));
       } else {
-        finish('SIDE_LANTERN_SERVICE_PROTOCOL', 'The SideLantern service returned an invalid response.');
+        finish('SIDE_LANTERN_SERVICE_PROTOCOL', 'The QLink service returned an invalid response.');
       }
     }
-    if (buffer.length > 32) finish('SIDE_LANTERN_SERVICE_PROTOCOL', 'The SideLantern service returned an invalid response.');
+    if (buffer.length > 32) finish('SIDE_LANTERN_SERVICE_PROTOCOL', 'The QLink service returned an invalid response.');
   });
   socket.on('error', () => finish(disconnected));
   socket.on('end', () => finish(disconnected));
@@ -105,7 +105,7 @@ async function startSession(socket, port, timeout) {
         const timer = setTimeout(() => finish(disconnected), 18000);
         const code = await exit.promise;
         clearTimeout(timer);
-        if (code !== 0) throw new Error(`SideLantern service shutdown was not confirmed (${code}).`);
+        if (code !== 0) throw new Error(`QLink service shutdown was not confirmed (${code}).`);
       })();
       return stopping;
     }
@@ -116,13 +116,13 @@ async function launchServiceEngine({
   port, timeout = 15000, connect = name => net.createConnection(name),
   startService = startWindowsService
 }) {
-  if (!Number.isInteger(port) || port < 1029 || port > 65514) throw new RangeError('Invalid SideLantern engine port.');
+  if (!Number.isInteger(port) || port < 1029 || port > 65514) throw new RangeError('Invalid QLink engine port.');
   const deadline = Date.now() + timeout;
   let socket;
   let retryStartAt = 0;
   while (!socket) {
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error('Timed out waiting for the SideLantern service.');
+    if (remaining <= 0) throw new Error('Timed out waiting for the QLink service.');
     try {
       socket = await openConnection(connect, remaining);
     } catch (error) {

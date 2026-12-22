@@ -6,9 +6,10 @@ using System.Reflection;
 
 public static class SetupFirewallTest
 {
-    private const string FirewallGroup = "SideLantern Windows Host";
-    private const string EasytierUdpRule = "SideLantern-EasyTier-In-UDP";
-    private const string EasytierTcpRule = "SideLantern-EasyTier-In-TCP";
+    private const string FirewallGroup = "QLink Windows Host";
+    private const string LegacyFirewallGroup = "SideLantern Windows Host";
+    private const string EasytierUdpRule = "QLink-EasyTier-In-UDP";
+    private const string EasytierTcpRule = "QLink-EasyTier-In-TCP";
 
     // Receive the real Windows firewall rule object without registering it with the firewall.
     public sealed class RecordingRules
@@ -87,8 +88,9 @@ public static class SetupFirewallTest
             var addDesktopBlock = setupType.GetMethod("AddDesktopMdnsBlockRule", BindingFlags.Static | BindingFlags.NonPublic);
             var inspectAppRule = setupType.GetMethod("InspectAppRule", BindingFlags.Static | BindingFlags.NonPublic);
             var removeAllRules = setupType.GetMethod("RemoveAllRulesByName", BindingFlags.Static | BindingFlags.NonPublic);
+            var removeLegacyRules = setupType.GetMethod("RemoveOwnedLegacyFirewallRules", BindingFlags.Static | BindingFlags.NonPublic);
             if (add == null || addApp == null || addDesktop == null || addDesktopBlock == null ||
-                inspectAppRule == null || removeAllRules == null)
+                inspectAppRule == null || removeAllRules == null || removeLegacyRules == null)
                 throw new InvalidOperationException("Required SetupSupport firewall methods were not found.");
 
             string resourcesDir = Path.GetDirectoryName(setup.Location);
@@ -96,19 +98,19 @@ public static class SetupFirewallTest
             string engine = Path.Combine(engineDir, "sunshine.exe");
             string tsnet = Path.Combine(engineDir, "side-lantern-tsnet.exe");
             string easytier = Path.Combine(engineDir, "side-lantern-easytier.exe");
-            string app = Path.Combine(Path.GetDirectoryName(resourcesDir), "SideLantern.exe");
+            string app = Path.Combine(Path.GetDirectoryName(resourcesDir), "QLink.exe");
 
-            Verify(add, engine, "SideLantern-Host-In-TCP", 6, "47984,47989,48010");
-            Verify(add, engine, "SideLantern-Host-In-UDP", 17, "47998-48000,48002");
-            VerifyApp(addApp, tsnet, "SideLantern-Tsnet-In-UDP", 17, "41642-41649");
+            Verify(add, engine, "QLink-Host-In-TCP", 6, "47984,47989,48010");
+            Verify(add, engine, "QLink-Host-In-UDP", 17, "47998-48000,48002");
+            VerifyApp(addApp, tsnet, "QLink-Tsnet-In-UDP", 17, "41642-41649");
             VerifyApp(addApp, easytier, EasytierUdpRule, 17, "*");
             VerifyApp(addApp, easytier, EasytierTcpRule, 6, "*");
-            VerifyDesktop(addDesktop, app, "SideLantern-Desktop-In-UDP-5353", 1, 0x3, "LocalSubnet");
-            VerifyDesktop(addDesktopBlock, app, "SideLantern-Desktop-Block-Public-UDP-5353", 0, 0x4, "*");
+            VerifyDesktop(addDesktop, app, "QLink-Desktop-In-UDP-5353", 1, 0x3, "LocalSubnet");
+            VerifyDesktop(addDesktopBlock, app, "QLink-Desktop-Block-Public-UDP-5353", 0, 0x4, "*");
 
-            VerifyOwnershipAndRemoval(inspectAppRule, removeAllRules, easytier);
+            VerifyOwnershipAndRemoval(inspectAppRule, removeAllRules, removeLegacyRules, easytier);
 
-            Console.WriteLine("All SideLantern firewall rules and ownership reclamation tests passed.");
+            Console.WriteLine("All QLink firewall rules and ownership reclamation tests passed.");
             return 0;
         }
         catch (Exception error)
@@ -186,7 +188,7 @@ public static class SetupFirewallTest
         throw new InvalidOperationException("Expected foreign rule '" + name + "' to throw InvalidOperationException (allowExactReuse=" + allowExactReuse + ").");
     }
 
-    private static void VerifyOwnershipAndRemoval(MethodInfo inspectAppRule, MethodInfo removeAllRules, string easytier)
+    private static void VerifyOwnershipAndRemoval(MethodInfo inspectAppRule, MethodInfo removeAllRules, MethodInfo removeLegacyRules, string easytier)
     {
         // 1. Absent when no rule matches.
         var emptyRules = new MockRules();
@@ -272,5 +274,17 @@ public static class SetupFirewallTest
         mixedRules.Add(new MockRule(EasytierUdpRule, FirewallGroup, easytier, true));
         mixedRules.Add(new MockRule(EasytierUdpRule, "OtherApp", @"C:\Other\app.exe", true));
         AssertForeignRejected(inspectAppRule, mixedRules, EasytierUdpRule, easytier, true, @"C:\Other\app.exe", "OtherApp");
+
+        // 8. Legacy SideLantern-* rules owned by LegacyFirewallGroup are removed, foreign rules preserved.
+        var legacyCleanupRules = new MockRules();
+        legacyCleanupRules.Add(new MockRule("SideLantern-Host-In-TCP", LegacyFirewallGroup, @"C:\Program Files\SideLantern\resources\engine\sunshine.exe", true));
+        legacyCleanupRules.Add(new MockRule("SideLantern-Desktop-In-UDP-5353", LegacyFirewallGroup, @"C:\Program Files\SideLantern\SideLantern.exe", true));
+        legacyCleanupRules.Add(new MockRule("SideLantern-Host-In-UDP", "ForeignGroup", @"C:\Other\app.exe", true));
+        legacyCleanupRules.Add(new MockRule(EasytierUdpRule, FirewallGroup, easytier, true));
+        removeLegacyRules.Invoke(null, new object[] { legacyCleanupRules });
+        if (legacyCleanupRules.Items.Count != 2 ||
+            !String.Equals(legacyCleanupRules.Items[0].Name, "SideLantern-Host-In-UDP", StringComparison.Ordinal) ||
+            !String.Equals(legacyCleanupRules.Items[1].Name, EasytierUdpRule, StringComparison.Ordinal))
+            throw new InvalidOperationException("RemoveOwnedLegacyFirewallRules did not clean up legacy rules cleanly (remaining: " + legacyCleanupRules.Items.Count + ").");
     }
 }

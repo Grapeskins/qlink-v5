@@ -306,7 +306,7 @@ public final class EasyTierDialog {
                 String token = manager.exportInviteToken();
                 ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
                 if (cm != null) {
-                    cm.setPrimaryClip(ClipData.newPlainText("SideLantern EasyTier Invite", token));
+                    cm.setPrimaryClip(ClipData.newPlainText("QLink EasyTier Invite", token));
                 }
                 Toast.makeText(activity, R.string.sl_et_invite_copied, Toast.LENGTH_SHORT).show();
             } catch (IllegalArgumentException e) {

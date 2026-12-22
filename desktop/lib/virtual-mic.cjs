@@ -500,7 +500,7 @@ function createVirtualMicManager({
     }
     const bundledPath = resolveBundledDriverPath({ resourcesPath, repoRoot, existsSync });
     if (!bundledPath) {
-      throw new Error('未找到内置的 SideLanternMic.driver 驱动包，请重新安装或构建 SideLantern。');
+      throw new Error('未找到内置的 SideLanternMic.driver 驱动包，请重新安装或构建 QLink。');
     }
     const previousPid = await getCoreAudioPid();
     const fileOps = [
@@ -522,7 +522,7 @@ function createVirtualMicManager({
         coreAudioRestarted: false,
         deviceReady: false,
         needsReboot: true,
-        message: '已安装 SideLantern 虚拟麦克风，但未能自动重启音频服务，请注销或重启 Mac 后生效。'
+        message: '已安装 QLink 虚拟麦克风，但未能自动重启音频服务，请注销或重启 Mac 后生效。'
       };
     }
 
@@ -544,7 +544,7 @@ function createVirtualMicManager({
       coreAudioRestarted: true,
       deviceReady: false,
       needsReboot: true,
-      message: '已安装 SideLantern 虚拟麦克风，但系统尚未识别到设备，请注销或重启 Mac 后生效。'
+      message: '已安装 QLink 虚拟麦克风，但系统尚未识别到设备，请注销或重启 Mac 后生效。'
     };
   }
 
@@ -568,7 +568,7 @@ function createVirtualMicManager({
         coreAudioRestarted: false,
         deviceReady: false,
         needsReboot: true,
-        message: '已卸载 SideLantern 虚拟麦克风，但未能自动重启音频服务，请注销或重启 Mac 后完全生效。'
+        message: '已卸载 QLink 虚拟麦克风，但未能自动重启音频服务，请注销或重启 Mac 后完全生效。'
       };
     }
 
@@ -590,7 +590,7 @@ function createVirtualMicManager({
       coreAudioRestarted: true,
       deviceReady: wait.deviceEnumerated,
       needsReboot: true,
-      message: '已卸载 SideLantern 虚拟麦克风，请注销或重启 Mac 后完全生效。'
+      message: '已卸载 QLink 虚拟麦克风，请注销或重启 Mac 后完全生效。'
     };
   }
 

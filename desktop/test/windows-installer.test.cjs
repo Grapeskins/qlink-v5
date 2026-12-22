@@ -19,7 +19,7 @@ const buildScript = fs.readFileSync(buildScriptPath, 'utf8');
 test('NSIS installer supports custom directory selection and safe in-place upgrades', () => {
   assert.match(nsi, /^Unicode true$/m);
   assert.match(nsi, /^RequestExecutionLevel admin$/m);
-  assert.match(nsi, /^InstallDir "\$PROGRAMFILES64\\SideLantern"$/m);
+  assert.match(nsi, /^InstallDir "\$PROGRAMFILES64\\QLink"$/m);
   assert.match(nsi, /^!define MUI_DIRECTORYPAGE_TEXT_TOP "\$DirectoryPageText"$/m);
   assert.match(nsi, /^!define MUI_PAGE_CUSTOMFUNCTION_SHOW DirectoryPageShow$/m);
   assert.match(nsi, /^!define MUI_PAGE_CUSTOMFUNCTION_LEAVE VerifyDirectory$/m);
@@ -63,14 +63,14 @@ test('NSIS Finish page offers a default-checked de-elevated launch option skippe
 
   assert.match(nsi, /^!define MUI_FINISHPAGE_RUN$/m);
   assert.match(nsi, /^!define MUI_FINISHPAGE_RUN_TEXT "启动 QLink"$/m);
-  assert.match(nsi, /^!define MUI_FINISHPAGE_RUN_FUNCTION LaunchSideLantern$/m);
+  assert.match(nsi, /^!define MUI_FINISHPAGE_RUN_FUNCTION LaunchQLink$/m);
   assert.doesNotMatch(nsi, /MUI_FINISHPAGE_RUN_NOTCHECKED/);
 
-  const launchFn = nsi.match(/Function LaunchSideLantern[\s\S]*?FunctionEnd/);
-  assert.ok(launchFn, 'LaunchSideLantern function must exist');
+  const launchFn = nsi.match(/Function LaunchQLink[\s\S]*?FunctionEnd/);
+  assert.ok(launchFn, 'LaunchQLink function must exist');
   assert.match(launchFn[0], /\$\{IfNot\} \$\{Silent\}/);
   assert.match(launchFn[0], /nsExec::Exec '"\$INSTDIR\\resources\\SetupSupport\.exe" launch-app'/);
-  assert.doesNotMatch(launchFn[0], /ExecShell|ExecWait.*SideLantern\.exe/);
+  assert.doesNotMatch(launchFn[0], /ExecShell|ExecWait.*(?:SideLantern|QLink)\.exe/);
 });
 
 test('SetupSupport launch-app de-elevates via COM IShellDispatch2 with token-privilege fallback', () => {
@@ -148,8 +148,8 @@ test('MttVDD default C:\\VirtualDisplayDriver lossless preset provisioning remai
 });
 
 test('SetupSupport provisions narrow desktop LAN discovery firewall rules and removes them on uninstall', () => {
-  assert.match(setupSupport, /private const string DesktopMdnsRule = "SideLantern-Desktop-In-UDP-5353";/);
-  assert.match(setupSupport, /private const string DesktopMdnsBlockRule = "SideLantern-Desktop-Block-Public-UDP-5353";/);
+  assert.match(setupSupport, /private const string DesktopMdnsRule = "QLink-Desktop-In-UDP-5353";/);
+  assert.match(setupSupport, /private const string DesktopMdnsBlockRule = "QLink-Desktop-Block-Public-UDP-5353";/);
   assert.match(setupSupport, /private const string MdnsUdpPort = "5353";/);
   assert.match(setupSupport, /private const int PrivateDomainProfiles = 0x00000003;/);
   assert.match(setupSupport, /private const int PublicProfile = 0x00000004;/);
@@ -216,8 +216,8 @@ test('SetupSupport provisions narrow desktop LAN discovery firewall rules and re
   assert.match(setupSupport, /AddScopedAppRule\(rules, name, appPath, protocol, ports, AllNetworkProfiles, ActionAllow, "\*",/);
 
   // EasyTier process stop & firewall allow rules parallel tsnet.
-  assert.match(setupSupport, /private const string EasytierUdpRule = "SideLantern-EasyTier-In-UDP";/);
-  assert.match(setupSupport, /private const string EasytierTcpRule = "SideLantern-EasyTier-In-TCP";/);
+  assert.match(setupSupport, /private const string EasytierUdpRule = "QLink-EasyTier-In-UDP";/);
+  assert.match(setupSupport, /private const string EasytierTcpRule = "QLink-EasyTier-In-TCP";/);
   assert.match(setupSupport, /StopProcessesUnder\(full, "side-lantern-easytier"\);/);
   assert.match(buildScript, /\[string\] \$EasytierExecutable,/);
   assert.match(buildScript, /side-lantern-easytier\.exe/);
@@ -232,9 +232,10 @@ test('SetupSupport reclaims stale SideLantern firewall rules while rejecting for
   assert.match(normalizeFn[0], /Environment\.ExpandEnvironmentVariables\(path\.Trim\(\)\)/);
   assert.match(normalizeFn[0], /Path\.GetFullPath\(expanded\)/);
 
-  const isOwnedFn = setupSupport.match(/private static bool IsOwnedBySideLantern\(dynamic rule, string expectedAppPath\)[\s\S]*?\n    \}/);
-  assert.ok(isOwnedFn, 'IsOwnedBySideLantern helper must exist in SetupSupport.cs');
-  assert.match(isOwnedFn[0], /String\.Equals\(\(string\)rule\.Grouping, FirewallGroup, StringComparison\.Ordinal\)/);
+  const isOwnedFn = setupSupport.match(/private static bool IsOwnedByQLink\(dynamic rule, string expectedAppPath\)[\s\S]*?\n    \}/);
+  assert.ok(isOwnedFn, 'IsOwnedByQLink helper must exist in SetupSupport.cs');
+  assert.match(isOwnedFn[0], /String\.Equals\(grouping, FirewallGroup, StringComparison\.Ordinal\)/);
+  assert.match(isOwnedFn[0], /String\.Equals\(grouping, LegacyFirewallGroup, StringComparison\.Ordinal\)/);
   assert.match(isOwnedFn[0], /NormalizeRulePath\(\(string\)rule\.ApplicationName\)/);
 
   const inspectFn = setupSupport.match(/private static RuleOwnership InspectAppRule\(dynamic rules, string name, string appPath, bool allowExactReuse\)[\s\S]*?\n    \}/);
@@ -261,13 +262,13 @@ test('Windows desktop executable branding replaces Electron version metadata bef
   assert.match(rcedit[0], /--set-version-string 'ProductName' 'QLink'/);
   assert.match(rcedit[0], /--set-version-string 'FileDescription' 'QLink'/);
   assert.match(rcedit[0], /--set-version-string 'CompanyName' 'QLink'/);
-  assert.match(rcedit[0], /--set-version-string 'OriginalFilename' 'SideLantern\.exe'/);
+  assert.match(rcedit[0], /--set-version-string 'OriginalFilename' 'QLink\.exe'/);
   assert.doesNotMatch(rcedit[0], /GitHub/);
   assert.match(buildScript, /\$branding = \(Get-Item -LiteralPath \$appExecutable\)\.VersionInfo/);
   assert.match(buildScript, /\$branding\.ProductName -ne 'QLink'/);
   assert.match(buildScript, /\$branding\.FileDescription -ne 'QLink'/);
   assert.match(buildScript, /\$branding\.CompanyName -ne 'QLink'/);
-  assert.match(buildScript, /\$branding\.OriginalFilename -ne 'SideLantern\.exe'/);
+  assert.match(buildScript, /\$branding\.OriginalFilename -ne 'QLink\.exe'/);
 });
 
 test('SetupSupport registers and cleans up QLink-EasyTier-Boot SYSTEM lockscreen boot task', () => {

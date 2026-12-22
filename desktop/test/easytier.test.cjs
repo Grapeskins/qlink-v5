@@ -64,7 +64,7 @@ test('formatEasyTierHostname appends -sl-server, strips .local, and preserves -s
   assert.equal(formatEasyTierHostname('MacBook-Pro.local'), 'MacBook-Pro-sl-server');
   assert.equal(formatEasyTierHostname('HomePC-sl-server'), 'HomePC-sl-server');
   assert.equal(formatEasyTierHostname('OfficeMac-sl-desktop'), 'OfficeMac-sl-desktop');
-  assert.equal(formatEasyTierHostname(''), 'SideLantern-sl-server');
+  assert.equal(formatEasyTierHostname(''), 'QLink-sl-server');
   const longName = formatEasyTierHostname('a'.repeat(80));
   assert.equal(longName.length, 63);
   assert.ok(longName.endsWith('-sl-server'));

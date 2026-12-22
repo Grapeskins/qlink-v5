@@ -295,7 +295,7 @@ function createDiagnosticsLog({
     );
 
     const headerLines = [
-      '=== SideLantern Diagnostic Report ===',
+      '=== QLink Diagnostic Report ===',
       `Generated: ${now().toISOString()}`
     ];
     if (summary && typeof summary === 'object') {

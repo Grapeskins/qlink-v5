@@ -19,6 +19,6 @@ $serviceAssembly = Join-Path $framework 'System.ServiceProcess.dll'
 $csharpAssembly = Join-Path $framework 'Microsoft.CSharp.dll'
 $testSwitches = @()
 if ($IncludeSelfTests) { $testSwitches += '/define:HOST_SERVICE_SELF_TEST' }
-& $compiler /nologo /target:exe /platform:x64 /warn:4 /warnaserror+ "/r:$serviceAssembly" "/r:$csharpAssembly" "/out:$target" @testSwitches @sourceSet $protectedPathSource
+& $compiler /nologo /codepage:65001 /target:exe /platform:x64 /warn:4 /warnaserror+ "/r:$serviceAssembly" "/r:$csharpAssembly" "/out:$target" @testSwitches @sourceSet $protectedPathSource
 if ($LASTEXITCODE -ne 0) { throw "SideLanternService compilation failed ($LASTEXITCODE)." }
 Get-Item -LiteralPath $target

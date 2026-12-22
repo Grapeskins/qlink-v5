@@ -57,7 +57,7 @@ function createUnavailableController() {
       signalingConnected: false,
       ip: '',
       cidr: '',
-      hostname: 'SideLantern',
+      hostname: 'QLink',
       connectionMode: '',
       directIpFamily: '',
       relay: '',

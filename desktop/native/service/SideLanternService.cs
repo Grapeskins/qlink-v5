@@ -19,13 +19,13 @@ namespace SideLantern.HostService
     internal sealed class SideLanternService : ServiceBase
     {
         internal const string Name = "SideLanternService";
-        private const string FirewallGroup = "SideLantern Windows Host";
-        private const string TcpFirewallRule = "SideLantern-Host-In-TCP";
-        private const string UdpFirewallRule = "SideLantern-Host-In-UDP";
+        private const string FirewallGroup = "QLink Windows Host";
+        private const string TcpFirewallRule = "QLink-Host-In-TCP";
+        private const string UdpFirewallRule = "QLink-Host-In-UDP";
         private const uint InvalidEngineExit = 1067;
         private static readonly string InstallDirectory = Path.GetDirectoryName(Path.GetDirectoryName(typeof(SideLanternService).Assembly.Location));
         private static readonly string ServiceBinary = Path.Combine(InstallDirectory, "resources", Name + ".exe");
-        private static readonly string DesktopBinary = Path.Combine(InstallDirectory, "SideLantern.exe");
+        private static readonly string DesktopBinary = Path.Combine(InstallDirectory, "QLink.exe");
         private static readonly string EngineBinary = Path.Combine(InstallDirectory, "resources", "engine", "sunshine.exe");
 
         private readonly SecurityIdentifier owner;

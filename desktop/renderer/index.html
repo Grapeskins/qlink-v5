@@ -239,7 +239,7 @@
             </aside>
           </div>
 
-          <p class="footnote"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span data-i18n="firstPairFootnote">首次连接需要配对。同时兼容 SideLantern 与原版 Sunshine 主机。</span></p>
+          <p class="footnote"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span data-i18n="firstPairFootnote">首次连接需要配对。同时兼容 QLink 与原版 Sunshine 主机。</span></p>
         </section>
 
         <section data-panel="host" aria-labelledby="host-title" hidden>
@@ -315,7 +315,7 @@
                 <h2 id="remote-access-heading" data-i18n="remoteAccessTitle">远程访问（内置 Tailscale）</h2>
                 <span class="status-label" id="remote-access-status" data-phase="stopped"></span>
               </div>
-              <p class="empty-text" id="remote-access-detail" data-i18n="remoteAccessHelp">无需安装独立 Tailscale 客户端，仅暴露 SideLantern 串流端口，不开放管理端口。</p>
+              <p class="empty-text" id="remote-access-detail" data-i18n="remoteAccessHelp">无需安装独立 Tailscale 客户端，仅暴露 QLink 串流端口，不开放管理端口。</p>
               <p class="host-error notice" id="remote-access-error" role="status" hidden></p>
               <div class="inline-controls">
                 <button type="button" class="button primary" id="remote-access-toggle"></button>
@@ -342,7 +342,7 @@
 
             <section class="card" aria-labelledby="pair-heading">
               <div class="card-heading"><h2 id="pair-heading" data-i18n="pairingRequests">配对请求</h2><button type="button" id="legacy-pair" class="button" hidden data-i18n="enterMoonlightPin">输入 Moonlight PIN</button></div>
-              <p class="empty-text" id="pair-empty" data-i18n="startPairing">在另一台 SideLantern 或 Moonlight 中选择此主机，发起配对。</p>
+              <p class="empty-text" id="pair-empty" data-i18n="startPairing">在另一台 QLink 或 Moonlight 中选择此主机，发起配对。</p>
               <ul class="item-list" id="pairings" hidden></ul>
             </section>
 
@@ -530,7 +530,7 @@
               <div class="setting-row" id="virtual-mic-row">
                 <div>
                   <div class="setting-title">
-                    <span class="setting-label" id="virtual-mic-title" data-i18n="virtualMicTitle">SideLantern 虚拟麦克风</span>
+                    <span class="setting-label" id="virtual-mic-title" data-i18n="virtualMicTitle">QLink 虚拟麦克风</span>
                     <span class="badge" id="virtual-mic-badge" data-i18n="virtualMicNotInstalled">未安装</span>
                   </div>
                   <p id="virtual-mic-help" data-i18n="virtualMicHelp">macOS 虚拟输入驱动用于将客户端人声注入本机应用（如 Orca、微信、会议软件）。本机应用首次使用仍需在“系统设置 → 隐私与安全性 → 麦克风”中授权。</p>
@@ -608,7 +608,7 @@
                 <label class="switch-label"><input type="checkbox" id="client-hdr" name="hdr"><span data-i18n="enabled">启用</span></label>
               </div>
               <div class="setting-row">
-                <div><div class="setting-title"><label for="client-display-mode" data-i18n="clientDisplayMode">默认显示模式</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientDisplayModeTip">?</span></div><p data-i18n="clientDisplayModeHelp">连接 SideLantern 主机时默认请求的屏幕模式。</p></div>
+                <div><div class="setting-title"><label for="client-display-mode" data-i18n="clientDisplayMode">默认显示模式</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientDisplayModeTip">?</span></div><p data-i18n="clientDisplayModeHelp">连接 QLink 主机时默认请求的屏幕模式。</p></div>
                 <select id="client-display-mode" name="displayMode">
                   <option value="primary" data-i18n="displayModePrimary">主显示器</option>
                   <option value="secondary" data-i18n="displayModeSecondary">仅显示副屏（熄灭主屏）</option>
@@ -624,7 +624,7 @@
                 <label class="switch-label"><input type="checkbox" id="client-clipboard-sync" name="clipboardSync" checked><span data-i18n="enabled">启用</span></label>
               </div>
               <div class="setting-row">
-                <div><div class="setting-title"><label for="client-mic-mode" data-i18n="clientMicMode">麦克风转发</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientMicModeTip">?</span></div><p data-i18n="clientMicModeHelp">选择本机向 SideLantern 主机转发麦克风音频的触发方式（串流中可按 Ctrl+Alt+Shift+M 快捷静音/切换）。</p></div>
+                <div><div class="setting-title"><label for="client-mic-mode" data-i18n="clientMicMode">麦克风转发</label><span class="info-tip" tabindex="0" role="note" data-i18n-tip="clientMicModeTip">?</span></div><p data-i18n="clientMicModeHelp">选择本机向 QLink 主机转发麦克风音频的触发方式（串流中可按 Ctrl+Alt+Shift+M 快捷静音/切换）。</p></div>
                 <select id="client-mic-mode" name="micMode">
                   <option value="auto" data-i18n="clientMicModeAuto">按主机需求自动开启</option>
                   <option value="manual" data-i18n="clientMicModeManual">手动开关</option>
@@ -862,12 +862,12 @@
     <p class="inline-message error" id="permission-feedback" role="status" hidden></p>
     <p class="permission-restart-banner" id="permission-guide-restart-note" role="status" hidden data-i18n="permissionGuideRestartNote">核心权限已开启，重启一次串流引擎即可生效。</p>
     <details id="permission-drag-details" class="permission-troubleshoot">
-      <summary data-i18n="permissionGuideTroubleshooting">在系统设置列表中找不到 SideLantern？</summary>
+      <summary data-i18n="permissionGuideTroubleshooting">在系统设置列表中找不到 QLink？</summary>
       <div id="permission-drag-box" class="permission-drag-box">
         <div id="permission-drag-tile" class="permission-drag-tile" draggable="true" role="button" tabindex="0" data-i18n-label="permissionDragTileLabel">
           <img id="permission-app-icon" src="../assets/app-icon.png" alt="" width="36" height="36" draggable="false">
           <div class="item-name">
-            <strong>SideLantern.app</strong>
+            <strong>QLink.app</strong>
             <small data-i18n="permissionDragHint">按住此图标可直接拖入「系统设置」权限列表，或点击下方按钮在访达中显示。</small>
             <small class="permission-app-path" id="permission-app-path" dir="ltr" hidden></small>
           </div>

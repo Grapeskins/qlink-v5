@@ -15,17 +15,32 @@ using Microsoft.Win32;
 internal static class SetupSupport
 {
     private const string ServiceName = "SideLanternService";
+    private const string ServiceDisplayName = "QLink 串流服务";
     private const string BootTaskName = "QLink-EasyTier-Boot";
-    private const string SetupKey = @"SOFTWARE\SideLantern";
-    private const string SetupIdentifier = "SideLantern.Windows.x64";
-    private const string FirewallGroup = "SideLantern Windows Host";
-    private const string TcpRule = "SideLantern-Host-In-TCP";
-    private const string UdpRule = "SideLantern-Host-In-UDP";
-    private const string TsnetUdpRule = "SideLantern-Tsnet-In-UDP";
-    private const string EasytierUdpRule = "SideLantern-EasyTier-In-UDP";
-    private const string EasytierTcpRule = "SideLantern-EasyTier-In-TCP";
-    private const string DesktopMdnsRule = "SideLantern-Desktop-In-UDP-5353";
-    private const string DesktopMdnsBlockRule = "SideLantern-Desktop-Block-Public-UDP-5353";
+    private const string SetupKey = @"SOFTWARE\QLink";
+    private const string SetupIdentifier = "QLink.Windows.x64";
+    private const string LegacySetupKey = @"SOFTWARE\SideLantern";
+    private const string LegacySetupIdentifier = "SideLantern.Windows.x64";
+    private const string LegacyUninstallKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\SideLantern";
+    private const string FirewallGroup = "QLink Windows Host";
+    private const string LegacyFirewallGroup = "SideLantern Windows Host";
+    private const string TcpRule = "QLink-Host-In-TCP";
+    private const string UdpRule = "QLink-Host-In-UDP";
+    private const string TsnetUdpRule = "QLink-Tsnet-In-UDP";
+    private const string EasytierUdpRule = "QLink-EasyTier-In-UDP";
+    private const string EasytierTcpRule = "QLink-EasyTier-In-TCP";
+    private const string DesktopMdnsRule = "QLink-Desktop-In-UDP-5353";
+    private const string DesktopMdnsBlockRule = "QLink-Desktop-Block-Public-UDP-5353";
+    private static readonly string[] LegacyFirewallRules = new[]
+    {
+        "SideLantern-Host-In-TCP",
+        "SideLantern-Host-In-UDP",
+        "SideLantern-Tsnet-In-UDP",
+        "SideLantern-EasyTier-In-UDP",
+        "SideLantern-EasyTier-In-TCP",
+        "SideLantern-Desktop-In-UDP-5353",
+        "SideLantern-Desktop-Block-Public-UDP-5353"
+    };
     private const string TsnetUdpPorts = "41642-41649";
     private const string MdnsUdpPort = "5353";
     private const int AllNetworkProfiles = 0x7fffffff; // NET_FW_PROFILE2_ALL
@@ -36,7 +51,7 @@ internal static class SetupSupport
     private const string ViGemSha256 = "89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a";
 
     private static readonly string InstallPath = Path.GetDirectoryName(Path.GetDirectoryName(typeof(SetupSupport).Assembly.Location));
-    private static readonly string AppPath = Path.Combine(InstallPath, "SideLantern.exe");
+    private static readonly string AppPath = Path.Combine(InstallPath, "QLink.exe");
     private static readonly string ServicePath = Path.Combine(InstallPath, "resources", "SideLanternService.exe");
     private static readonly string EnginePath = Path.Combine(InstallPath, "resources", "engine", "sunshine.exe");
     private static readonly string TsnetPath = Path.Combine(InstallPath, "resources", "engine", "side-lantern-tsnet.exe");
@@ -283,7 +298,7 @@ internal static class SetupSupport
         string name = SessionValue(session, 5); // WTSUserName
         string domain = SessionValue(session, 7); // WTSDomainName
         if (session == 0 || String.IsNullOrWhiteSpace(name))
-            throw new InvalidOperationException("Run Setup from the desktop account that will use SideLantern.");
+            throw new InvalidOperationException("请在使用 QLink 的桌面用户会话中运行安装程序。");
         return new NTAccount(domain, name).Translate(typeof(SecurityIdentifier)).Value;
     }
 
@@ -340,7 +355,7 @@ internal static class SetupSupport
 
     private static bool IsDesktopAppRunning()
     {
-        foreach (var process in Process.GetProcessesByName("SideLantern"))
+        foreach (var process in Process.GetProcessesByName("QLink"))
         {
             using (process)
             {
@@ -419,15 +434,15 @@ internal static class SetupSupport
     private static void RequirePath(string path)
     {
         if (!File.Exists(path) && !Directory.Exists(path))
-            throw new FileNotFoundException("SideLantern Setup input is missing.", path);
+            throw new FileNotFoundException("QLink 安装所需文件缺失。", path);
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new InvalidOperationException("SideLantern Setup cannot use a redirected installation path.");
+            throw new InvalidOperationException("QLink 安装程序不能使用符号链接或重定向路径。");
     }
 
     private static void VerifyPackage(bool requirePayload)
     {
         if (!String.Equals(Path.GetFullPath(typeof(SetupSupport).Assembly.Location), SetupPath, StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Unexpected path for the SideLantern Setup helper.");
+            throw new InvalidOperationException("QLink 安装辅助程序路径异常。");
         ProtectedInstallPath.Verify(InstallPath);
         RequirePath(InstallPath);
         RequirePath(Path.Combine(InstallPath, "resources"));
@@ -475,9 +490,11 @@ internal static class SetupSupport
         }
     }
 
-    private static bool IsOwnedBySideLantern(dynamic rule, string expectedAppPath)
+    private static bool IsOwnedByQLink(dynamic rule, string expectedAppPath)
     {
-        if (String.Equals((string)rule.Grouping, FirewallGroup, StringComparison.Ordinal))
+        string grouping = (string)rule.Grouping;
+        if (String.Equals(grouping, FirewallGroup, StringComparison.Ordinal) ||
+            String.Equals(grouping, LegacyFirewallGroup, StringComparison.Ordinal))
             return true;
         if (String.IsNullOrWhiteSpace(expectedAppPath))
             return false;
@@ -485,6 +502,25 @@ internal static class SetupSupport
         if (String.IsNullOrWhiteSpace(normalizedExpected))
             return false;
         return String.Equals(NormalizeRulePath((string)rule.ApplicationName), normalizedExpected, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void RemoveOwnedLegacyFirewallRules(dynamic rules)
+    {
+        foreach (string legacyRule in LegacyFirewallRules)
+        {
+            bool hasLegacyOwned = false;
+            bool hasForeign = false;
+            foreach (dynamic rule in (IEnumerable)rules)
+            {
+                if (!String.Equals((string)rule.Name, legacyRule, StringComparison.OrdinalIgnoreCase)) continue;
+                if (String.Equals((string)rule.Grouping, LegacyFirewallGroup, StringComparison.Ordinal))
+                    hasLegacyOwned = true;
+                else
+                    hasForeign = true;
+            }
+            if (hasLegacyOwned && !hasForeign)
+                TryCleanup(() => RemoveAllRulesByName(rules, legacyRule));
+        }
     }
 
     private static RuleOwnership InspectRule(dynamic rules, string name, bool allowExactReuse)
@@ -502,7 +538,7 @@ internal static class SetupSupport
         foreach (dynamic rule in (IEnumerable)rules)
         {
             if (!String.Equals((string)rule.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!IsOwnedBySideLantern(rule, appPath))
+            if (!IsOwnedByQLink(rule, appPath))
             {
                 string ruleApp = (string)rule.ApplicationName;
                 string ruleGroup = (string)rule.Grouping;
@@ -559,7 +595,7 @@ internal static class SetupSupport
     private static void AddAppRule(dynamic rules, string name, string appPath, int protocol, string ports)
     {
         AddScopedAppRule(rules, name, appPath, protocol, ports, AllNetworkProfiles, ActionAllow, "*",
-            "Allow paired SideLantern streaming over local and public networks.");
+            "允许已配对的 QLink 串流通过本地和公用网络。");
     }
 
     private static void AddScopedAppRule(dynamic rules, string name, string appPath, int protocol, string ports,
@@ -583,13 +619,13 @@ internal static class SetupSupport
     private static void AddDesktopMdnsRule(dynamic rules, string appPath)
     {
         AddScopedAppRule(rules, DesktopMdnsRule, appPath, 17, MdnsUdpPort, PrivateDomainProfiles, ActionAllow,
-            "LocalSubnet", "Allow SideLantern desktop LAN host discovery (mDNS) on private and domain networks.");
+            "LocalSubnet", "允许 QLink 桌面端在专用网络和域网络上进行局域网主机发现（mDNS）。");
     }
 
     private static void AddDesktopMdnsBlockRule(dynamic rules, string appPath)
     {
         AddScopedAppRule(rules, DesktopMdnsBlockRule, appPath, 17, MdnsUdpPort, PublicProfile, ActionBlock,
-            "*", "Block SideLantern desktop LAN host discovery on public networks without prompting.");
+            "*", "在公用网络上静默阻止 QLink 桌面端局域网主机发现，避免弹出防火墙提示。");
     }
 
     private static string ValidateUpgradeDir(string path)
@@ -600,7 +636,7 @@ internal static class SetupSupport
         {
             if (marker == null || !String.Equals(marker.GetValue("SetupIdentifier") as string, SetupIdentifier, StringComparison.Ordinal) ||
                 !String.Equals(marker.GetValue("InstallLocation") as string, full, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("The selected folder does not match the registered SideLantern installation.");
+                throw new InvalidOperationException("所选文件夹与已注册的 QLink 安装目录不匹配。");
         }
         return full;
     }
@@ -643,7 +679,37 @@ internal static class SetupSupport
         if (image != null)
         {
             if (!image.StartsWith(expectedService, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("The registered Windows service is not owned by this SideLantern installation.");
+                throw new InvalidOperationException("已注册的 Windows 服务不属于当前 QLink 安装。");
+            using (var service = new ServiceController(ServiceName))
+            {
+                if (service.Status != ServiceControllerStatus.Stopped)
+                {
+                    if (service.Status != ServiceControllerStatus.StopPending) service.Stop();
+                    service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(20));
+                }
+            }
+        }
+        StopProcessesUnder(full, "QLink");
+        StopProcessesUnder(full, "SideLantern");
+        StopProcessesUnder(full, "sunshine");
+        StopProcessesUnder(full, "side-lantern-tsnet");
+        StopProcessesUnder(full, "side-lantern-easytier");
+        StopProcessesUnder(full, "sidelantern-player");
+    }
+
+    private static void PrepareLegacyMigration(string path)
+    {
+        string full = Path.GetFullPath(path);
+        using (var marker = Registry.LocalMachine.OpenSubKey(LegacySetupKey))
+        {
+            if (marker == null || !String.Equals(marker.GetValue("SetupIdentifier") as string, LegacySetupIdentifier, StringComparison.Ordinal) ||
+                !String.Equals(marker.GetValue("InstallLocation") as string, full, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("未找到匹配的旧版安装记录，无法执行自动迁移。");
+        }
+        string expectedService = Quote(Path.Combine(full, "resources", ServiceName + ".exe"));
+        string image = ServiceImage();
+        if (image != null && image.StartsWith(expectedService, StringComparison.OrdinalIgnoreCase))
+        {
             using (var service = new ServiceController(ServiceName))
             {
                 if (service.Status != ServiceControllerStatus.Stopped)
@@ -654,6 +720,7 @@ internal static class SetupSupport
             }
         }
         StopProcessesUnder(full, "SideLantern");
+        StopProcessesUnder(full, "QLink");
         StopProcessesUnder(full, "sunshine");
         StopProcessesUnder(full, "side-lantern-tsnet");
         StopProcessesUnder(full, "side-lantern-easytier");
@@ -672,15 +739,25 @@ internal static class SetupSupport
             {
                 if (!String.Equals(marker.GetValue("SetupIdentifier") as string, SetupIdentifier, StringComparison.Ordinal) ||
                     !String.Equals(marker.GetValue("InstallLocation") as string, InstallPath, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("An installation already uses the SideLantern service or Setup registration.");
+                    throw new InvalidOperationException("已有其他安装占用 QLink 服务或注册信息。");
                 if (existingImage != null && !existingImage.StartsWith(Quote(ServicePath), StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("The registered Windows service is not owned by this SideLantern installation.");
+                    throw new InvalidOperationException("已注册的 Windows 服务不属于当前 QLink 安装。");
                 existingOwner = marker.GetValue("OwnerSid") as string;
                 isUpgrade = true;
             }
             else if (existingImage != null)
             {
-                throw new InvalidOperationException("An installation already uses the SideLantern service or Setup registration.");
+                using (var legacyMarker = Registry.LocalMachine.OpenSubKey(LegacySetupKey))
+                {
+                    string legacyLocation = legacyMarker != null ? legacyMarker.GetValue("InstallLocation") as string : null;
+                    bool isOwnedLegacy = legacyMarker != null &&
+                        String.Equals(legacyMarker.GetValue("SetupIdentifier") as string, LegacySetupIdentifier, StringComparison.Ordinal) &&
+                        !String.IsNullOrWhiteSpace(legacyLocation) &&
+                        existingImage.StartsWith(Quote(Path.Combine(legacyLocation, "resources", ServiceName + ".exe")), StringComparison.OrdinalIgnoreCase);
+                    if (!isOwnedLegacy)
+                        throw new InvalidOperationException("已有其他安装占用 QLink 服务或注册信息。");
+                    existingOwner = legacyMarker.GetValue("OwnerSid") as string;
+                }
             }
         }
         string owner = String.IsNullOrWhiteSpace(existingOwner) ? OwnerSid() : new SecurityIdentifier(existingOwner).Value;
@@ -707,13 +784,13 @@ internal static class SetupSupport
             if (existingImage == null)
             {
                 Sc("create", ServiceName, "binPath=", ServiceCommand(owner), "start=", "demand",
-                    "obj=", "LocalSystem", "DisplayName=", "SideLantern Streaming Service");
+                    "obj=", "LocalSystem", "DisplayName=", ServiceDisplayName);
                 createdService = true;
             }
             else
             {
                 Sc("config", ServiceName, "binPath=", ServiceCommand(owner), "start=", "demand",
-                    "obj=", "LocalSystem", "DisplayName=", "SideLantern Streaming Service");
+                    "obj=", "LocalSystem", "DisplayName=", ServiceDisplayName);
             }
             // LC is QUERY_STATUS and RP is START. Only SYSTEM and Administrators have full control.
             Sc("sdset", ServiceName, "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;LCRP;;;" + owner + ")");
@@ -780,6 +857,7 @@ internal static class SetupSupport
                 AddDesktopMdnsBlockRule(rules, AppPath);
                 createdDesktopMdnsBlock = true;
             }
+            RemoveOwnedLegacyFirewallRules(rules);
         }
         catch (Exception cause)
         {
@@ -796,7 +874,7 @@ internal static class SetupSupport
             if (rolledBack && createdMarker)
                 rolledBack = TryCleanup(() => Registry.LocalMachine.DeleteSubKey(SetupKey, false));
             if (!rolledBack)
-                throw new RecoveryRequiredException("Setup could not roll back all components. Run SideLantern Uninstall before retrying.", cause);
+                throw new RecoveryRequiredException("安装程序未能回滚全部组件，请先运行 QLink 卸载程序后再重试。", cause);
             throw;
         }
     }
@@ -815,12 +893,12 @@ internal static class SetupSupport
     private static void Uninstall()
     {
         VerifyPackage(false);
-        foreach (var process in Process.GetProcessesByName("SideLantern"))
+        foreach (var process in Process.GetProcessesByName("QLink"))
         {
             using (process)
             {
                 if (String.Equals(process.MainModule.FileName, AppPath, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("Exit SideLantern from the tray before uninstalling.");
+                    throw new InvalidOperationException("卸载前请先从系统托盘完全退出 QLink。");
             }
         }
         string owner;
@@ -828,12 +906,12 @@ internal static class SetupSupport
         {
             if (marker == null || !String.Equals(marker.GetValue("SetupIdentifier") as string, SetupIdentifier, StringComparison.Ordinal) ||
                 !String.Equals(marker.GetValue("InstallLocation") as string, InstallPath, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidOperationException("SideLantern setup registration could not be verified.");
+                throw new InvalidOperationException("无法验证 QLink 安装注册信息。");
             owner = marker.GetValue("OwnerSid") as string;
         }
         string image = ServiceImage();
         if (image != null && !String.Equals(image, ServiceCommand(owner), StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("The registered Windows service is not owned by this SideLantern installation.");
+            throw new InvalidOperationException("已注册的 Windows 服务不属于当前 QLink 安装。");
         dynamic rules = Rules();
         RuleOwnership tcpRuleState = InspectRule(rules, TcpRule, true);
         RuleOwnership udpRuleState = InspectRule(rules, UdpRule, true);
@@ -1036,7 +1114,7 @@ internal static class SetupSupport
         EnableTokenLaunchPrivileges();
         IntPtr shellWindow = GetShellWindow();
         if (shellWindow == IntPtr.Zero)
-            throw new InvalidOperationException("No active desktop shell was found to launch SideLantern.");
+            throw new InvalidOperationException("未找到可用的桌面会话，无法自动启动 QLink。");
         uint shellPid;
         GetWindowThreadProcessId(shellWindow, out shellPid);
         if (shellPid == 0)
@@ -1093,15 +1171,15 @@ internal static class SetupSupport
             catch (Exception tokenError)
             {
                 throw new InvalidOperationException(
-                    "SideLantern could not be launched via the desktop shell (" + shellError.Message +
-                    ") or shell token fallback (" + tokenError.Message + ").", tokenError);
+                    "无法通过桌面会话启动 QLink（" + shellError.Message +
+                    "）或令牌回退方式启动（" + tokenError.Message + "）。", tokenError);
             }
         }
     }
 
     private static void CleanupLegacyQLinkV4()
     {
-        Console.WriteLine("Checking for legacy QLink v4 / Apollo / Moonlight installations...");
+        Console.WriteLine("正在检查旧版 QLink 安装...");
 
         // 1. Preserve legacy QLink v4 config.json for first-run v5.0 migration before running any uninstaller.
         TryCleanup(() =>
@@ -1116,7 +1194,7 @@ internal static class SetupSupport
                         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "QLink");
                     Directory.CreateDirectory(backupDir);
                     File.Copy(legacyCfg, Path.Combine(backupDir, "legacy-v4-config.json"), true);
-                    Console.WriteLine("Preserved legacy QLink v4 config.json for automatic migration.");
+                    Console.WriteLine("已保留旧版 QLink 配置文件用于自动迁移。");
                 }
             }
         });
@@ -1204,6 +1282,37 @@ internal static class SetupSupport
             if (File.Exists(lnk))
                 TryCleanup(() => File.Delete(lnk));
         }
+
+        // 6. Clean up legacy v5.0.0 SideLantern install folder, registry markers, and Start Menu shortcuts.
+        TryCleanup(() =>
+        {
+            string legacyInstallDir = null;
+            using (var legacyMarker = Registry.LocalMachine.OpenSubKey(LegacySetupKey))
+            {
+                if (legacyMarker != null &&
+                    String.Equals(legacyMarker.GetValue("SetupIdentifier") as string, LegacySetupIdentifier, StringComparison.Ordinal))
+                {
+                    legacyInstallDir = legacyMarker.GetValue("InstallLocation") as string;
+                }
+            }
+            if (!String.IsNullOrWhiteSpace(legacyInstallDir) &&
+                !String.Equals(Path.GetFullPath(legacyInstallDir), Path.GetFullPath(InstallPath), StringComparison.OrdinalIgnoreCase) &&
+                Directory.Exists(legacyInstallDir))
+            {
+                StopProcessesUnder(legacyInstallDir, "SideLantern");
+                StopProcessesUnder(legacyInstallDir, "sunshine");
+                StopProcessesUnder(legacyInstallDir, "side-lantern-tsnet");
+                StopProcessesUnder(legacyInstallDir, "side-lantern-easytier");
+                StopProcessesUnder(legacyInstallDir, "sidelantern-player");
+                TryCleanup(() => Directory.Delete(legacyInstallDir, true));
+            }
+            TryCleanup(() => Registry.LocalMachine.DeleteSubKeyTree(LegacySetupKey, false));
+            TryCleanup(() => Registry.LocalMachine.DeleteSubKeyTree(LegacyUninstallKey, false));
+            string legacyStartMenu = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "SideLantern");
+            if (Directory.Exists(legacyStartMenu))
+                TryCleanup(() => Directory.Delete(legacyStartMenu, true));
+        });
     }
 
     private static string ResolveActiveUserProfile()
@@ -1245,6 +1354,7 @@ internal static class SetupSupport
             if (args.Length == 2 && args[0] == "validate-dir") { ProtectedInstallPath.ValidateNew(args[1]); return 0; }
             if (args.Length == 2 && args[0] == "validate-upgrade-dir") { ValidateUpgradeDir(args[1]); return 0; }
             if (args.Length == 2 && args[0] == "prepare-upgrade") { PrepareUpgrade(args[1]); return 0; }
+            if (args.Length == 2 && args[0] == "prepare-legacy-migration") { PrepareLegacyMigration(args[1]); return 0; }
             if (args.Length == 2 && args[0] == "create-dir") { ProtectedInstallPath.Create(args[1]); return 0; }
             if (args.Length != 1) return 2;
             switch (args[0])

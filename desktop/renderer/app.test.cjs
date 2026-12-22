@@ -1192,7 +1192,7 @@ test('host settings renders and saves encodingQualityPreset and adaptiveStreamin
   await renderer.element('virtual-mic-action').handlers.get('click')();
   assert.equal(uninstallCalls, 1);
   assert.match(renderer.element('virtual-mic-badge').textContent, /未安装/);
-  assert.match(renderer.element('virtual-mic-feedback').textContent, /已卸载 SideLantern 虚拟麦克风/);
+  assert.match(renderer.element('virtual-mic-feedback').textContent, /已卸载 QLink 虚拟麦克风/);
 
   // Second install/uninstall simulates coreaudiod restart fallback requiring logout/reboot
   await renderer.element('virtual-mic-action').handlers.get('click')();

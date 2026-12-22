@@ -24,7 +24,7 @@ function isInactiveSessionError(error) {
   if (!error) return false;
   if (error.code === 'SIDE_LANTERN_SERVICE_REJECTED' && error.serviceErrorCode === 5) return true;
   if (error.serviceErrorCode === 5) return true;
-  return typeof error.message === 'string' && /SideLantern service rejected the desktop \(5\)/.test(error.message);
+  return typeof error.message === 'string' && /(?:QLink|SideLantern) service rejected the desktop \(5\)/.test(error.message);
 }
 
 function extractPortConflict(error) {
