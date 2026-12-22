@@ -160,7 +160,10 @@ function createDesktopUpdater({
   fetchBufferFn = httpGetBuffer,
   downloadFileFn = httpDownloadToFile,
   launchInstallerFn = (exePath) => {
-    const child = spawn(exePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
+    const child = process.platform === 'win32'
+      ? spawn('cmd.exe', ['/d', '/s', '/c', 'start', '""', exePath], { detached: true, stdio: 'ignore', windowsHide: true })
+      : spawn(exePath, [], { detached: true, stdio: 'ignore', windowsHide: false });
+    child.on('error', () => {});
     child.unref();
   }
 } = {}) {
@@ -261,7 +264,15 @@ function createDesktopUpdater({
     await fsp.rm(targetPath, { force: true }).catch(() => {});
     await fsp.rename(tmpPath, targetPath);
 
-    launchInstallerFn(targetPath);
+    try {
+      await launchInstallerFn(targetPath);
+    } catch (err) {
+      return {
+        ok: false,
+        installerPath: targetPath,
+        error: `安装包已下载到 ${targetPath}，但自动启动失败（${err?.message || err}），请手动双击安装`
+      };
+    }
     return {
       ok: true,
       installerPath: targetPath,

@@ -135,7 +135,7 @@ test('supports valid custom resolutions, rejects odd/out-of-range/malformed valu
 
   assert.deepEqual(
     [...PRESET_RESOLUTIONS],
-    ['1280x720', '1920x1080', '2560x1440', '2560x1600', '3440x1440', '3840x2160']
+    ['match-host', '1280x720', '1920x1080', '2560x1440', '2560x1600', '3440x1440', '3840x2160']
   );
 
   assert.deepEqual(parseAndValidateResolution('3024x1964'), { width: 3024, height: 1964, normalized: '3024x1964' });

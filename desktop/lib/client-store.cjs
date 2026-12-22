@@ -4,6 +4,7 @@ const path = require('node:path');
 
 const DEFAULT_HOST_PORT = 47989;
 const PRESET_RESOLUTIONS = Object.freeze([
+  'match-host',
   '1280x720',
   '1920x1080',
   '2560x1440',
@@ -15,7 +16,7 @@ const MIN_RESOLUTION_WIDTH = 640;
 const MAX_RESOLUTION_WIDTH = 7680;
 const MIN_RESOLUTION_HEIGHT = 360;
 const MAX_RESOLUTION_HEIGHT = 4320;
-const VALID_FPS = [30, 60, 120];
+const VALID_FPS = [0, 30, 60, 120, 144, 165, 240];
 const VALID_CODECS = ['auto', 'h264', 'hevc', 'av1'];
 const VALID_DISPLAY_MODES = ['primary', 'secondary', 'extend'];
 const VALID_MOUSE_MODES = ['relative', 'absolute'];
@@ -222,6 +223,9 @@ function parseAndValidateResolution(raw) {
     throw new Error(`无效的分辨率设置（请使用 宽x高 格式，例如 1920x1080）：${raw}`);
   }
   const trimmed = raw.trim();
+  if (trimmed === 'match-host') {
+    return { width: 1920, height: 1080, normalized: 'match-host', matchHost: true };
+  }
   const match = /^(\d+)\s*[xX×]\s*(\d+)$/.exec(trimmed);
   if (!match) {
     throw new Error(`无效的分辨率格式（请使用 宽x高，例如 1920x1080）：${raw}`);

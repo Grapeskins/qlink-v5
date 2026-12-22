@@ -294,10 +294,29 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .filter { min-height: 29px; border: 1px solid transparent; border-radius: 7px; padding: 2px 10px; background: transparent; color: var(--muted); font-size: 12px; }
 .filter:hover, .filter[aria-pressed="true"] { background: var(--selection); color: var(--green); }
 .filter[aria-pressed="true"] { font-weight: 650; }
-.device-list { margin: 0; padding: 0 13px; list-style: none; background: var(--surface); border: 1px solid var(--stroke); border-radius: 12px; }
-.device-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center; gap: 10px; min-height: 64px; padding: 10px 0; }
+.device-list { margin: 0; padding: 0 15px; list-style: none; background: var(--surface); border: 1px solid var(--stroke); border-radius: 12px; }
+.device-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "icon info badge"
+    "actions actions actions";
+  align-items: center;
+  gap: 10px 12px;
+  min-height: 64px;
+  padding: 13px 0;
+}
+.device-row > .device-icon { grid-area: icon; }
+.device-row > div:not(.inline-controls) { grid-area: info; min-width: 0; }
+.device-row > .route-badge { grid-area: badge; justify-self: end; }
+.device-row > .inline-controls { grid-area: actions; justify-content: flex-end; }
 .device-row + .device-row { border-top: 1px solid var(--stroke); }
-.device-row strong, .device-row small { display: block; overflow-wrap: anywhere; }
+.device-row strong, .device-row small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .device-row small { font-size: 12px; color: var(--muted); }
 .device-empty { color: var(--muted); padding: 24px 4px; }
 

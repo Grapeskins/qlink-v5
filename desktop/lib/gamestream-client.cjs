@@ -224,6 +224,33 @@ function aes128EcbDecrypt(key, ciphertext) {
   return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
 }
 
+function parseSupportedDisplayModes(xml) {
+  const modes = [];
+  const blockRegex = /<DisplayMode\b[^>]*>([\s\S]*?)<\/DisplayMode>/gi;
+  let match;
+  while ((match = blockRegex.exec(String(xml || ''))) !== null) {
+    const inner = match[1];
+    const w = Number(/<Width\b[^>]*>(\d+)<\/Width>/i.exec(inner)?.[1] || 0);
+    const h = Number(/<Height\b[^>]*>(\d+)<\/Height>/i.exec(inner)?.[1] || 0);
+    const r = Number(/<RefreshRate\b[^>]*>(\d+)<\/RefreshRate>/i.exec(inner)?.[1] || 0);
+    if (w >= 640 && h >= 360) {
+      modes.push({ width: w, height: h, refreshRate: r > 0 ? r : 60 });
+    }
+  }
+  return modes;
+}
+
+function selectNativeDisplayMode(modes) {
+  if (!Array.isArray(modes) || modes.length === 0) return null;
+  return modes.reduce((best, cur) => {
+    if (!best) return cur;
+    const bestPixels = best.width * best.height;
+    const curPixels = cur.width * cur.height;
+    if (curPixels !== bestPixels) return curPixels > bestPixels ? cur : best;
+    return cur.refreshRate > best.refreshRate ? cur : best;
+  }, null);
+}
+
 function parseServerInfoXml(xml) {
   const root = parseRootXml(xml);
   if (root.statusCode !== 200) {
@@ -232,6 +259,8 @@ function parseServerInfoXml(xml) {
   const t = root.tags;
   const httpsPort = Number(t.HttpsPort || 0) || 0;
   const externalPort = Number(t.ExternalPort || 0) || 0;
+  const displayModes = parseSupportedDisplayModes(xml);
+  const nativeDisplayMode = selectNativeDisplayMode(displayModes);
   return {
     hostname: t.hostname || '',
     uniqueId: t.uniqueid || '',
@@ -248,6 +277,8 @@ function parseServerInfoXml(xml) {
     currentGame: Number(t.currentgame || 0) || 0,
     hostPlatform: (t.HostPlatform || '').toLowerCase(),
     manualVideoVersion: Number(t.manual_video_version || root.attrs.manual_video_version || 0) || 0,
+    displayModes,
+    nativeDisplayMode,
     raw: t
   };
 }

@@ -167,7 +167,11 @@ const clipboardSync = createClipboardSyncController({
 
 const powerStore = createPowerStore({ dataDir, safeStorage });
 const desktopUpdater = createDesktopUpdater({
-  currentVersion: app.getVersion()
+  currentVersion: app.getVersion(),
+  launchInstallerFn: async (exePath) => {
+    const openError = await shell.openPath(exePath);
+    if (openError) throw new Error(openError);
+  }
 });
 const clipboardSyncLifecycle = createClipboardSyncLifecycle({
   controller: clipboardSync,
@@ -1320,6 +1324,21 @@ function registerIpc() {
           ? {...endpoint, httpsPort: serverInfo.httpsPort}
           : endpoint;
 
+        let effectiveWidth = width;
+        let effectiveHeight = height;
+        let effectiveFps = clientSettings.fps;
+        if (clientSettings.resolution === 'match-host') {
+          const nativeMode = serverInfo.nativeDisplayMode;
+          if (nativeMode?.width && nativeMode?.height) {
+            effectiveWidth = Math.max(640, Math.min(7680, nativeMode.width - (nativeMode.width % 2)));
+            effectiveHeight = Math.max(360, Math.min(4320, nativeMode.height - (nativeMode.height % 2)));
+          }
+        }
+        if (effectiveFps === 0) {
+          const nativeHz = Number(serverInfo.nativeDisplayMode?.refreshRate || 0);
+          effectiveFps = nativeHz >= 30 && nativeHz <= 240 ? nativeHz : 60;
+        }
+
         let appId = Number(value?.appId || 0);
         let appTitle = String(value?.appTitle || '').trim();
         if (!appId) {
@@ -1335,9 +1354,9 @@ function registerIpc() {
         const launchFn = serverInfo.currentGame === appId ? gamestream.resumeApp : gamestream.launchApp;
         const session = await launchFn(activeEndpoint, identity, {
           appId,
-          width,
-          height,
-          fps: clientSettings.fps,
+          width: effectiveWidth,
+          height: effectiveHeight,
+          fps: effectiveFps,
           bitrateKbps: effectiveBitrateKbps,
           hostAudio: clientSettings.hostAudio,
           hdr: clientSettings.hdr,
@@ -1393,9 +1412,9 @@ function registerIpc() {
           appVersion: serverInfo.appVersion,
           gfeVersion: serverInfo.gfeVersion,
           serverCodecModeSupport: serverInfo.serverCodecModeSupport,
-          width,
-          height,
-          fps: clientSettings.fps,
+          width: effectiveWidth,
+          height: effectiveHeight,
+          fps: effectiveFps,
           bitrateKbps: effectiveBitrateKbps,
           route: endpoint.isOverlay ? (device.route || 'remote') : launchPlan.route,
           packetSize: launchPlan.packetSize,

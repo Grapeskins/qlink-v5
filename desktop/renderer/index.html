@@ -565,6 +565,7 @@
                 <div><div class="setting-title"><label for="client-resolution" data-i18n="clientResolution">分辨率</label><span class="info-tip tip-bottom" tabindex="0" role="note" data-i18n-tip="clientResolutionTip">?</span></div><p data-i18n="clientResolutionHelp">请求远端输出的串流分辨率，受远端显示器和编码能力限制。</p></div>
                 <div class="resolution-controls">
                   <select id="client-resolution" name="resolution">
+                    <option value="match-host" data-i18n="clientResolutionMatchHost">自动匹配对方屏幕</option>
                     <option value="1280x720">1280 × 720</option>
                     <option value="1920x1080">1920 × 1080</option>
                     <option value="2560x1440" selected>2560 × 1440</option>
@@ -589,9 +590,13 @@
               <div class="setting-row">
                 <div><div class="setting-title"><label for="client-fps" data-i18n="clientFps">帧率</label><span class="info-tip tip-bottom" tabindex="0" role="note" data-i18n-tip="clientFpsTip">?</span></div><p data-i18n="clientFpsHelp">更高的帧率需要更稳定的网络连接。</p></div>
                 <select id="client-fps" name="fps">
+                  <option value="0" data-i18n="clientFpsMatchHost">自动匹配对方刷新率</option>
                   <option value="30">30 FPS</option>
                   <option value="60" selected>60 FPS</option>
                   <option value="120">120 FPS</option>
+                  <option value="144">144 FPS</option>
+                  <option value="165">165 FPS</option>
+                  <option value="240">240 FPS</option>
                 </select>
               </div>
               <div class="setting-row">

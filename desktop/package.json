@@ -1,7 +1,7 @@
 {
   "name": "qlink-desktop",
   "productName": "QLink",
-  "version": "5.0.2",
+  "version": "5.0.3",
   "private": true,
   "main": "main.cjs",
   "scripts": {

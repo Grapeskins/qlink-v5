@@ -11,7 +11,7 @@ const hostSubPanels = [...ui.querySelectorAll('[data-host-panel]')];
 const filterButtons = [...ui.querySelectorAll('[data-filter]')];
 const goButtons = [...ui.querySelectorAll('[data-go]')];
 const logSourceButtons = [...ui.querySelectorAll('[data-log-source]')];
-const PRESET_RESOLUTIONS = ['1280x720', '1920x1080', '2560x1440', '2560x1600', '3440x1440', '3840x2160'];
+const PRESET_RESOLUTIONS = ['match-host', '1280x720', '1920x1080', '2560x1440', '2560x1600', '3440x1440', '3840x2160'];
 
 const pageTitles = {
   devices: 'remoteDevices',

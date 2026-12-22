@@ -145,7 +145,9 @@
     clientResolutionWidth: ['Custom width', '自定义宽度'],
     clientResolutionHeight: ['Custom height', '自定义高度'],
     clientResolutionApply: ['Apply', '应用'],
+    clientResolutionMatchHost: ['Match remote display', '自动匹配对方屏幕'],
     clientResolutionMatchScreen: ['Match this screen', '填入本机屏幕'],
+    clientFpsMatchHost: ['Match remote refresh rate', '自动匹配对方刷新率'],
     clientResolutionOddError: ['Video encoders require even width and height.', '视频编码器要求分辨率的宽和高必须为偶数。'],
     clientResolutionRangeError: ['Resolution must be within 640–7680 × 360–4320.', '分辨率需在 640–7680 × 360–4320 范围内。'],
     clientResolutionTip: [
