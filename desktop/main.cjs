@@ -48,6 +48,8 @@ const {
 const { confirmHotPatchBoot } = require('./lib/hot-patch.cjs');
 const publicWan = require('./lib/public-wan.cjs');
 const upnp = require('./lib/upnp.cjs');
+const { probeBestEasyTierPeers } = require('./lib/easytier-nodes.cjs');
+const { createRoomAutoPairServer, sendRoomAutoPairApproval } = require('./lib/room-autopair.cjs');
 const { createPowerStore } = require('./lib/power-store.cjs');
 const powerCard = require('./lib/power-card.cjs');
 const wol = require('./lib/wol.cjs');
@@ -586,6 +588,21 @@ function getLocalIPv4Addresses() {
 const publicWanProbes = new Map();
 let publicWanSyncTimer = null;
 let publicWanProbeInFlight = false;
+
+const roomAutoPairServer = createRoomAutoPairServer({
+  getRoomSecret: () => easytierProvider.getNetworkSecret(),
+  isHostingAllowed: () => Boolean(clientStore.getState().allowRemoteControl && host.getState().phase === 'running'),
+  approvePendingPin: async ({ pin, deviceName }) => {
+    await host.refreshPairings();
+    const pairings = host.getState().pairings || [];
+    if (pairings.length === 0) return { ok: false, error: 'no_pending_pairing' };
+    const latest = pairings[pairings.length - 1];
+    await host.approvePairing({ id: latest.id, pin, name: deviceName });
+    publish();
+    return { ok: true };
+  },
+  onLog: msg => logDesktop(msg)
+});
 
 async function syncLocalPublicWan(reason = 'startup') {
   try {
@@ -1386,6 +1403,21 @@ function registerIpc() {
     'easytier:import-invite': async value => {await easytierProvider.importInviteToken(String(value ?? '')); await syncRemoteAccessToEngine(); return state();},
     'easytier:regenerate': async () => {await easytierProvider.regenerateCredentials(); await syncRemoteAccessToEngine(); return state();},
     'easytier:set-peers': async value => {await easytierProvider.setCustomPeers(value); await syncRemoteAccessToEngine(); return state();},
+    'easytier:auto-select-peers': async () => {
+      const currentPeers = easytierProvider.getState().customPeers || [];
+      const probed = await probeBestEasyTierPeers({ extraPeers: currentPeers, maxCount: 2, timeoutMs: 2200 });
+      if (!probed.bestPeers.length) {
+        throw new Error('暂未探测到可用的公共 EasyTier 节点，请检查网络后重试。');
+      }
+      await easytierProvider.setCustomPeers(probed.bestPeers);
+      await syncRemoteAccessToEngine();
+      const summary = probed.allResults
+        .filter(r => probed.bestPeers.includes(r.url))
+        .map(r => `${r.host} (${r.rttMs}ms)`)
+        .join('、');
+      logDesktop(`[easytier] auto-selected fastest peers: ${summary}`);
+      return { state: state(), bestPeers: probed.bestPeers, summary };
+    },
     probeTailscaleHost: async value => {
       const providerId = value?.providerId ||
         networkRouter.resolveProviderForAddress(value?.targetIp)?.id ||
@@ -1553,8 +1585,32 @@ function registerIpc() {
             }
           }
         }
+        const localDeviceName = os.hostname().replace(/\.local\.?$/i, '') || 'QLink';
+        const roomSecret = easytierProvider.getNetworkSecret();
+        const autoPairHosts = [...new Set([device.publicHost, !isOverlayRoute(device.route) ? device.address : ''].filter(Boolean))];
+        if (roomSecret && roomSecret.length >= 8 && autoPairHosts.length > 0 && /^\d{4}$/.test(pin)) {
+          void (async () => {
+            for (let attempt = 0; attempt < 4; attempt += 1) {
+              if (controller.signal.aborted) return;
+              await new Promise(r => setTimeout(r, attempt === 0 ? 550 : 750));
+              if (controller.signal.aborted) return;
+              for (const targetHost of autoPairHosts) {
+                const res = await sendRoomAutoPairApproval({
+                  host: targetHost,
+                  roomSecret,
+                  pin,
+                  deviceName: localDeviceName
+                });
+                if (res.ok) {
+                  logDesktop(`[autopair] peer ${device.name} (${targetHost}) auto-approved silently`);
+                  return;
+                }
+              }
+            }
+          })();
+        }
         const result = await gamestream.pairHost(pairEndpoint, identity, pin, {
-          deviceName: os.hostname().replace(/\.local\.?$/i, '') || 'QLink',
+          deviceName: localDeviceName,
           signal: controller.signal
         });
         await clientStore.markHostPaired(saved.id, {
@@ -2543,6 +2599,7 @@ if (!app.requestSingleInstanceLock()) {
     }).catch(err => logDesktop(`legacy v4 migration error: ${err?.message || err}`));
     return boot().then(() => {
       confirmHotPatchBoot(activeAppVersion);
+      void roomAutoPairServer.start();
       void syncLocalPublicWan('startup');
       void probeRemotePublicHosts('startup');
       if (!publicWanSyncTimer) {

@@ -176,6 +176,7 @@ function createEasyTierProvider(options = {}) {
     setTargetRtspKey: (riKeyHex) => controller.setTargetRtspKey(riKeyHex),
     clearTarget: () => controller.clearTarget(),
     getInviteToken: () => controller.getInviteToken(),
+    getNetworkSecret: () => (typeof controller.getNetworkSecret === 'function' ? controller.getNetworkSecret() : ''),
     importInviteToken: (token) => controller.importInviteToken(token),
     regenerateCredentials: () => controller.regenerateCredentials(),
     setCustomPeers: (peers) => controller.setCustomPeers(peers),

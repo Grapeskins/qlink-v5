@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('sideLantern', {
   importEasyTierInvite: token => invoke('easytier:import-invite', token),
   regenerateEasyTier: () => invoke('easytier:regenerate'),
   setEasyTierPeers: peers => invoke('easytier:set-peers', peers),
+  autoSelectEasyTierPeers: () => invoke('easytier:auto-select-peers'),
   probeTailscaleHost: value => invoke('probeTailscaleHost', value),
   warmupRemoteDevices: () => invoke('warmupRemoteDevices'),
   refreshRemoteDevices: () => invoke('refreshRemoteDevices'),

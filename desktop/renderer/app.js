@@ -3455,6 +3455,34 @@ const unsubscribeFileManagerProgress = api?.onFileManagerProgress
     })
   : null;
 
+byId('easytier-auto-peers')?.addEventListener('click', async () => {
+  if (busy || !api?.autoSelectEasyTierPeers) return;
+  const btn = byId('easytier-auto-peers');
+  const feedback = byId('easytier-feedback');
+  if (btn) btn.disabled = true;
+  if (feedback) {
+    feedback.textContent = '正在并发测速优选最快公共节点...';
+    feedback.hidden = false;
+    feedback.classList.remove('error-text');
+  }
+  try {
+    const res = await api.autoSelectEasyTierPeers();
+    if (res?.state) receiveState(res.state);
+    if (feedback) {
+      feedback.textContent = res?.summary ? `已自动切换最快节点：${res.summary}` : '已自动优选最快节点';
+      feedback.hidden = false;
+    }
+  } catch (err) {
+    if (feedback) {
+      feedback.textContent = errorText(err);
+      feedback.hidden = false;
+      feedback.classList.add('error-text');
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
 if (api) {
   const unsubscribe = api.onState(receiveState);
   const unsubscribePrompt = api.onOpenPairingPrompt?.(({ pairingId, forceFocus } = {}) => {

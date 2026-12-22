@@ -836,6 +836,7 @@ function createEasyTierController({
 
   return {
     getState: () => state,
+    getNetworkSecret: () => config.networkSecret || '',
 
     load: () => schedule(async () => {
       await loadConfig();

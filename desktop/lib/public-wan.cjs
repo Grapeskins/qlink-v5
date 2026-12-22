@@ -112,7 +112,8 @@ function buildSunshineUpnpPorts(basePort = 47989) {
     { port: p + 10, proto: 'UDP', desc: 'QLink-Host-Control' },
     { port: p + 11, proto: 'UDP', desc: 'QLink-Host-Audio' },
     { port: p + 13, proto: 'UDP', desc: 'QLink-Host-Mic' },
-    { port: p + 21, proto: 'UDP', desc: 'QLink-Host-Ping' }
+    { port: p + 21, proto: 'UDP', desc: 'QLink-Host-Ping' },
+    { port: 47994, proto: 'TCP', desc: 'QLink-AutoPair' }
   ];
 }
 
