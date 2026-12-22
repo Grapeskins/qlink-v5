@@ -1049,8 +1049,8 @@ test('client settings supports separate LAN and remote Tailscale bitrates and hy
 
   assert.equal(renderer.element('client-bitrate').value, '100');
   assert.equal(renderer.element('client-remote-bitrate').value, '35');
-  assert.match(renderer.tipBadge.attributes.get('data-tooltip'), /Tailscale/);
-  assert.match(renderer.tipBadge.attributes.get('aria-label'), /Tailscale/);
+  assert.match(renderer.tipBadge.attributes.get('data-tooltip'), /EasyTier/);
+  assert.match(renderer.tipBadge.attributes.get('aria-label'), /EasyTier/);
 
   // Update remote bitrate and verify separate persistence
   renderer.element('client-remote-bitrate').value = '30';

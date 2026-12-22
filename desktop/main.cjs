@@ -828,6 +828,7 @@ async function setPreferences(patch) {
   await fs.rename(temporaryFile, preferencesFile);
   preferences = updated;
   nativeTheme.themeSource = preferences.theme;
+  syncWindowTitleBarOverlay();
   updateTrayMenu();
   publish();
   publishPairingPopup();
@@ -1858,11 +1859,46 @@ const pairingPrompt = createPairingPromptController({
   onTrayUpdate: () => updateTrayMenu()
 });
 
+function getWindowThemeColors() {
+  const dark = nativeTheme.shouldUseDarkColors;
+  return {
+    backgroundColor: dark ? '#0b0f17' : '#f4f7fb',
+    symbolColor: dark ? '#cbd5e1' : '#334155'
+  };
+}
+
+function syncWindowTitleBarOverlay() {
+  if (!isWin || !window || window.isDestroyed() || typeof window.setTitleBarOverlay !== 'function') return;
+  const { symbolColor } = getWindowThemeColors();
+  try {
+    window.setTitleBarOverlay({
+      color: '#00000000',
+      symbolColor,
+      height: 40
+    });
+  } catch {
+    // Ignore on platforms/modes without overlay support.
+  }
+}
+
+nativeTheme.on('updated', () => {
+  syncWindowTitleBarOverlay();
+});
+
 async function createWindow() {
+  const { backgroundColor, symbolColor } = getWindowThemeColors();
   const view = new BrowserWindow({
     width: 1120, height: 800, minWidth: 680, minHeight: 560, show: false,
     ...(isMac ? {} : {icon: path.join(__dirname, 'assets', 'app.ico')}),
-    title: 'QLink', autoHideMenuBar: true, backgroundColor: nativeTheme.shouldUseDarkColors ? '#1b211e' : '#f5f7f4',
+    ...(isWin ? {
+      titleBarStyle: 'hidden',
+      titleBarOverlay: {
+        color: '#00000000',
+        symbolColor,
+        height: 40
+      }
+    } : {}),
+    title: 'QLink', autoHideMenuBar: true, backgroundColor,
     webPreferences: {preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false}
   });
   window = view;
@@ -2116,7 +2152,7 @@ if (!app.requestSingleInstanceLock()) {
       onEasyTierRoom: async ({ networkName, networkSecret, peers }) => {
         const cleanPeers = Array.isArray(peers) ? peers.map(p => String(p || '').trim()).filter(Boolean) : [];
         if (networkName && networkSecret && typeof easytierProvider?.importInviteToken === 'function') {
-          const effectivePeers = cleanPeers.length > 0 ? cleanPeers : ['tcp://public.easytier.cn:11010'];
+          const effectivePeers = cleanPeers.length > 0 ? cleanPeers : ['tcp://easytier.weiai.org.cn:11010'];
           const token = encodeInviteToken({ networkName, networkSecret, peers: effectivePeers });
           await easytierProvider.importInviteToken(token);
         } else if (cleanPeers.length > 0 && typeof easytierProvider?.setCustomPeers === 'function') {

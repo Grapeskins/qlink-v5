@@ -1240,16 +1240,47 @@ internal static class SetupSupport
             }
         });
 
-        // 4. Silently uninstall legacy QLink v4, Apollo, and Moonlight.
+        // 4. Silently uninstall legacy QLink v4 (from registry across HKLM/HKU + default folder), Apollo, and Moonlight.
+        string currentInstallFull = Path.GetFullPath(InstallPath).TrimEnd('\\');
+        var legacyDirs = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var legacyUninstallers = new System.Collections.Generic.List<string>();
+
         string userProfile = ResolveActiveUserProfile();
         if (!String.IsNullOrWhiteSpace(userProfile))
         {
-            string legacyQLinkDir = Path.Combine(userProfile, "AppData", "Local", "Programs", "QLink");
-            string legacyQLinkUninst = Path.Combine(legacyQLinkDir, "Uninstall QLink.exe");
-            if (File.Exists(legacyQLinkUninst))
-                TryCleanup(() => RunCommandIgnoreExit(legacyQLinkUninst, "/S"));
-            if (Directory.Exists(legacyQLinkDir))
-                TryCleanup(() => Directory.Delete(legacyQLinkDir, true));
+            string defaultLegacyDir = Path.Combine(userProfile, "AppData", "Local", "Programs", "QLink");
+            if (Directory.Exists(defaultLegacyDir))
+                legacyDirs.Add(Path.GetFullPath(defaultLegacyDir).TrimEnd('\\'));
+        }
+
+        DiscoverLegacyQLinkFromRegistry(currentInstallFull, legacyDirs, legacyUninstallers);
+
+        foreach (string uninstExe in legacyUninstallers)
+        {
+            if (File.Exists(uninstExe))
+                TryCleanup(() => RunCommandIgnoreExit(uninstExe, "/S"));
+        }
+
+        foreach (string legacyDir in legacyDirs)
+        {
+            if (String.IsNullOrWhiteSpace(legacyDir)) continue;
+            string fullLegacy = Path.GetFullPath(legacyDir).TrimEnd('\\');
+            if (String.Equals(fullLegacy, currentInstallFull, StringComparison.OrdinalIgnoreCase)) continue;
+            if (!IsSafeLegacyDirToDelete(fullLegacy)) continue;
+            if (!Directory.Exists(fullLegacy)) continue;
+
+            StopProcessesUnder(fullLegacy, "QLink");
+            StopProcessesUnder(fullLegacy, "SideLantern");
+            StopProcessesUnder(fullLegacy, "easytier-core");
+            StopProcessesUnder(fullLegacy, "apollo");
+            StopProcessesUnder(fullLegacy, "sunshine");
+
+            string v4Uninst = Path.Combine(fullLegacy, "Uninstall QLink.exe");
+            if (File.Exists(v4Uninst))
+                TryCleanup(() => RunCommandIgnoreExit(v4Uninst, "/S"));
+
+            if (Directory.Exists(fullLegacy))
+                TryCleanup(() => Directory.Delete(fullLegacy, true));
         }
 
         string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
@@ -1313,6 +1344,117 @@ internal static class SetupSupport
             if (Directory.Exists(legacyStartMenu))
                 TryCleanup(() => Directory.Delete(legacyStartMenu, true));
         });
+    }
+
+    private static void DiscoverLegacyQLinkFromRegistry(
+        string currentInstallFull,
+        System.Collections.Generic.HashSet<string> legacyDirs,
+        System.Collections.Generic.List<string> legacyUninstallers)
+    {
+        TryCleanup(() => ScanUninstallRoot(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", currentInstallFull, legacyDirs, legacyUninstallers));
+        TryCleanup(() => ScanUninstallRoot(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", currentInstallFull, legacyDirs, legacyUninstallers));
+        TryCleanup(() => ScanUninstallRoot(Registry.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", currentInstallFull, legacyDirs, legacyUninstallers));
+        TryCleanup(() =>
+        {
+            foreach (string sid in Registry.Users.GetSubKeyNames())
+            {
+                if (String.IsNullOrEmpty(sid) || sid.EndsWith("_Classes", StringComparison.OrdinalIgnoreCase)) continue;
+                TryCleanup(() => ScanUninstallRoot(Registry.Users, sid + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", currentInstallFull, legacyDirs, legacyUninstallers));
+            }
+        });
+    }
+
+    private static void ScanUninstallRoot(
+        RegistryKey root,
+        string subKeyPath,
+        string currentInstallFull,
+        System.Collections.Generic.HashSet<string> legacyDirs,
+        System.Collections.Generic.List<string> legacyUninstallers)
+    {
+        using (var uninstallRoot = root.OpenSubKey(subKeyPath, true))
+        {
+            if (uninstallRoot == null) return;
+            foreach (string keyName in uninstallRoot.GetSubKeyNames())
+            {
+                bool shouldDeleteKey = false;
+                try
+                {
+                    using (var appKey = uninstallRoot.OpenSubKey(keyName))
+                    {
+                        if (appKey == null) continue;
+                        string displayName = (appKey.GetValue("DisplayName") as string ?? "").Trim();
+                        if (!displayName.Equals("QLink", StringComparison.OrdinalIgnoreCase) &&
+                            !displayName.StartsWith("QLink ", StringComparison.OrdinalIgnoreCase) &&
+                            !displayName.Equals("SideLantern", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        string installLoc = (appKey.GetValue("InstallLocation") as string ?? "").Trim();
+                        string uninstStr = (appKey.GetValue("UninstallString") as string ?? "").Trim();
+                        string uninstExe = ExtractExecutablePath(uninstStr);
+
+                        if (String.IsNullOrEmpty(installLoc) && !String.IsNullOrEmpty(uninstExe))
+                            installLoc = Path.GetDirectoryName(uninstExe) ?? "";
+
+                        string fullLoc = "";
+                        if (!String.IsNullOrEmpty(installLoc))
+                        {
+                            try { fullLoc = Path.GetFullPath(installLoc).TrimEnd('\\'); } catch {}
+                        }
+
+                        if (!String.IsNullOrEmpty(fullLoc) &&
+                            String.Equals(fullLoc, currentInstallFull, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (!String.IsNullOrEmpty(uninstExe) &&
+                            !uninstExe.StartsWith(currentInstallFull + "\\", StringComparison.OrdinalIgnoreCase) &&
+                            File.Exists(uninstExe))
+                        {
+                            legacyUninstallers.Add(uninstExe);
+                        }
+                        if (!String.IsNullOrEmpty(fullLoc))
+                        {
+                            legacyDirs.Add(fullLoc);
+                        }
+                        shouldDeleteKey = true;
+                    }
+                    if (shouldDeleteKey)
+                    {
+                        TryCleanup(() => uninstallRoot.DeleteSubKeyTree(keyName, false));
+                    }
+                }
+                catch {}
+            }
+        }
+    }
+
+    private static string ExtractExecutablePath(string command)
+    {
+        if (String.IsNullOrWhiteSpace(command)) return "";
+        string trimmed = command.Trim();
+        if (trimmed.StartsWith("\""))
+        {
+            int endQuote = trimmed.IndexOf('"', 1);
+            if (endQuote > 1) return trimmed.Substring(1, endQuote - 1).Trim();
+        }
+        int exeIdx = trimmed.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+        if (exeIdx > 0) return trimmed.Substring(0, exeIdx + 4).Trim();
+        return "";
+    }
+
+    private static bool IsSafeLegacyDirToDelete(string fullDir)
+    {
+        if (String.IsNullOrWhiteSpace(fullDir)) return false;
+        string root = Path.GetPathRoot(fullDir);
+        if (!String.IsNullOrEmpty(root) &&
+            String.Equals(fullDir.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+            return false;
+        string folderName = Path.GetFileName(fullDir.TrimEnd('\\')) ?? "";
+        if (folderName.IndexOf("QLink", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            folderName.IndexOf("SideLantern", StringComparison.OrdinalIgnoreCase) >= 0)
+            return true;
+        return File.Exists(Path.Combine(fullDir, "Uninstall QLink.exe")) ||
+               File.Exists(Path.Combine(fullDir, "QLink.exe")) ||
+               File.Exists(Path.Combine(fullDir, "SideLantern.exe"));
     }
 
     private static string ResolveActiveUserProfile()

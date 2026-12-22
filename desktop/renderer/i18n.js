@@ -19,7 +19,7 @@
     addDevice: ['Add device', '添加设备'],
     recentConnection: ['Recent connection', '最近连接'],
     noRecentDevice: ['No recent connection', '暂无最近连接'],
-    noRecentDeviceHelp: ['Pair and connect to a Mac or Windows device on LAN or Tailscale.', '在局域网或 Tailscale 中选择另一台 Mac 或 Windows 发起连接。'],
+    noRecentDeviceHelp: ['Pair and connect to a Mac or Windows device on LAN or EasyTier.', '在局域网或 EasyTier 组网中选择另一台 Mac 或 Windows 发起连接。'],
     enterDesktop: ['Open desktop', '进入桌面'],
     chooseAppAndScreen: ['Apps & Display', '选择应用与屏幕'],
     deviceList: ['Devices', '设备列表'],
@@ -30,7 +30,7 @@
     filterEasyTier: ['EasyTier', 'EasyTier'],
     filterTailscale: ['Tailscale', 'Tailscale'],
     filterManual: ['Manual', '手动添加'],
-    noMatchingDevices: ['No matching remote devices found. Add a host manually or enable EasyTier / Tailscale.', '暂无匹配的远程设备。可手动添加主机或开启 EasyTier / Tailscale。'],
+    noMatchingDevices: ['No matching remote devices found. Add a host manually or enable EasyTier.', '暂无匹配的远程设备。可手动添加主机或开启 EasyTier 组网。'],
     routeLan: ['LAN', '局域网'],
     routeTailscale: ['Tailscale', 'Tailscale'],
     routeEasyTier: ['EasyTier', 'EasyTier'],
@@ -156,7 +156,7 @@
     clientFpsHelp: ['Higher frame rates require a more stable network link.', '更高的帧率需要更稳定的网络连接。'],
     clientFpsTip: [
       '60 FPS balances sharpness and smoothness; 120 FPS lowers input latency but doubles encoding and network load. Prefer 60 FPS over remote Tailscale links.',
-      '60 FPS 兼顾画质与流畅度；120 FPS 更跟手但编码与网络压力翻倍，远程 Tailscale 打洞串流推荐优先使用 60 FPS。'
+      '60 FPS 兼顾画质与流畅度；120 FPS 更跟手但编码与网络压力翻倍，远程跨网串流推荐优先使用 60 FPS。'
     ],
     clientBitrate: ['LAN bitrate', '局域网码率'],
     clientBitrateHelp: ['Video bitrate requested on direct local network (LAN) connections (2–150 Mbps).', '局域网（LAN）直连时请求的视频码率（2–150 Mbps）。'],
@@ -164,11 +164,11 @@
       'Used automatically for LAN and manual local hosts. Gigabit Ethernet or Wi-Fi 6 can sustain 50–150 Mbps (80–120 Mbps recommended for 4K HDR).',
       '同网段局域网（LAN）直连时自动生效。千兆有线或 Wi-Fi 6/7 局域网推荐 50–150 Mbps（4K HDR 建议 80–120 Mbps）。'
     ],
-    clientRemoteBitrate: ['Remote (Tailscale) bitrate', '远程（Tailscale）码率'],
-    clientRemoteBitrateHelp: ['Video bitrate automatically applied when connecting over Tailscale (2–150 Mbps).', '通过 Tailscale 跨公网连接时自动生效的视频码率（2–150 Mbps）。'],
+    clientRemoteBitrate: ['Remote (EasyTier) bitrate', '远程（EasyTier）码率'],
+    clientRemoteBitrateHelp: ['Video bitrate automatically applied when connecting over EasyTier (2–150 Mbps).', '通过 EasyTier 跨公网连接时自动生效的视频码率（2–150 Mbps）。'],
     clientRemoteBitrateTip: [
       'Limited by the remote host’s broadband upload speed. Accounting for ~20% FEC + WireGuard overhead, set this to ~70% of host upload (e.g., 30–35 Mbps for a 50 Mbps upload line).',
-      '通过 Tailscale 跨公网打洞连接时自动切换。受主机家庭宽带上行限制，叠加 ~20% FEC 与 WireGuard 封装开销后，建议设为主机实测上行带宽的 70% 左右（如 50M 上行设 30–35 Mbps）。'
+      '通过 EasyTier 跨公网打洞连接时自动切换。受主机家庭宽带上行限制，建议设为主机实测上行带宽的 70% 左右（如 50M 上行设 30–35 Mbps）。'
     ],
     clientCodec: ['Preferred codec', '解码格式'],
     clientCodecHelp: ['Automatic chooses the best hardware-accelerated codec supported by both sides.', '自动模式会优先选择双方均支持的硬件编解码格式。'],
@@ -594,8 +594,8 @@
     remoteErrorConnectionFailedGeneric: ['Could not connect to the remote host. It may be offline or QLink may have exited.', '无法连接到远程主机，对方可能已离线或 QLink 已退出。'],
     remoteErrorTimeout: ['Connection to “{host}” timed out. Check that the remote host is online and reachable.', '连接「{host}」超时，请确认远端主机在线且网络可达。'],
     remoteErrorTimeoutGeneric: ['Connection to the remote host timed out. Check that it is online and reachable.', '连接远程主机超时，请确认远端主机在线且网络可达。'],
-    remoteErrorUnreachable: ['Cannot reach “{host}” on the current network. Check your network or Tailscale connection.', '当前网络无法访问「{host}」，请检查网络连接或 Tailscale 状态。'],
-    remoteErrorUnreachableGeneric: ['Cannot reach the remote host on the current network. Check your network or Tailscale connection.', '当前网络无法访问远程主机，请检查网络连接或 Tailscale 状态。'],
+    remoteErrorUnreachable: ['Cannot reach “{host}” on the current network. Check your network or EasyTier connection.', '当前网络无法访问「{host}」，请检查网络连接或 EasyTier 组网状态。'],
+    remoteErrorUnreachableGeneric: ['Cannot reach the remote host on the current network. Check your network or EasyTier connection.', '当前网络无法访问远程主机，请检查网络连接或 EasyTier 组网状态。'],
     remoteErrorFallbackHost: ['remote host', '远程主机']
   };
 

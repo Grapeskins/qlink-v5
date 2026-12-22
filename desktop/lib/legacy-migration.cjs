@@ -2,6 +2,26 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const MARKER_FILENAME = 'legacy-v4-migrated.json';
+const DEFAULT_FALLBACK_PEERS = Object.freeze(['tcp://easytier.weiai.org.cn:11010']);
+const DEAD_PEER_HOSTS = new Set(['public.easytier.cn']);
+
+function filterReachableLegacyPeers(rawList) {
+  const out = [];
+  const seen = new Set();
+  for (const item of rawList || []) {
+    const clean = String(item || '').trim();
+    if (!clean || seen.has(clean)) continue;
+    try {
+      const parsed = new URL(clean);
+      if (DEAD_PEER_HOSTS.has(parsed.hostname.toLowerCase())) continue;
+    } catch {
+      continue;
+    }
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
 
 function readJsonSafe(filePath) {
   try {
@@ -56,28 +76,39 @@ async function migrateLegacyQLinkV4({
     powerConfigsImported: 0
   };
 
-  // 1. Migrate EasyTier room name / secret / peers
+  // 1. Migrate EasyTier room name / secret / peers (v4 stores peers in `publicPeers`)
   const roomName = String(legacy.networkName || legacy.roomName || legacy.easytier?.networkName || '').trim();
   const roomSecret = String(legacy.networkSecret || legacy.roomSecret || legacy.easytier?.networkSecret || '').trim();
-  const legacyPeers = Array.isArray(legacy.peers)
-    ? legacy.peers
-    : (Array.isArray(legacy.easytier?.peers) ? legacy.easytier.peers : []);
+  const rawLegacyPeers = Array.isArray(legacy.publicPeers)
+    ? legacy.publicPeers
+    : (Array.isArray(legacy.peers)
+      ? legacy.peers
+      : (Array.isArray(legacy.easytier?.peers)
+        ? legacy.easytier.peers
+        : (Array.isArray(legacy.customPeers) ? legacy.customPeers : [])));
+  const legacyPeers = filterReachableLegacyPeers(rawLegacyPeers);
+  const effectivePeers = legacyPeers.length > 0 ? legacyPeers : [...DEFAULT_FALLBACK_PEERS];
   if ((roomName || roomSecret || legacyPeers.length > 0) && typeof onEasyTierRoom === 'function') {
     try {
-      await onEasyTierRoom({ networkName: roomName, networkSecret: roomSecret, peers: legacyPeers });
+      await onEasyTierRoom({ networkName: roomName, networkSecret: roomSecret, peers: effectivePeers });
       summary.easyTierRoom = true;
     } catch (err) {
       onLog(`legacy migration EasyTier import warning: ${err?.message || err}`);
     }
   }
 
-  // 2. Migrate saved remote devices & per-device power controls
-  const devices = Array.isArray(legacy.devices)
-    ? legacy.devices
-    : (Array.isArray(legacy.hosts) ? legacy.hosts : []);
+  // 2. Migrate saved remote devices & per-device power controls (v4 stores devices in `savedDevices`)
+  const devices = Array.isArray(legacy.savedDevices)
+    ? legacy.savedDevices
+    : (Array.isArray(legacy.devices)
+      ? legacy.devices
+      : (Array.isArray(legacy.hosts) ? legacy.hosts : []));
   for (const dev of devices) {
     if (!dev || typeof dev !== 'object') continue;
-    const hostAddress = String(dev.ip || dev.address || dev.easytierIp || '').trim();
+    const lanFallback = Array.isArray(dev.lanIps) && dev.lanIps.length > 0 ? dev.lanIps[0] : '';
+    const hostAddress = String(
+      dev.virtualIp || dev.ip || dev.address || dev.easytierIp || dev.publicHost || lanFallback || ''
+    ).trim();
     const hostName = String(dev.name || dev.hostname || hostAddress).trim();
     const hostId = String(dev.id || dev.uniqueId || hostAddress || hostName).trim();
     if (hostAddress && typeof onDevice === 'function') {

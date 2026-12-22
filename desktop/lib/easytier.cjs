@@ -596,12 +596,32 @@ function createEasyTierController({
       } catch {
         customPeers = [];
       }
+      // Auto-heal known dead default peer written by v5.0.0/v5.0.1 migration
+      let healedDeadPeer = false;
+      if (customPeers.length > 0) {
+        const replaced = [];
+        for (const peer of customPeers) {
+          if (/^tcp:\/\/public\.easytier\.cn:11010$/i.test(peer)) {
+            healedDeadPeer = true;
+            if (!replaced.includes('tcp://easytier.weiai.org.cn:11010')) {
+              replaced.push('tcp://easytier.weiai.org.cn:11010');
+            }
+          } else if (!replaced.includes(peer)) {
+            replaced.push(peer);
+          }
+        }
+        customPeers = replaced;
+      }
       config = {
         enabled: parsed?.enabled === true,
         networkName: typeof parsed?.networkName === 'string' ? parsed.networkName.trim() : '',
         networkSecret: typeof parsed?.networkSecret === 'string' ? parsed.networkSecret.trim() : '',
         customPeers
       };
+      if (healedDeadPeer) {
+        emitLog('[lifecycle] auto-healed unreachable default peer public.easytier.cn -> easytier.weiai.org.cn');
+        await saveConfig().catch(() => {});
+      }
     } catch (error) {
       if (error.code !== 'ENOENT') {
         console.error('Could not read EasyTier config:', error.message);
