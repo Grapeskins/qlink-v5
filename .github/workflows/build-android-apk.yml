@@ -150,9 +150,9 @@ jobs:
           SIDELANTERN_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           SIDELANTERN_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           SIDELANTERN_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          QLINK_ANDROID_VERSION_NAME: '5.0.0'
         run: |
           set -euo pipefail
+          export QLINK_ANDROID_VERSION_NAME="$(node -p "require('../../desktop/package.json').version")"
           export QLINK_ANDROID_VERSION_CODE="$((50000 + GITHUB_RUN_NUMBER))"
           echo "QLINK_ANDROID_VERSION_CODE=${QLINK_ANDROID_VERSION_CODE}" >> "${GITHUB_ENV}"
           echo "QLINK_ANDROID_VERSION_NAME=${QLINK_ANDROID_VERSION_NAME}" >> "${GITHUB_ENV}"
