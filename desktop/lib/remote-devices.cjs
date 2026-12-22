@@ -94,8 +94,88 @@ function mergeRemoteDevices({
     }
   };
 
+  const buildAvailableRoutes = (entry) => {
+    const routes = [];
+    if (entry._lanReachable && entry._lanEndpoint) {
+      routes.push({
+        key: 'lan',
+        address: entry._lanEndpoint.address,
+        port: entry._lanEndpoint.port,
+        httpsPort: entry._lanEndpoint.httpsPort,
+        rttMs: 0,
+        connectionMode: 'direct'
+      });
+    }
+    const candidates = entry._overlayCandidates || [];
+    const et = candidates.find(c => c.providerId === 'easytier') || candidates[0];
+    if (et) {
+      routes.push({
+        key: 'easytier',
+        providerId: et.providerId,
+        address: et.address,
+        port: et.port,
+        httpsPort: et.httpsPort,
+        rttMs: Number.isFinite(et.rttMs) && et.rttMs > 0 ? Math.round(et.rttMs) : 0,
+        connectionMode: et.connectionMode || ''
+      });
+    }
+    if (entry._manualEndpoint && entry._manualEndpoint.address) {
+      routes.push({
+        key: 'manual',
+        address: entry._manualEndpoint.address,
+        port: entry._manualEndpoint.port,
+        httpsPort: entry._manualEndpoint.httpsPort,
+        rttMs: 0,
+        connectionMode: ''
+      });
+    }
+    return routes;
+  };
+
   const applyBestRoute = (entry) => {
     const candidates = entry._overlayCandidates || [];
+    const pref = entry.preferredRoute || 'auto';
+
+    // Explicit manual route preference (falls back to auto if unavailable)
+    if (pref === 'lan' && entry._lanReachable && entry._lanEndpoint) {
+      entry.route = 'lan';
+      entry.providerId = '';
+      entry.connectionMode = '';
+      entry.directIpFamily = '';
+      entry.rttMs = 0;
+      entry.address = entry._lanEndpoint.address;
+      entry.port = entry._lanEndpoint.port;
+      entry.httpsPort = entry._lanEndpoint.httpsPort;
+      entry.online = true;
+      return;
+    }
+    if (pref === 'easytier' && candidates.length > 0) {
+      const et = candidates.find(c => c.providerId === 'easytier') || candidates[0];
+      entry.route = routeForProvider(et.providerId);
+      entry.providerId = et.providerId;
+      entry.address = et.address;
+      entry.port = et.port;
+      entry.httpsPort = et.httpsPort;
+      entry.connectionMode = et.connectionMode || '';
+      entry.directIpFamily = entry.connectionMode === 'direct' ? normalizeDirectIpFamily(et.directIpFamily) : '';
+      entry.rttMs = Number.isFinite(et.rttMs) && et.rttMs > 0 ? Math.round(et.rttMs) : 0;
+      if (et.dnsName) entry.dnsName = et.dnsName;
+      entry.online = true;
+      return;
+    }
+    if (pref === 'manual' && entry._manualEndpoint?.address) {
+      entry.route = 'manual';
+      entry.providerId = '';
+      entry.connectionMode = '';
+      entry.directIpFamily = '';
+      entry.rttMs = 0;
+      entry.address = entry._manualEndpoint.address;
+      entry.port = entry._manualEndpoint.port;
+      entry.httpsPort = entry._manualEndpoint.httpsPort;
+      entry.online = true;
+      return;
+    }
+
     if (entry._lanReachable) {
       entry.route = 'lan';
       entry.providerId = '';
@@ -227,6 +307,16 @@ function mergeRemoteDevices({
       httpsPort: Number(host.httpsPort || port - 5),
       route,
       providerId,
+      preferredRoute: host.preferredRoute || 'auto',
+      _manualEndpoint: host.manualAddress
+        ? {
+            address: host.manualAddress,
+            port: Number(host.manualPort || port),
+            httpsPort: Number(host.manualPort || port) - 5
+          }
+        : (host.manual || route === 'manual'
+            ? { address: host.address, port, httpsPort: Number(host.httpsPort || port - 5) }
+            : null),
       platform: normalizePlatform(host.platform),
       uniqueId: typeof host.uniqueId === 'string' ? host.uniqueId.trim() : '',
       paired: Boolean(host.paired),
@@ -338,11 +428,14 @@ function mergeRemoteDevices({
     }
   }
 
-  // Strip internal arbitration scratch fields before returning
+  // Finalize availableRoutes and strip internal arbitration scratch fields before returning
   for (const entry of ordered) {
+    entry.preferredRoute = entry.preferredRoute || 'auto';
+    entry.availableRoutes = buildAvailableRoutes(entry);
     delete entry._overlayCandidates;
     delete entry._lanReachable;
     delete entry._lanEndpoint;
+    delete entry._manualEndpoint;
   }
 
   // Sort: online first, paired first, recent first, SideLantern hosts first, then name

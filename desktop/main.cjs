@@ -1401,6 +1401,14 @@ function registerIpc() {
         });
       }
     },
+    setRemoteHostRoute: async value => {
+      const hostId = String(value?.hostId || '').trim();
+      const preferredRoute = String(value?.preferredRoute || 'auto').trim().toLowerCase();
+      if (!hostId) throw new Error('缺少设备 ID。');
+      await clientStore.setHostPreferredRoute(hostId, preferredRoute);
+      publish();
+      return state();
+    },
     removeRemoteHost: async id => {
       await clientStore.removeHost(String(id || ''));
       return state();

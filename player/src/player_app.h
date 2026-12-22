@@ -177,6 +177,7 @@ namespace sidelantern::player {
      * @brief Apply keyboard grab and relative mouse mode based on current capture state.
      */
     void apply_input_grab();
+    void update_cursor_visibility();
 
     /**
      * @brief Toggle fullscreen desktop mode on the SDL window.
@@ -330,6 +331,7 @@ namespace sidelantern::player {
     bool absolute_mouse_mode_ = false;  ///< `true` when configured for absolute mouse mode.
     bool mouse_captured_ = false;  ///< Current relative mouse capture toggle.
     bool window_focused_ = false;  ///< `true` while the SDL player window holds input focus.
+    bool mouse_inside_window_ = false;  ///< `true` while the pointer is inside the SDL player window.
 #if defined(__APPLE__)
     std::unique_ptr<MacosKeyCapture> macos_key_capture_;  ///< Native macOS `CGEventTap` shortcut/CapsLock capture.
     bool macos_key_capture_attempted_ = false;  ///< Ensures Accessibility warning is only triggered once per session.

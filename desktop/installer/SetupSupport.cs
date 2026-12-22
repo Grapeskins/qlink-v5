@@ -1252,6 +1252,10 @@ internal static class SetupSupport
             if (Directory.Exists(defaultLegacyDir))
                 legacyDirs.Add(Path.GetFullPath(defaultLegacyDir).TrimEnd('\\'));
         }
+        string defaultProgramFilesQLink = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "QLink");
+        if (Directory.Exists(defaultProgramFilesQLink))
+            legacyDirs.Add(Path.GetFullPath(defaultProgramFilesQLink).TrimEnd('\\'));
 
         DiscoverLegacyQLinkFromRegistry(currentInstallFull, legacyDirs, legacyUninstallers);
 

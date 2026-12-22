@@ -536,6 +536,33 @@ function renderDevicesDashboard(snapshot) {
           const actions = ui.createElement('div');
           actions.className = 'inline-controls';
           if (avail && device.paired) {
+            if (typeof api.setRemoteHostRoute === 'function' && Array.isArray(device.availableRoutes) && device.availableRoutes.length > 0) {
+              const routeSel = ui.createElement('select');
+              routeSel.className = 'route-select';
+              routeSel.title = '切换连接路线（智能选路或手动指定）';
+              const opts = [{ value: 'auto', label: '智能选路' }];
+              for (const r of device.availableRoutes) {
+                if (r.key === 'lan') opts.push({ value: 'lan', label: '局域网直连' });
+                else if (r.key === 'easytier') {
+                  const rtt = r.rttMs > 0 ? ` · ${r.rttMs}ms` : '';
+                  opts.push({ value: 'easytier', label: `EasyTier P2P${rtt}` });
+                } else if (r.key === 'manual') {
+                  opts.push({ value: 'manual', label: `手动/公网 (${r.address})` });
+                }
+              }
+              for (const o of opts) {
+                const opt = ui.createElement('option');
+                opt.value = o.value;
+                opt.textContent = o.label;
+                if ((device.preferredRoute || 'auto') === o.value) opt.selected = true;
+                routeSel.append(opt);
+              }
+              routeSel.disabled = busy;
+              routeSel.addEventListener('change', () => {
+                void run(() => api.setRemoteHostRoute({ hostId: device.id, preferredRoute: routeSel.value }));
+              });
+              actions.append(routeSel);
+            }
             actions.append(
               itemButton(t('actionConnect'), () => startQuickStream(device), { primary: true, small: true, disabled: busy }),
               itemButton(t('actionApps'), () => openLaunchDialog(device), { small: true, disabled: busy })

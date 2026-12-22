@@ -547,6 +547,7 @@ namespace sidelantern::player {
       renderer_ = nullptr;
     }
     if (window_ != nullptr) {
+      SDL_ShowCursor();
 #ifdef _WIN32
       win_drop_target_.detach();
 #endif
@@ -727,6 +728,7 @@ namespace sidelantern::player {
       rel_mouse_x_acc_ = 0.0f;
       rel_mouse_y_acc_ = 0.0f;
     }
+    update_cursor_visibility();
 #if defined(__APPLE__)
     const bool should_capture = macos_should_capture_system_keys(
       streaming_.load(std::memory_order_acquire),
@@ -761,6 +763,19 @@ namespace sidelantern::player {
     }
     fullscreen_ = !fullscreen_;
     SDL_SetWindowFullscreen(window_, fullscreen_);
+  }
+
+  void PlayerApp::update_cursor_visibility() {
+    if (window_ == nullptr) return;
+    const bool hide_local = absolute_mouse_mode_ &&
+      streaming_.load(std::memory_order_acquire) &&
+      mouse_inside_window_ &&
+      window_focused_;
+    if (hide_local) {
+      SDL_HideCursor();
+    } else if (!mouse_captured_) {
+      SDL_ShowCursor();
+    }
   }
 
   void PlayerApp::release_pressed_keys() {
@@ -961,8 +976,19 @@ namespace sidelantern::player {
         running_ = false;
         return;
 
+      case SDL_EVENT_WINDOW_MOUSE_ENTER:
+        mouse_inside_window_ = true;
+        update_cursor_visibility();
+        return;
+
+      case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+        mouse_inside_window_ = false;
+        update_cursor_visibility();
+        return;
+
       case SDL_EVENT_WINDOW_FOCUS_GAINED:
         window_focused_ = true;
+        mouse_inside_window_ = (SDL_GetWindowFlags(window_) & SDL_WINDOW_MOUSE_FOCUS) != 0;
         apply_input_grab();
         return;
 

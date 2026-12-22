@@ -27,6 +27,7 @@ contextBridge.exposeInMainWorld('sideLantern', {
   warmupRemoteDevices: () => invoke('warmupRemoteDevices'),
   refreshRemoteDevices: () => invoke('refreshRemoteDevices'),
   addRemoteHost: value => invoke('addRemoteHost', value),
+  setRemoteHostRoute: value => invoke('setRemoteHostRoute', value),
   removeRemoteHost: id => invoke('removeRemoteHost', id),
   pairRemoteHost: value => invoke('pairRemoteHost', value),
   cancelRemotePairing: () => invoke('cancelRemotePairing'),

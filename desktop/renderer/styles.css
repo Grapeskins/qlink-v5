@@ -310,6 +310,16 @@ button:focus-visible, input:focus-visible, select:focus-visible {
 .device-row > div:not(.inline-controls) { grid-area: info; min-width: 0; }
 .device-row > .route-badge { grid-area: badge; justify-self: end; }
 .device-row > .inline-controls { grid-area: actions; justify-content: flex-end; }
+.route-select {
+  min-height: 30px;
+  padding: 2px 8px;
+  border: 1px solid var(--stroke);
+  border-radius: 8px;
+  background: var(--surface-raised);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 560;
+}
 .device-row + .device-row { border-top: 1px solid var(--stroke); }
 .device-row strong, .device-row small {
   display: block;

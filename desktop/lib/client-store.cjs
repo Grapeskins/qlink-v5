@@ -23,6 +23,7 @@ const VALID_MOUSE_MODES = ['relative', 'absolute'];
 const VALID_WINDOW_MODES = ['windowed', 'fullscreen'];
 const VALID_MIC_MODES = ['auto', 'manual', 'off'];
 const VALID_ROUTES = ['lan', 'tailscale', 'remote', 'manual'];
+const VALID_PREFERRED_ROUTES = ['auto', 'lan', 'easytier', 'manual'];
 
 function isOverlayRoute(route) {
   const normalized = typeof route === 'string' ? route.trim().toLowerCase() : '';
@@ -160,6 +161,9 @@ function applyUpsertHost(state, rawHost) {
       uniqueId: effectiveUniqueId,
       platform: normalized.platform || prev.platform || dupPlatform,
       manual: Boolean(normalized.manual || prev.manual || dups.some(d => d.manual)),
+      preferredRoute: normalized.preferredRoute !== 'auto' ? normalized.preferredRoute : (prev.preferredRoute || 'auto'),
+      manualAddress: normalized.manualAddress || prev.manualAddress || '',
+      manualPort: normalized.manualPort || prev.manualPort || 0,
       lastConnectedAt: maxConnectedAt
     };
     nextHosts = [];
@@ -344,6 +348,15 @@ function normalizeHostEntry(raw) {
     ? raw.id.trim()
     : `host:${crypto.randomBytes(6).toString('hex')}`;
 
+  const rawPref = typeof raw.preferredRoute === 'string' ? raw.preferredRoute.trim().toLowerCase() : 'auto';
+  const preferredRoute = VALID_PREFERRED_ROUTES.includes(rawPref) ? rawPref : 'auto';
+  const manualAddress = typeof raw.manualAddress === 'string' && raw.manualAddress.trim()
+    ? raw.manualAddress.trim()
+    : (Boolean(raw.manual) || route === 'manual' ? address : '');
+  const manualPort = Number.isInteger(Number(raw.manualPort)) && Number(raw.manualPort) > 0
+    ? Number(raw.manualPort)
+    : (manualAddress ? port : 0);
+
   return {
     id,
     name,
@@ -352,6 +365,9 @@ function normalizeHostEntry(raw) {
     httpsPort,
     route,
     providerId,
+    preferredRoute,
+    manualAddress,
+    manualPort,
     uniqueId: typeof raw.uniqueId === 'string' ? raw.uniqueId.trim() : '',
     platform: typeof raw.platform === 'string' ? raw.platform.trim().toLowerCase() : '',
     paired: Boolean(raw.paired),
@@ -569,6 +585,25 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
         const nextHosts = state.hosts.map((h, i) => (
           i === idx || sameUniqueId(h.uniqueId, targetUid)
             ? { ...h, paired: false, serverCertPem: '' }
+            : h
+        ));
+        state = { ...state, hosts: nextHosts };
+        await persist();
+        return cloneState();
+      });
+    },
+
+    setHostPreferredRoute(id, preferredRoute) {
+      const clean = VALID_PREFERRED_ROUTES.includes(String(preferredRoute || '').toLowerCase())
+        ? String(preferredRoute).toLowerCase()
+        : 'auto';
+      return enqueue(async () => {
+        const idx = state.hosts.findIndex(h => h.id === id);
+        if (idx < 0) return cloneState();
+        const targetUid = state.hosts[idx].uniqueId;
+        const nextHosts = state.hosts.map((h, i) => (
+          i === idx || (targetUid && sameUniqueId(h.uniqueId, targetUid))
+            ? { ...h, preferredRoute: clean }
             : h
         ));
         state = { ...state, hosts: nextHosts };
