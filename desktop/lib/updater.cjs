@@ -7,12 +7,27 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
+const { installHotPatchZip } = require('./hot-patch.cjs');
+
 const DEFAULT_MANIFEST_URL = 'https://github.com/Grapeskins/qlink-v5/releases/latest/download/version-windows.json';
+const DEFAULT_PATCH_MANIFEST_URL = 'https://github.com/Grapeskins/qlink-v5/releases/download/app-patch-latest/version-app-patch.json';
 const MIRROR_PREFIXES = Object.freeze([
   'https://ghfast.top/',
   'https://gh-proxy.com/',
   ''
 ]);
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const TRUSTED_DOWNLOAD_HOSTS = new Set(['github.com', 'objects.githubusercontent.com']);
+
+function isTrustedDownloadUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    return parsed.protocol === 'https:' && TRUSTED_DOWNLOAD_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
 
 function parseSemver(version) {
   const clean = String(version || '').trim().replace(/^v/i, '').split('-')[0];
@@ -75,6 +90,7 @@ function httpDownloadToFile(urlStr, destPath, { expectedSize = 0, onProgress = (
   return new Promise((resolve, reject) => {
     const parsed = new URL(urlStr);
     const mod = parsed.protocol === 'https:' ? https : http;
+    let ws = null;
     const req = mod.request(
       {
         hostname: parsed.hostname,
@@ -97,7 +113,7 @@ function httpDownloadToFile(urlStr, destPath, { expectedSize = 0, onProgress = (
         }
         const contentLength = Number(res.headers['content-length'] || 0);
         const total = contentLength > 0 ? contentLength : expectedSize;
-        const ws = fs.createWriteStream(destPath);
+        ws = fs.createWriteStream(destPath);
         let downloaded = 0;
         let lastPct = -1;
 
@@ -117,8 +133,8 @@ function httpDownloadToFile(urlStr, destPath, { expectedSize = 0, onProgress = (
         res.pipe(ws);
       }
     );
-    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
-    req.on('error', reject);
+    req.on('timeout', () => { if (ws) ws.destroy(); req.destroy(); reject(new Error('timeout')); });
+    req.on('error', (err) => { if (ws) ws.destroy(); reject(err); });
     req.end();
   });
 }
@@ -152,13 +168,36 @@ async function isValidPeExecutable(filePath, expectedSize = 0) {
   }
 }
 
+async function isValidZipArchive(filePath, expectedSize = 0) {
+  try {
+    const st = await fsp.stat(filePath);
+    if (!st.isFile() || st.size < 22) return false;
+    if (expectedSize > 0 && st.size !== expectedSize) return false;
+    const fh = await fsp.open(filePath, 'r');
+    try {
+      const header = Buffer.alloc(4);
+      const { bytesRead } = await fh.read(header, 0, 4, 0);
+      return bytesRead === 4 && header[0] === 0x50 && header[1] === 0x4b; // 'PK'
+    } finally {
+      await fh.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
 function createDesktopUpdater({
   currentVersion = '5.0.0',
+  coreVersion = currentVersion,
   manifestUrl = DEFAULT_MANIFEST_URL,
+  patchManifestUrl = DEFAULT_PATCH_MANIFEST_URL,
   mirrorPrefixes = MIRROR_PREFIXES,
   updateDir = path.join(os.tmpdir(), 'QLink-Updates'),
+  hotPatchBaseDir = undefined,
   fetchBufferFn = httpGetBuffer,
   downloadFileFn = httpDownloadToFile,
+  installHotPatchFn = installHotPatchZip,
+  relaunchAppFn = () => {},
   launchInstallerFn = (exePath) => {
     const child = process.platform === 'win32'
       ? spawn('cmd.exe', ['/d', '/s', '/c', 'start', '""', exePath], { detached: true, stdio: 'ignore', windowsHide: true })
@@ -169,41 +208,79 @@ function createDesktopUpdater({
 } = {}) {
   let latestManifest = null;
 
-  async function checkForUpdate() {
-    const urls = buildMirrorUrls(manifestUrl, mirrorPrefixes);
-    let manifest = null;
+  async function fetchJsonViaMirrors(targetUrl) {
+    if (!targetUrl) return null;
+    const urls = buildMirrorUrls(targetUrl, mirrorPrefixes);
     for (const url of urls) {
       try {
         const res = await fetchBufferFn(url, { timeoutMs: 10000 });
         if (res.status !== 200) continue;
-        const parsed = JSON.parse(res.body.toString('utf8'));
-        const entry = parsed?.windows && typeof parsed.windows === 'object' ? parsed.windows : parsed;
-        if (entry && typeof entry.version === 'string' && typeof entry.downloadUrl === 'string' && entry.downloadUrl.trim()) {
-          manifest = {
-            version: entry.version.trim(),
-            filename: String(entry.filename || `QLink-${entry.version.trim()}-win-x64-setup.exe`),
-            sha256: String(entry.sha256 || '').trim().toLowerCase(),
-            size: Number(entry.size || 0),
-            downloadUrl: entry.downloadUrl.trim(),
-            releaseNotes: String(entry.releaseNotes || parsed.releaseNotes || ''),
-            updatedAt: String(entry.updatedAt || parsed.updatedAt || '')
-          };
-          break;
-        }
+        return JSON.parse(res.body.toString('utf8'));
       } catch {
         // Try next mirror
       }
     }
-    if (!manifest) {
+    return null;
+  }
+
+  async function checkForUpdate() {
+    const [fullParsed, patchParsed] = await Promise.all([
+      fetchJsonViaMirrors(manifestUrl),
+      patchManifestUrl ? fetchJsonViaMirrors(patchManifestUrl) : Promise.resolve(null)
+    ]);
+
+    let fullManifest = null;
+    if (fullParsed) {
+      const entry = fullParsed?.windows && typeof fullParsed.windows === 'object' ? fullParsed.windows : fullParsed;
+      if (entry && typeof entry.version === 'string' && typeof entry.downloadUrl === 'string' && entry.downloadUrl.trim()) {
+        fullManifest = {
+          updateKind: 'full-installer',
+          version: entry.version.trim(),
+          filename: String(entry.filename || `QLink-${entry.version.trim()}-win-x64-setup.exe`),
+          sha256: String(entry.sha256 || '').trim().toLowerCase(),
+          size: Number(entry.size || 0),
+          downloadUrl: entry.downloadUrl.trim(),
+          releaseNotes: String(entry.releaseNotes || fullParsed.releaseNotes || ''),
+          updatedAt: String(entry.updatedAt || fullParsed.updatedAt || '')
+        };
+      }
+    }
+
+    let patchManifest = null;
+    if (patchParsed && typeof patchParsed.appVersion === 'string' && typeof patchParsed.downloadUrl === 'string' && patchParsed.downloadUrl.trim()) {
+      const minCore = String(patchParsed.minCoreVersion || '5.0.0').trim();
+      if (compareSemver(coreVersion, minCore) >= 0) {
+        patchManifest = {
+          updateKind: 'hot-patch',
+          version: patchParsed.appVersion.trim(),
+          minCoreVersion: minCore,
+          filename: String(patchParsed.filename || `QLink-app-patch-${patchParsed.appVersion.trim()}.zip`),
+          sha256: String(patchParsed.sha256 || '').trim().toLowerCase(),
+          size: Number(patchParsed.size || 0),
+          downloadUrl: patchParsed.downloadUrl.trim(),
+          releaseNotes: String(patchParsed.releaseNotes || ''),
+          updatedAt: String(patchParsed.updatedAt || '')
+        };
+      }
+    }
+
+    let chosen = null;
+    if (patchManifest && fullManifest) {
+      chosen = compareSemver(patchManifest.version, fullManifest.version) >= 0 ? patchManifest : fullManifest;
+    } else {
+      chosen = patchManifest || fullManifest;
+    }
+
+    if (!chosen) {
       return { ok: false, hasUpdate: false, currentVersion, error: '暂时无法连接更新服务器，请检查网络后重试' };
     }
-    latestManifest = manifest;
-    const hasUpdate = compareSemver(manifest.version, currentVersion) > 0;
+    latestManifest = chosen;
+    const hasUpdate = compareSemver(chosen.version, currentVersion) > 0;
     return {
       ok: true,
       hasUpdate,
       currentVersion,
-      ...manifest
+      ...chosen
     };
   }
 
@@ -215,8 +292,17 @@ function createDesktopUpdater({
       }
     }
     const manifest = latestManifest;
+    if (!isTrustedDownloadUrl(manifest.downloadUrl)) {
+      return { ok: false, error: '更新包下载地址不在受信任的官方域名白名单中，已取消更新' };
+    }
+    if (!SHA256_HEX_RE.test(manifest.sha256 || '')) {
+      return { ok: false, error: '更新清单缺少有效的 SHA-256 校验值，已取消更新' };
+    }
     await fsp.mkdir(updateDir, { recursive: true });
-    const safeName = manifest.filename.replace(/[^0-9A-Za-z._-]/g, '_');
+    let safeName = String(manifest.filename || '').replace(/[^0-9A-Za-z._-]/g, '_');
+    if (!safeName || safeName === '.' || safeName === '..') {
+      safeName = manifest.updateKind === 'hot-patch' ? 'QLink-app-patch.zip' : 'QLink-setup.exe';
+    }
     const targetPath = path.join(updateDir, safeName);
     const tmpPath = `${targetPath}.part`;
 
@@ -238,7 +324,10 @@ function createDesktopUpdater({
             });
           }
         });
-        if (await isValidPeExecutable(tmpPath, manifest.size)) {
+        const validFile = manifest.updateKind === 'hot-patch'
+          ? await isValidZipArchive(tmpPath, manifest.size)
+          : await isValidPeExecutable(tmpPath, manifest.size);
+        if (validFile) {
           downloaded = true;
           break;
         }
@@ -264,6 +353,32 @@ function createDesktopUpdater({
     await fsp.rm(targetPath, { force: true }).catch(() => {});
     await fsp.rename(tmpPath, targetPath);
 
+    if (manifest.updateKind === 'hot-patch') {
+      onProgress({ percent: 100, message: '校验通过，正在应用快速热更新并重启...' });
+      try {
+        await installHotPatchFn({
+          zipPath: targetPath,
+          version: manifest.version,
+          minCoreVersion: manifest.minCoreVersion,
+          ...(hotPatchBaseDir ? { baseDir: hotPatchBaseDir } : {})
+        });
+      } catch (err) {
+        return {
+          ok: false,
+          error: `应用热更新失败：${err?.message || err}`
+        };
+      }
+      setTimeout(() => {
+        try { relaunchAppFn(); } catch {}
+      }, 300);
+      return {
+        ok: true,
+        updateKind: 'hot-patch',
+        version: manifest.version,
+        message: '热更新完成，正在重启 QLink...'
+      };
+    }
+
     try {
       await launchInstallerFn(targetPath);
     } catch (err) {
@@ -275,6 +390,7 @@ function createDesktopUpdater({
     }
     return {
       ok: true,
+      updateKind: 'full-installer',
       installerPath: targetPath,
       version: manifest.version,
       message: '校验通过，正在启动安装程序...'
@@ -290,11 +406,13 @@ function createDesktopUpdater({
 
 module.exports = {
   DEFAULT_MANIFEST_URL,
+  DEFAULT_PATCH_MANIFEST_URL,
   MIRROR_PREFIXES,
   buildMirrorUrls,
   compareSemver,
   createDesktopUpdater,
   isValidPeExecutable,
+  isValidZipArchive,
   parseSemver,
   sha256File
 };

@@ -151,7 +151,7 @@ try {
             }
         }
     }
-    foreach ($name in @('main.cjs', 'preload.cjs', 'pairing-popup-preload.cjs', 'package.json', 'lib', 'assets')) {
+    foreach ($name in @('bootstrap.cjs', 'main.cjs', 'preload.cjs', 'pairing-popup-preload.cjs', 'package.json', 'lib', 'assets')) {
         Copy-BundleItem (Get-Item -LiteralPath (Join-Path $desktop $name)) $app
     }
     $renderer = Join-Path $app 'renderer'

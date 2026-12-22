@@ -38,7 +38,14 @@ const { createClientStore, parseResolution, resolveStreamBitrateKbps } = require
 const { createLanDiscovery } = require('./lib/lan-discovery.cjs');
 const { createPlayerController, resolveLaunchNetworkPlan } = require('./lib/player-controller.cjs');
 const { createClipboardSyncController, createClipboardSyncLifecycle } = require('./lib/clipboard-sync.cjs');
-const { uploadDroppedPaths } = require('./lib/file-transfer-client.cjs');
+const {
+  downloadRemoteFile,
+  fetchFileCapabilities,
+  listRemoteDirectory,
+  sanitizeUploadName,
+  uploadDroppedPaths
+} = require('./lib/file-transfer-client.cjs');
+const { confirmHotPatchBoot } = require('./lib/hot-patch.cjs');
 const { createPowerStore } = require('./lib/power-store.cjs');
 const powerCard = require('./lib/power-card.cjs');
 const wol = require('./lib/wol.cjs');
@@ -166,8 +173,15 @@ const clipboardSync = createClipboardSyncController({
 });
 
 const powerStore = createPowerStore({ dataDir, safeStorage });
+const activeAppVersion = process.env.QLINK_ACTIVE_APP_VERSION || app.getVersion();
+const coreAppVersion = process.env.QLINK_CORE_VERSION || app.getVersion();
 const desktopUpdater = createDesktopUpdater({
-  currentVersion: app.getVersion(),
+  currentVersion: activeAppVersion,
+  coreVersion: coreAppVersion,
+  relaunchAppFn: () => {
+    app.relaunch();
+    void requestQuit({ source: 'hot-patch', force: true });
+  },
   launchInstallerFn: async (exePath) => {
     const openError = await shell.openPath(exePath);
     if (openError) throw new Error(openError);
@@ -610,7 +624,7 @@ function state() {
     hostPort,
     defaultHostPort: DEFAULT_HOST_PORT,
     managementPort: hostPort + 1,
-    version: app.getVersion()
+    version: activeAppVersion
   };
 }
 
@@ -998,6 +1012,234 @@ function formatRemoteActionError(error, {device = null, endpoint = null, hostNam
     language: preferences.language,
     translate
   });
+}
+
+let activeFileManagerAbort = null;
+const remoteEndpointRefCounts = new Map();
+const WIN_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+function sanitizeLocalDownloadName(rawName) {
+  let clean = sanitizeUploadName(path.basename(String(rawName || 'download.bin')));
+  if (WIN_RESERVED_NAME_RE.test(clean)) {
+    clean = `_${clean}`;
+  }
+  return clean;
+}
+
+function sendFileManagerProgress(payload) {
+  if (window && !window.isDestroyed()) {
+    window.webContents.send('side-lantern:file-manager-progress', payload);
+  }
+}
+
+async function listLocalDrives() {
+  if (!isWin) {
+    return [{ name: '/', path: '/', kind: 'directory', size: 0, modifiedMs: 0 }];
+  }
+  const letters = [];
+  for (let code = 67; code <= 90; code += 1) {
+    letters.push(String.fromCharCode(code));
+  }
+  const checks = await Promise.allSettled(
+    letters.map(async (letter) => {
+      const rootPath = `${letter}:\\`;
+      await fs.access(rootPath);
+      return { name: `${letter}:`, path: rootPath, kind: 'directory', size: 0, modifiedMs: 0 };
+    })
+  );
+  return checks.filter(r => r.status === 'fulfilled').map(r => r.value);
+}
+
+async function listLocalDirectory(rawDirPath) {
+  const home = os.homedir();
+  const quickPaths = [
+    { label: '桌面', path: path.join(home, 'Desktop') },
+    { label: '下载', path: path.join(home, 'Downloads') },
+    { label: '文档', path: path.join(home, 'Documents') },
+    { label: '所有磁盘', path: '' }
+  ].filter(item => !item.path || existsSync(item.path));
+
+  const trimmed = typeof rawDirPath === 'string' ? rawDirPath.trim() : '';
+  if (!trimmed) {
+    const drives = await listLocalDrives();
+    return { currentDir: '', parentDir: '', quickPaths, entries: drives };
+  }
+
+  const resolved = path.resolve(trimmed);
+  const dirents = await fs.readdir(resolved, { withFileTypes: true });
+  const entries = [];
+  for (const d of dirents) {
+    if (d.name.startsWith('$') || d.name === 'System Volume Information') continue;
+    const full = path.join(resolved, d.name);
+    let size = 0;
+    let modifiedMs = 0;
+    try {
+      const st = await fs.stat(full);
+      size = st.isFile() ? st.size : 0;
+      modifiedMs = st.mtimeMs || 0;
+    } catch {
+      continue;
+    }
+    entries.push({
+      name: d.name,
+      path: full,
+      kind: st.isDirectory() ? 'directory' : 'file',
+      size,
+      modifiedMs
+    });
+  }
+  entries.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+    return a.name.localeCompare(b.name, 'zh-CN');
+  });
+  const parent = path.dirname(resolved);
+  const parentDir = parent === resolved ? '' : parent;
+  return { currentDir: resolved, parentDir, quickPaths, entries };
+}
+
+async function withRemoteFileEndpoint(hostId, fn) {
+  const device = findRemoteDevice(hostId);
+  const identity = await ensureClientIdentity();
+  let endpoint = null;
+  let trackedProvider = '';
+  try {
+    endpoint = await resolveEndpointForDevice(device);
+    if (endpoint?.isOverlay && endpoint.providerId) {
+      trackedProvider = endpoint.providerId;
+      remoteEndpointRefCounts.set(trackedProvider, (remoteEndpointRefCounts.get(trackedProvider) || 0) + 1);
+    }
+    let activeEndpoint = endpoint;
+    if (!endpoint.isOverlay && !endpoint.httpsPort) {
+      const info = await gamestream.fetchServerInfo(endpoint, identity, { timeoutMs: 6000 });
+      if (info.httpsPort) activeEndpoint = { ...endpoint, httpsPort: info.httpsPort };
+    }
+    return await fn(activeEndpoint, identity, device);
+  } finally {
+    if (trackedProvider) {
+      const remaining = Math.max(0, (remoteEndpointRefCounts.get(trackedProvider) || 1) - 1);
+      if (remaining === 0) {
+        remoteEndpointRefCounts.delete(trackedProvider);
+        if (!isPlayerActive()) {
+          await networkRouter.clearTarget(trackedProvider).catch(() => {});
+        }
+      } else {
+        remoteEndpointRefCounts.set(trackedProvider, remaining);
+      }
+    }
+  }
+}
+
+async function handleFileManagerListRemote({ hostId, root = '', remotePath = '' } = {}) {
+  return withRemoteFileEndpoint(hostId, async (endpoint, identity) => {
+    const cap = await fetchFileCapabilities(endpoint, identity);
+    if (cap.httpStatus !== 200 || !cap.data?.enabled) {
+      throw new Error('远端主机未开启文件传输服务，请确认对方已更新到 QLink v5。');
+    }
+    const roots = Array.isArray(cap.data.roots) ? cap.data.roots : [];
+    const activeRoot = root && roots.some(r => r.id === root) ? root : (roots[0]?.id || '');
+    if (!activeRoot) {
+      return { roots, currentRoot: '', currentPath: '', uploadEnabled: Boolean(cap.data.upload), entries: [] };
+    }
+    const listing = await listRemoteDirectory(endpoint, identity, {
+      root: activeRoot,
+      remotePath: String(remotePath || '')
+    });
+    const sorted = [...listing.entries].sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+      return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN');
+    });
+    return {
+      roots,
+      currentRoot: activeRoot,
+      currentPath: String(remotePath || ''),
+      uploadEnabled: Boolean(cap.data.upload),
+      entries: sorted,
+      truncated: listing.truncated
+    };
+  });
+}
+
+async function handleFileManagerUpload({ hostId, localPaths = [] } = {}) {
+  if (!Array.isArray(localPaths) || localPaths.length === 0) {
+    return { ok: false, error: '请先在左侧选择要上传的文件或文件夹' };
+  }
+  if (activeFileManagerAbort) activeFileManagerAbort.abort();
+  const controller = new AbortController();
+  activeFileManagerAbort = controller;
+  try {
+    return await withRemoteFileEndpoint(hostId, async (endpoint, identity) => {
+      return uploadDroppedPaths(endpoint, identity, localPaths, {
+        signal: controller.signal,
+        onProgress: (prog) => {
+          sendFileManagerProgress({ direction: 'upload', ...prog });
+        }
+      });
+    });
+  } finally {
+    if (activeFileManagerAbort === controller) activeFileManagerAbort = null;
+  }
+}
+
+async function handleFileManagerDownload({ hostId, root, remoteItems = [], localDir = '' } = {}) {
+  if (!root || !Array.isArray(remoteItems) || remoteItems.length === 0) {
+    return { ok: false, error: '请先在右侧选择要下载的文件' };
+  }
+  let destDir = path.join(os.homedir(), 'Downloads');
+  if (localDir) {
+    try {
+      const st = await fs.stat(localDir);
+      if (st.isDirectory()) destDir = path.resolve(localDir);
+    } catch {}
+  }
+  if (activeFileManagerAbort) activeFileManagerAbort.abort();
+  const controller = new AbortController();
+  activeFileManagerAbort = controller;
+  try {
+    return await withRemoteFileEndpoint(hostId, async (endpoint, identity) => {
+      const sharedAgent = gamestream.createPinnedHttpsAgent({
+        identity,
+        serverCertPem: endpoint.serverCertPem,
+        maxSockets: 2
+      });
+      try {
+        const downloaded = [];
+        for (let i = 0; i < remoteItems.length; i += 1) {
+          const item = remoteItems[i];
+          const safeName = sanitizeLocalDownloadName(item.name || item.remotePath || 'download.bin');
+          const localDestPath = path.resolve(destDir, safeName);
+          const rel = path.relative(path.resolve(destDir), localDestPath);
+          if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+            throw new Error(`非法下载文件名：${safeName}`);
+          }
+          await downloadRemoteFile(endpoint, identity, {
+            root,
+            remotePath: item.remotePath,
+            localDestPath,
+            agent: sharedAgent,
+            signal: controller.signal,
+            onProgress: (prog) => {
+              sendFileManagerProgress({
+                direction: 'download',
+                fileIndex: i + 1,
+                totalFiles: remoteItems.length,
+                fileName: safeName,
+                percent: prog.percent,
+                sentBytes: prog.receivedBytes,
+                totalBytes: prog.totalBytes,
+                bytesPerSec: prog.bytesPerSec
+              });
+            }
+          });
+          downloaded.push({ name: safeName, localPath: localDestPath });
+        }
+        return { ok: true, downloaded, destDir };
+      } finally {
+        sharedAgent.destroy();
+      }
+    });
+  } finally {
+    if (activeFileManagerAbort === controller) activeFileManagerAbort = null;
+  }
 }
 
 function registerIpc() {
@@ -1577,6 +1819,17 @@ function registerIpc() {
       });
     },
     powerCheckWolReadiness: async () => wol.checkLocalWolReadiness(),
+    fileManagerListLocal: async value => listLocalDirectory(value?.dirPath),
+    fileManagerListRemote: async value => handleFileManagerListRemote(value),
+    fileManagerUpload: async value => handleFileManagerUpload(value),
+    fileManagerDownload: async value => handleFileManagerDownload(value),
+    fileManagerCancel: async () => {
+      if (activeFileManagerAbort) {
+        activeFileManagerAbort.abort();
+        activeFileManagerAbort = null;
+      }
+      return { ok: true };
+    },
     updaterCheck: async () => desktopUpdater.checkForUpdate(),
     updaterDownloadAndInstall: async () => desktopUpdater.downloadAndInstall({
       onProgress: (progress) => {
@@ -2190,7 +2443,9 @@ if (!app.requestSingleInstanceLock()) {
       },
       onLog: msg => logDesktop(msg)
     }).catch(err => logDesktop(`legacy v4 migration error: ${err?.message || err}`));
-    return boot();
+    return boot().then(() => {
+      confirmHotPatchBoot(activeAppVersion);
+    });
   }).catch(async error => {
     console.error(error.stack);
     if (error.cause) console.error(error.cause.message);

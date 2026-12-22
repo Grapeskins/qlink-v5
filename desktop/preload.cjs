@@ -58,6 +58,16 @@ contextBridge.exposeInMainWorld('sideLantern', {
   powerCheckWolReadiness: () => invoke('powerCheckWolReadiness'),
   updaterCheck: () => invoke('updaterCheck'),
   updaterDownloadAndInstall: () => invoke('updaterDownloadAndInstall'),
+  fileManagerListLocal: input => invoke('fileManagerListLocal', input),
+  fileManagerListRemote: input => invoke('fileManagerListRemote', input),
+  fileManagerUpload: input => invoke('fileManagerUpload', input),
+  fileManagerDownload: input => invoke('fileManagerDownload', input),
+  fileManagerCancel: () => invoke('fileManagerCancel'),
+  onFileManagerProgress(callback) {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('side-lantern:file-manager-progress', listener);
+    return () => ipcRenderer.removeListener('side-lantern:file-manager-progress', listener);
+  },
   onUpdaterProgress(callback) {
     const listener = (_event, progress) => callback(progress);
     ipcRenderer.on('side-lantern:updater-progress', listener);

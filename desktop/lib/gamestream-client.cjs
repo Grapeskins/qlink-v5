@@ -92,6 +92,34 @@ function rawCertToPem(raw) {
   return `-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----`;
 }
 
+function createPinnedHttpsAgent({ identity, serverCertPem = '', maxSockets = 2 } = {}) {
+  let expectedCert = null;
+  if (serverCertPem) {
+    expectedCert = new crypto.X509Certificate(serverCertPem);
+  }
+  return new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 15000,
+    maxSockets,
+    cert: identity?.certPem,
+    key: identity?.keyPem,
+    ...(expectedCert
+      ? {
+          ca: serverCertPem,
+          rejectUnauthorized: true,
+          checkServerIdentity(_host, peer) {
+            if (!peer?.raw || !peer.raw.equals(expectedCert.raw)) {
+              const error = new Error('Remote host TLS certificate does not match paired identity.');
+              error.code = 'SIDELANTERN_CERT_MISMATCH';
+              return error;
+            }
+            return undefined;
+          }
+        }
+      : { rejectUnauthorized: false })
+  });
+}
+
 function requestGameStream({
   protocol,
   host,
@@ -105,12 +133,18 @@ function requestGameStream({
   hostHeader = '',
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxResponseBytes = MAX_RESPONSE_BYTES,
+  agent = undefined,
+  binary = false,
   signal
 }) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('GameStream request aborted.'));
+      return;
+    }
     const isHttps = protocol === 'https';
     const transport = isHttps ? https : http;
-    const headers = { Connection: 'close', ...(extraHeaders || {}) };
+    const headers = { Connection: agent ? 'keep-alive' : 'close', ...(extraHeaders || {}) };
     if (hostHeader) headers.Host = hostHeader;
     const payload = body === undefined || body === null
       ? undefined
@@ -154,9 +188,9 @@ function requestGameStream({
                   }
                 }
               : { rejectUnauthorized: false }),
-            agent: false
+            agent: agent || false
           }
-        : { agent: false })
+        : { agent: agent || false })
     };
 
     const req = transport.request(options, (res) => {
@@ -171,10 +205,11 @@ function requestGameStream({
         chunks.push(chunk);
       });
       res.on('end', () => {
+        const buf = Buffer.concat(chunks);
         resolve({
           httpStatus: res.statusCode || 0,
           headers: res.headers || {},
-          body: Buffer.concat(chunks).toString('utf8')
+          body: binary ? buf : buf.toString('utf8')
         });
       });
     });
@@ -871,6 +906,7 @@ module.exports = {
   aes128EcbDecrypt,
   aes128EcbEncrypt,
   cancelApp,
+  createPinnedHttpsAgent,
   fetchAppList,
   fetchClipboard,
   fetchServerInfo,

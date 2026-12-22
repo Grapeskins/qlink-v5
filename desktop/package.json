@@ -1,9 +1,9 @@
 {
   "name": "qlink-desktop",
   "productName": "QLink",
-  "version": "5.0.3",
+  "version": "5.0.4",
   "private": true,
-  "main": "main.cjs",
+  "main": "bootstrap.cjs",
   "scripts": {
     "start": "electron .",
     "test": "node --test --test-isolation=none test/*.test.cjs renderer/app.test.cjs"

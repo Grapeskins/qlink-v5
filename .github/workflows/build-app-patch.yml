@@ -1,0 +1,84 @@
+---
+name: Build QLink Fast App Hot-Patch
+permissions: {}
+
+on:
+  workflow_dispatch:
+    inputs:
+      min_core_version:
+        description: 'Minimum installed core version required for this hot-patch (e.g. 5.0.4)'
+        required: false
+        default: '5.0.4'
+  push:
+    tags:
+      - 'app-v*'
+
+jobs:
+  build_app_patch:
+    name: Fast Desktop App Hot-Patch (~1 min)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+
+      - name: Run Desktop Unit & Branding Tests
+        working-directory: desktop
+        run: npm test
+
+      - name: Package Hot-Patch ZIP & Manifest
+        shell: bash
+        env:
+          MIN_CORE_INPUT: ${{ github.event.inputs.min_core_version }}
+        run: |
+          set -euo pipefail
+          APP_VER=$(node -p "require('./desktop/package.json').version")
+          TAG_NAME="${GITHUB_REF_NAME:-app-v${APP_VER}}"
+          MIN_CORE="${MIN_CORE_INPUT:-${APP_VER%.*}.0}"
+          OUT_DIR="$RUNNER_TEMP/hot-patch-out"
+          STAGE_DIR="$RUNNER_TEMP/hot-patch-stage"
+          mkdir -p "$OUT_DIR" "$STAGE_DIR"
+
+          cp desktop/main.cjs desktop/preload.cjs desktop/pairing-popup-preload.cjs desktop/package.json "$STAGE_DIR/"
+          cp -r desktop/lib desktop/renderer desktop/assets "$STAGE_DIR/"
+
+          ZIP_NAME="QLink-app-patch-${APP_VER}.zip"
+          (cd "$STAGE_DIR" && zip -qr "$OUT_DIR/$ZIP_NAME" .)
+
+          SHA256=$(sha256sum "$OUT_DIR/$ZIP_NAME" | awk '{print $1}')
+          SIZE=$(stat -c%s "$OUT_DIR/$ZIP_NAME")
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/app-patch-latest/${ZIP_NAME}"
+
+          cat > "$OUT_DIR/version-app-patch.json" <<EOF
+          {
+            "appVersion": "${APP_VER}",
+            "minCoreVersion": "${MIN_CORE}",
+            "filename": "${ZIP_NAME}",
+            "sha256": "${SHA256}",
+            "size": ${SIZE},
+            "downloadUrl": "${DOWNLOAD_URL}",
+            "releaseNotes": "QLink ${APP_VER} 快速热更新包",
+            "updatedAt": "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          }
+          EOF
+
+          cat "$OUT_DIR/version-app-patch.json"
+          echo "APP_VER=$APP_VER" >> "$GITHUB_ENV"
+          echo "OUT_DIR=$OUT_DIR" >> "$GITHUB_ENV"
+
+      - name: Publish Rolling Hot-Patch Release
+        if: startsWith(github.ref, 'refs/tags/app-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: app-patch-latest
+          name: QLink Fast App Hot-Patch (${{ env.APP_VER }})
+          make_latest: false
+          files: |
+            ${{ env.OUT_DIR }}/QLink-app-patch-*.zip
+            ${{ env.OUT_DIR }}/version-app-patch.json

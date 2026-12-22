@@ -540,6 +540,11 @@ function renderDevicesDashboard(snapshot) {
               itemButton(t('actionConnect'), () => startQuickStream(device), { primary: true, small: true, disabled: busy }),
               itemButton(t('actionApps'), () => openLaunchDialog(device), { small: true, disabled: busy })
             );
+            if (typeof api.fileManagerListRemote === 'function') {
+              actions.append(
+                itemButton(t('actionFiles'), () => openFileManagerDialog(device), { small: true, disabled: busy })
+              );
+            }
             if (typeof api.powerSaveConfig === 'function') {
               actions.append(
                 itemButton(t('actionPowerConfig'), () => openPowerWakeDialog(device), { small: true, disabled: busy })
@@ -3081,6 +3086,336 @@ byId('reveal-app-finder')?.addEventListener('click', () => {
 
 byId('restart-engine-permissions')?.addEventListener('click', restartPermissionEngine);
 
+// --- Dual-Pane File Manager ---
+const fileManagerDialog = byId('file-manager-dialog');
+const fmState = {
+  device: null,
+  localDir: '',
+  localParent: '',
+  localEntries: [],
+  localSelected: new Set(),
+  remoteRoots: [],
+  remoteRoot: '',
+  remotePath: '',
+  remoteEntries: [],
+  remoteSelected: new Set(),
+  transferring: false
+};
+
+function formatBytesShort(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function setFmFeedback(message, isError = false) {
+  const el = byId('fm-feedback');
+  if (!el) return;
+  el.textContent = message || '';
+  el.hidden = !message;
+  el.classList.toggle('error-text', Boolean(isError));
+}
+
+function updateFmSelectionButtons() {
+  const localSelEl = byId('fm-local-selected');
+  const remoteSelEl = byId('fm-remote-selected');
+  const uploadBtn = byId('fm-upload-btn');
+  const downloadBtn = byId('fm-download-btn');
+  if (localSelEl) localSelEl.textContent = fmState.localSelected.size > 0 ? `已选 ${fmState.localSelected.size} 项` : '双击进入文件夹';
+  if (remoteSelEl) remoteSelEl.textContent = fmState.remoteSelected.size > 0 ? `已选 ${fmState.remoteSelected.size} 项` : '双击进入文件夹';
+  if (uploadBtn) uploadBtn.disabled = fmState.transferring || fmState.localSelected.size === 0;
+  if (downloadBtn) downloadBtn.disabled = fmState.transferring || fmState.remoteSelected.size === 0;
+}
+
+function renderFmLocalList(quickPaths = []) {
+  const quickEl = byId('fm-local-quick');
+  if (quickEl && quickPaths.length > 0) {
+    quickEl.replaceChildren();
+    for (const q of quickPaths) {
+      const btn = ui.createElement('button');
+      btn.type = 'button';
+      btn.className = 'button small';
+      btn.textContent = q.label;
+      btn.addEventListener('click', () => { void loadFmLocal(q.path); });
+      quickEl.append(btn);
+    }
+  }
+  const pathEl = byId('fm-local-path');
+  if (pathEl) pathEl.textContent = fmState.localDir || '此电脑（所有磁盘）';
+  const upBtn = byId('fm-local-up');
+  if (upBtn) upBtn.disabled = !fmState.localDir;
+
+  const list = byId('fm-local-list');
+  if (!list) return;
+  list.replaceChildren();
+  if (fmState.localEntries.length === 0) {
+    const empty = ui.createElement('li');
+    empty.className = 'muted small-text';
+    empty.style.padding = '12px';
+    empty.textContent = '空文件夹';
+    list.append(empty);
+  } else {
+    for (const entry of fmState.localEntries) {
+      const li = ui.createElement('li');
+      li.className = 'fm-item';
+      const cb = ui.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = fmState.localSelected.has(entry.path);
+      cb.addEventListener('click', (e) => e.stopPropagation());
+      cb.addEventListener('change', () => {
+        if (cb.checked) fmState.localSelected.add(entry.path);
+        else fmState.localSelected.delete(entry.path);
+        updateFmSelectionButtons();
+      });
+      const icon = ui.createElement('span');
+      icon.textContent = entry.kind === 'directory' ? '📁' : '📄';
+      const name = ui.createElement('span');
+      name.className = 'fm-item-name';
+      name.textContent = entry.name;
+      name.title = entry.name;
+      const size = ui.createElement('span');
+      size.className = 'fm-item-size';
+      size.textContent = entry.kind === 'directory' ? '' : formatBytesShort(entry.size);
+      li.addEventListener('dblclick', () => {
+        if (entry.kind === 'directory') void loadFmLocal(entry.path);
+      });
+      li.addEventListener('click', () => {
+        cb.checked = !cb.checked;
+        cb.dispatchEvent(new Event('change'));
+      });
+      li.append(cb, icon, name, size);
+      list.append(li);
+    }
+  }
+  updateFmSelectionButtons();
+}
+
+function renderFmRemoteList() {
+  const rootSel = byId('fm-remote-root');
+  if (rootSel) {
+    rootSel.replaceChildren();
+    for (const r of fmState.remoteRoots) {
+      const opt = ui.createElement('option');
+      opt.value = r.id;
+      opt.textContent = r.label || r.id;
+      if (r.id === fmState.remoteRoot) opt.selected = true;
+      rootSel.append(opt);
+    }
+  }
+  const pathEl = byId('fm-remote-path');
+  if (pathEl) {
+    const rootLabel = fmState.remoteRoots.find(r => r.id === fmState.remoteRoot)?.label || fmState.remoteRoot || '';
+    pathEl.textContent = fmState.remotePath ? `${rootLabel}/${fmState.remotePath}` : (rootLabel || '未选择磁盘');
+  }
+  const upBtn = byId('fm-remote-up');
+  if (upBtn) upBtn.disabled = !fmState.remotePath;
+
+  const list = byId('fm-remote-list');
+  if (!list) return;
+  list.replaceChildren();
+  if (fmState.remoteEntries.length === 0) {
+    const empty = ui.createElement('li');
+    empty.className = 'muted small-text';
+    empty.style.padding = '12px';
+    empty.textContent = '空文件夹';
+    list.append(empty);
+  } else {
+    for (const entry of fmState.remoteEntries) {
+      const relPath = fmState.remotePath ? `${fmState.remotePath}/${entry.name}` : entry.name;
+      const li = ui.createElement('li');
+      li.className = 'fm-item';
+      const cb = ui.createElement('input');
+      cb.type = 'checkbox';
+      cb.disabled = entry.kind === 'directory';
+      cb.checked = fmState.remoteSelected.has(relPath);
+      cb.addEventListener('click', (e) => e.stopPropagation());
+      cb.addEventListener('change', () => {
+        if (cb.checked) fmState.remoteSelected.add(relPath);
+        else fmState.remoteSelected.delete(relPath);
+        updateFmSelectionButtons();
+      });
+      const icon = ui.createElement('span');
+      icon.textContent = entry.kind === 'directory' ? '📁' : '📄';
+      const name = ui.createElement('span');
+      name.className = 'fm-item-name';
+      name.textContent = entry.name;
+      name.title = entry.name;
+      const size = ui.createElement('span');
+      size.className = 'fm-item-size';
+      size.textContent = entry.kind === 'directory' ? '' : formatBytesShort(entry.size);
+      li.addEventListener('dblclick', () => {
+        if (entry.kind === 'directory') void loadFmRemote(fmState.remoteRoot, relPath);
+      });
+      li.addEventListener('click', () => {
+        if (entry.kind === 'directory') return;
+        cb.checked = !cb.checked;
+        cb.dispatchEvent(new Event('change'));
+      });
+      li.append(cb, icon, name, size);
+      list.append(li);
+    }
+  }
+  updateFmSelectionButtons();
+}
+
+async function loadFmLocal(dirPath) {
+  if (!api?.fileManagerListLocal) return;
+  try {
+    const res = await api.fileManagerListLocal({ dirPath });
+    fmState.localDir = res.currentDir || '';
+    fmState.localParent = res.parentDir || '';
+    fmState.localEntries = Array.isArray(res.entries) ? res.entries : [];
+    fmState.localSelected.clear();
+    renderFmLocalList(res.quickPaths || []);
+  } catch (err) {
+    setFmFeedback(`读取本机目录失败：${errorText(err)}`, true);
+  }
+}
+
+async function loadFmRemote(root = fmState.remoteRoot, remotePath = fmState.remotePath) {
+  if (!api?.fileManagerListRemote || !fmState.device) return;
+  try {
+    const res = await api.fileManagerListRemote({
+      hostId: fmState.device.id,
+      root,
+      remotePath
+    });
+    fmState.remoteRoots = Array.isArray(res.roots) ? res.roots : [];
+    fmState.remoteRoot = res.currentRoot || '';
+    fmState.remotePath = res.currentPath || '';
+    fmState.remoteEntries = Array.isArray(res.entries) ? res.entries : [];
+    fmState.remoteSelected.clear();
+    renderFmRemoteList();
+  } catch (err) {
+    setFmFeedback(`读取远端目录失败：${errorText(err)}`, true);
+  }
+}
+
+async function openFileManagerDialog(device) {
+  if (!fileManagerDialog || !device) return;
+  fmState.device = device;
+  fmState.remoteRoot = '';
+  fmState.remotePath = '';
+  setFmFeedback('', false);
+  const sub = byId('fm-subtitle');
+  if (sub) sub.textContent = `远端主机：${device.name} (${device.address})`;
+  const rTitle = byId('fm-remote-title');
+  if (rTitle) rTitle.textContent = `${device.name}`;
+  const bar = byId('fm-transfer-bar');
+  if (bar) bar.hidden = true;
+  fileManagerDialog.showModal();
+  await Promise.all([
+    loadFmLocal(fmState.localDir || ''),
+    loadFmRemote('', '')
+  ]);
+}
+
+byId('fm-local-up')?.addEventListener('click', () => {
+  void loadFmLocal(fmState.localParent || '');
+});
+byId('fm-local-refresh')?.addEventListener('click', () => {
+  void loadFmLocal(fmState.localDir);
+});
+byId('fm-remote-root')?.addEventListener('change', (e) => {
+  void loadFmRemote(e.target.value, '');
+});
+byId('fm-remote-up')?.addEventListener('click', () => {
+  const parts = String(fmState.remotePath || '').split('/').filter(Boolean);
+  parts.pop();
+  void loadFmRemote(fmState.remoteRoot, parts.join('/'));
+});
+byId('fm-remote-refresh')?.addEventListener('click', () => {
+  void loadFmRemote(fmState.remoteRoot, fmState.remotePath);
+});
+byId('fm-cancel-btn')?.addEventListener('click', () => {
+  void api?.fileManagerCancel?.();
+});
+
+byId('fm-upload-btn')?.addEventListener('click', async () => {
+  if (!fmState.device || fmState.transferring || fmState.localSelected.size === 0) return;
+  fmState.transferring = true;
+  setFmFeedback('', false);
+  const bar = byId('fm-transfer-bar');
+  if (bar) bar.hidden = false;
+  updateFmSelectionButtons();
+  try {
+    const res = await api.fileManagerUpload({
+      hostId: fmState.device.id,
+      localPaths: [...fmState.localSelected]
+    });
+    if (res?.ok) {
+      setFmFeedback(`已上传 ${res.uploaded?.length || 0} 个文件到远端接收目录`, false);
+      await loadFmRemote(fmState.remoteRoot, fmState.remotePath);
+    } else {
+      setFmFeedback(res?.error || '上传失败', true);
+    }
+  } catch (err) {
+    setFmFeedback(`上传失败：${errorText(err)}`, true);
+  } finally {
+    fmState.transferring = false;
+    if (bar) bar.hidden = true;
+    updateFmSelectionButtons();
+  }
+});
+
+byId('fm-download-btn')?.addEventListener('click', async () => {
+  if (!fmState.device || fmState.transferring || fmState.remoteSelected.size === 0) return;
+  fmState.transferring = true;
+  setFmFeedback('', false);
+  const bar = byId('fm-transfer-bar');
+  if (bar) bar.hidden = false;
+  updateFmSelectionButtons();
+  try {
+    const remoteItems = [...fmState.remoteSelected].map(rel => ({
+      remotePath: rel,
+      name: rel.split('/').pop() || 'file.bin'
+    }));
+    const res = await api.fileManagerDownload({
+      hostId: fmState.device.id,
+      root: fmState.remoteRoot,
+      remoteItems,
+      localDir: fmState.localDir
+    });
+    if (res?.ok) {
+      setFmFeedback(`已下载 ${res.downloaded?.length || 0} 个文件到 ${res.destDir}`, false);
+      if (fmState.localDir) await loadFmLocal(fmState.localDir);
+    } else {
+      setFmFeedback(res?.error || '下载失败', true);
+    }
+  } catch (err) {
+    setFmFeedback(`下载失败：${errorText(err)}`, true);
+  } finally {
+    fmState.transferring = false;
+    if (bar) bar.hidden = true;
+    updateFmSelectionButtons();
+  }
+});
+
+fileManagerDialog?.addEventListener('close', () => {
+  if (fmState.transferring) {
+    void api?.fileManagerCancel?.();
+  }
+});
+
+const unsubscribeFileManagerProgress = api?.onFileManagerProgress
+  ? api.onFileManagerProgress((prog) => {
+      if (!fmState.transferring) return;
+      const bar = byId('fm-transfer-bar');
+      const txt = byId('fm-transfer-text');
+      const pr = byId('fm-progress');
+      if (bar) bar.hidden = false;
+      const speed = prog?.bytesPerSec ? ` · ${formatBytesShort(prog.bytesPerSec)}/s` : '';
+      const verb = prog?.direction === 'download' ? '下载中' : '上传中';
+      if (txt) {
+        txt.textContent = `${verb} (${prog.fileIndex || 1}/${prog.totalFiles || 1}) ${prog.fileName || ''} · ${prog.percent || 0}%${speed}`;
+      }
+      if (pr) pr.value = Math.max(0, Math.min(100, Number(prog?.percent || 0)));
+    })
+  : null;
+
 if (api) {
   const unsubscribe = api.onState(receiveState);
   const unsubscribePrompt = api.onOpenPairingPrompt?.(({ pairingId, forceFocus } = {}) => {
@@ -3096,6 +3431,7 @@ if (api) {
     if (pairingCountdownTimer && typeof clearInterval === 'function') clearInterval(pairingCountdownTimer);
     unsubscribe();
     unsubscribePrompt?.();
+    unsubscribeFileManagerProgress?.();
   }, { once: true });
   void run(() => api.getState()).then((ok) => {
     if (ok && currentPage === 'devices') {

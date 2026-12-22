@@ -922,6 +922,58 @@
     </div>
   </dialog>
 
+  <dialog id="file-manager-dialog" class="file-manager-dialog" aria-labelledby="fm-heading">
+    <header class="dialog-heading">
+      <div>
+        <h2 id="fm-heading" data-i18n="fileManagerTitle">双栏文件快传</h2>
+        <p class="muted small-text" id="fm-subtitle"></p>
+      </div>
+      <button type="button" class="text-button" data-close data-i18n="close">关闭</button>
+    </header>
+    <div class="fm-grid">
+      <section class="fm-pane" aria-label="本机文件夹">
+        <div class="fm-pane-head">
+          <strong data-i18n="fileManagerLocal">本机电脑</strong>
+          <div class="fm-quick" id="fm-local-quick"></div>
+        </div>
+        <div class="fm-path-bar">
+          <button type="button" class="button small" id="fm-local-up" data-i18n="fileManagerUp">上级</button>
+          <code class="fm-path" id="fm-local-path"></code>
+          <button type="button" class="button small" id="fm-local-refresh" data-i18n="refreshDevices">刷新</button>
+        </div>
+        <ul class="fm-list" id="fm-local-list"></ul>
+        <div class="fm-pane-foot">
+          <span class="muted small-text" id="fm-local-selected"></span>
+          <button type="button" class="button small primary" id="fm-upload-btn" disabled data-i18n="fileManagerUpload">上传到远端 →</button>
+        </div>
+      </section>
+      <section class="fm-pane" aria-label="远端文件夹">
+        <div class="fm-pane-head">
+          <strong id="fm-remote-title" data-i18n="fileManagerRemote">远端电脑</strong>
+          <select id="fm-remote-root" class="fm-root-select" aria-label="远端磁盘"></select>
+        </div>
+        <div class="fm-path-bar">
+          <button type="button" class="button small" id="fm-remote-up" data-i18n="fileManagerUp">上级</button>
+          <code class="fm-path" id="fm-remote-path"></code>
+          <button type="button" class="button small" id="fm-remote-refresh" data-i18n="refreshDevices">刷新</button>
+        </div>
+        <ul class="fm-list" id="fm-remote-list"></ul>
+        <div class="fm-pane-foot">
+          <span class="muted small-text" id="fm-remote-selected"></span>
+          <button type="button" class="button small primary" id="fm-download-btn" disabled data-i18n="fileManagerDownload">← 下载到本机</button>
+        </div>
+      </section>
+    </div>
+    <div class="fm-transfer-bar" id="fm-transfer-bar" hidden>
+      <div class="fm-transfer-info">
+        <span id="fm-transfer-text"></span>
+        <button type="button" class="button small destructive" id="fm-cancel-btn" data-i18n="cancel">取消</button>
+      </div>
+      <progress id="fm-progress" value="0" max="100"></progress>
+    </div>
+    <p class="inline-message" id="fm-feedback" role="status" hidden></p>
+  </dialog>
+
   <dialog id="confirm-dialog" aria-labelledby="confirm-heading">
     <h2 id="confirm-heading"></h2>
     <p class="dialog-detail" id="confirm-detail"></p>
