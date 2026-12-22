@@ -120,6 +120,7 @@ function createPlayerController({
   spawn = defaultSpawn,
   getLanguage = () => 'zh-CN',
   onChange = () => {},
+  onDropFiles = () => {},
   onLog = () => {}
 } = {}) {
   const isAvailable = () => typeof binaryPath === 'string' && binaryPath.length > 0 && existsSync(binaryPath);
@@ -216,6 +217,20 @@ function createPlayerController({
         phase: 'error',
         error: userError
       });
+      return;
+    }
+    if (event.type === 'drop_files') {
+      const paths = Array.isArray(event.paths)
+        ? event.paths.filter(p => typeof p === 'string' && p.trim().length > 0)
+        : [];
+      if (paths.length > 0) {
+        emitLog(`[drop] received ${paths.length} dropped path(s)`);
+        try {
+          onDropFiles(paths);
+        } catch (err) {
+          emitLog(`[drop] handler error: ${err?.message || err}`);
+        }
+      }
       return;
     }
     if (event.type === 'stats') {
@@ -441,7 +456,7 @@ function createPlayerController({
         showStatsOverlay,
         mouseMode: options.mouseMode === 'absolute' ? 'absolute' : 'relative',
         fullscreen: Boolean(options.fullscreen),
-        title: options.title || options.hostName || 'SideLantern',
+        title: options.title || options.hostName || 'QLink',
         ...(options.hostHeader ? { hostHeader: options.hostHeader } : {}),
         ...(options.clientCertPem ? { clientCertPem: options.clientCertPem } : {}),
         ...(options.clientKeyPem ? { clientKeyPem: options.clientKeyPem } : {}),
@@ -477,6 +492,16 @@ function createPlayerController({
       }
       return { ...state };
     }),
+
+    setTransferToast: ({ visible = false, text = '', percent = -1 } = {}) => {
+      if (!child) return false;
+      return sendCommand({
+        type: 'set_transfer_toast',
+        visible: Boolean(visible),
+        text: String(text || ''),
+        percent: Number.isFinite(Number(percent)) ? Math.round(Number(percent)) : -1
+      });
+    },
 
     stop: () => schedule(() => stopChild()),
     teardown: () => schedule(() => stopChild())

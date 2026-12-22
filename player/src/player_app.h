@@ -9,6 +9,7 @@
 #include "ipc.h"
 #include "macos_key_capture_logic.h"
 #include "mic_forwarder.h"
+#include "stats_overlay.h"
 #include "video_decoder.h"
 
 #if defined(__APPLE__)
@@ -303,6 +304,9 @@ namespace sidelantern::player {
     MicForwarder mic_forwarder_;  ///< mTLS WSS microphone forwarding client.
     SDL_FRect mic_hud_rect_ {};  ///< Last rendered mic pill rect in renderer output coordinates.
     std::atomic<bool> mic_hud_dirty_ {false};  ///< True when mic HUD state changed and needs redraw.
+    std::vector<std::string> pending_drop_paths_;  ///< Files/folders collected between DROP_BEGIN and DROP_COMPLETE.
+    TransferToast transfer_toast_ {};  ///< Current drag-and-drop transfer progress toast.
+    bool transfer_toast_dirty_ = false;  ///< True when transfer toast changed and needs redraw.
 
     SDL_Window *window_ = nullptr;  ///< Main SDL3 presentation window.
     SDL_Renderer *renderer_ = nullptr;  ///< Accelerated/vsync SDL3 renderer.

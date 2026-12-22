@@ -1099,6 +1099,145 @@ internal static class SetupSupport
         }
     }
 
+    private static void CleanupLegacyQLinkV4()
+    {
+        Console.WriteLine("Checking for legacy QLink v4 / Apollo / Moonlight installations...");
+
+        // 1. Preserve legacy QLink v4 config.json for first-run v5.0 migration before running any uninstaller.
+        TryCleanup(() =>
+        {
+            string sessionUserProfile = ResolveActiveUserProfile();
+            if (!String.IsNullOrWhiteSpace(sessionUserProfile))
+            {
+                string legacyCfg = Path.Combine(sessionUserProfile, "AppData", "Roaming", "QLink", "config.json");
+                if (File.Exists(legacyCfg))
+                {
+                    string backupDir = Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "QLink");
+                    Directory.CreateDirectory(backupDir);
+                    File.Copy(legacyCfg, Path.Combine(backupDir, "legacy-v4-config.json"), true);
+                    Console.WriteLine("Preserved legacy QLink v4 config.json for automatic migration.");
+                }
+            }
+        });
+
+        // 2. Stop legacy processes outside our current $INSTDIR.
+        foreach (string procName in new[] { "QLink", "apollo", "Moonlight", "easytier-core" })
+        {
+            TryCleanup(() =>
+            {
+                foreach (var proc in Process.GetProcessesByName(procName))
+                {
+                    using (proc)
+                    {
+                        try
+                        {
+                            string exe = proc.MainModule != null ? proc.MainModule.FileName : "";
+                            if (!String.IsNullOrEmpty(exe) &&
+                                exe.StartsWith(InstallPath, StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            proc.Kill();
+                            proc.WaitForExit(3000);
+                        }
+                        catch {}
+                    }
+                }
+            });
+        }
+
+        // 3. Remove legacy scheduled tasks & Apollo service if present.
+        foreach (string taskName in new[] { "QLink-EasyTier-AutoStart", "QLink-AutoStart", "QLink-EasyTier", "QLinkBoot" })
+        {
+            TryCleanup(() => RunCommandIgnoreExit("schtasks.exe", "/Delete /TN \"" + taskName + "\" /F"));
+        }
+        TryCleanup(() =>
+        {
+            using (var key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\ApolloService"))
+            {
+                if (key != null)
+                {
+                    RunCommandIgnoreExit("sc.exe", "stop ApolloService");
+                    RunCommandIgnoreExit("sc.exe", "delete ApolloService");
+                }
+            }
+        });
+
+        // 4. Silently uninstall legacy QLink v4, Apollo, and Moonlight.
+        string userProfile = ResolveActiveUserProfile();
+        if (!String.IsNullOrWhiteSpace(userProfile))
+        {
+            string legacyQLinkDir = Path.Combine(userProfile, "AppData", "Local", "Programs", "QLink");
+            string legacyQLinkUninst = Path.Combine(legacyQLinkDir, "Uninstall QLink.exe");
+            if (File.Exists(legacyQLinkUninst))
+                TryCleanup(() => RunCommandIgnoreExit(legacyQLinkUninst, "/S"));
+            if (Directory.Exists(legacyQLinkDir))
+                TryCleanup(() => Directory.Delete(legacyQLinkDir, true));
+        }
+
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        foreach (string uninst in new[]
+        {
+            Path.Combine(programFiles, "Apollo", "Uninstall.exe"),
+            Path.Combine(programFiles, "Moonlight Game Streaming", "Uninstall.exe")
+        })
+        {
+            if (File.Exists(uninst))
+                TryCleanup(() => RunCommandIgnoreExit(uninst, "/S"));
+        }
+
+        // 5. Remove leftover legacy shortcuts (Apollo, Moonlight, SideLantern, duplicate user Desktop QLink.lnk).
+        var shortcutPaths = new System.Collections.Generic.List<string>
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "Apollo.lnk"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "Moonlight.lnk"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "SideLantern.lnk")
+        };
+        if (!String.IsNullOrWhiteSpace(userProfile))
+        {
+            shortcutPaths.Add(Path.Combine(userProfile, "Desktop", "Apollo.lnk"));
+            shortcutPaths.Add(Path.Combine(userProfile, "Desktop", "Moonlight.lnk"));
+            shortcutPaths.Add(Path.Combine(userProfile, "Desktop", "SideLantern.lnk"));
+            shortcutPaths.Add(Path.Combine(userProfile, "Desktop", "QLink.lnk"));
+        }
+        foreach (string lnk in shortcutPaths)
+        {
+            if (File.Exists(lnk))
+                TryCleanup(() => File.Delete(lnk));
+        }
+    }
+
+    private static string ResolveActiveUserProfile()
+    {
+        try
+        {
+            int session = Process.GetCurrentProcess().SessionId;
+            string name = SessionValue(session, 5);
+            if (!String.IsNullOrWhiteSpace(name))
+            {
+                string candidate = Path.Combine(
+                    Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\", "Users", name);
+                if (Directory.Exists(candidate))
+                    return candidate;
+            }
+        }
+        catch {}
+        return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+    }
+
+    private static void RunCommandIgnoreExit(string fileName, string arguments)
+    {
+        var psi = new ProcessStartInfo(fileName, arguments)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden
+        };
+        using (var proc = Process.Start(psi))
+        {
+            if (proc != null) proc.WaitForExit(15000);
+        }
+    }
+
     private static int Main(string[] args)
     {
         try
@@ -1112,6 +1251,7 @@ internal static class SetupSupport
             {
                 case "install": Install(); return 0;
                 case "uninstall": Uninstall(); return 0;
+                case "cleanup-legacy": CleanupLegacyQLinkV4(); return 0;
                 case "launch-app": LaunchApp(); return 0;
                 case "easytier-boot": RunEasyTierBoot(); return 0;
                 case "vigem-status": return ViGemBusStatus();

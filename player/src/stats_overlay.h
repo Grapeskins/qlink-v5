@@ -80,4 +80,23 @@ namespace sidelantern::player {
    */
   SDL_FRect render_mic_hud_pill(SDL_Renderer *renderer, int output_w, int output_h, const MicStatusSnapshot &status);
 
+  /**
+   * @brief On-screen drag-and-drop file transfer progress toast rendered in the bottom-right corner.
+   */
+  struct TransferToast {
+    bool visible = false;  ///< Whether the toast should be drawn.
+    std::string text;  ///< Concise ASCII status label (e.g. "SENDING 1/2 (45%)").
+    int percent = -1;  ///< Progress percentage `[0, 100]`, or `-1` when indeterminate.
+  };
+
+  /**
+   * @brief Render the semi-transparent drag-and-drop transfer progress toast.
+   *
+   * @param renderer Active SDL3 renderer.
+   * @param output_w Current renderer output width in pixels.
+   * @param output_h Current renderer output height in pixels.
+   * @param toast Current transfer toast snapshot.
+   */
+  void render_transfer_toast(SDL_Renderer *renderer, int output_w, int output_h, const TransferToast &toast);
+
 }  // namespace sidelantern::player

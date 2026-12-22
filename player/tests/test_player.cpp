@@ -1982,6 +1982,32 @@ namespace {
 #endif
   }
 
+  void test_drop_files_and_transfer_toast() {
+    IpcCommand cmd;
+    std::string code;
+    std::string msg;
+    std::string toast_line = R"({"type":"set_transfer_toast","visible":true,"text":"SENDING 1/2 (42%)","percent":42})";
+    CHECK(parse_ipc_command(toast_line, cmd, code, msg));
+    CHECK(cmd.type == IpcCommandType::SetTransferToast);
+    CHECK(cmd.transfer_toast_visible == true);
+    CHECK(cmd.transfer_toast_text == "SENDING 1/2 (42%)");
+    CHECK(cmd.transfer_toast_percent == 42);
+
+    std::string hide_line = R"({"type":"set_transfer_toast","visible":false})";
+    CHECK(parse_ipc_command(hide_line, cmd, code, msg));
+    CHECK(cmd.type == IpcCommandType::SetTransferToast);
+    CHECK(cmd.transfer_toast_visible == false);
+    CHECK(cmd.transfer_toast_percent == -1);
+
+    const std::string drop_json = serialize_drop_files_event({"C:\\Users\\demo\\a.txt", "D:\\docs\\b.pdf"});
+    const auto parsed = nlohmann::json::parse(drop_json);
+    CHECK(parsed["type"] == "drop_files");
+    CHECK(parsed["paths"].is_array());
+    CHECK(parsed["paths"].size() == 2);
+    CHECK(parsed["paths"][0] == "C:\\Users\\demo\\a.txt");
+    CHECK(parsed["paths"][1] == "D:\\docs\\b.pdf");
+  }
+
 }  // namespace
 
 /**
@@ -2001,6 +2027,7 @@ int main() {
   test_stats_overlay();
   test_macos_key_capture_logic();
   test_mic_forwarding_and_ducking();
+  test_drop_files_and_transfer_toast();
 
   if (g_failures == 0) {
     std::cout << "All sidelantern-player unit tests passed.\n";

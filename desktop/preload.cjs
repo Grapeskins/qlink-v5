@@ -49,6 +49,20 @@ contextBridge.exposeInMainWorld('sideLantern', {
   getLogs: options => invoke('getLogs', options),
   exportLogs: () => invoke('exportLogs'),
   pickCoverImage: current => invoke('pickCoverImage', current),
+  powerGetConfigs: () => invoke('powerGetConfigs'),
+  powerSaveConfig: input => invoke('powerSaveConfig', input),
+  powerDiscoverBemfa: input => invoke('powerDiscoverBemfa', input),
+  powerVerifyBemfa: input => invoke('powerVerifyBemfa', input),
+  powerCheckOnline: input => invoke('powerCheckOnline', input),
+  powerExecuteAction: input => invoke('powerExecuteAction', input),
+  powerCheckWolReadiness: () => invoke('powerCheckWolReadiness'),
+  updaterCheck: () => invoke('updaterCheck'),
+  updaterDownloadAndInstall: () => invoke('updaterDownloadAndInstall'),
+  onUpdaterProgress(callback) {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('side-lantern:updater-progress', listener);
+    return () => ipcRenderer.removeListener('side-lantern:updater-progress', listener);
+  },
   onState(callback) {
     const listener = (_event, state) => callback(state);
     ipcRenderer.on('side-lantern:state', listener);

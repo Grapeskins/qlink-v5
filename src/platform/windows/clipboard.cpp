@@ -6,6 +6,9 @@
 // standard includes
 #include <algorithm>
 #include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <thread>
 
@@ -14,6 +17,8 @@
   #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
 
 // local includes
 #include "clipboard.h"
@@ -240,6 +245,287 @@ namespace platf::windows::clipboard {
 
         if (mem) {
           GlobalFree(mem);
+        }
+        if (!set_ok) {
+          return {false, 0};
+        }
+        return {true, static_cast<uint64_t>(GetClipboardSequenceNumber())};
+      }
+
+      clipboard_sync::rich_read_result_t read_rich(std::size_t max_image_bytes, std::size_t max_files_bytes) override {
+        if (!open_clipboard_with_retry()) {
+          return {clipboard_sync::read_result_t::status_e::unavailable};
+        }
+        auto close_guard = util::fail_guard([]() {
+          CloseClipboard();
+        });
+
+        if (has_concealed_marker()) {
+          return {clipboard_sync::read_result_t::status_e::concealed};
+        }
+
+        // 1. Check copied files (CF_HDROP) first so file copy takes priority over shell thumbnail icons.
+        if (IsClipboardFormatAvailable(CF_HDROP) != 0) {
+          HANDLE handle = GetClipboardData(CF_HDROP);
+          if (handle) {
+            auto hdrop = static_cast<HDROP>(handle);
+            const UINT count = DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+            if (count > 0 && count <= 32) {
+              clipboard_sync::rich_read_result_t res;
+              res.status = clipboard_sync::read_result_t::status_e::ok;
+              res.kind = clipboard_sync::rich_read_result_t::kind_e::files;
+              std::size_t total_bytes = 0;
+              bool oversized = false;
+              for (UINT i = 0; i < count; ++i) {
+                const UINT len = DragQueryFileW(hdrop, i, nullptr, 0);
+                if (len == 0) {
+                  continue;
+                }
+                std::wstring wide_path(len + 1, L'\0');
+                if (DragQueryFileW(hdrop, i, wide_path.data(), len + 1) == 0) {
+                  continue;
+                }
+                wide_path.resize(len);
+                std::error_code ec;
+                const std::filesystem::path fs_path(wide_path);
+                if (!std::filesystem::is_regular_file(fs_path, ec) || ec) {
+                  continue;
+                }
+                const auto fsize = std::filesystem::file_size(fs_path, ec);
+                if (ec || fsize > max_files_bytes || total_bytes + fsize > max_files_bytes) {
+                  oversized = true;
+                  break;
+                }
+                std::ifstream ifs(fs_path, std::ios::binary);
+                if (!ifs) {
+                  continue;
+                }
+                std::string bytes(static_cast<std::size_t>(fsize), '\0');
+                if (fsize > 0 && !ifs.read(bytes.data(), static_cast<std::streamsize>(fsize))) {
+                  continue;
+                }
+                const auto u8name = fs_path.filename().u8string();
+                std::string name(reinterpret_cast<const char *>(u8name.data()), u8name.size());
+                total_bytes += bytes.size();
+                res.files.push_back({std::move(name), std::move(bytes)});
+              }
+              if (oversized) {
+                return {clipboard_sync::read_result_t::status_e::too_large};
+              }
+              if (!res.files.empty()) {
+                return res;
+              }
+            }
+          }
+        }
+
+        // 2. Check registered "PNG" clipboard format (Chrome, WeChat, Snipping Tool, Office, Electron).
+        const UINT png_fmt = RegisterClipboardFormatW(L"PNG");
+        if (png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0) {
+          HANDLE handle = GetClipboardData(png_fmt);
+          if (handle) {
+            const SIZE_T sz = GlobalSize(handle);
+            if (sz > max_image_bytes) {
+              return {clipboard_sync::read_result_t::status_e::too_large};
+            }
+            if (sz > 8) {
+              const void *ptr = GlobalLock(handle);
+              if (ptr) {
+                auto unlock_guard = util::fail_guard([handle]() {
+                  GlobalUnlock(handle);
+                });
+                clipboard_sync::rich_read_result_t res;
+                res.status = clipboard_sync::read_result_t::status_e::ok;
+                res.kind = clipboard_sync::rich_read_result_t::kind_e::image;
+                res.mime = "image/png";
+                res.image_bytes.assign(static_cast<const char *>(ptr), sz);
+                return res;
+              }
+            }
+          }
+        }
+
+        // 3. Fallback to CF_DIB wrapped as a standard BMP file so clients can decode natively.
+        if (IsClipboardFormatAvailable(CF_DIB) != 0) {
+          HANDLE handle = GetClipboardData(CF_DIB);
+          if (handle) {
+            const SIZE_T dib_sz = GlobalSize(handle);
+            if (dib_sz > max_image_bytes || dib_sz + sizeof(BITMAPFILEHEADER) > max_image_bytes) {
+              return {clipboard_sync::read_result_t::status_e::too_large};
+            }
+            if (dib_sz >= sizeof(BITMAPINFOHEADER)) {
+              const auto *ptr = static_cast<const char *>(GlobalLock(handle));
+              if (ptr) {
+                auto unlock_guard = util::fail_guard([handle]() {
+                  GlobalUnlock(handle);
+                });
+                BITMAPINFOHEADER bih {};
+                std::memcpy(&bih, ptr, sizeof(BITMAPINFOHEADER));
+                DWORD color_table_bytes = 0;
+                if (bih.biBitCount <= 8) {
+                  const DWORD colors = bih.biClrUsed != 0 ? bih.biClrUsed : (1u << bih.biBitCount);
+                  color_table_bytes = colors * sizeof(RGBQUAD);
+                } else if (bih.biCompression == BI_BITFIELDS && bih.biSize == sizeof(BITMAPINFOHEADER)) {
+                  // Only plain BITMAPINFOHEADER (40 bytes) has 3 extra DWORD bitfield masks after the header;
+                  // BITMAPV4HEADER / BITMAPV5HEADER already embed the masks inside biSize.
+                  color_table_bytes = 3 * sizeof(DWORD);
+                }
+                BITMAPFILEHEADER bfh {};
+                bfh.bfType = 0x4D42;  // 'BM'
+                bfh.bfSize = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + dib_sz);
+                bfh.bfOffBits = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + bih.biSize + color_table_bytes);
+
+                clipboard_sync::rich_read_result_t res;
+                res.status = clipboard_sync::read_result_t::status_e::ok;
+                res.kind = clipboard_sync::rich_read_result_t::kind_e::image;
+                res.mime = "image/bmp";
+                res.image_bytes.resize(sizeof(BITMAPFILEHEADER) + dib_sz);
+                std::memcpy(res.image_bytes.data(), &bfh, sizeof(BITMAPFILEHEADER));
+                std::memcpy(res.image_bytes.data() + sizeof(BITMAPFILEHEADER), ptr, dib_sz);
+                return res;
+              }
+            }
+          }
+        }
+
+        return {clipboard_sync::read_result_t::status_e::empty};
+      }
+
+      clipboard_sync::write_result_t write_image(std::string_view png_bytes, std::string_view dib_bytes) override {
+        if (png_bytes.empty() && dib_bytes.empty()) {
+          return {false, 0};
+        }
+        auto alloc_global = [](std::string_view bytes) -> HGLOBAL {
+          HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+          if (!h) {
+            return nullptr;
+          }
+          void *dst = GlobalLock(h);
+          if (!dst) {
+            GlobalFree(h);
+            return nullptr;
+          }
+          std::memcpy(dst, bytes.data(), bytes.size());
+          GlobalUnlock(h);
+          return h;
+        };
+
+        HGLOBAL png_mem = !png_bytes.empty() ? alloc_global(png_bytes) : nullptr;
+        HGLOBAL dib_mem = !dib_bytes.empty() ? alloc_global(dib_bytes) : nullptr;
+        if ((!png_bytes.empty() && !png_mem) || (!dib_bytes.empty() && !dib_mem)) {
+          if (png_mem) GlobalFree(png_mem);
+          if (dib_mem) GlobalFree(dib_mem);
+          return {false, 0};
+        }
+
+        if (!open_clipboard_with_retry()) {
+          if (png_mem) GlobalFree(png_mem);
+          if (dib_mem) GlobalFree(dib_mem);
+          return {false, 0};
+        }
+
+        bool any_ok = false;
+        if (EmptyClipboard() != 0) {
+          if (png_mem) {
+            const UINT png_fmt = RegisterClipboardFormatW(L"PNG");
+            if (png_fmt != 0 && SetClipboardData(png_fmt, png_mem) != nullptr) {
+              any_ok = true;
+              png_mem = nullptr;
+            }
+          }
+          if (dib_mem) {
+            if (SetClipboardData(CF_DIB, dib_mem) != nullptr) {
+              any_ok = true;
+              dib_mem = nullptr;
+            }
+          }
+        }
+        CloseClipboard();
+
+        if (png_mem) GlobalFree(png_mem);
+        if (dib_mem) GlobalFree(dib_mem);
+        if (!any_ok) {
+          return {false, 0};
+        }
+        return {true, static_cast<uint64_t>(GetClipboardSequenceNumber())};
+      }
+
+      clipboard_sync::write_result_t write_files(const std::vector<clipboard_sync::clipboard_file_t> &files, uint64_t revision) override {
+        if (files.empty()) {
+          return {false, 0};
+        }
+        std::error_code ec;
+        const auto stage_dir = std::filesystem::temp_directory_path(ec) / L"QLink-Clipboard" / std::to_wstring(revision);
+        if (ec) {
+          return {false, 0};
+        }
+        std::filesystem::create_directories(stage_dir, ec);
+        if (ec) {
+          return {false, 0};
+        }
+
+        std::vector<std::wstring> written_paths;
+        written_paths.reserve(files.size());
+        for (const auto &f : files) {
+          const auto wide_name = std::filesystem::path(
+            std::u8string(reinterpret_cast<const char8_t *>(f.name.data()), f.name.size())
+          );
+          const auto target = stage_dir / wide_name;
+          std::ofstream ofs(target, std::ios::binary | std::ios::trunc);
+          if (!ofs) {
+            continue;
+          }
+          if (!f.bytes.empty()) {
+            ofs.write(f.bytes.data(), static_cast<std::streamsize>(f.bytes.size()));
+          }
+          ofs.close();
+          if (ofs) {
+            written_paths.push_back(target.wstring());
+          }
+        }
+        if (written_paths.empty()) {
+          return {false, 0};
+        }
+
+        std::size_t chars_needed = 1;  // final double-NUL
+        for (const auto &p : written_paths) {
+          chars_needed += p.size() + 1;
+        }
+        const SIZE_T total_bytes = sizeof(DROPFILES) + chars_needed * sizeof(wchar_t);
+        HGLOBAL hdrop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
+        if (!hdrop) {
+          return {false, 0};
+        }
+        auto *df = static_cast<DROPFILES *>(GlobalLock(hdrop));
+        if (!df) {
+          GlobalFree(hdrop);
+          return {false, 0};
+        }
+        df->pFiles = sizeof(DROPFILES);
+        df->fWide = TRUE;
+        auto *cursor = reinterpret_cast<wchar_t *>(reinterpret_cast<char *>(df) + sizeof(DROPFILES));
+        for (const auto &p : written_paths) {
+          std::memcpy(cursor, p.data(), p.size() * sizeof(wchar_t));
+          cursor += p.size();
+          *cursor++ = L'\0';
+        }
+        *cursor = L'\0';
+        GlobalUnlock(hdrop);
+
+        if (!open_clipboard_with_retry()) {
+          GlobalFree(hdrop);
+          return {false, 0};
+        }
+        bool set_ok = false;
+        if (EmptyClipboard() != 0) {
+          if (SetClipboardData(CF_HDROP, hdrop) != nullptr) {
+            set_ok = true;
+            hdrop = nullptr;
+          }
+        }
+        CloseClipboard();
+        if (hdrop) {
+          GlobalFree(hdrop);
         }
         if (!set_ok) {
           return {false, 0};

@@ -493,4 +493,82 @@ namespace sidelantern::player {
     return pill;
   }
 
+  void render_transfer_toast(SDL_Renderer *renderer, int output_w, int output_h, const TransferToast &toast) {
+    if (renderer == nullptr || output_w <= 0 || output_h <= 0 || !toast.visible || toast.text.empty()) {
+      return;
+    }
+
+    const int scale = (output_h >= 1440) ? 3 : 2;
+    const int margin = 14 * scale;
+    const int pad_x = 10 * scale;
+    const int pad_y = 7 * scale;
+    const bool has_bar = toast.percent >= 0 && toast.percent <= 100;
+    const int bar_h = has_bar ? (4 * scale) : 0;
+    const int bar_gap = has_bar ? (5 * scale) : 0;
+
+    std::string label = toast.text;
+    if (label.size() > 48) {
+      label.resize(45);
+      label += "...";
+    }
+
+    const int text_w = static_cast<int>(label.size()) * GLYPH_ADV * scale;
+    const int min_bar_w = has_bar ? (120 * scale) : 0;
+    const int content_w = std::max(text_w, min_bar_w);
+    const int panel_w = std::min(content_w + pad_x * 2, std::max(0, output_w - margin * 2));
+    const int panel_h = GLYPH_H * scale + bar_gap + bar_h + pad_y * 2;
+    if (panel_w <= 0 || panel_h <= 0) {
+      return;
+    }
+
+    const int panel_x = std::max(margin, output_w - margin - panel_w);
+    const int panel_y = std::max(margin, output_h - margin - panel_h);
+    const SDL_FRect panel {
+      static_cast<float>(panel_x),
+      static_cast<float>(panel_y),
+      static_cast<float>(panel_w),
+      static_cast<float>(panel_h),
+    };
+
+    SDL_BlendMode prev_blend = SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawBlendMode(renderer, &prev_blend);
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+
+    SDL_SetRenderDrawColor(renderer, 12, 24, 34, 218);
+    SDL_RenderFillRect(renderer, &panel);
+    SDL_SetRenderDrawColor(renderer, 56, 189, 248, 190);
+    SDL_RenderRect(renderer, &panel);
+
+    SDL_SetRenderDrawColor(renderer, 224, 246, 255, 248);
+    draw_text(renderer, panel_x + pad_x, panel_y + pad_y, scale, label);
+
+    if (has_bar) {
+      const int bar_x = panel_x + pad_x;
+      const int bar_y = panel_y + pad_y + GLYPH_H * scale + bar_gap;
+      const int bar_w = std::max(0, panel_w - pad_x * 2);
+      const SDL_FRect track {
+        static_cast<float>(bar_x),
+        static_cast<float>(bar_y),
+        static_cast<float>(bar_w),
+        static_cast<float>(bar_h),
+      };
+      SDL_SetRenderDrawColor(renderer, 255, 255, 255, 48);
+      SDL_RenderFillRect(renderer, &track);
+
+      const int fill_w = (bar_w * std::clamp(toast.percent, 0, 100)) / 100;
+      if (fill_w > 0) {
+        const SDL_FRect fill {
+          static_cast<float>(bar_x),
+          static_cast<float>(bar_y),
+          static_cast<float>(fill_w),
+          static_cast<float>(bar_h),
+        };
+        SDL_SetRenderDrawColor(renderer, 56, 189, 248, 245);
+        SDL_RenderFillRect(renderer, &fill);
+      }
+    }
+
+    SDL_SetRenderDrawBlendMode(renderer, prev_blend);
+  }
+
 }  // namespace sidelantern::player

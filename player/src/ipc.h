@@ -10,6 +10,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace sidelantern::player {
 
@@ -38,7 +39,7 @@ namespace sidelantern::player {
     bool show_stats_overlay = false;  ///< Whether to display the on-screen performance HUD overlay.
     std::string mouse_mode = "relative";  ///< Mouse capture mode (`"relative"` or `"absolute"`).
     bool fullscreen = false;  ///< Whether to open the SDL window in fullscreen desktop mode.
-    std::string title = "SideLantern";  ///< SDL window title.
+    std::string title = "QLink";  ///< SDL window title.
     std::string host_header;  ///< Optional HTTP Host header for overlay proxy routing.
     std::string client_cert_pem;  ///< Paired client TLS certificate PEM for `/sidelantern/v1/mic`.
     std::string client_key_pem;  ///< Paired client TLS private key PEM (scrubbed on destruction).
@@ -60,6 +61,7 @@ namespace sidelantern::player {
     SetStatsOverlay,  ///< Dynamically toggle the on-screen performance overlay HUD.
     SetMicMode,  ///< Dynamically update client microphone forwarding mode (`"auto"`, `"manual"`, `"off"`).
     ToggleMicMute,  ///< Dynamically toggle mute or manual microphone capture.
+    SetTransferToast,  ///< Dynamically display or hide the on-screen file transfer progress toast.
     Stop,  ///< Gracefully stop streaming and exit.
   };
 
@@ -72,6 +74,9 @@ namespace sidelantern::player {
     bool capture_keys_enabled = false;  ///< Capture flag when `type == IpcCommandType::SetCaptureKeys`.
     bool stats_overlay_enabled = false;  ///< Overlay flag when `type == IpcCommandType::SetStatsOverlay`.
     std::string mic_mode = "auto";  ///< Mode string when `type == IpcCommandType::SetMicMode`.
+    bool transfer_toast_visible = false;  ///< Visibility flag when `type == IpcCommandType::SetTransferToast`.
+    std::string transfer_toast_text;  ///< ASCII status label when `type == IpcCommandType::SetTransferToast`.
+    int transfer_toast_percent = -1;  ///< Optional progress percentage `[0, 100]`, or `-1` when indeterminate.
   };
 
   /**
@@ -156,6 +161,14 @@ namespace sidelantern::player {
   std::string serialize_stats_event(const PlayerStats &stats);
 
   /**
+   * @brief Serialize a `drop_files` event carrying local file/folder paths dropped onto the SDL window.
+   *
+   * @param paths Non-empty list of UTF-8 local filesystem paths.
+   * @return Compact JSON string without trailing newline.
+   */
+  std::string serialize_drop_files_event(const std::vector<std::string> &paths);
+
+  /**
    * @brief Thread-safe, line-flushed NDJSON event emitter.
    */
   class IpcEmitter {
@@ -189,6 +202,13 @@ namespace sidelantern::player {
      * @param stats Periodic streaming statistics snapshot.
      */
     void emit_stats(const PlayerStats &stats);
+
+    /**
+     * @brief Emit a `drop_files` NDJSON event line when files/folders are dropped onto the window.
+     *
+     * @param paths Local filesystem paths collected from SDL drop events.
+     */
+    void emit_drop_files(const std::vector<std::string> &paths);
 
   private:
     /**

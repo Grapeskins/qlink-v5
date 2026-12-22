@@ -168,6 +168,10 @@ Section "SideLantern host" HostComponent
     Goto installFailed
   ${EndIf}
 
+  ; Best-effort clean migration: preserve legacy v4 config.json & silently remove old QLink v4/Apollo/Moonlight.
+  nsExec::ExecToLog '"$INSTDIR\resources\SetupSupport.exe" cleanup-legacy'
+  Pop $0
+
   CreateDirectory "$SMPROGRAMS\QLink"
   CreateShortCut "$SMPROGRAMS\QLink\QLink.lnk" "$INSTDIR\SideLantern.exe"
   CreateShortCut "$DESKTOP\QLink.lnk" "$INSTDIR\SideLantern.exe"

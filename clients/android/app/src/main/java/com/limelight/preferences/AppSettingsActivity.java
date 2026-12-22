@@ -22,6 +22,7 @@ import android.widget.Toast;
 
 import com.limelight.BuildConfig;
 import com.limelight.LimeLog;
+import com.limelight.QLinkApkUpdater;
 import com.limelight.R;
 import com.limelight.ui.SideLanternTheme;
 import com.limelight.ui.TvFocusHelper;
@@ -59,6 +60,7 @@ public class AppSettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         SideLanternTheme.applySystemBarAppearance(this);
+        QLinkApkUpdater.getInstance(this).resumePendingInstallIfPermitted(this);
         View decor = getWindow().getDecorView();
         if (decor != null) {
             decor.requestApplyInsets();
@@ -203,6 +205,14 @@ public class AppSettingsActivity extends Activity {
                 primary,
                 secondary,
                 v -> copyBuildInfo()));
+        aboutCard.addView(createCardDivider(dividerColor));
+        aboutCard.addView(createInfoRow(
+                "检查更新",
+                "在线一键升级",
+                false,
+                primary,
+                accent,
+                v -> QLinkApkUpdater.getInstance(AppSettingsActivity.this).checkAsyncWithDialog(AppSettingsActivity.this, true)));
 
         contentStack.addView(aboutCard, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));

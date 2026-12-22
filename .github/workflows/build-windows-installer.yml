@@ -369,53 +369,39 @@ jobs:
           "SETUP_SHA256=$setupHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "SETUP_SIZE=$setupSize" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: Generate and Publish Release Assets (Installer + version.json)
+      - name: Generate and Publish Release Assets (Installer + version-windows.json)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
           $outputDir = Join-Path $PWD 'desktop\dist\windows'
-          $versionJsonPath = Join-Path $outputDir 'version.json'
+          $versionJsonPath = Join-Path $outputDir 'version-windows.json'
           $downloadUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$($env:RELEASE_TAG)/$($env:SETUP_NAME)"
 
           & gh release view $env:RELEASE_TAG *> $null
-          if ($LASTEXITCODE -eq 0) {
-            & gh release download $env:RELEASE_TAG -p 'version.json' -O $versionJsonPath *> $null
-          } else {
+          if ($LASTEXITCODE -ne 0) {
             & gh release create $env:RELEASE_TAG `
               --title "QLink $($env:QLINK_VERSION)" `
               --notes "QLink v$($env:QLINK_VERSION) automated release."
             if ($LASTEXITCODE -ne 0) {
               & gh release view $env:RELEASE_TAG *> $null
               if ($LASTEXITCODE -ne 0) { throw 'Failed to create GitHub Release.' }
-              & gh release download $env:RELEASE_TAG -p 'version.json' -O $versionJsonPath *> $null
             }
           }
 
-          $manifest = [ordered]@{}
-          if (Test-Path -LiteralPath $versionJsonPath -PathType Leaf) {
-            try {
-              $existing = Get-Content -LiteralPath $versionJsonPath -Raw | ConvertFrom-Json
-              foreach ($prop in $existing.PSObject.Properties) {
-                $manifest[$prop.Name] = $prop.Value
-              }
-            } catch {
-              $manifest = [ordered]@{}
-            }
-          }
           $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-          $manifest['version'] = $env:QLINK_VERSION
-          $manifest['updatedAt'] = $now
-          $manifest['windows'] = [ordered]@{
-            version     = $env:QLINK_VERSION
-            filename    = $env:SETUP_NAME
-            sha256      = $env:SETUP_SHA256
-            size        = [int64]$env:SETUP_SIZE
-            downloadUrl = $downloadUrl
-            updatedAt   = $now
+          $manifest = [ordered]@{
+            platform     = 'windows'
+            version      = $env:QLINK_VERSION
+            filename     = $env:SETUP_NAME
+            sha256       = $env:SETUP_SHA256
+            size         = [int64]$env:SETUP_SIZE
+            downloadUrl  = $downloadUrl
+            releaseNotes = "QLink v$($env:QLINK_VERSION) Windows 客户端更新"
+            updatedAt    = $now
           }
-          $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $versionJsonPath -Encoding utf8
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $versionJsonPath -Encoding utf8
           Get-Content -LiteralPath $versionJsonPath
 
           & gh release upload $env:RELEASE_TAG `
@@ -432,6 +418,6 @@ jobs:
           path: |
             desktop/dist/windows/QLink-*-win-x64-setup.exe
             desktop/dist/windows/SHA256SUMS-windows.txt
-            desktop/dist/windows/version.json
+            desktop/dist/windows/version-windows.json
           if-no-files-found: error
           retention-days: 14

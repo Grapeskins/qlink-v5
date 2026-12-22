@@ -540,14 +540,26 @@ function renderDevicesDashboard(snapshot) {
               itemButton(t('actionConnect'), () => startQuickStream(device), { primary: true, small: true, disabled: busy }),
               itemButton(t('actionApps'), () => openLaunchDialog(device), { small: true, disabled: busy })
             );
+            if (typeof api.powerSaveConfig === 'function') {
+              actions.append(
+                itemButton(t('actionPowerConfig'), () => openPowerWakeDialog(device), { small: true, disabled: busy })
+              );
+            }
           } else if (avail) {
             actions.append(
               itemButton(t('actionPair'), () => startClientPairing(device), { small: true, disabled: busy })
             );
           } else {
-            actions.append(
-              itemButton(t('actionUnavailable'), () => {}, { small: true, disabled: true })
-            );
+            if (typeof api.powerExecuteAction === 'function') {
+              actions.append(
+                itemButton(t('actionWake'), () => triggerQuickRemoteWake(device), { primary: true, small: true, disabled: busy }),
+                itemButton(t('actionPowerConfig'), () => openPowerWakeDialog(device), { small: true, disabled: busy })
+              );
+            } else {
+              actions.append(
+                itemButton(t('actionUnavailable'), () => {}, { small: true, disabled: true })
+              );
+            }
           }
           if (device.paired) {
             actions.append(itemButton(t('unpair'), () => ask({
@@ -2608,6 +2620,238 @@ byId('launch-login').addEventListener('change', updatePreferences);
 byId('pairing-popup-enabled').addEventListener('change', updatePreferences);
 byId('open-logs').addEventListener('click', () => {
   run(() => api.openLogs(), (message) => setStatusMessage('preferences-feedback', message));
+});
+
+// ---- QLink v5.0 In-App 1-Tap Updater UI ----
+let latestDesktopUpdate = null;
+const checkUpdateBtn = byId('check-update-btn');
+const installUpdateBtn = byId('install-update-btn');
+const updateProgressEl = byId('update-progress');
+
+if (typeof api.onUpdaterProgress === 'function') {
+  api.onUpdaterProgress((prog) => {
+    if (updateProgressEl && Number.isFinite(Number(prog?.percent))) {
+      updateProgressEl.hidden = false;
+      updateProgressEl.value = Math.max(0, Math.min(100, Number(prog.percent)));
+    }
+    if (prog?.message) {
+      setStatusMessage('preferences-feedback', prog.message);
+    }
+  });
+}
+
+checkUpdateBtn?.addEventListener('click', async () => {
+  if (typeof api.updaterCheck !== 'function') return;
+  checkUpdateBtn.disabled = true;
+  if (installUpdateBtn) installUpdateBtn.hidden = true;
+  if (updateProgressEl) updateProgressEl.hidden = true;
+  setStatusMessage('preferences-feedback', t('updateChecking'));
+  try {
+    const res = await api.updaterCheck();
+    if (!res?.ok) {
+      setStatusMessage('preferences-feedback', t('updateFailed', { error: res?.error || 'unknown' }), true);
+    } else if (res.hasUpdate) {
+      latestDesktopUpdate = res;
+      if (installUpdateBtn) installUpdateBtn.hidden = false;
+      setStatusMessage('preferences-feedback', t('updateAvailable', { version: res.version || '' }));
+    } else {
+      latestDesktopUpdate = null;
+      setStatusMessage('preferences-feedback', t('updateUpToDate', { version: res.currentVersion || state?.version || '5.0.0' }));
+    }
+  } catch (err) {
+    setStatusMessage('preferences-feedback', t('updateFailed', { error: err?.message || String(err) }), true);
+  } finally {
+    checkUpdateBtn.disabled = false;
+  }
+});
+
+installUpdateBtn?.addEventListener('click', async () => {
+  if (typeof api.updaterDownloadAndInstall !== 'function') return;
+  installUpdateBtn.disabled = true;
+  if (checkUpdateBtn) checkUpdateBtn.disabled = true;
+  if (updateProgressEl) {
+    updateProgressEl.hidden = false;
+    updateProgressEl.value = 0;
+  }
+  try {
+    const res = await api.updaterDownloadAndInstall();
+    if (!res?.ok) {
+      setStatusMessage('preferences-feedback', res?.error || '更新失败', true);
+    } else {
+      setStatusMessage('preferences-feedback', res.message || '更新安装包已启动');
+    }
+  } catch (err) {
+    setStatusMessage('preferences-feedback', err?.message || String(err), true);
+  } finally {
+    installUpdateBtn.disabled = false;
+    if (checkUpdateBtn) checkUpdateBtn.disabled = false;
+  }
+});
+
+// ---- QLink v5.0 Remote Wake (WoL + Bemfa ESP8266 4-Step Wizard) UI ----
+const powerWakeDialog = byId('power-wake-dialog');
+let activePowerDevice = null;
+
+function setPowerFeedback(message, isError = false) {
+  const el = byId('power-wake-feedback');
+  if (!el) return;
+  el.className = isError ? 'inline-message error' : 'inline-message';
+  setStatusMessage('power-wake-feedback', message);
+}
+
+async function openPowerWakeDialog(device) {
+  if (!powerWakeDialog || !device) return;
+  activePowerDevice = device;
+  const labelEl = byId('power-wake-device-label');
+  if (labelEl) labelEl.textContent = `${device.name} (${device.address || device.id})`;
+  setPowerFeedback('');
+  const topicsSel = byId('power-discovered-topics');
+  if (topicsSel) {
+    topicsSel.hidden = true;
+    topicsSel.replaceChildren();
+  }
+  const uidInput = byId('power-bemfa-uid');
+  const topicInput = byId('power-bemfa-topic');
+  const protoSel = byId('power-bemfa-proto');
+  const macInput = byId('power-wol-mac');
+  if (uidInput) uidInput.value = '';
+  if (topicInput) topicInput.value = '';
+  if (protoSel) protoSel.value = '1';
+  if (macInput) macInput.value = device.mac || '';
+
+  if (typeof api.powerGetConfigs === 'function') {
+    try {
+      const all = await api.powerGetConfigs();
+      const cfg = all?.[device.id] || all?.default || null;
+      if (cfg) {
+        if (uidInput && cfg.bemfa?.uidConfigured) {
+          uidInput.placeholder = '已加密保存（DPAPI），留空保持不变';
+        }
+        if (topicInput && cfg.bemfa?.topic) topicInput.value = cfg.bemfa.topic;
+        if (protoSel && cfg.bemfa?.protocolType) protoSel.value = String(cfg.bemfa.protocolType);
+        if (macInput && cfg.wol?.mac) macInput.value = cfg.wol.mac;
+      }
+    } catch {
+      // Ignore load errors.
+    }
+  }
+  powerWakeDialog.showModal();
+}
+
+async function triggerQuickRemoteWake(device) {
+  if (!device || typeof api.powerExecuteAction !== 'function') return;
+  try {
+    const res = await api.powerExecuteAction({
+      hostId: device.id,
+      action: 'boot',
+      isHostOnline: Boolean(device.available)
+    });
+    if (!res?.ok) {
+      await openPowerWakeDialog(device);
+      setPowerFeedback(res?.message || res?.error || '请先配置巴法云开机卡或 WoL MAC', true);
+    } else {
+      setStatusMessage('remote-feedback', res.message || `已向 ${device.name} 发送远程开机指令`);
+    }
+  } catch (err) {
+    await openPowerWakeDialog(device);
+    setPowerFeedback(err?.message || String(err), true);
+  }
+}
+
+byId('power-discover-btn')?.addEventListener('click', async () => {
+  if (typeof api.powerDiscoverBemfa !== 'function') return;
+  const uid = (byId('power-bemfa-uid')?.value || '').trim();
+  if (!uid) {
+    setPowerFeedback('请先粘贴 32 位巴法云私钥 (UID)', true);
+    return;
+  }
+  setPowerFeedback('正在向巴法云拉取已绑定的开机卡主题…');
+  const res = await api.powerDiscoverBemfa({ uid });
+  if (!res?.ok || !Array.isArray(res.devices) || res.devices.length === 0) {
+    setPowerFeedback(res?.message || res?.error || '未找到开机卡主题，请确认私钥正确', true);
+    return;
+  }
+  const topicsSel = byId('power-discovered-topics');
+  if (topicsSel) {
+    topicsSel.replaceChildren();
+    for (const dev of res.devices) {
+      const opt = ui.createElement('option');
+      opt.value = `${dev.topic}|${dev.protocolType || 1}`;
+      opt.textContent = `${dev.name || dev.topic} (${dev.topic} · ${dev.online ? '在线' : '离线'})`;
+      topicsSel.append(opt);
+    }
+    topicsSel.hidden = false;
+    const first = res.devices[0];
+    if (byId('power-bemfa-topic')) byId('power-bemfa-topic').value = first.topic || '';
+    if (byId('power-bemfa-proto')) byId('power-bemfa-proto').value = String(first.protocolType || 1);
+  }
+  setPowerFeedback(`已自动发现 ${res.devices.length} 个巴法云设备`);
+});
+
+byId('power-discovered-topics')?.addEventListener('change', (ev) => {
+  const [topic, proto] = String(ev.target.value || '').split('|');
+  if (topic && byId('power-bemfa-topic')) byId('power-bemfa-topic').value = topic;
+  if (proto && byId('power-bemfa-proto')) byId('power-bemfa-proto').value = proto;
+});
+
+byId('power-verify-btn')?.addEventListener('click', async () => {
+  if (typeof api.powerVerifyBemfa !== 'function' || !activePowerDevice) return;
+  const uid = (byId('power-bemfa-uid')?.value || '').trim();
+  const topic = (byId('power-bemfa-topic')?.value || '').trim();
+  const protocolType = Number(byId('power-bemfa-proto')?.value || 1);
+  if (!topic) {
+    setPowerFeedback('请填写巴法云主题名称', true);
+    return;
+  }
+  setPowerFeedback('正在检测开机卡在线状态…');
+  const res = await api.powerVerifyBemfa({ hostId: activePowerDevice.id, uid, topic, protocolType });
+  setPowerFeedback(res?.message || (res?.online ? '开机卡在线，可远程唤醒' : '开机卡当前离线'), !res?.ok);
+});
+
+byId('power-wake-form')?.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (typeof api.powerSaveConfig !== 'function' || !activePowerDevice) return;
+  const uid = (byId('power-bemfa-uid')?.value || '').trim();
+  const topic = (byId('power-bemfa-topic')?.value || '').trim();
+  const protocolType = Number(byId('power-bemfa-proto')?.value || 1);
+  const mac = (byId('power-wol-mac')?.value || '').trim();
+  const cfg = {
+    bemfa: {
+      enabled: Boolean(topic),
+      ...(uid ? { uid } : {}),
+      topic,
+      protocolType
+    },
+    wol: {
+      enabled: Boolean(mac),
+      mac
+    }
+  };
+  await api.powerSaveConfig({ hostId: activePowerDevice.id, config: cfg });
+  setPowerFeedback('远程开机配置已加密保存（DPAPI）');
+});
+
+byId('power-wake-now-btn')?.addEventListener('click', async () => {
+  if (typeof api.powerExecuteAction !== 'function' || !activePowerDevice) return;
+  setPowerFeedback('正在发送远程开机指令…');
+  const res = await api.powerExecuteAction({
+    hostId: activePowerDevice.id,
+    action: 'boot',
+    isHostOnline: Boolean(activePowerDevice.available)
+  });
+  setPowerFeedback(res?.message || (res?.ok ? '远程开机指令已发送' : '发送失败'), !res?.ok);
+});
+
+byId('power-force-reboot-btn')?.addEventListener('click', async () => {
+  if (typeof api.powerExecuteAction !== 'function' || !activePowerDevice) return;
+  setPowerFeedback('正在执行两段式强制重启（断电 -> 延迟重通电）…');
+  const res = await api.powerExecuteAction({
+    hostId: activePowerDevice.id,
+    action: 'force-reboot',
+    allowForce: true,
+    isHostOnline: Boolean(activePowerDevice.available)
+  });
+  setPowerFeedback(res?.message || (res?.ok ? '强制重启指令已发送' : '发送失败'), !res?.ok);
 });
 
 function setLogsFeedback(message, isError = false) {

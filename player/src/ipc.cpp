@@ -240,6 +240,19 @@ namespace sidelantern::player {
       return true;
     }
 
+    if (type == "set_transfer_toast") {
+      out = IpcCommand {};
+      out.type = IpcCommandType::SetTransferToast;
+      out.transfer_toast_visible = parsed.value("visible", false);
+      if (parsed.contains("text") && parsed["text"].is_string()) {
+        out.transfer_toast_text = parsed["text"].get<std::string>();
+      }
+      if (parsed.contains("percent") && parsed["percent"].is_number_integer()) {
+        out.transfer_toast_percent = std::clamp(parsed["percent"].get<int>(), -1, 100);
+      }
+      return true;
+    }
+
     if (type != "start") {
       error_code = "UNKNOWN_COMMAND";
       error_message = "Unsupported command type: " + type;
@@ -422,6 +435,14 @@ namespace sidelantern::player {
     return ev.dump();
   }
 
+  std::string serialize_drop_files_event(const std::vector<std::string> &paths) {
+    nlohmann::json ev {
+      {"type", "drop_files"},
+      {"paths", paths},
+    };
+    return ev.dump();
+  }
+
   IpcEmitter::IpcEmitter(std::ostream &output):
       output_(output) {
   }
@@ -436,6 +457,13 @@ namespace sidelantern::player {
 
   void IpcEmitter::emit_stats(const PlayerStats &stats) {
     write_line(serialize_stats_event(stats));
+  }
+
+  void IpcEmitter::emit_drop_files(const std::vector<std::string> &paths) {
+    if (paths.empty()) {
+      return;
+    }
+    write_line(serialize_drop_files_event(paths));
   }
 
   void IpcEmitter::write_line(const std::string &json_line) {

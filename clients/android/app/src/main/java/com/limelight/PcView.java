@@ -273,6 +273,9 @@ public class PcView extends Activity {
     }
 
     private void completeOnCreate() {
+        QLinkApkUpdater updater = QLinkApkUpdater.getInstance(this);
+        updater.cleanupOldApks();
+        updater.checkAsyncWithDialog(this, false);
         completeOnCreateCalled = true;
         shortcutHelper = new ShortcutHelper(this);
         UiHelper.setLocale(this);
@@ -334,6 +337,7 @@ public class PcView extends Activity {
         }
         SideLanternTheme.applySystemBarAppearance(this);
         UiHelper.showDecoderCrashDialog(this);
+        QLinkApkUpdater.getInstance(this).resumePendingInstallIfPermitted(this);
         inForeground = true;
         TailscaleManager ts = TailscaleManager.getInstance(this);
         ts.registerLifecycleCallbacks(getApplication());
@@ -1167,6 +1171,17 @@ public class PcView extends Activity {
             labels.add(getString(R.string.sl_et_connect_via_easytier));
             actions.add(() -> connectOfflinePeerViaEasyTier(matchingEtPeer));
         }
+
+        labels.add("远程唤醒开机 (WoL / 巴法云)");
+        actions.add(() -> QLinkPowerWake.triggerWake(PcView.this, computer, () -> {
+            if (managerBinder != null) {
+                managerBinder.invalidateStateForComputer(computer.uuid);
+                managerBinder.refreshDiscovery();
+            }
+        }));
+
+        labels.add("配置远程开机卡");
+        actions.add(() -> QLinkPowerWake.showConfigDialog(PcView.this, computer));
 
         labels.add(getString(R.string.sl_offline_check_again));
         actions.add(() -> {

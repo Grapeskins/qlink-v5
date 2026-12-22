@@ -663,6 +663,13 @@ namespace sidelantern::player {
           mic_hud_dirty_.store(true, std::memory_order_release);
           render_if_needed(true);
           break;
+        case IpcCommandType::SetTransferToast:
+          transfer_toast_.visible = cmd.transfer_toast_visible;
+          transfer_toast_.text = std::move(cmd.transfer_toast_text);
+          transfer_toast_.percent = cmd.transfer_toast_percent;
+          transfer_toast_dirty_ = true;
+          render_if_needed(true);
+          break;
         case IpcCommandType::Stop:
           exited_by_stdin_ = true;
           running_ = false;
@@ -1136,6 +1143,37 @@ namespace sidelantern::player {
           return;
         }
 
+      case SDL_EVENT_DROP_BEGIN:
+        pending_drop_paths_.clear();
+        transfer_toast_.visible = true;
+        transfer_toast_.text = "DROP FILES TO SEND TO REMOTE";
+        transfer_toast_.percent = -1;
+        transfer_toast_dirty_ = true;
+        render_if_needed(true);
+        return;
+
+      case SDL_EVENT_DROP_FILE:
+        if (ev.drop.data != nullptr && ev.drop.data[0] != '\0') {
+          pending_drop_paths_.emplace_back(ev.drop.data);
+        }
+        return;
+
+      case SDL_EVENT_DROP_COMPLETE:
+        if (!pending_drop_paths_.empty()) {
+          shared_->emitter->emit_drop_files(pending_drop_paths_);
+          transfer_toast_.visible = true;
+          transfer_toast_.text = "PREPARING FILE TRANSFER...";
+          transfer_toast_.percent = 0;
+          pending_drop_paths_.clear();
+        } else {
+          transfer_toast_.visible = false;
+          transfer_toast_.text.clear();
+          transfer_toast_.percent = -1;
+        }
+        transfer_toast_dirty_ = true;
+        render_if_needed(true);
+        return;
+
       default:
         return;
     }
@@ -1149,8 +1187,10 @@ namespace sidelantern::player {
     const bool current_hdr = hdr_active_.load(std::memory_order_acquire);
     const bool got_frame = video_decoder_.consume_latest_frame(render_frame_);
     const bool mic_dirty = mic_hud_dirty_.exchange(false, std::memory_order_acq_rel);
+    const bool toast_dirty = transfer_toast_dirty_;
+    transfer_toast_dirty_ = false;
     const bool hdr_changed = (texture_ != nullptr && texture_hdr_ != current_hdr);
-    if (!got_frame && !force_redraw && !hdr_changed && !mic_dirty) {
+    if (!got_frame && !force_redraw && !hdr_changed && !mic_dirty && !toast_dirty) {
       return;
     }
 
@@ -1282,6 +1322,9 @@ namespace sidelantern::player {
         ? static_cast<int>(mic_hud_rect_.h) + 8
         : 0;
       render_stats_overlay(renderer_, out_w, out_h, metrics);
+    }
+    if (transfer_toast_.visible) {
+      render_transfer_toast(renderer_, out_w, out_h, transfer_toast_);
     }
     SDL_RenderPresent(renderer_);
   }

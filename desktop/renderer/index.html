@@ -754,8 +754,55 @@
         <button type="button" class="button" id="open-logs" data-i18n="openLogs">打开日志目录</button>
       </div>
     </div>
-    <div class="setting-row version-row"><span class="setting-label" data-i18n="version">QLink 版本</span><code id="version" data-i18n="versionLoading">读取中</code></div>
+    <div class="setting-row version-row">
+      <span class="setting-label" data-i18n="version">QLink 版本</span>
+      <div class="inline-controls">
+        <code id="version" data-i18n="versionLoading">读取中</code>
+        <button type="button" class="button small" id="check-update-btn" data-i18n="checkUpdate">检查更新</button>
+        <button type="button" class="button primary small" id="install-update-btn" data-i18n="installUpdate" hidden>一键更新</button>
+      </div>
+    </div>
+    <progress id="update-progress" max="100" value="0" hidden style="width:100%;height:8px;margin-top:6px;"></progress>
     <p class="inline-message" id="preferences-feedback" role="status" hidden></p>
+  </dialog>
+
+  <dialog id="power-wake-dialog" aria-labelledby="power-wake-heading">
+    <form id="power-wake-form" method="dialog">
+      <header class="dialog-heading">
+        <h2 id="power-wake-heading" data-i18n="powerDialogTitle">远程开机配置（WoL / 巴法云）</h2>
+        <button type="button" class="text-button" data-close data-i18n="close">关闭</button>
+      </header>
+      <p id="power-wake-device-label" class="muted"></p>
+      <div class="field-group">
+        <label for="power-bemfa-uid" data-i18n="powerUidLabel">第 1 步 · 巴法云 32 位私钥 (UID)</label>
+        <div class="inline-controls">
+          <input type="password" id="power-bemfa-uid" autocomplete="off" placeholder="粘贴 32 位巴法云私钥">
+          <button type="button" class="button small" id="power-discover-btn" data-i18n="powerDiscoverBtn">一键拉取设备</button>
+        </div>
+      </div>
+      <div class="field-group">
+        <label for="power-bemfa-topic" data-i18n="powerTopicLabel">第 2 步 · 主题名称（如 pc006）</label>
+        <div class="inline-controls">
+          <input type="text" id="power-bemfa-topic" autocomplete="off" placeholder="例如 pc006">
+          <select id="power-bemfa-proto" aria-label="Protocol">
+            <option value="1">MQTT (type=1)</option>
+            <option value="3">TCP (type=3)</option>
+          </select>
+          <button type="button" class="button small" id="power-verify-btn" data-i18n="powerVerifyBtn">检测在线</button>
+        </div>
+        <select id="power-discovered-topics" hidden style="margin-top:6px;width:100%;"></select>
+      </div>
+      <div class="field-group">
+        <label for="power-wol-mac" data-i18n="powerMacLabel">第 3 步 · 有线网卡 MAC（局域网 WoL 备用）</label>
+        <input type="text" id="power-wol-mac" autocomplete="off" placeholder="AA:BB:CC:DD:EE:FF">
+      </div>
+      <p class="inline-message" id="power-wake-feedback" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" class="button primary" id="power-wake-now-btn" data-i18n="powerWakeNowBtn">一键远程开机</button>
+        <button type="button" class="button destructive" id="power-force-reboot-btn" data-i18n="powerForceRebootBtn">强制重启</button>
+        <button type="submit" class="button" id="power-save-btn" data-i18n="powerSaveBtn">保存配置</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="pair-dialog" aria-labelledby="pin-heading">

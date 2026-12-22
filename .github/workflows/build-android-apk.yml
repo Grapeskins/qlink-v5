@@ -263,51 +263,37 @@ jobs:
             echo "APK_SIZE=${APK_SIZE}"
           } >> "${GITHUB_ENV}"
 
-      - name: Generate and Publish Release Assets (APK + version.json)
+      - name: Generate and Publish Release Assets (APK + version-android.json)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           DIST_DIR="clients/android/dist"
-          VERSION_JSON="${DIST_DIR}/version.json"
+          VERSION_JSON="${DIST_DIR}/version-android.json"
           DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${APK_NAME}"
 
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release download "${RELEASE_TAG}" -p "version.json" -O "${VERSION_JSON}" 2>/dev/null || true
-          else
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             if ! gh release create "${RELEASE_TAG}" \
               --title "QLink ${QLINK_ANDROID_VERSION_NAME}" \
               --notes "QLink v${QLINK_ANDROID_VERSION_NAME} automated release."; then
               gh release view "${RELEASE_TAG}" >/dev/null 2>&1
-              gh release download "${RELEASE_TAG}" -p "version.json" -O "${VERSION_JSON}" 2>/dev/null || true
             fi
           fi
 
           python3 - "${VERSION_JSON}" "${QLINK_ANDROID_VERSION_NAME}" "${QLINK_ANDROID_VERSION_CODE}" "${APK_NAME}" "${APK_SHA256}" "${APK_SIZE}" "${DOWNLOAD_URL}" <<'PY'
-          import datetime, json, os, sys
+          import datetime, json, sys
           path, version, version_code, filename, sha256, size, url = sys.argv[1:]
-          data = {}
-          if os.path.isfile(path):
-            try:
-              with open(path, 'r', encoding='utf-8') as f:
-                loaded = json.load(f)
-                if isinstance(loaded, dict):
-                  data = loaded
-            except Exception:
-              data = {}
           now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-          data['version'] = version
-          data['versionCode'] = int(version_code)
-          data['sha256'] = sha256
-          data['size'] = int(size)
-          data['updatedAt'] = now
-          data['android'] = {
+          data = {
+            'platform': 'android',
             'version': version,
+            'versionName': version,
             'versionCode': int(version_code),
             'filename': filename,
             'sha256': sha256,
             'size': int(size),
             'downloadUrl': url,
+            'releaseNotes': f'QLink v{version} Android 客户端更新',
             'updatedAt': now,
           }
           with open(path, 'w', encoding='utf-8') as f:
@@ -329,6 +315,6 @@ jobs:
           path: |
             clients/android/dist/QLink-Mobile-arm64.apk
             clients/android/dist/SHA256SUMS-android.txt
-            clients/android/dist/version.json
+            clients/android/dist/version-android.json
           if-no-files-found: error
           retention-days: 14

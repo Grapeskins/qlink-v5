@@ -17,6 +17,7 @@ const { createVirtualMicManager } = require('./lib/virtual-mic.cjs');
 const { createNetworkRouter } = require('./lib/network-router.cjs');
 const { createTailscaleProvider, formatTailscaleHostname } = require('./lib/providers/tailscale-provider.cjs');
 const { createEasyTierProvider, formatEasyTierHostname } = require('./lib/providers/easytier-provider.cjs');
+const { encodeInviteToken } = require('./lib/easytier.cjs');
 const { isOverlayRoute } = require('./lib/client-store.cjs');
 const { createMacPngConverter, createWindowsPngConverter, ensurePngCover } = require('./lib/cover-image.cjs');
 const { exportSunshineProfile, restoreSunshineProfile } = require('./lib/migration.cjs');
@@ -37,6 +38,12 @@ const { createClientStore, parseResolution, resolveStreamBitrateKbps } = require
 const { createLanDiscovery } = require('./lib/lan-discovery.cjs');
 const { createPlayerController, resolveLaunchNetworkPlan } = require('./lib/player-controller.cjs');
 const { createClipboardSyncController, createClipboardSyncLifecycle } = require('./lib/clipboard-sync.cjs');
+const { uploadDroppedPaths } = require('./lib/file-transfer-client.cjs');
+const { createPowerStore } = require('./lib/power-store.cjs');
+const powerCard = require('./lib/power-card.cjs');
+const wol = require('./lib/wol.cjs');
+const { createDesktopUpdater } = require('./lib/updater.cjs');
+const { migrateLegacyQLinkV4 } = require('./lib/legacy-migration.cjs');
 const { createDiagnosticsLog } = require('./lib/diagnostics-log.cjs');
 const { mergeRemoteDevices } = require('./lib/remote-devices.cjs');
 const { createQuitGuard, executeQuitTeardown } = require('./lib/quit-guard.cjs');
@@ -152,9 +159,15 @@ function isPlayerActive() {
 
 const clipboardSync = createClipboardSyncController({
   clipboard,
+  nativeImage,
   fetchClipboard: gamestream.fetchClipboard,
   pushClipboard: gamestream.pushClipboard,
   onLog: message => logDesktop(message)
+});
+
+const powerStore = createPowerStore({ dataDir, safeStorage });
+const desktopUpdater = createDesktopUpdater({
+  currentVersion: app.getVersion()
 });
 const clipboardSyncLifecycle = createClipboardSyncLifecycle({
   controller: clipboardSync,
@@ -173,9 +186,64 @@ function syncClipboardLifecycle(reason = '') {
   clipboardSyncLifecycle.sync(reason);
 }
 
+let dropToastClearTimer = null;
+function scheduleDropToastClear(delayMs = 3500) {
+  if (dropToastClearTimer) clearTimeout(dropToastClearTimer);
+  dropToastClearTimer = setTimeout(() => {
+    dropToastClearTimer = null;
+    player.setTransferToast({ visible: false, text: '', percent: -1 });
+  }, delayMs);
+  if (typeof dropToastClearTimer.unref === 'function') dropToastClearTimer.unref();
+}
+
+async function handlePlayerDropFiles(droppedPaths) {
+  const session = activeRemoteSession;
+  if (!session?.endpoint) {
+    player.setTransferToast({ visible: true, text: 'NO ACTIVE REMOTE SESSION', percent: -1 });
+    scheduleDropToastClear(3000);
+    return;
+  }
+  if (dropToastClearTimer) {
+    clearTimeout(dropToastClearTimer);
+    dropToastClearTimer = null;
+  }
+  try {
+    const identity = await ensureClientIdentity();
+    const res = await uploadDroppedPaths(session.endpoint, identity, droppedPaths, {
+      onProgress: ({ fileIndex, totalFiles, fileName, percent }) => {
+        const asciiName = String(fileName || 'FILE').replace(/[^\x20-\x7e]/g, '_').slice(0, 22);
+        player.setTransferToast({
+          visible: true,
+          text: `SENDING ${fileIndex}/${totalFiles} ${asciiName} (${percent}%)`,
+          percent
+        });
+      }
+    });
+    if (res.ok) {
+      const count = res.uploaded.length;
+      logDesktop(`drag-drop uploaded ${count} file(s), ${res.totalBytes} bytes`);
+      player.setTransferToast({
+        visible: true,
+        text: count === 1 ? 'SENT 1 FILE TO REMOTE' : `SENT ${count} FILES TO REMOTE`,
+        percent: 100
+      });
+    } else {
+      logDesktop(`drag-drop upload skipped/failed: ${res.error || 'unknown'}`);
+      player.setTransferToast({ visible: true, text: 'FILE TRANSFER UNAVAILABLE', percent: -1 });
+    }
+  } catch (err) {
+    logDesktop(`drag-drop upload error: ${err?.message || err}`);
+    player.setTransferToast({ visible: true, text: 'FILE TRANSFER FAILED', percent: -1 });
+  }
+  scheduleDropToastClear(3500);
+}
+
 const player = createPlayerController({
   binaryPath: playerBinary,
   getLanguage: () => preferences.language,
+  onDropFiles: (paths) => {
+    void handlePlayerDropFiles(paths);
+  },
   onLog: (data, isChunk) => {
     if (isChunk) void diagnosticsLog.appendChunk('player', data);
     else void diagnosticsLog.append('player', data);
@@ -1464,7 +1532,39 @@ function registerIpc() {
     openLogs,
     getLogs: async value => diagnosticsLog.readLogs({source: value?.source, maxLines: value?.maxLines}),
     exportLogs,
-    pickCoverImage: async value => pickCoverImage(value)
+    pickCoverImage: async value => pickCoverImage(value),
+    powerGetConfigs: async () => powerStore.getAllMasked(),
+    powerSaveConfig: async value => powerStore.saveConfig(value?.hostId, value?.config),
+    powerDiscoverBemfa: async value => powerCard.discoverBemfaDevices(value?.uid),
+    powerVerifyBemfa: async value => powerCard.verifyBemfaDevice({
+      uid: value?.uid || powerStore.getDecrypted(value?.hostId)?.bemfa?.uid || '',
+      topic: value?.topic,
+      protocolType: value?.protocolType
+    }),
+    powerCheckOnline: async value => {
+      const cfg = powerStore.getDecrypted(value?.hostId);
+      return powerCard.checkPowerCardOnline(cfg, { hostOnline: Boolean(value?.hostOnline) });
+    },
+    powerExecuteAction: async value => {
+      const cfg = powerStore.getDecrypted(value?.hostId);
+      return powerCard.executePowerAction({
+        deviceId: value?.hostId || 'local',
+        action: value?.action,
+        isHostOnline: Boolean(value?.isHostOnline),
+        powerControl: cfg,
+        allowForce: Boolean(value?.allowForce),
+        forceRebootWaitSec: value?.forceRebootWaitSec
+      });
+    },
+    powerCheckWolReadiness: async () => wol.checkLocalWolReadiness(),
+    updaterCheck: async () => desktopUpdater.checkForUpdate(),
+    updaterDownloadAndInstall: async () => desktopUpdater.downloadAndInstall({
+      onProgress: (progress) => {
+        if (window && !window.isDestroyed()) {
+          window.webContents.send('side-lantern:updater-progress', progress);
+        }
+      }
+    })
   };
   for (const [name, action] of Object.entries(actions)) {
     ipcMain.handle(`side-lantern:${name}`, async (event, input) => {
@@ -2009,7 +2109,34 @@ if (!app.requestSingleInstanceLock()) {
       });
     });
   }
-  app.whenReady().then(boot).catch(async error => {
+  app.whenReady().then(async () => {
+    await migrateLegacyQLinkV4({
+      dataDir,
+      powerStore,
+      onEasyTierRoom: async ({ networkName, networkSecret, peers }) => {
+        const cleanPeers = Array.isArray(peers) ? peers.map(p => String(p || '').trim()).filter(Boolean) : [];
+        if (networkName && networkSecret && typeof easytierProvider?.importInviteToken === 'function') {
+          const effectivePeers = cleanPeers.length > 0 ? cleanPeers : ['tcp://public.easytier.cn:11010'];
+          const token = encodeInviteToken({ networkName, networkSecret, peers: effectivePeers });
+          await easytierProvider.importInviteToken(token);
+        } else if (cleanPeers.length > 0 && typeof easytierProvider?.setCustomPeers === 'function') {
+          await easytierProvider.setCustomPeers(cleanPeers);
+        }
+      },
+      onDevice: async (dev) => {
+        if (dev?.address) {
+          clientStore.upsertHost({
+            id: dev.id,
+            name: dev.name,
+            address: dev.address,
+            httpPort: dev.httpPort
+          });
+        }
+      },
+      onLog: msg => logDesktop(msg)
+    }).catch(err => logDesktop(`legacy v4 migration error: ${err?.message || err}`));
+    return boot();
+  }).catch(async error => {
     console.error(error.stack);
     if (error.cause) console.error(error.cause.message);
     logDesktop(`fatal startup error: ${error.stack || error.message}`);

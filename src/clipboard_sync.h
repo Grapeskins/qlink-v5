@@ -13,10 +13,13 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace clipboard_sync {
   inline constexpr std::size_t MAX_TEXT_BYTES = 1048576;  ///< Maximum UTF-8 decoded clipboard text size (1 MiB).
-  inline constexpr std::size_t MAX_REQUEST_BODY_BYTES = 1572864;  ///< Maximum raw JSON request body size on PUT (1.5 MiB).
+  inline constexpr std::size_t MAX_IMAGE_BYTES = 8 * 1024 * 1024;  ///< Maximum raw clipboard image size (8 MiB).
+  inline constexpr std::size_t MAX_FILES_TOTAL_BYTES = 8 * 1024 * 1024;  ///< Maximum total size of copied files (8 MiB).
+  inline constexpr std::size_t MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;  ///< Maximum raw JSON request body size on PUT (16 MiB).
   inline constexpr int PROTOCOL_VERSION = 1;  ///< SideLantern clipboard sync protocol version.
   inline constexpr std::string_view MIME_TYPE = "text/plain; charset=utf-8";  ///< MIME type advertised for UTF-8 clipboard payloads.
 
@@ -39,6 +42,31 @@ namespace clipboard_sync {
 
     status_e status {status_e::empty};  ///< Classification of the read outcome.
     std::string text;  ///< UTF-8 text when `status == status_e::ok`.
+  };
+
+  /**
+   * @brief One file payload carried by full-format clipboard synchronization.
+   */
+  struct clipboard_file_t {
+    std::string name;  ///< Sanitized filename (basename only, no path separators).
+    std::string bytes;  ///< Raw file content bytes.
+  };
+
+  /**
+   * @brief Outcome of reading rich (image or files) content from the OS clipboard.
+   */
+  struct rich_read_result_t {
+    enum class kind_e {
+      none,
+      image,
+      files,
+    };
+
+    read_result_t::status_e status {read_result_t::status_e::empty};
+    kind_e kind {kind_e::none};
+    std::string mime;  ///< `"image/png"` or `"image/bmp"` when `kind == kind_e::image`.
+    std::string image_bytes;  ///< Raw PNG or BMP bytes when `kind == kind_e::image`.
+    std::vector<clipboard_file_t> files;  ///< File payloads when `kind == kind_e::files`.
   };
 
   /**
@@ -81,6 +109,27 @@ namespace clipboard_sync {
      * @return Write status and the post-write OS change counter.
      */
     virtual write_result_t write_text(std::string_view text) = 0;
+
+    /**
+     * @brief Read image (PNG/DIB) or copied files (CF_HDROP) from the OS clipboard when no text is present.
+     */
+    virtual rich_read_result_t read_rich(std::size_t /*max_image_bytes*/, std::size_t /*max_files_bytes*/) {
+      return {};
+    }
+
+    /**
+     * @brief Write an image (PNG and/or DIB) to the OS clipboard.
+     */
+    virtual write_result_t write_image(std::string_view /*png_bytes*/, std::string_view /*dib_bytes*/) {
+      return {false, 0};
+    }
+
+    /**
+     * @brief Write copied files to a temporary staging directory and place them on the OS clipboard (`CF_HDROP`).
+     */
+    virtual write_result_t write_files(const std::vector<clipboard_file_t> & /*files*/, uint64_t /*revision*/) {
+      return {false, 0};
+    }
   };
 
   /**
@@ -207,7 +256,11 @@ namespace clipboard_sync {
     uint64_t revision_ {0};  ///< Monotonic host clipboard revision counter.
     bool has_text_ {false};  ///< Whether `current_text_` currently holds valid non-concealed text.
     std::string current_text_;  ///< Cached UTF-8 clipboard text (never logged).
-    std::string current_hash_;  ///< Cached SHA-256 hex digest of `current_text_`.
+    std::string current_hash_;  ///< Cached SHA-256 hex digest of active clipboard content.
+    std::string current_kind_ {"none"};  ///< Active clipboard kind (`"none"`, `"text"`, `"image"`, `"files"`).
+    std::string current_mime_;  ///< MIME type for active image payload.
+    std::string current_image_b64_;  ///< Cached base64-encoded image payload.
+    std::vector<std::pair<std::string, std::string>> current_files_b64_;  ///< Cached `(name, base64)` file payloads.
   };
 
   /**

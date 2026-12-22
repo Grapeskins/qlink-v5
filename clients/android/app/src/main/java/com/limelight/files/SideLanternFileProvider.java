@@ -110,6 +110,9 @@ public class SideLanternFileProvider extends ContentProvider {
             int dot = name.lastIndexOf('.');
             if (dot >= 0 && dot < name.length() - 1) {
                 String ext = name.substring(dot + 1).toLowerCase(Locale.US);
+                if ("apk".equals(ext)) {
+                    return "application/vnd.android.package-archive";
+                }
                 if ("log".equals(ext)) {
                     return "text/plain";
                 }

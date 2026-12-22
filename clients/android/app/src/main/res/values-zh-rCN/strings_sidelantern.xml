@@ -47,12 +47,12 @@
     <string name="sl_target_secondary_title">只连副屏幕</string>
     <string name="sl_target_secondary_detail">串流副屏幕，同时熄灭主屏幕。</string>
     <string name="sl_target_wireless_title">无线副屏</string>
-    <string name="sl_target_legacy">此主机不支持副屏模式。进入桌面可使用主机原有串流配置；只看副屏和无线副屏需要支持此功能的 SideLantern 服务端。</string>
+    <string name="sl_target_legacy">此主机不支持副屏模式。进入桌面可使用主机原有串流配置；只看副屏和无线副屏需要支持此功能的 QLink 服务端。</string>
     <string name="sl_target_error_discovery">无法确认此主机的显示模式。请检查连接和配对后重试。</string>
     <string name="sl_target_error_unknown_mode">主机无法识别此显示模式，请检查客户端和服务端的版本是否兼容。</string>
     <string name="sl_target_error_capture_busy">主机已有串流，请在现有串流结束后重试。当前会话不会被中断。</string>
     <string name="sl_target_error_primary_display_unavailable">主屏幕不可用，请检查主机的显示设置。</string>
-    <string name="sl_target_error_secondary_display_unavailable">尚未配置可用的副屏。请先在主机上设置扩展显示器，并在 SideLantern 中选择该来源。</string>
+    <string name="sl_target_error_secondary_display_unavailable">尚未配置可用的副屏。请先在主机上设置扩展显示器，并在 QLink 中选择该来源。</string>
     <string name="sl_target_error_other_displays_active">熄灭主屏的模式要求恰好两块活动显示器：主屏和所选副屏。</string>
     <string name="sl_target_error_display_preparation_failed">主机无法准备所选显示器，请检查显示器和编码器设置。</string>
     <string name="sl_target_error_unsupported_platform">此主机平台不支持这些显示模式。</string>
@@ -66,10 +66,10 @@
     <string name="sl_settings_bitrate_format">码率：%1$.1f Mbps</string>
     <string name="sl_settings_lan_bitrate_title">局域网码率</string>
     <string name="sl_settings_lan_bitrate_summary">在局域网内串流时使用的视频码率。</string>
-    <string name="sl_settings_remote_bitrate_title">远程（Tailscale）码率</string>
-    <string name="sl_settings_remote_bitrate_summary">通过 Tailscale、VPN 或远程网络串流时使用的视频码率。</string>
+    <string name="sl_settings_remote_bitrate_title">远程网络码率</string>
+    <string name="sl_settings_remote_bitrate_summary">通过 EasyTier 或远程网络串流时使用的视频码率。</string>
     <string name="sl_settings_lan_bitrate_format">局域网码率：%1$.1f Mbps</string>
-    <string name="sl_settings_remote_bitrate_format">远程（Tailscale）码率：%1$.1f Mbps</string>
+    <string name="sl_settings_remote_bitrate_format">远程网络码率：%1$.1f Mbps</string>
     <string name="sl_settings_touch">触控模式</string>
     <string name="sl_settings_controls">屏幕控制器</string>
     <string name="sl_settings_statistics">串流统计</string>
@@ -216,9 +216,9 @@
 
     <!-- Remote Access (Embedded Tailscale) -->
     <string name="sl_ts_title">远程访问</string>
-    <string name="sl_ts_dialog_title">远程访问（Tailscale）</string>
+    <string name="sl_ts_dialog_title">远程组网</string>
     <string name="sl_ts_enable">启用远程访问</string>
-    <string name="sl_ts_enable_hint">无需系统 VPN 权限，直接通过 Tailscale 远程连接您的 SideLantern 主机。</string>
+    <string name="sl_ts_enable_hint">直接通过 QLink 远程组网连接您的电脑主机。</string>
     <string name="sl_ts_status_stopped">已停止</string>
     <string name="sl_ts_status_starting">正在启动…</string>
     <string name="sl_ts_status_recovering">正在重连…</string>
@@ -231,12 +231,12 @@
     <string name="sl_ts_refresh_peers">刷新</string>
     <string name="sl_ts_peers_header">Tailnet 设备</string>
     <string name="sl_ts_peers_empty">暂未发现 Tailnet 设备。</string>
-    <string name="sl_ts_peer_sidelantern_badge">SideLantern</string>
+    <string name="sl_ts_peer_sidelantern_badge">QLink</string>
     <string name="sl_ts_peer_offline">离线</string>
     <string name="sl_ts_peer_connecting">正在连接 %1$s…</string>
     <string name="sl_ts_reconnecting_host">正在恢复连接 %1$s…</string>
-    <string name="sl_ts_peer_connect_failed">无法通过 Tailscale 连接 %1$s，请确认主机上的 SideLantern 正在运行。</string>
-    <string name="sl_ts_auth_url_invalid">无法打开 Tailscale 登录链接。</string>
+    <string name="sl_ts_peer_connect_failed">无法连接 %1$s，请确认主机上的 QLink 正在运行。</string>
+    <string name="sl_ts_auth_url_invalid">无法打开授权链接。</string>
     <string name="sl_ts_mode_direct">P2P 直连</string>
     <string name="sl_ts_mode_relay">DERP 中继</string>
     <string name="sl_ts_mode_relay_region">DERP 中继 (%1$s)</string>
@@ -247,7 +247,7 @@
     <string name="sl_et_entry_title">自带节点直连 (EasyTier)</string>
     <string name="sl_et_dialog_title">自带节点直连 (EasyTier)</string>
     <string name="sl_et_enable">启用 EasyTier</string>
-    <string name="sl_et_enable_hint">无需系统 VPN 权限，通过自有 EasyTier 节点直连您的 SideLantern 主机。</string>
+    <string name="sl_et_enable_hint">无需账号与路由器配置，通过 EasyTier 组网直连您的 QLink 电脑。</string>
     <string name="sl_et_need_node_first">请先粘贴组网口令，或填写至少一个自有节点地址。</string>
     <string name="sl_et_status_disabled">未启用</string>
     <string name="sl_et_status_stopped">已停止</string>
@@ -261,7 +261,7 @@
     <string name="sl_et_online_peers_count">在线设备 %1$d 台</string>
     <string name="sl_et_paste_invite">粘贴组网口令 (sl-et://v1/…)</string>
     <string name="sl_et_paste_invite_title">导入组网口令</string>
-    <string name="sl_et_paste_invite_hint">请粘贴从 SideLantern 桌面端复制的 sl-et://v1/… 组网口令。</string>
+    <string name="sl_et_paste_invite_hint">请粘贴从 QLink 桌面端复制的 sl-et://v1/… 组网口令。</string>
     <string name="sl_et_import">导入并连接</string>
     <string name="sl_et_import_success">组网口令已导入，正在连接 EasyTier…</string>
     <string name="sl_et_import_failed">组网口令无效：%1$s</string>
@@ -279,14 +279,14 @@
     <string name="sl_et_regenerate_confirm_msg">将重新生成网络名称和密钥，其他设备需重新导入最新组网口令才能加入。</string>
     <string name="sl_et_credentials_regenerated">已重新生成 EasyTier 凭证。</string>
     <string name="sl_et_peers_header">EasyTier 设备</string>
-    <string name="sl_et_peers_empty">暂未在该 EasyTier 网络中发现 SideLantern 主机。</string>
+    <string name="sl_et_peers_empty">暂未在该 EasyTier 网络中发现 QLink 主机。</string>
     <string name="sl_et_mode_direct">P2P 直连</string>
     <string name="sl_et_mode_direct_ipv6">IPv6 直连</string>
     <string name="sl_et_mode_direct_rtt">直连 · %1$d ms</string>
     <string name="sl_et_mode_direct_ipv6_rtt">IPv6 直连 · %1$d ms</string>
     <string name="sl_et_mode_relay">节点中继</string>
     <string name="sl_et_mode_relay_rtt">中继 · %1$d ms</string>
-    <string name="sl_et_peer_connect_failed">无法通过 EasyTier 连接 %1$s，请确认主机上的 SideLantern 正在运行。</string>
+    <string name="sl_et_peer_connect_failed">无法通过 EasyTier 连接 %1$s，请确认主机上的 QLink 正在运行。</string>
     <string name="sl_et_connect_via_easytier">通过 EasyTier 连接</string>
     <string name="sl_et_network_info">网络名：%1$s</string>
 
@@ -344,7 +344,7 @@
 
     <!-- Clipboard Sync -->
     <string name="sl_settings_clipboard_sync_title">剪贴板同步</string>
-    <string name="sl_settings_clipboard_sync_summary">串流期间自动在本设备与主机之间双向同步复制的文本</string>
+    <string name="sl_settings_clipboard_sync_summary">串流期间自动在本设备与主机之间双向同步复制的文字、图片与文件</string>
 
     <!-- Background Continuity & Auto-Resume -->
     <string name="sl_bg_reconnecting">正在恢复连接…</string>

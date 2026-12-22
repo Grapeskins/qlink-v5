@@ -8,7 +8,7 @@ const DEFAULT_HTTP_PORT = 47989;
 const DEFAULT_TIMEOUT_MS = 10000;
 const DEFAULT_PAIR_PIN_TIMEOUT_MS = 300000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_CLIPBOARD_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_CLIPBOARD_RESPONSE_BYTES = 24 * 1024 * 1024;
 
 function decodeXmlEntities(text) {
   return String(text ?? '')
@@ -701,8 +701,11 @@ async function fetchClipboard(endpoint, identity, options = {}) {
   return normalizeClipboardHttpResponse(res);
 }
 
-async function pushClipboard(endpoint, identity, text, options = {}) {
+async function pushClipboard(endpoint, identity, payload, options = {}) {
   const ep = normalizeEndpoint(endpoint);
+  const bodyObj = (payload && typeof payload === 'object')
+    ? payload
+    : { text: String(payload) };
   const res = await requestGameStream({
     protocol: 'https',
     host: ep.host,
@@ -712,11 +715,11 @@ async function pushClipboard(endpoint, identity, text, options = {}) {
     headers: {
       'Content-Type': 'application/json; charset=utf-8'
     },
-    body: JSON.stringify({ text: String(text) }),
+    body: JSON.stringify(bodyObj),
     identity,
     serverCertPem: ep.serverCertPem,
     hostHeader: ep.hostHeader,
-    timeoutMs: options.timeoutMs ?? 5000,
+    timeoutMs: options.timeoutMs ?? 15000,
     signal: options.signal
   });
   return normalizeClipboardHttpResponse(res);
@@ -843,9 +846,11 @@ module.exports = {
   fetchStreamModes,
   genAesKey,
   launchApp,
+  normalizeEndpoint,
   pairHost,
   parseRootXml,
   pushClipboard,
+  requestGameStream,
   resumeApp,
   unpairHost
 };

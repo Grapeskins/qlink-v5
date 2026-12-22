@@ -539,9 +539,8 @@ public class StreamSidebarOverlay extends FrameLayout {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         custOscLp.topMargin = dp(8);
         oscGroup.addView(customizeOscButton, custOscLp);
-        if (isTelevision) {
-            oscGroup.setVisibility(GONE);
-        }
+        // QLink v5.0: hide virtual gamepad controls on mobile to keep the stream toolbar clean.
+        oscGroup.setVisibility(GONE);
         settingsBody.addView(oscGroup);
 
         // Microphone Forwarding (shown only when host supports /sidelantern/v1/mic)
@@ -1189,7 +1188,8 @@ public class StreamSidebarOverlay extends FrameLayout {
         restoreContainerFocusIfNeeded(touchModeRow, prevTouchFocusKey);
 
         // OSC (visible ONLY in touchpad mode and never on TV)
-        oscGroup.setVisibility(!isTelevision && touchMode == PreferenceConfiguration.TOUCH_MODE_TRACKPAD ? VISIBLE : GONE);
+        // QLink v5.0: virtual gamepad overlay controls stay hidden per commercial mobile spec.
+        oscGroup.setVisibility(GONE);
         oscRow.removeAllViews();
         TextView oscOff = makeOptionChip(getContext().getString(R.string.sl_settings_off), !oscEnabled, "sidebar:osc:off");
         oscOff.setOnClickListener(v -> {

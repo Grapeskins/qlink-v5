@@ -1,6 +1,12 @@
 const crypto = require('node:crypto');
+const fsp = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { execFile } = require('node:child_process');
 
 const MAX_TEXT_BYTES = 1048576;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_FILES_TOTAL_BYTES = 8 * 1024 * 1024;
 const DEFAULT_LOCAL_INTERVAL_MS = 350;
 const DEFAULT_HOST_INTERVAL_MS = 500;
 const DEFAULT_DISABLED_BACKOFF_MS = 5000;
@@ -25,7 +31,183 @@ const CONCEALED_FORMATS = Object.freeze([
 ]);
 
 function sha256Hex(text) {
-  return crypto.createHash('sha256').update(Buffer.from(String(text), 'utf8')).digest('hex');
+  return crypto.createHash('sha256').update(Buffer.isBuffer(text) ? text : Buffer.from(String(text), 'utf8')).digest('hex');
+}
+
+function sanitizeClipboardFilename(raw) {
+  const clean = String(raw || '')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/[. ]+$/g, '')
+    .trim();
+  if (!clean || clean === '.' || clean === '..') return 'clipboard-file.bin';
+  return clean.slice(0, 180);
+}
+
+function parseWindowsFileNameW(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return [];
+  const raw = buf.toString('ucs2').replace(/\0+$/g, '');
+  if (!raw) return [];
+  return raw.split('\0').map(s => s.trim()).filter(Boolean);
+}
+
+function setWindowsClipboardFiles(filePaths) {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32' || !Array.isArray(filePaths) || filePaths.length === 0) {
+      return resolve(false);
+    }
+    // Use System.Windows.Forms.Clipboard.SetFileDropList in STA mode so filenames containing
+    // wildcard characters like `[1]` are never mangled by PowerShell's `Set-Clipboard -Path`.
+    const addLines = filePaths
+      .map(p => `[void]$col.Add('${String(p).replace(/'/g, "''")}')`)
+      .join('; ');
+    const cmd = `Add-Type -AssemblyName System.Windows.Forms; $col = New-Object System.Collections.Specialized.StringCollection; ${addLines}; [System.Windows.Forms.Clipboard]::SetFileDropList($col)`;
+    execFile(
+      'powershell.exe',
+      ['-STA', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
+      { windowsHide: true, timeout: 5000 },
+      (err) => resolve(!err)
+    );
+  });
+}
+
+function nativeImageToDibBuffer(img) {
+  if (!img || typeof img.toBitmap !== 'function' || typeof img.getSize !== 'function') return null;
+  try {
+    const size = img.getSize();
+    const width = Number(size?.width || 0);
+    const height = Number(size?.height || 0);
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) return null;
+    const bgra = img.toBitmap();
+    const stride = width * 4;
+    if (!Buffer.isBuffer(bgra) || bgra.length < stride * height) return null;
+    const headerSize = 40; // BITMAPINFOHEADER
+    const pixelBytes = stride * height;
+    if (headerSize + pixelBytes > MAX_IMAGE_BYTES) return null;
+    const dib = Buffer.allocUnsafe(headerSize + pixelBytes);
+    dib.writeUInt32LE(headerSize, 0);        // biSize
+    dib.writeInt32LE(width, 4);              // biWidth
+    dib.writeInt32LE(height, 8);             // biHeight (positive = bottom-up DIB)
+    dib.writeUInt16LE(1, 12);                // biPlanes
+    dib.writeUInt16LE(32, 14);               // biBitCount (32-bit BGRA)
+    dib.writeUInt32LE(0, 16);                // biCompression (BI_RGB)
+    dib.writeUInt32LE(pixelBytes, 20);       // biSizeImage
+    dib.writeInt32LE(0, 24);                 // biXPelsPerMeter
+    dib.writeInt32LE(0, 28);                 // biYPelsPerMeter
+    dib.writeUInt32LE(0, 32);                // biClrUsed
+    dib.writeUInt32LE(0, 36);                // biClrImportant
+    // Flip rows from top-down (Electron toBitmap) to bottom-up (Win32 CF_DIB)
+    for (let y = 0; y < height; y += 1) {
+      const srcOffset = (height - 1 - y) * stride;
+      bgra.copy(dib, headerSize + y * stride, srcOffset, srcOffset + stride);
+    }
+    return dib;
+  } catch {
+    return null;
+  }
+}
+
+function computeFilesDigest(entries) {
+  const hash = crypto.createHash('sha256');
+  hash.update('files:', 'utf8');
+  for (const entry of entries) {
+    hash.update(String(entry.name || ''), 'utf8');
+    hash.update(Buffer.from([0]));
+    hash.update(entry.buf);
+    hash.update(Buffer.from([0]));
+  }
+  return hash.digest('hex');
+}
+
+async function readLocalRichSnapshot(clipboard) {
+  if (!clipboard) return { status: 'empty', kind: 'none', hash: '' };
+  if (await hasConcealedClipboardFormat(clipboard)) {
+    return { status: 'concealed', kind: 'none', hash: '' };
+  }
+
+  // 1. Check copied files (Windows FileNameW / CF_HDROP)
+  if (typeof clipboard.has === 'function' && typeof clipboard.readBuffer === 'function') {
+    try {
+      const hasFileNameW = await clipboard.has('FileNameW');
+      if (hasFileNameW) {
+        const buf = await clipboard.readBuffer('FileNameW');
+        const paths = parseWindowsFileNameW(buf).slice(0, 32);
+        if (paths.length > 0) {
+          const files = [];
+          const hashEntries = [];
+          let totalBytes = 0;
+          let oversized = false;
+          for (const filePath of paths) {
+            let st;
+            try { st = await fsp.stat(filePath); } catch { continue; }
+            if (!st.isFile()) continue;
+            if (st.size > MAX_FILES_TOTAL_BYTES || totalBytes + st.size > MAX_FILES_TOTAL_BYTES) {
+              oversized = true;
+              break;
+            }
+            const data = await fsp.readFile(filePath);
+            const name = sanitizeClipboardFilename(path.basename(filePath));
+            totalBytes += data.length;
+            hashEntries.push({ name, buf: data });
+            files.push({ name, data_base64: data.toString('base64') });
+          }
+          if (oversized) return { status: 'too_large', kind: 'files', hash: '' };
+          if (files.length > 0) {
+            if (await hasConcealedClipboardFormat(clipboard)) {
+              return { status: 'concealed', kind: 'none', hash: '' };
+            }
+            return {
+              status: 'ok',
+              kind: 'files',
+              files,
+              bytes: totalBytes,
+              hash: computeFilesDigest(hashEntries)
+            };
+          }
+        }
+      }
+    } catch {
+      // Ignore file clipboard read errors and fall through to image/text.
+    }
+  }
+
+  // 2. Check copied text first (fast path, preserves exact existing behavior for text-only tests)
+  const textSnap = await readLocalTextSnapshot(clipboard);
+  if (textSnap.status === 'ok' || textSnap.status === 'concealed' || textSnap.status === 'too_large' || textSnap.status === 'invalid') {
+    return { ...textSnap, kind: textSnap.status === 'ok' ? 'text' : 'none' };
+  }
+
+  // 3. Check copied image (PNG) when no plain text is present
+  if (typeof clipboard.readImage === 'function') {
+    try {
+      const img = await clipboard.readImage();
+      if (img && typeof img.isEmpty === 'function' && !img.isEmpty() && typeof img.toPNG === 'function') {
+        const pngBuf = img.toPNG();
+        if (Buffer.isBuffer(pngBuf) && pngBuf.length > 0) {
+          if (pngBuf.length > MAX_IMAGE_BYTES) {
+            return { status: 'too_large', kind: 'image', hash: '' };
+          }
+          if (await hasConcealedClipboardFormat(clipboard)) {
+            return { status: 'concealed', kind: 'none', hash: '' };
+          }
+          const pngBase64 = pngBuf.toString('base64');
+          const dibBuf = nativeImageToDibBuffer(img);
+          return {
+            status: 'ok',
+            kind: 'image',
+            mime: 'image/png',
+            imagePngBase64: pngBase64,
+            imageDibBase64: dibBuf ? dibBuf.toString('base64') : '',
+            bytes: pngBuf.length,
+            hash: sha256Hex(Buffer.concat([Buffer.from('img:image/png:', 'utf8'), pngBuf]))
+          };
+        }
+      }
+    } catch {
+      // Ignore image read errors.
+    }
+  }
+
+  return { status: textSnap.status, kind: 'none', text: '', hash: '' };
 }
 
 function osClipboardFormat(format) {
@@ -137,6 +319,8 @@ async function readLocalTextSnapshot(clipboard) {
 
 function createClipboardSyncController({
   clipboard,
+  nativeImage = null,
+  writeClipboardFiles = setWindowsClipboardFiles,
   fetchClipboard,
   pushClipboard,
   localIntervalMs = DEFAULT_LOCAL_INTERVAL_MS,
@@ -278,7 +462,7 @@ function createClipboardSyncController({
     let nextDelay = hostIntervalMs;
     try {
       const preFetchLocalSeq = localChangeSeq;
-      const preFetchSnap = await readLocalTextSnapshot(clipboard);
+      const preFetchSnap = await readLocalRichSnapshot(clipboard);
       if (!active || runGen !== generation) return;
       const preFetchStatus = preFetchSnap.status;
       const preFetchHash = preFetchStatus === 'ok' ? preFetchSnap.hash : '';
@@ -306,12 +490,99 @@ function createClipboardSyncController({
           return;
         }
 
-        if (data.has_text && typeof data.text === 'string' && data.text.length > 0 && !data.text.includes('\0')) {
+        if (data.kind === 'image' && typeof data.image_base64 === 'string' && data.image_base64.length > 0 && nativeImage && typeof clipboard.writeImage === 'function') {
+          const imgBuf = Buffer.from(data.image_base64, 'base64');
+          if (imgBuf.length > 0 && imgBuf.length <= MAX_IMAGE_BYTES) {
+            const img = nativeImage.createFromBuffer(imgBuf);
+            if (img && !img.isEmpty()) {
+              const pngNorm = typeof img.toPNG === 'function' ? img.toPNG() : imgBuf;
+              const hash = sha256Hex(Buffer.concat([Buffer.from('img:image/png:', 'utf8'), pngNorm]));
+              if (hash !== lastSentToHostHash && hash !== lastLocalHash) {
+                const freshSnap = await readLocalRichSnapshot(clipboard);
+                if (!active || runGen !== generation) return;
+                const freshHash = freshSnap.status === 'ok' ? freshSnap.hash : '';
+                const localChangedDuringFetch =
+                  pushInFlight ||
+                  localChangeSeq !== preFetchLocalSeq ||
+                  freshSnap.status !== preFetchStatus ||
+                  freshHash !== preFetchHash;
+                if (!localChangedDuringFetch) {
+                  hostWriteInFlight = true;
+                  hostWriteSeq += 1;
+                  try {
+                    await clipboard.writeImage(img);
+                    if (!active || runGen !== generation) return;
+                    lastAppliedFromHostHash = hash;
+                    lastLocalHash = hash;
+                    lastSentToHostHash = '';
+                    localBaselinePrimed = true;
+                    advanceHostRevision(rawRev);
+                    onLog(`clipboard host->local image applied (rev=${lastHostRevision}, bytes=${imgBuf.length})`);
+                  } finally {
+                    if (runGen === generation) hostWriteInFlight = false;
+                  }
+                  return;
+                }
+              }
+            }
+          }
+        } else if (data.kind === 'files' && Array.isArray(data.files) && data.files.length > 0 && typeof writeClipboardFiles === 'function') {
+          const validFiles = [];
+          let totalBytes = 0;
+          for (const item of data.files) {
+            if (!item || typeof item.name !== 'string' || typeof item.data_base64 !== 'string') continue;
+            const buf = Buffer.from(item.data_base64, 'base64');
+            totalBytes += buf.length;
+            if (totalBytes > MAX_FILES_TOTAL_BYTES) break;
+            const safeName = sanitizeClipboardFilename(item.name);
+            validFiles.push({ name: safeName, buf });
+          }
+          if (validFiles.length > 0 && totalBytes <= MAX_FILES_TOTAL_BYTES) {
+            const hash = computeFilesDigest(validFiles);
+            if (hash !== lastSentToHostHash && hash !== lastLocalHash) {
+              const freshSnap = await readLocalRichSnapshot(clipboard);
+              if (!active || runGen !== generation) return;
+              const freshHash = freshSnap.status === 'ok' ? freshSnap.hash : '';
+              const localChangedDuringFetch =
+                pushInFlight ||
+                localChangeSeq !== preFetchLocalSeq ||
+                freshSnap.status !== preFetchStatus ||
+                freshHash !== preFetchHash;
+              if (!localChangedDuringFetch) {
+                const stageDir = path.join(os.tmpdir(), 'QLink-Clipboard', String(rawRev));
+                await fsp.mkdir(stageDir, { recursive: true });
+                const writtenPaths = [];
+                for (const f of validFiles) {
+                  const target = path.join(stageDir, f.name);
+                  await fsp.writeFile(target, f.buf);
+                  writtenPaths.push(target);
+                }
+                hostWriteInFlight = true;
+                hostWriteSeq += 1;
+                try {
+                  const ok = await writeClipboardFiles(writtenPaths);
+                  if (!active || runGen !== generation) return;
+                  if (ok) {
+                    lastAppliedFromHostHash = hash;
+                    lastLocalHash = hash;
+                    lastSentToHostHash = '';
+                    localBaselinePrimed = true;
+                    advanceHostRevision(rawRev);
+                    onLog(`clipboard host->local files applied (rev=${lastHostRevision}, count=${writtenPaths.length})`);
+                  }
+                } finally {
+                  if (runGen === generation) hostWriteInFlight = false;
+                }
+                return;
+              }
+            }
+          }
+        } else if (data.has_text && typeof data.text === 'string' && data.text.length > 0 && !data.text.includes('\0')) {
           const bytes = Buffer.byteLength(data.text, 'utf8');
           if (bytes <= MAX_TEXT_BYTES) {
             const hash = sha256Hex(data.text);
             if (hash !== lastSentToHostHash && hash !== lastLocalHash) {
-              const freshSnap = await readLocalTextSnapshot(clipboard);
+              const freshSnap = await readLocalRichSnapshot(clipboard);
               if (!active || runGen !== generation) return;
               const freshHash = freshSnap.status === 'ok' ? freshSnap.hash : '';
               const localChangedDuringFetch =
@@ -340,7 +611,7 @@ function createClipboardSyncController({
               }
             }
           }
-        } else if (!data.has_text) {
+        } else if (!data.has_text && data.kind !== 'image' && data.kind !== 'files') {
           lastSentToHostHash = '';
         }
 
@@ -372,7 +643,7 @@ function createClipboardSyncController({
     if (!active || runGen !== generation) return;
     localCheckInFlight = true;
     try {
-      const initialSnap = await readLocalTextSnapshot(clipboard);
+      const initialSnap = await readLocalRichSnapshot(clipboard);
       if (!active || runGen !== generation) return;
       if (!localBaselinePrimed) {
         lastLocalHash = initialSnap.status === 'ok' ? initialSnap.hash : '';
@@ -396,7 +667,7 @@ function createClipboardSyncController({
     const writeSeqBeforeRead = hostWriteSeq;
     let snap;
     try {
-      snap = await readLocalTextSnapshot(clipboard);
+      snap = await readLocalRichSnapshot(clipboard);
     } finally {
       if (runGen === generation) {
         localCheckInFlight = false;
@@ -431,7 +702,17 @@ function createClipboardSyncController({
     lastAppliedFromHostHash = '';
     pushInFlight = true;
     try {
-      const res = await pushClipboard(session.endpoint, session.identity, snap.text, {
+      const pushPayload = snap.kind === 'image'
+        ? {
+            kind: 'image',
+            mime: snap.mime || 'image/png',
+            image_png_base64: snap.imagePngBase64,
+            ...(snap.imageDibBase64 ? { image_dib_base64: snap.imageDibBase64 } : {})
+          }
+        : (snap.kind === 'files'
+          ? { kind: 'files', files: snap.files }
+          : snap.text);
+      const res = await pushClipboard(session.endpoint, session.identity, pushPayload, {
         signal: abortController?.signal
       });
       if (!active || runGen !== generation) return;
@@ -442,7 +723,7 @@ function createClipboardSyncController({
           hostDisabled = false;
           lastSentToHostHash = snap.hash;
           advanceHostRevision(res.data.revision);
-          onLog(`clipboard local->host pushed (rev=${lastHostRevision}, bytes=${snap.bytes}, applied=${Boolean(res.data.applied)})`);
+          onLog(`clipboard local->host pushed (kind=${snap.kind || 'text'}, rev=${lastHostRevision}, bytes=${snap.bytes}, applied=${Boolean(res.data.applied)})`);
         }
       } else if (res.httpStatus === 401) {
         stop('host_unpaired_401');
@@ -587,11 +868,16 @@ module.exports = {
   DEFAULT_DISABLED_BACKOFF_MS,
   DEFAULT_HOST_INTERVAL_MS,
   DEFAULT_LOCAL_INTERVAL_MS,
+  MAX_FILES_TOTAL_BYTES,
+  MAX_IMAGE_BYTES,
   MAX_TEXT_BYTES,
   createClipboardSyncController,
   createClipboardSyncLifecycle,
   hasConcealedClipboardFormat,
   osClipboardFormat,
+  parseWindowsFileNameW,
+  readLocalRichSnapshot,
   readLocalTextSnapshot,
+  sanitizeClipboardFilename,
   sha256Hex
 };
