@@ -166,7 +166,7 @@ namespace sidelantern::player {
    * @param paths Non-empty list of UTF-8 local filesystem paths.
    * @return Compact JSON string without trailing newline.
    */
-  std::string serialize_drop_files_event(const std::vector<std::string> &paths);
+  std::string serialize_drop_files_event(const std::vector<std::string> &paths, double drop_x = -1.0, double drop_y = -1.0);
 
   /**
    * @brief Thread-safe, line-flushed NDJSON event emitter.
@@ -208,7 +208,7 @@ namespace sidelantern::player {
      *
      * @param paths Local filesystem paths collected from SDL drop events.
      */
-    void emit_drop_files(const std::vector<std::string> &paths);
+    void emit_drop_files(const std::vector<std::string> &paths, double drop_x = -1.0, double drop_y = -1.0);
 
   private:
     /**

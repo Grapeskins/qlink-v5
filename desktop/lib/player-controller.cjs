@@ -224,9 +224,12 @@ function createPlayerController({
         ? event.paths.filter(p => typeof p === 'string' && p.trim().length > 0)
         : [];
       if (paths.length > 0) {
+        const dropCoords = (Number.isFinite(Number(event.dropX)) && Number.isFinite(Number(event.dropY)))
+          ? { dropX: Number(event.dropX), dropY: Number(event.dropY) }
+          : null;
         emitLog(`[drop] received ${paths.length} dropped path(s)`);
         try {
-          onDropFiles(paths);
+          onDropFiles(paths, dropCoords);
         } catch (err) {
           emitLog(`[drop] handler error: ${err?.message || err}`);
         }

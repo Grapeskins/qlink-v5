@@ -70,7 +70,7 @@ namespace nvhttp {
 
   static constexpr std::string_view EMPTY_PROPERTY_TREE_ERROR_MSG = "Property tree is empty. Probably, control flow got interrupted by an unexpected C++ exception. This is a bug in Sunshine. Moonlight-qt will report Malformed XML (missing root element)."sv;
   static constexpr std::size_t GAMESTREAM_REQUEST_BUFFER_SIZE = 64 * 1024;  ///< Bound the buffered HTTP headers and control request bodies.
-  static constexpr std::size_t GAMESTREAM_HTTPS_REQUEST_BUFFER_SIZE = 2 * 1024 * 1024;  ///< Accommodate paired HTTPS JSON payloads such as clipboard sync.
+  static constexpr std::size_t GAMESTREAM_HTTPS_REQUEST_BUFFER_SIZE = 4 * 1024 * 1024;  ///< Accommodate paired HTTPS 2 MiB file upload chunks and clipboard sync payloads.
 
   namespace fs = std::filesystem;
   namespace pt = boost::property_tree;

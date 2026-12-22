@@ -6,6 +6,7 @@
 
 #include "audio_player.h"
 #include "input_map.h"
+#include "win_drop_target.h"
 #include "ipc.h"
 #include "macos_key_capture_logic.h"
 #include "mic_forwarder.h"
@@ -305,6 +306,9 @@ namespace sidelantern::player {
     SDL_FRect mic_hud_rect_ {};  ///< Last rendered mic pill rect in renderer output coordinates.
     std::atomic<bool> mic_hud_dirty_ {false};  ///< True when mic HUD state changed and needs redraw.
     std::vector<std::string> pending_drop_paths_;  ///< Files/folders collected between DROP_BEGIN and DROP_COMPLETE.
+#ifdef _WIN32
+    WinDropTarget win_drop_target_;  ///< Native Windows OLE drag-and-drop handler with translucent ghost preview.
+#endif
     TransferToast transfer_toast_ {};  ///< Current drag-and-drop transfer progress toast.
     bool transfer_toast_dirty_ = false;  ///< True when transfer toast changed and needs redraw.
 

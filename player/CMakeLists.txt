@@ -183,6 +183,7 @@ add_library(sidelantern_player_core STATIC
     src/audio_player.cpp
     src/mic_forwarder.cpp
     src/player_app.cpp
+    $<$<BOOL:${WIN32}>:src/win_drop_target.cpp>
 )
 
 if(APPLE)
@@ -229,6 +230,8 @@ elseif(WIN32)
         bcrypt
         mfplat
         ole32
+        shell32
+        uuid
         strmiids
         mfuuid
     )

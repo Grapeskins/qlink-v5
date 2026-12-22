@@ -65,6 +65,23 @@ namespace file_transfer::storage {
    */
   std::optional<std::filesystem::path> downloads_directory();
 
+  /** @brief Return the signed-in user's Windows Desktop folder if available. */
+  std::optional<std::filesystem::path> desktop_directory();
+
+  /** @brief Result of resolving a remote screen drop coordinate to a local directory. */
+  struct drop_target_result {
+    std::filesystem::path directory;  ///< Destination directory on the host.
+    bool fallback_to_clipboard = false;  ///< True when dropped on a non-Explorer app window.
+  };
+
+  /**
+   * @brief Resolve normalized screen coordinates (0.0..1.0) to an open Explorer folder or Desktop.
+   */
+  std::optional<drop_target_result> resolve_drop_directory(double norm_x, double norm_y);
+
+  /** @brief Copy a committed file path to the Windows clipboard as CF_HDROP. */
+  void copy_file_to_clipboard(const std::filesystem::path &file_path);
+
   /**
    * @brief Enumerate children of an authorized Windows directory.
    * @param root Absolute, local path configured by the host.
@@ -104,7 +121,10 @@ namespace file_transfer::storage {
      * @param name Destination UTF-8 file name.
      * @param id Random upload UUID used for the private staging name.
      */
-    upload(const std::filesystem::path &inbox, std::string_view name, std::string_view id);
+    upload(const std::filesystem::path &inbox, std::string_view name, std::string_view id, std::string_view relative_dir = {});
+
+    /** @brief Return the full destination path where the file will be published on commit. */
+    std::filesystem::path final_path() const;
 
     /** @brief Close the pending file and discard any unpublished data. */
     ~upload();

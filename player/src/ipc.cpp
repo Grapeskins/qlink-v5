@@ -435,11 +435,15 @@ namespace sidelantern::player {
     return ev.dump();
   }
 
-  std::string serialize_drop_files_event(const std::vector<std::string> &paths) {
+  std::string serialize_drop_files_event(const std::vector<std::string> &paths, double drop_x, double drop_y) {
     nlohmann::json ev {
       {"type", "drop_files"},
       {"paths", paths},
     };
+    if (drop_x >= 0.0 && drop_y >= 0.0) {
+      ev["dropX"] = drop_x;
+      ev["dropY"] = drop_y;
+    }
     return ev.dump();
   }
 
@@ -459,11 +463,11 @@ namespace sidelantern::player {
     write_line(serialize_stats_event(stats));
   }
 
-  void IpcEmitter::emit_drop_files(const std::vector<std::string> &paths) {
+  void IpcEmitter::emit_drop_files(const std::vector<std::string> &paths, double drop_x, double drop_y) {
     if (paths.empty()) {
       return;
     }
-    write_line(serialize_drop_files_event(paths));
+    write_line(serialize_drop_files_event(paths, drop_x, drop_y));
   }
 
   void IpcEmitter::write_line(const std::string &json_line) {

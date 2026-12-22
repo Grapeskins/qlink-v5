@@ -31,7 +31,7 @@ namespace file_transfer {
 
   namespace {
     constexpr std::size_t max_settings_bytes = 64 * 1024;  ///< Bound the internal settings read.
-    constexpr std::size_t upload_chunk_bytes = 48 * 1024;  ///< Leave room for headers in the GameStream request buffer.
+    constexpr std::size_t upload_chunk_bytes = 2 * 1024 * 1024;  ///< 2 MiB chunks for high-throughput Keep-Alive uploads.
     constexpr std::size_t download_chunk_bytes = 1024 * 1024;  ///< Bound each buffered download reply.
     constexpr std::uint64_t max_upload_bytes = 8ULL * 1024 * 1024 * 1024;  ///< Maximum advertised file size.
     constexpr std::uint64_t max_pending_bytes = 16ULL * 1024 * 1024 * 1024;  ///< Total size reserved by pending uploads.
@@ -71,6 +71,8 @@ namespace file_transfer {
       std::string owner;  ///< UUID of the paired client that opened the upload.
       std::string name;  ///< Final Windows filename.
       fs::path inbox;  ///< Folder authorized when the upload was created.
+      fs::path final_path;  ///< Final committed path on disk.
+      bool copy_to_clipboard = false;  ///< Whether to place committed file into CF_HDROP clipboard.
       std::uint64_t size;  ///< Declared number of bytes.
       std::uint64_t offset = 0;  ///< Number of bytes accepted from the client.
       clock::time_point touched = clock::now();  ///< Last successful request.
@@ -306,6 +308,33 @@ namespace file_transfer {
       if (size > max_upload_bytes) {
         throw rejection {413, "file_too_large"};
       }
+      std::string relative_dir;
+      if (request.contains("relative_dir") && request["relative_dir"].is_string()) {
+        relative_dir = request["relative_dir"].get<std::string>();
+        if (relative_dir.size() > 2048) {
+          throw rejection {400, "invalid_path"};
+        }
+      }
+      fs::path target_dir = config.inbox;
+      bool copy_to_clipboard = false;
+      if (request.contains("target_root") && request["target_root"].is_string()) {
+        const auto root_id = request["target_root"].get<std::string>();
+        if (!root_id.empty()) {
+          target_dir = resolve_root(config, root_id);
+          if (request.contains("target_path") && request["target_path"].is_string()) {
+            const auto tp = request["target_path"].get<std::string>();
+            if (!tp.empty()) {
+              relative_dir = relative_dir.empty() ? tp : (tp + "/" + relative_dir);
+            }
+          }
+        }
+      } else if (request.contains("drop_x") && request.contains("drop_y") &&
+                 request["drop_x"].is_number() && request["drop_y"].is_number()) {
+        if (auto resolved = storage::resolve_drop_directory(request["drop_x"].get<double>(), request["drop_y"].get<double>())) {
+          target_dir = std::move(resolved->directory);
+          copy_to_clipboard = resolved->fallback_to_clipboard;
+        }
+      }
       std::size_t owner_pending = 0;
       std::uint64_t pending_bytes = 0;
       auto oldest = jobs.end();
@@ -331,11 +360,14 @@ namespace file_transfer {
       while (jobs.contains(id)) {
         id = new_upload_id();
       }
-      auto file = std::make_unique<storage::upload>(config.inbox, name, id);
+      auto file = std::make_unique<storage::upload>(target_dir, name, id, relative_dir);
+      const auto final_path = file->final_path();
       const auto it = jobs.try_emplace(id, upload_job {
         .owner = std::string {device},
         .name = name,
         .inbox = config.inbox,
+        .final_path = final_path,
+        .copy_to_clipboard = copy_to_clipboard,
         .size = size,
         .file = std::move(file),
       }).first;
@@ -390,6 +422,9 @@ namespace file_transfer {
           throw;
         }
         job.file.reset();
+        if (job.copy_to_clipboard && !job.final_path.empty()) {
+          storage::copy_file_to_clipboard(job.final_path);
+        }
       }
       job.touched = clock::now();
       return json_reply(200, upload_status(id, job));

@@ -3344,10 +3344,12 @@ byId('fm-upload-btn')?.addEventListener('click', async () => {
   try {
     const res = await api.fileManagerUpload({
       hostId: fmState.device.id,
-      localPaths: [...fmState.localSelected]
+      localPaths: [...fmState.localSelected],
+      targetRoot: fmState.remoteRoot,
+      targetPath: fmState.remotePath
     });
     if (res?.ok) {
-      setFmFeedback(`已上传 ${res.uploaded?.length || 0} 个文件到远端接收目录`, false);
+      setFmFeedback(`已上传 ${res.uploaded?.length || 0} 个文件到远端当前目录`, false);
       await loadFmRemote(fmState.remoteRoot, fmState.remotePath);
     } else {
       setFmFeedback(res?.error || '上传失败', true);

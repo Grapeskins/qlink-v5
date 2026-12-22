@@ -57,10 +57,11 @@ async function collectDroppedFiles(droppedPaths, { maxFiles = MAX_WALK_FILES } =
     }
     if (stat.isFile()) {
       const baseName = path.basename(item.fullPath);
-      const uploadName = sanitizeUploadName(item.prefix ? `${item.prefix}_${baseName}` : baseName);
+      const uploadName = sanitizeUploadName(baseName);
       results.push({
         localPath: item.fullPath,
         uploadName,
+        relativeDir: item.prefix || '',
         size: stat.size
       });
     } else if (stat.isDirectory()) {
@@ -70,8 +71,8 @@ async function collectDroppedFiles(droppedPaths, { maxFiles = MAX_WALK_FILES } =
       } catch {
         continue;
       }
-      const dirName = path.basename(item.fullPath);
-      const nextPrefix = item.prefix ? `${item.prefix}_${dirName}` : dirName;
+      const dirName = sanitizeUploadName(path.basename(item.fullPath));
+      const nextPrefix = item.prefix ? `${item.prefix}/${dirName}` : dirName;
       for (const entry of entries) {
         if (queue.length + results.length >= maxFiles * 2) break;
         queue.push({
@@ -257,6 +258,10 @@ async function uploadSingleFile(endpoint, identity, fileEntry, {
   chunkBytes = DEFAULT_CHUNK_BYTES,
   requestFn = requestGameStream,
   agent = undefined,
+  dropX = undefined,
+  dropY = undefined,
+  targetRoot = '',
+  targetPath = '',
   onProgress = () => {},
   signal
 } = {}) {
@@ -265,6 +270,15 @@ async function uploadSingleFile(endpoint, identity, fileEntry, {
   const activeAgent = agent || ownedAgent || undefined;
   const startTime = Date.now();
   try {
+    const createPayload = { name: fileEntry.uploadName, size: fileEntry.size };
+    if (fileEntry.relativeDir) createPayload.relative_dir = fileEntry.relativeDir;
+    if (targetRoot) {
+      createPayload.target_root = targetRoot;
+      if (targetPath) createPayload.target_path = targetPath;
+    } else if (Number.isFinite(Number(dropX)) && Number.isFinite(Number(dropY))) {
+      createPayload.drop_x = Number(dropX);
+      createPayload.drop_y = Number(dropY);
+    }
     const createRes = await requestFn({
       protocol: 'https',
       host: ep.host,
@@ -272,7 +286,7 @@ async function uploadSingleFile(endpoint, identity, fileEntry, {
       method: 'POST',
       path: '/sidelantern/v1/files/uploads',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
-      body: JSON.stringify({ name: fileEntry.uploadName, size: fileEntry.size }),
+      body: JSON.stringify(createPayload),
       identity,
       serverCertPem: ep.serverCertPem,
       hostHeader: ep.hostHeader,
@@ -387,6 +401,10 @@ async function uploadSingleFile(endpoint, identity, fileEntry, {
 
 async function uploadDroppedPaths(endpoint, identity, droppedPaths, {
   requestFn = requestGameStream,
+  dropX = undefined,
+  dropY = undefined,
+  targetRoot = '',
+  targetPath = '',
   onProgress = () => {},
   signal
 } = {}) {
@@ -423,6 +441,10 @@ async function uploadDroppedPaths(endpoint, identity, droppedPaths, {
         chunkBytes,
         requestFn,
         agent: sharedAgent || undefined,
+        dropX,
+        dropY,
+        targetRoot,
+        targetPath,
         signal,
         onProgress: ({ sentBytes }) => {
           const overallSent = completedBytesAll + sentBytes;

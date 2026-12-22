@@ -214,7 +214,7 @@ function scheduleDropToastClear(delayMs = 3500) {
   if (typeof dropToastClearTimer.unref === 'function') dropToastClearTimer.unref();
 }
 
-async function handlePlayerDropFiles(droppedPaths) {
+async function handlePlayerDropFiles(droppedPaths, dropCoords = null) {
   const session = activeRemoteSession;
   if (!session?.endpoint) {
     player.setTransferToast({ visible: true, text: 'NO ACTIVE REMOTE SESSION', percent: -1 });
@@ -228,6 +228,8 @@ async function handlePlayerDropFiles(droppedPaths) {
   try {
     const identity = await ensureClientIdentity();
     const res = await uploadDroppedPaths(session.endpoint, identity, droppedPaths, {
+      dropX: dropCoords?.dropX,
+      dropY: dropCoords?.dropY,
       onProgress: ({ fileIndex, totalFiles, fileName, percent }) => {
         const asciiName = String(fileName || 'FILE').replace(/[^\x20-\x7e]/g, '_').slice(0, 22);
         player.setTransferToast({
@@ -259,8 +261,8 @@ async function handlePlayerDropFiles(droppedPaths) {
 const player = createPlayerController({
   binaryPath: playerBinary,
   getLanguage: () => preferences.language,
-  onDropFiles: (paths) => {
-    void handlePlayerDropFiles(paths);
+  onDropFiles: (paths, dropCoords) => {
+    void handlePlayerDropFiles(paths, dropCoords);
   },
   onLog: (data, isChunk) => {
     if (isChunk) void diagnosticsLog.appendChunk('player', data);
@@ -1159,7 +1161,7 @@ async function handleFileManagerListRemote({ hostId, root = '', remotePath = '' 
   });
 }
 
-async function handleFileManagerUpload({ hostId, localPaths = [] } = {}) {
+async function handleFileManagerUpload({ hostId, localPaths = [], targetRoot = '', targetPath = '' } = {}) {
   if (!Array.isArray(localPaths) || localPaths.length === 0) {
     return { ok: false, error: '请先在左侧选择要上传的文件或文件夹' };
   }
@@ -1169,6 +1171,8 @@ async function handleFileManagerUpload({ hostId, localPaths = [] } = {}) {
   try {
     return await withRemoteFileEndpoint(hostId, async (endpoint, identity) => {
       return uploadDroppedPaths(endpoint, identity, localPaths, {
+        targetRoot,
+        targetPath,
         signal: controller.signal,
         onProgress: (prog) => {
           sendFileManagerProgress({ direction: 'upload', ...prog });

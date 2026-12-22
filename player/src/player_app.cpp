@@ -361,6 +361,28 @@ namespace sidelantern::player {
       shutdown_sdl_session();
       return false;
     }
+#ifdef _WIN32
+    win_drop_target_.attach(
+      window_,
+      [this](const std::vector<std::string> &paths, double nx, double ny) {
+        if (!paths.empty() && shared_ && shared_->emitter) {
+          shared_->emitter->emit_drop_files(paths, nx, ny);
+          transfer_toast_.visible = true;
+          transfer_toast_.text = "PREPARING FILE TRANSFER...";
+          transfer_toast_.percent = 0;
+          transfer_toast_dirty_ = true;
+          render_if_needed(true);
+        }
+      },
+      [this](bool active) {
+        transfer_toast_.visible = active;
+        transfer_toast_.text = active ? "DROP TO SEND TO REMOTE TARGET" : "";
+        transfer_toast_.percent = -1;
+        transfer_toast_dirty_ = true;
+        render_if_needed(true);
+      }
+    );
+#endif
 
     // Disable SDL text-input/IME composition so Windows Chinese IME never intercepts
     // Ctrl+Shift or Ctrl+Alt+Shift+Q/Z/F/S hotkeys or swallows game keystrokes.
@@ -525,6 +547,9 @@ namespace sidelantern::player {
       renderer_ = nullptr;
     }
     if (window_ != nullptr) {
+#ifdef _WIN32
+      win_drop_target_.detach();
+#endif
       SDL_DestroyWindow(window_);
       window_ = nullptr;
     }

@@ -16,6 +16,8 @@
 
 // lib includes
 #include <Windows.h>
+#include <exdisp.h>
+#include <shldisp.h>
 #include <shlobj.h>
 #include <winternl.h>
 #include <wtsapi32.h>
@@ -368,6 +370,130 @@ namespace file_transfer::storage {
         fail(api.to_win32(status));
       }
     }
+    std::optional<std::filesystem::path> known_folder_directory(REFKNOWNFOLDERID folder_id) {
+      const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+      struct com_scope {
+        HRESULT result;
+        ~com_scope() {
+          if (SUCCEEDED(result)) {
+            CoUninitialize();
+          }
+        }
+      } com {initialized};
+      if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) {
+        return std::nullopt;
+      }
+      HANDLE user_token = nullptr;
+      DWORD session_id = 0;
+      if (ProcessIdToSessionId(GetCurrentProcessId(), &session_id) && session_id != 0) {
+        if (!WTSQueryUserToken(session_id, &user_token)) {
+          user_token = nullptr;
+        }
+      }
+      const file_handle token_guard {user_token};
+      PWSTR raw = nullptr;
+      const auto result = SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, user_token, &raw);
+      struct free_path {
+        void operator()(wchar_t *path) const {
+          CoTaskMemFree(path);
+        }
+      };
+      const std::unique_ptr<wchar_t, free_path> path {raw};
+      if (FAILED(result) || !path) {
+        return std::nullopt;
+      }
+      const std::filesystem::path directory {path.get()};
+      std::error_code ec;
+      if (!directory.is_absolute() || !std::filesystem::is_directory(directory, ec)) {
+        return std::nullopt;
+      }
+      return directory;
+    }
+
+    std::optional<std::filesystem::path> explorer_window_directory(HWND target_hwnd) {
+      const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+      struct com_scope {
+        HRESULT result;
+        ~com_scope() {
+          if (SUCCEEDED(result)) {
+            CoUninitialize();
+          }
+        }
+      } com {initialized};
+      if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) {
+        return std::nullopt;
+      }
+      IShellWindows *shell_windows = nullptr;
+      if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL, IID_IShellWindows, reinterpret_cast<void **>(&shell_windows))) || !shell_windows) {
+        return std::nullopt;
+      }
+      struct com_release {
+        void operator()(IUnknown *p) const {
+          if (p) p->Release();
+        }
+      };
+      std::unique_ptr<IShellWindows, com_release> sw_guard {shell_windows};
+      long count = 0;
+      if (FAILED(shell_windows->get_Count(&count)) || count <= 0) {
+        return std::nullopt;
+      }
+      for (long i = 0; i < count; ++i) {
+        VARIANT idx;
+        VariantInit(&idx);
+        idx.vt = VT_I4;
+        idx.lVal = i;
+        IDispatch *disp = nullptr;
+        if (FAILED(shell_windows->Item(idx, &disp)) || !disp) {
+          continue;
+        }
+        std::unique_ptr<IDispatch, com_release> disp_guard {disp};
+        IWebBrowser2 *browser = nullptr;
+        if (FAILED(disp->QueryInterface(IID_IWebBrowser2, reinterpret_cast<void **>(&browser))) || !browser) {
+          continue;
+        }
+        std::unique_ptr<IWebBrowser2, com_release> browser_guard {browser};
+        SHANDLE_PTR raw_hwnd = 0;
+        if (FAILED(browser->get_HWND(&raw_hwnd)) || reinterpret_cast<HWND>(raw_hwnd) != target_hwnd) {
+          continue;
+        }
+        IDispatch *doc_disp = nullptr;
+        if (FAILED(browser->get_Document(&doc_disp)) || !doc_disp) {
+          continue;
+        }
+        std::unique_ptr<IDispatch, com_release> doc_guard {doc_disp};
+        IShellFolderViewDual *view = nullptr;
+        if (FAILED(doc_disp->QueryInterface(IID_IShellFolderViewDual, reinterpret_cast<void **>(&view))) || !view) {
+          continue;
+        }
+        std::unique_ptr<IShellFolderViewDual, com_release> view_guard {view};
+        Folder *folder = nullptr;
+        if (FAILED(view->get_Folder(&folder)) || !folder) {
+          continue;
+        }
+        std::unique_ptr<Folder, com_release> folder_guard {folder};
+        Folder2 *folder2 = nullptr;
+        if (FAILED(folder->QueryInterface(IID_Folder2, reinterpret_cast<void **>(&folder2))) || !folder2) {
+          continue;
+        }
+        std::unique_ptr<Folder2, com_release> folder2_guard {folder2};
+        FolderItem *self_item = nullptr;
+        if (FAILED(folder2->get_Self(&self_item)) || !self_item) {
+          continue;
+        }
+        std::unique_ptr<FolderItem, com_release> item_guard {self_item};
+        BSTR bstr_path = nullptr;
+        if (FAILED(self_item->get_Path(&bstr_path)) || !bstr_path) {
+          continue;
+        }
+        std::filesystem::path candidate {std::wstring_view {bstr_path, SysStringLen(bstr_path)}};
+        SysFreeString(bstr_path);
+        std::error_code ec;
+        if (candidate.is_absolute() && std::filesystem::is_directory(candidate, ec)) {
+          return candidate;
+        }
+      }
+      return std::nullopt;
+    }
   }  // namespace
 
   error::error(error_code code):
@@ -391,44 +517,80 @@ namespace file_transfer::storage {
   }
 
   std::optional<std::filesystem::path> downloads_directory() {
-    const auto initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    struct com_scope {
-      HRESULT result;  ///< This thread's initialization result, owned by the caller when successful.
+    return known_folder_directory(FOLDERID_Downloads);
+  }
 
-      ~com_scope() {
-        if (SUCCEEDED(result)) {
-          CoUninitialize();
+  std::optional<std::filesystem::path> desktop_directory() {
+    return known_folder_directory(FOLDERID_Desktop);
+  }
+
+  std::optional<drop_target_result> resolve_drop_directory(double norm_x, double norm_y) {
+    const double cx = std::clamp(norm_x, 0.0, 1.0);
+    const double cy = std::clamp(norm_y, 0.0, 1.0);
+    const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    const int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    const int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    const int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw > 0 && vh > 0) {
+      const POINT pt {
+        vx + static_cast<LONG>(cx * static_cast<double>(vw - 1)),
+        vy + static_cast<LONG>(cy * static_cast<double>(vh - 1)),
+      };
+      if (HWND hit = WindowFromPoint(pt)) {
+        HWND root = GetAncestor(hit, GA_ROOT);
+        if (!root) root = hit;
+        wchar_t cls[128] {};
+        const int len = GetClassNameW(root, cls, static_cast<int>(std::size(cls)));
+        const std::wstring_view class_name {cls, len > 0 ? static_cast<size_t>(len) : 0};
+        if (class_name == L"CabinetWClass" || class_name == L"ExploreWClass") {
+          if (auto dir = explorer_window_directory(root)) {
+            return drop_target_result {std::move(*dir), false};
+          }
+        }
+        if (class_name == L"Progman" || class_name == L"WorkerW") {
+          if (auto desk = desktop_directory()) {
+            return drop_target_result {std::move(*desk), false};
+          }
+        }
+        if (auto desk = desktop_directory()) {
+          return drop_target_result {std::move(*desk), true};
         }
       }
-    } com {initialized};
-    if (FAILED(initialized) && initialized != RPC_E_CHANGED_MODE) {
-      return std::nullopt;
     }
-    HANDLE user_token = nullptr;
-    DWORD session_id = 0;
-    if (ProcessIdToSessionId(GetCurrentProcessId(), &session_id) && session_id != 0) {
-      if (!WTSQueryUserToken(session_id, &user_token)) {
-        user_token = nullptr;
-      }
+    if (auto desk = desktop_directory()) {
+      return drop_target_result {std::move(*desk), false};
     }
-    const file_handle token_guard {user_token};
-    PWSTR raw = nullptr;
-    const auto result = SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, user_token, &raw);
-    struct free_path {
-      void operator()(wchar_t *path) const {
-        CoTaskMemFree(path);
-      }
-    };
-    const std::unique_ptr<wchar_t, free_path> path {raw};
-    if (FAILED(result) || !path) {
-      return std::nullopt;
+    return std::nullopt;
+  }
+
+  void copy_file_to_clipboard(const std::filesystem::path &file_path) {
+    const std::wstring wpath = file_path.wstring();
+    if (wpath.empty()) return;
+    const size_t bytes = sizeof(DROPFILES) + (wpath.size() + 2) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GHND, bytes);
+    if (!mem) return;
+    auto *df = static_cast<DROPFILES *>(GlobalLock(mem));
+    if (!df) {
+      GlobalFree(mem);
+      return;
     }
-    const std::filesystem::path directory {path.get()};
-    std::error_code ec;
-    if (!directory.is_absolute() || !std::filesystem::is_directory(directory, ec)) {
-      return std::nullopt;
+    df->pFiles = sizeof(DROPFILES);
+    df->fWide = TRUE;
+    auto *dst = reinterpret_cast<wchar_t *>(reinterpret_cast<std::byte *>(df) + sizeof(DROPFILES));
+    std::ranges::copy(wpath, dst);
+    dst[wpath.size()] = L'\0';
+    dst[wpath.size() + 1] = L'\0';
+    GlobalUnlock(mem);
+
+    if (!OpenClipboard(nullptr)) {
+      GlobalFree(mem);
+      return;
     }
-    return directory;
+    EmptyClipboard();
+    if (!SetClipboardData(CF_HDROP, mem)) {
+      GlobalFree(mem);
+    }
+    CloseClipboard();
   }
 
   page list(const std::filesystem::path &root, std::string_view relative, uint64_t offset, size_t limit, const std::filesystem::path &private_directory) {
@@ -519,20 +681,41 @@ namespace file_transfer::storage {
   /** @brief Directory handles outlive the exclusive staged file handle. */
   struct upload::impl {
     std::wstring destination;  ///< Validated leaf name for the commit.
-    directory_chain directories;  ///< Pins the inbox and its ancestors.
+    std::filesystem::path full_destination;  ///< Full destination path on disk.
+    directory_chain directories;  ///< Pins the target directory and its ancestors.
     file_handle file;  ///< Exclusive, delete-on-close staged file.
     uint64_t size = 0;  ///< Number of successfully staged bytes.
   };
 
-  upload::upload(const std::filesystem::path &inbox, std::string_view name, std::string_view id) {
+  upload::upload(const std::filesystem::path &inbox, std::string_view name, std::string_view id, std::string_view relative_dir) {
     auto destination = decode(name);
     if (!valid_component(destination) || !valid_upload_id(id)) {
       throw error {error_code::invalid};
     }
-    auto directories = open_directories(inbox, {}, FILE_ADD_FILE);
+    auto directories = open_directories(inbox, {}, FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY);
+    std::filesystem::path full_dir = inbox;
+    if (!relative_dir.empty()) {
+      const auto decoded_rel = decode(relative_dir);
+      const auto sub_parts = components(decoded_rel, L"\\/");
+      for (const auto &part : sub_parts) {
+        directories.push_back(open_child(
+          directories.back().get(),
+          part,
+          directory_access | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
+          directory_sharing,
+          FILE_OPEN_IF,
+          FILE_DIRECTORY_FILE
+        ));
+        full_dir /= std::wstring {part};
+      }
+    }
     const auto staging_name = std::wstring {stage_prefix} + decode(id);
     auto file = open_child(directories.back().get(), staging_name, FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | DELETE, 0, FILE_CREATE, FILE_NON_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE);
-    data = std::make_unique<impl>(std::move(destination), std::move(directories), std::move(file));
+    data = std::make_unique<impl>(std::move(destination), full_dir / destination, std::move(directories), std::move(file));
+  }
+
+  std::filesystem::path upload::final_path() const {
+    return data ? data->full_destination : std::filesystem::path {};
   }
 
   upload::~upload() = default;

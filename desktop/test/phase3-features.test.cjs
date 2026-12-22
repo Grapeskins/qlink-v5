@@ -47,7 +47,8 @@ test('file-transfer-client collects dropped files and nested directories safely 
     const collected = await collectDroppedFiles([fileA, subDir, path.join(tmpDir, 'missing.bin')]);
     assert.equal(collected.length, 2);
     assert.equal(collected[0].uploadName, 'report.txt');
-    assert.equal(collected[1].uploadName, 'docs_notes.md');
+    assert.equal(collected[1].uploadName, 'notes.md');
+    assert.equal(collected[1].relativeDir, 'docs');
     assert.equal(sanitizeUploadName('bad<>:"/\\|?*name.txt '), 'bad_________name.txt');
 
     const calls = [];
