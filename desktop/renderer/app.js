@@ -322,6 +322,13 @@ function formatRemoteAccessDetail(ts) {
 }
 
 function routeLabel(device) {
+  if (device.route === 'wan') {
+    const rtt = Number.isFinite(device.rttMs) && device.rttMs > 0 ? Math.round(device.rttMs) : 0;
+    return {
+      text: rtt > 0 ? `公网直连 · ${rtt}ms` : '公网直连',
+      style: ' direct'
+    };
+  }
   if (device.providerId === 'easytier' || (device.route === 'remote' && device.providerId === 'easytier')) {
     const rtt = Number.isFinite(device.rttMs) && device.rttMs > 0 ? Math.round(device.rttMs) : 0;
     if (device.online !== false && device.connectionMode === 'direct') {
@@ -543,7 +550,10 @@ function renderDevicesDashboard(snapshot) {
               const opts = [{ value: 'auto', label: '智能选路' }];
               for (const r of device.availableRoutes) {
                 if (r.key === 'lan') opts.push({ value: 'lan', label: '局域网直连' });
-                else if (r.key === 'easytier') {
+                else if (r.key === 'wan') {
+                  const rtt = r.rttMs > 0 ? ` · ${r.rttMs}ms` : '';
+                  opts.push({ value: 'wan', label: `公网直连${rtt}` });
+                } else if (r.key === 'easytier') {
                   const rtt = r.rttMs > 0 ? ` · ${r.rttMs}ms` : '';
                   opts.push({ value: 'easytier', label: `EasyTier P2P${rtt}` });
                 } else if (r.key === 'manual') {

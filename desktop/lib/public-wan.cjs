@@ -1,0 +1,124 @@
+'use strict';
+
+const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
+const os = require('node:os');
+const { performance } = require('node:perf_hooks');
+
+const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+function isPublicIpv4(ip) {
+  if (!IPV4_RE.test(String(ip || '').trim())) return false;
+  const [a, b] = ip.split('.').map(Number);
+  if (a === 10 || a === 127 || a === 0) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT
+  if (a >= 224) return false;
+  return true;
+}
+
+function fetchText(url, timeoutMs = 4500) {
+  return new Promise((resolve, reject) => {
+    const mod = url.startsWith('https') ? https : http;
+    const req = mod.get(url, { timeout: timeoutMs, headers: { 'User-Agent': 'QLink/5.1' } }, (res) => {
+      let data = '';
+      res.on('data', (chunk) => {
+        data += chunk;
+        if (data.length > 4096) req.destroy(new Error('response too large'));
+      });
+      res.on('end', () => resolve({ status: res.statusCode || 0, text: data.trim() }));
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      reject(new Error('timeout'));
+    });
+    req.on('error', reject);
+  });
+}
+
+function getLocalIPv4s() {
+  const nets = os.networkInterfaces();
+  const list = [];
+  for (const name of Object.keys(nets)) {
+    for (const item of nets[name] || []) {
+      if ((item.family === 'IPv4' || item.family === 4) && !item.internal) {
+        list.push({ name, address: item.address });
+      }
+    }
+  }
+  return list;
+}
+
+async function detectPublicIPv4({ fetchFn = fetchText } = {}) {
+  const endpoints = [
+    'https://4.ipw.cn',
+    'https://api-ipv4.ip.sb/ip',
+    'https://ifconfig.me/ip'
+  ];
+  for (const url of endpoints) {
+    try {
+      const { status, text } = await fetchFn(url, 4500);
+      if (status === 200 && isPublicIpv4(text)) {
+        const locals = getLocalIPv4s();
+        const isDirect = locals.some(l => l.address === text);
+        return { ok: true, ip: text, isDirect, source: url };
+      }
+    } catch {
+      // Try next endpoint
+    }
+  }
+  return { ok: false, ip: '', isDirect: false, error: '公网 IPv4 检测失败' };
+}
+
+function probeTcpPort(host, port, timeoutMs = 800) {
+  return new Promise((resolve) => {
+    const cleanHost = String(host || '').trim();
+    const portNum = Number(port);
+    if (!cleanHost || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return resolve({ reachable: false, rttMs: 0 });
+    }
+    const start = performance.now();
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (reachable) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      const rttMs = reachable ? Math.max(1, Math.round(performance.now() - start)) : 0;
+      resolve({ reachable, rttMs });
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+    try {
+      socket.connect(portNum, cleanHost);
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+function buildSunshineUpnpPorts(basePort = 47989) {
+  const p = Number.isInteger(basePort) && basePort >= 1029 && basePort <= 65514 ? basePort : 47989;
+  return [
+    { port: p - 5, proto: 'TCP', desc: 'QLink-Host-HTTPS' },
+    { port: p, proto: 'TCP', desc: 'QLink-Host-HTTP' },
+    { port: p + 21, proto: 'TCP', desc: 'QLink-Host-RTSP' },
+    { port: p + 9, proto: 'UDP', desc: 'QLink-Host-Video' },
+    { port: p + 10, proto: 'UDP', desc: 'QLink-Host-Control' },
+    { port: p + 11, proto: 'UDP', desc: 'QLink-Host-Audio' },
+    { port: p + 13, proto: 'UDP', desc: 'QLink-Host-Mic' },
+    { port: p + 21, proto: 'UDP', desc: 'QLink-Host-Ping' }
+  ];
+}
+
+module.exports = {
+  buildSunshineUpnpPorts,
+  detectPublicIPv4,
+  isPublicIpv4,
+  probeTcpPort
+};

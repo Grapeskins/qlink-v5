@@ -326,6 +326,22 @@ function createSunshineClient({ port, username, password, certificate }) {
       return writeThisConfig;
     },
 
+    async setExternalIp(ip) {
+      const cleanIp = String(ip || '').trim();
+      const writeThisConfig = configWrite.then(async () => {
+        const config = await getConfig();
+        if (String(config.external_ip || '').trim() === cleanIp && config.upnp === 'enabled') {
+          return { changed: false, externalIp: cleanIp };
+        }
+        const next = { ...config, external_ip: cleanIp, upnp: 'enabled' };
+        const response = await write('/api/config', 'POST', next);
+        requireSuccess(response, '无法同步公网 IP 到串流引擎。');
+        return { changed: true, externalIp: cleanIp };
+      });
+      configWrite = writeThisConfig.catch(() => {});
+      return writeThisConfig;
+    },
+
     async getDevices() {
       const result = await read('/api/clients/list');
       requireSuccess(result, '无法读取已配对设备。');

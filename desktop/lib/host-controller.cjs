@@ -554,6 +554,10 @@ function createHostController({
       await stopInternal();
       return startInternal({isRecovery: false});
     }),
+    setExternalIp: ip => schedule(async () => {
+      if (!current || state.phase !== 'running') return { changed: false };
+      return withClient(client => client.setExternalIp(ip));
+    }),
     approvePairing: payload => schedule(() => changeDevice(client => client.approvePairing(payload))),
     cancelPairing: id => schedule(() => changeDevice(client => client.cancelPairing(id))),
     unpair: id => schedule(() => changeDevice(client => client.unpair(id))),

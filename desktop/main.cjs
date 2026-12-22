@@ -46,6 +46,8 @@ const {
   uploadDroppedPaths
 } = require('./lib/file-transfer-client.cjs');
 const { confirmHotPatchBoot } = require('./lib/hot-patch.cjs');
+const publicWan = require('./lib/public-wan.cjs');
+const upnp = require('./lib/upnp.cjs');
 const { createPowerStore } = require('./lib/power-store.cjs');
 const powerCard = require('./lib/power-card.cjs');
 const wol = require('./lib/wol.cjs');
@@ -581,6 +583,87 @@ function getLocalIPv4Addresses() {
     .map(network => network.address);
 }
 
+const publicWanProbes = new Map();
+let publicWanSyncTimer = null;
+let publicWanProbeInFlight = false;
+
+async function syncLocalPublicWan(reason = 'startup') {
+  try {
+    const pub = await publicWan.detectPublicIPv4();
+    if (!pub.ok || !pub.ip) return;
+    if (host.getState().phase === 'running') {
+      const ports = publicWan.buildSunshineUpnpPorts(hostPort);
+      if (typeof upnp.autoMapPorts === 'function') {
+        await upnp.autoMapPorts({ ports }).catch(() => {});
+      }
+      const res = await host.setExternalIp(pub.ip).catch(() => ({ changed: false }));
+      if (res?.changed) {
+        logDesktop(`[wan] synced local public IPv4 ${pub.ip} to host engine (${reason})`);
+      }
+    }
+  } catch (err) {
+    logDesktop(`[wan] public IPv4 sync error: ${err?.message || err}`);
+  }
+}
+
+async function probeRemotePublicHosts(reason = 'refresh') {
+  if (publicWanProbeInFlight) return;
+  publicWanProbeInFlight = true;
+  try {
+    const cs = clientStore.getState();
+    const hosts = Array.isArray(cs?.hosts) ? cs.hosts : [];
+    const identity = await ensureClientIdentity().catch(() => null);
+    let changed = false;
+
+    for (const h of hosts) {
+      let pubIp = String(h.publicHost || '').trim();
+      // If we don't know this paired peer's public IP yet, query its /serverinfo over its current route
+      if (!pubIp && h.paired && identity && !isPlayerActive()) {
+        try {
+          const info = await withRemoteFileEndpoint(h.id, (ep, id) =>
+            gamestream.fetchServerInfo(ep, id, { timeoutMs: 3500 })
+          );
+          if (info?.externalIp && publicWan.isPublicIpv4(info.externalIp)) {
+            pubIp = info.externalIp;
+            await clientStore.upsertHost({
+              id: h.id,
+              name: h.name,
+              address: h.address,
+              port: h.port,
+              httpsPort: h.httpsPort,
+              route: h.route,
+              providerId: h.providerId,
+              publicHost: pubIp,
+              uniqueId: info.uniqueId || h.uniqueId,
+              platform: info.hostPlatform || h.platform,
+              paired: true,
+              serverCertPem: h.serverCertPem,
+              manual: h.manual
+            });
+            logDesktop(`[wan] discovered peer ${h.name} public IPv4=${pubIp} (${reason})`);
+          }
+        } catch {
+          // Best-effort discovery
+        }
+      }
+
+      if (pubIp && publicWan.isPublicIpv4(pubIp)) {
+        const res = await publicWan.probeTcpPort(pubIp, h.port || 47989, 800);
+        const prev = publicWanProbes.get(h.id);
+        const next = { address: pubIp, reachable: res.reachable, rttMs: res.rttMs, checkedAt: Date.now() };
+        publicWanProbes.set(h.id, next);
+        if (!prev || prev.reachable !== next.reachable || prev.address !== next.address) {
+          changed = true;
+          logDesktop(`[wan] probe ${h.name} (${pubIp}:${h.port || 47989}) reachable=${next.reachable} rtt=${next.rttMs}ms`);
+        }
+      }
+    }
+    if (changed) publish();
+  } finally {
+    publicWanProbeInFlight = false;
+  }
+}
+
 function getMergedRemoteDevices() {
   const peerGroups = networkRouter.getProviderPeerGroups();
   const cs = clientStore.getState();
@@ -590,6 +673,7 @@ function getMergedRemoteDevices() {
     savedHosts: cs.hosts,
     lanHosts: lanDiscovery.getHosts(),
     providerPeers: peerGroups,
+    publicProbes: Object.fromEntries(publicWanProbes),
     localAddresses,
     localPort: hostPort
   });
@@ -1341,6 +1425,7 @@ function registerIpc() {
       lanDiscovery.refresh();
       await networkRouter.refreshPeers().catch(() => {});
       warmupKnownOverlayHosts('refresh-devices', { force: true });
+      void probeRemotePublicHosts('refresh-devices');
       return state();
     },
     addRemoteHost: async value => {
@@ -1635,6 +1720,7 @@ function registerIpc() {
           httpsPort: serverInfo.httpsPort || device.httpsPort,
           route: device.route,
           providerId: endpoint.providerId || device.providerId || '',
+          publicHost: publicWan.isPublicIpv4(serverInfo.externalIp) ? serverInfo.externalIp : (device.publicHost || ''),
           uniqueId: serverInfo.uniqueId || device.uniqueId,
           platform: serverInfo.hostPlatform || device.platform,
           paired: true,
@@ -2457,6 +2543,15 @@ if (!app.requestSingleInstanceLock()) {
     }).catch(err => logDesktop(`legacy v4 migration error: ${err?.message || err}`));
     return boot().then(() => {
       confirmHotPatchBoot(activeAppVersion);
+      void syncLocalPublicWan('startup');
+      void probeRemotePublicHosts('startup');
+      if (!publicWanSyncTimer) {
+        publicWanSyncTimer = setInterval(() => {
+          void syncLocalPublicWan('periodic');
+          void probeRemotePublicHosts('periodic');
+        }, 10 * 60 * 1000);
+        publicWanSyncTimer.unref?.();
+      }
     });
   }).catch(async error => {
     console.error(error.stack);

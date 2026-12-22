@@ -305,6 +305,7 @@ function parseServerInfoXml(xml) {
     gfeVersion: t.GfeVersion || '',
     httpsPort,
     externalPort,
+    externalIp: t.ExternalIP || '',
     localIp: t.LocalIP || '',
     mac: t.mac || '',
     serverCodecModeSupport: Number(t.ServerCodecModeSupport || 0) || 0,

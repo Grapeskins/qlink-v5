@@ -55,6 +55,7 @@ function mergeRemoteDevices({
   providerPeers = null,
   tailscalePeers = [],
   tailscaleEnabled = false,
+  publicProbes = {},
   localAddresses = [],
   localPort = DEFAULT_PORT
 } = {}) {
@@ -106,6 +107,17 @@ function mergeRemoteDevices({
         connectionMode: 'direct'
       });
     }
+    if (entry._wanEndpoint && entry._wanEndpoint.address) {
+      routes.push({
+        key: 'wan',
+        address: entry._wanEndpoint.address,
+        port: entry._wanEndpoint.port,
+        httpsPort: entry._wanEndpoint.httpsPort,
+        rttMs: Number.isFinite(entry._wanEndpoint.rttMs) && entry._wanEndpoint.rttMs > 0 ? Math.round(entry._wanEndpoint.rttMs) : 0,
+        reachable: Boolean(entry._wanEndpoint.reachable),
+        connectionMode: 'direct'
+      });
+    }
     const candidates = entry._overlayCandidates || [];
     const et = candidates.find(c => c.providerId === 'easytier') || candidates[0];
     if (et) {
@@ -149,6 +161,18 @@ function mergeRemoteDevices({
       entry.online = true;
       return;
     }
+    if (pref === 'wan' && entry._wanEndpoint?.address) {
+      entry.route = 'wan';
+      entry.providerId = '';
+      entry.connectionMode = 'direct';
+      entry.directIpFamily = 'ipv4';
+      entry.rttMs = Number.isFinite(entry._wanEndpoint.rttMs) && entry._wanEndpoint.rttMs > 0 ? Math.round(entry._wanEndpoint.rttMs) : 0;
+      entry.address = entry._wanEndpoint.address;
+      entry.port = entry._wanEndpoint.port;
+      entry.httpsPort = entry._wanEndpoint.httpsPort;
+      entry.online = true;
+      return;
+    }
     if (pref === 'easytier' && candidates.length > 0) {
       const et = candidates.find(c => c.providerId === 'easytier') || candidates[0];
       entry.route = routeForProvider(et.providerId);
@@ -187,6 +211,20 @@ function mergeRemoteDevices({
         entry.port = entry._lanEndpoint.port;
         entry.httpsPort = entry._lanEndpoint.httpsPort;
       }
+      return;
+    }
+
+    // Smart auto-selection: prefer verified direct Public IPv4 (bare UDP, zero EasyTier proxy/relay overhead)
+    if (entry._wanEndpoint?.reachable && entry._wanEndpoint.address) {
+      entry.route = 'wan';
+      entry.providerId = '';
+      entry.connectionMode = 'direct';
+      entry.directIpFamily = 'ipv4';
+      entry.rttMs = Number.isFinite(entry._wanEndpoint.rttMs) && entry._wanEndpoint.rttMs > 0 ? Math.round(entry._wanEndpoint.rttMs) : 0;
+      entry.address = entry._wanEndpoint.address;
+      entry.port = entry._wanEndpoint.port;
+      entry.httpsPort = entry._wanEndpoint.httpsPort;
+      entry.online = true;
       return;
     }
 
@@ -299,6 +337,17 @@ function mergeRemoteDevices({
     const providerId = typeof host.providerId === 'string' && host.providerId
       ? host.providerId
       : (route === 'tailscale' ? 'tailscale' : '');
+    const probe = publicProbes[host.id] || (host.publicHost ? publicProbes[host.publicHost] : null) || null;
+    const wanAddress = String(host.publicHost || probe?.address || '').trim();
+    const wanEndpoint = wanAddress
+      ? {
+          address: wanAddress,
+          port,
+          httpsPort: Number(host.httpsPort || port - 5),
+          reachable: Boolean(probe?.reachable),
+          rttMs: Number(probe?.rttMs || 0)
+        }
+      : null;
     addOrMerge(key, {
       id: host.id,
       name: host.name || host.address,
@@ -308,6 +357,8 @@ function mergeRemoteDevices({
       route,
       providerId,
       preferredRoute: host.preferredRoute || 'auto',
+      publicHost: wanAddress,
+      _wanEndpoint: wanEndpoint,
       _manualEndpoint: host.manualAddress
         ? {
             address: host.manualAddress,
@@ -431,11 +482,13 @@ function mergeRemoteDevices({
 
   // Finalize availableRoutes and strip internal arbitration scratch fields before returning
   for (const entry of ordered) {
+    applyBestRoute(entry);
     entry.preferredRoute = entry.preferredRoute || 'auto';
     entry.availableRoutes = buildAvailableRoutes(entry);
     delete entry._overlayCandidates;
     delete entry._lanReachable;
     delete entry._lanEndpoint;
+    delete entry._wanEndpoint;
     delete entry._manualEndpoint;
   }
 

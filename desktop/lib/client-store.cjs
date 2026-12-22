@@ -22,8 +22,8 @@ const VALID_DISPLAY_MODES = ['primary', 'secondary', 'extend'];
 const VALID_MOUSE_MODES = ['relative', 'absolute'];
 const VALID_WINDOW_MODES = ['windowed', 'fullscreen'];
 const VALID_MIC_MODES = ['auto', 'manual', 'off'];
-const VALID_ROUTES = ['lan', 'tailscale', 'remote', 'manual'];
-const VALID_PREFERRED_ROUTES = ['auto', 'lan', 'easytier', 'manual'];
+const VALID_ROUTES = ['lan', 'wan', 'tailscale', 'remote', 'manual'];
+const VALID_PREFERRED_ROUTES = ['auto', 'lan', 'wan', 'easytier', 'manual'];
 
 function isOverlayRoute(route) {
   const normalized = typeof route === 'string' ? route.trim().toLowerCase() : '';
@@ -162,6 +162,7 @@ function applyUpsertHost(state, rawHost) {
       platform: normalized.platform || prev.platform || dupPlatform,
       manual: Boolean(normalized.manual || prev.manual || dups.some(d => d.manual)),
       preferredRoute: normalized.preferredRoute !== 'auto' ? normalized.preferredRoute : (prev.preferredRoute || 'auto'),
+      publicHost: normalized.publicHost || prev.publicHost || '',
       manualAddress: normalized.manualAddress || prev.manualAddress || '',
       manualPort: normalized.manualPort || prev.manualPort || 0,
       lastConnectedAt: maxConnectedAt
@@ -309,7 +310,7 @@ function validateStreamSettings(input, base = DEFAULT_STREAM_SETTINGS) {
 
 function resolveStreamBitrateKbps(streamSettings, route) {
   const settings = streamSettings || DEFAULT_STREAM_SETTINGS;
-  if (isOverlayRoute(route)) {
+  if (isOverlayRoute(route) || String(route || '').trim().toLowerCase() === 'wan') {
     return Number.isFinite(settings.remoteBitrateKbps)
       ? settings.remoteBitrateKbps
       : DEFAULT_STREAM_SETTINGS.remoteBitrateKbps;
@@ -357,6 +358,8 @@ function normalizeHostEntry(raw) {
     ? Number(raw.manualPort)
     : (manualAddress ? port : 0);
 
+  const publicHost = typeof raw.publicHost === 'string' ? raw.publicHost.trim() : '';
+
   return {
     id,
     name,
@@ -366,6 +369,7 @@ function normalizeHostEntry(raw) {
     route,
     providerId,
     preferredRoute,
+    publicHost,
     manualAddress,
     manualPort,
     uniqueId: typeof raw.uniqueId === 'string' ? raw.uniqueId.trim() : '',
