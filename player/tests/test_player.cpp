@@ -1986,7 +1986,7 @@ namespace {
     IpcCommand cmd;
     std::string code;
     std::string msg;
-    std::string toast_line = R"({"type":"set_transfer_toast","visible":true,"text":"SENDING 1/2 (42%)","percent":42})";
+    std::string toast_line = R"json({"type":"set_transfer_toast","visible":true,"text":"SENDING 1/2 (42%)","percent":42})json";
     CHECK(parse_ipc_command(toast_line, cmd, code, msg));
     CHECK(cmd.type == IpcCommandType::SetTransferToast);
     CHECK(cmd.transfer_toast_visible == true);
