@@ -6,13 +6,21 @@
 
 #include <algorithm>
 #include <atomic>
+#include <windows.h>
 #include <ole2.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shobjidl.h>
-#include <windows.h>
 
 namespace sidelantern::player {
   namespace {
+
+    constexpr CLSID kClsidDragDropHelper = {
+      0x4657278a, 0x411b, 0x11d2, { 0x83, 0x9a, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0xd0 }
+    };
+    constexpr IID kIidDropTargetHelper = {
+      0x4657278b, 0x411b, 0x11d2, { 0x83, 0x9a, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0xd0 }
+    };
 
     std::string wide_to_utf8(const std::wstring &wstr) {
       if (wstr.empty()) return {};
@@ -82,10 +90,10 @@ namespace sidelantern::player {
           on_drop_(std::move(on_drop)),
           on_hover_(std::move(on_hover)) {
         CoCreateInstance(
-          CLSID_DragDropHelper,
+          kClsidDragDropHelper,
           nullptr,
           CLSCTX_INPROC_SERVER,
-          IID_IDropTargetHelper,
+          kIidDropTargetHelper,
           reinterpret_cast<void **>(&helper_)
         );
       }
