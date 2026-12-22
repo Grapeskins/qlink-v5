@@ -582,7 +582,7 @@ public class PcView extends Activity {
             remoteBtn.addView(tsDot, tsDotLp);
         }
         TextView remoteTv = new TextView(this);
-        remoteTv.setText(R.string.sl_et_title);
+        remoteTv.setText(R.string.sl_et_entry_title);
         remoteTv.setTextColor(blue);
         remoteTv.setTextSize(13);
         remoteTv.setTypeface(null, Typeface.BOLD);
