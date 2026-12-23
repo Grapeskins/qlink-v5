@@ -22,7 +22,9 @@
 #endif
 #include <windows.h>
 #include <ole2.h>
+#include <d3d10.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <d3d11_4.h>
 #include <dxgi1_4.h>
 #endif
@@ -30,6 +32,21 @@
 namespace sidelantern::player {
 
   namespace {
+
+#ifdef _WIN32
+    constexpr IID kIidD3d10Multithread = {
+      0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
+    };
+    constexpr IID kIidD3d11VideoDevice = {
+      0x10ec4d5b, 0x975a, 0x4689, { 0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33 }
+    };
+    constexpr IID kIidD3d11VideoContext = {
+      0x61f21c45, 0x3c0e, 0x4a74, { 0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4 }
+    };
+    constexpr IID kIidD3d11VideoContext1 = {
+      0xa7f026da, 0xa5f8, 0x4487, { 0xa5, 0x64, 0x15, 0xe3, 0x43, 0x57, 0x65, 0x1e }
+    };
+#endif
 
     std::atomic<PlayerApp *> g_active_player {nullptr};
 
@@ -1317,24 +1334,24 @@ namespace sidelantern::player {
     }
 
     ID3D10Multithread *mt = nullptr;
-    if (SUCCEEDED(d3d11_device_->QueryInterface(IID_PPV_ARGS(&mt))) && mt != nullptr) {
+    if (SUCCEEDED(d3d11_device_->QueryInterface(kIidD3d10Multithread, reinterpret_cast<void **>(&mt))) && mt != nullptr) {
       mt->SetMultithreadProtected(TRUE);
       mt->Release();
     }
 
-    if (FAILED(d3d11_device_->QueryInterface(IID_PPV_ARGS(&d3d11_video_device_))) || d3d11_video_device_ == nullptr) {
+    if (FAILED(d3d11_device_->QueryInterface(kIidD3d11VideoDevice, reinterpret_cast<void **>(&d3d11_video_device_))) || d3d11_video_device_ == nullptr) {
       std::fprintf(stderr, "[player] ID3D11VideoDevice unavailable; D3D11VA will use CPU copy fallback\n");
       std::fflush(stderr);
       shutdown_d3d11_zero_copy();
       return;
     }
-    if (FAILED(d3d11_context_->QueryInterface(IID_PPV_ARGS(&d3d11_video_context_))) || d3d11_video_context_ == nullptr) {
+    if (FAILED(d3d11_context_->QueryInterface(kIidD3d11VideoContext, reinterpret_cast<void **>(&d3d11_video_context_))) || d3d11_video_context_ == nullptr) {
       std::fprintf(stderr, "[player] ID3D11VideoContext unavailable; D3D11VA will use CPU copy fallback\n");
       std::fflush(stderr);
       shutdown_d3d11_zero_copy();
       return;
     }
-    (void) d3d11_video_context_->QueryInterface(IID_PPV_ARGS(&d3d11_video_context1_));
+    (void) d3d11_video_context_->QueryInterface(kIidD3d11VideoContext1, reinterpret_cast<void **>(&d3d11_video_context1_));
 
     video_decoder_.set_d3d11_device(d3d11_device_);
     std::fprintf(stderr, "[player] D3D11 zero-copy GPU rendering armed (shared SDL3 ID3D11Device)\n");

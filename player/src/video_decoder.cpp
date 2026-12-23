@@ -26,6 +26,8 @@ extern "C" {
   #ifndef NOMINMAX
     #define NOMINMAX
   #endif
+  #include <windows.h>
+  #include <d3d10.h>
   #include <d3d11.h>
   extern "C" {
   #include <libavutil/hwcontext_d3d11va.h>
@@ -35,6 +37,12 @@ extern "C" {
 namespace sidelantern::player {
 
   namespace {
+
+#ifdef _WIN32
+    constexpr IID kIidD3d10Multithread = {
+      0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 }
+    };
+#endif
 
     /**
      * @brief Format an FFmpeg negative error code as a human-readable string.
@@ -301,7 +309,7 @@ namespace sidelantern::player {
 #ifdef _WIN32
       if (hw_type == AV_HWDEVICE_TYPE_D3D11VA && shared_d3d11_device_ != nullptr && !zero_copy_disabled_.load(std::memory_order_acquire)) {
         ID3D10Multithread *mt = nullptr;
-        if (SUCCEEDED(shared_d3d11_device_->QueryInterface(IID_PPV_ARGS(&mt))) && mt != nullptr) {
+        if (SUCCEEDED(shared_d3d11_device_->QueryInterface(kIidD3d10Multithread, reinterpret_cast<void **>(&mt))) && mt != nullptr) {
           mt->SetMultithreadProtected(TRUE);
           mt->Release();
         }
