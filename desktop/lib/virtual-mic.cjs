@@ -482,11 +482,11 @@ function createVirtualMicManager({
       };
     }
 
-    needsReboot = rebootRequired || true;
+    needsReboot = Boolean(rebootRequired);
     return {
       ...settled,
       deviceReady: false,
-      needsReboot: true,
+      needsReboot,
       message: '已安装 Steam 虚拟麦克风驱动，请重启电脑后生效。'
     };
   }

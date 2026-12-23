@@ -403,9 +403,18 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
     migratedFromLegacyHost: false,
     recentHostId: null,
     hosts: [],
-    streamSettings: { ...DEFAULT_STREAM_SETTINGS }
+    streamSettings: { ...DEFAULT_STREAM_SETTINGS },
+    publicWanConfig: { mode: 'auto', manualHost: '' }
   };
   let writeQueue = Promise.resolve();
+
+  function normalizePublicWanConfig(input) {
+    const mode = input?.mode === 'manual' ? 'manual' : 'auto';
+    const manualHost = typeof input?.manualHost === 'string'
+      ? input.manualHost.trim().slice(0, 253)
+      : '';
+    return { mode, manualHost };
+  }
 
   function cloneState() {
     return {
@@ -413,7 +422,8 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
       migratedFromLegacyHost: state.migratedFromLegacyHost,
       recentHostId: state.recentHostId,
       hosts: state.hosts.map(h => ({ ...h })),
-      streamSettings: { ...state.streamSettings }
+      streamSettings: { ...state.streamSettings },
+      publicWanConfig: normalizePublicWanConfig(state.publicWanConfig)
     };
   }
 
@@ -473,7 +483,8 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
           migratedFromLegacyHost: raw.migratedFromLegacyHost === true,
           recentHostId: deduped.recentHostId,
           hosts: deduped.hosts,
-          streamSettings
+          streamSettings,
+          publicWanConfig: normalizePublicWanConfig(raw.publicWanConfig)
         };
         if (deduped.changed) {
           await persist().catch(() => {});
@@ -488,7 +499,8 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
           migratedFromLegacyHost: upgraded,
           recentHostId: null,
           hosts: [],
-          streamSettings: { ...DEFAULT_STREAM_SETTINGS }
+          streamSettings: { ...DEFAULT_STREAM_SETTINGS },
+          publicWanConfig: { mode: 'auto', manualHost: '' }
         };
         if (upgraded) {
           await persist().catch(() => {});
@@ -501,6 +513,15 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
     setAllowRemoteControl(enabled) {
       return enqueue(async () => {
         state = { ...state, allowRemoteControl: Boolean(enabled) };
+        await persist();
+        return cloneState();
+      });
+    },
+
+    setPublicWanConfig(patch) {
+      return enqueue(async () => {
+        const next = normalizePublicWanConfig({ ...state.publicWanConfig, ...(patch || {}) });
+        state = { ...state, publicWanConfig: next };
         await persist();
         return cloneState();
       });

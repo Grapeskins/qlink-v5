@@ -19,11 +19,19 @@ const MIRROR_PREFIXES = Object.freeze([
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const TRUSTED_DOWNLOAD_HOSTS = new Set(['github.com', 'objects.githubusercontent.com']);
+const TRUSTED_GITHUB_REPO_PATH_PREFIX = '/Grapeskins/qlink-v5/releases/';
+const MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
 
 function isTrustedDownloadUrl(rawUrl) {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
-    return parsed.protocol === 'https:' && TRUSTED_DOWNLOAD_HOSTS.has(parsed.hostname.toLowerCase());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!TRUSTED_DOWNLOAD_HOSTS.has(host)) return false;
+    if (host === 'github.com') {
+      return parsed.pathname.toLowerCase().startsWith(TRUSTED_GITHUB_REPO_PATH_PREFIX.toLowerCase());
+    }
+    return true;
   } catch {
     return false;
   }
@@ -73,10 +81,22 @@ function httpGetBuffer(urlStr, { timeoutMs = 12000, maxRedirects = 5 } = {}) {
         if (status >= 300 && status < 400 && res.headers.location && maxRedirects > 0) {
           res.resume();
           const nextUrl = new URL(res.headers.location, urlStr).toString();
+          if (parsed.protocol === 'https:' && new URL(nextUrl).protocol !== 'https:') {
+            return reject(new Error('Refusing insecure HTTPS to HTTP redirect'));
+          }
           return resolve(httpGetBuffer(nextUrl, { timeoutMs, maxRedirects: maxRedirects - 1 }));
         }
         const chunks = [];
-        res.on('data', c => chunks.push(c));
+        let received = 0;
+        res.on('data', (c) => {
+          received += c.length;
+          if (received > MAX_MANIFEST_BYTES) {
+            req.destroy();
+            reject(new Error('Manifest response exceeded size limit'));
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('end', () => resolve({ status, headers: res.headers, body: Buffer.concat(chunks) }));
       }
     );
@@ -105,6 +125,9 @@ function httpDownloadToFile(urlStr, destPath, { expectedSize = 0, onProgress = (
         if (status >= 300 && status < 400 && res.headers.location && maxRedirects > 0) {
           res.resume();
           const nextUrl = new URL(res.headers.location, urlStr).toString();
+          if (parsed.protocol === 'https:' && new URL(nextUrl).protocol !== 'https:') {
+            return reject(new Error('Refusing insecure HTTPS to HTTP redirect'));
+          }
           return resolve(httpDownloadToFile(nextUrl, destPath, { expectedSize, onProgress, timeoutMs, maxRedirects: maxRedirects - 1 }));
         }
         if (status !== 200) {
@@ -411,6 +434,7 @@ module.exports = {
   buildMirrorUrls,
   compareSemver,
   createDesktopUpdater,
+  isTrustedDownloadUrl,
   isValidPeExecutable,
   isValidZipArchive,
   parseSemver,

@@ -36,7 +36,7 @@ function getLocalWiredInterfaces() {
       if (!isV4 || item.internal) continue;
       const mac = normalizeMac(item.mac);
       if (!mac || mac === '00:00:00:00:00:00') continue;
-      if (item.address.startsWith('10.144.') || item.address.startsWith('169.254.')) continue;
+      if (item.address.startsWith('10.126.126.') || item.address.startsWith('169.254.')) continue;
       const isWifi = WIFI_IFACE_RE.test(name);
       const isWired = WIRED_IFACE_RE.test(name) || !isWifi;
       list.push({

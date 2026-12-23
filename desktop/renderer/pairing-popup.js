@@ -186,6 +186,10 @@
 
       const active = getActivePairing();
       if (active) {
+        if (closeTimer) {
+          clearTimeout(closeTimer);
+          closeTimer = null;
+        }
         lastShownPairing = active;
       }
 
@@ -274,7 +278,9 @@
         } else {
           pairings = [];
           render();
+          if (closeTimer) clearTimeout(closeTimer);
           closeTimer = setTimeout(() => {
+            closeTimer = null;
             void api.dismiss();
           }, 700);
         }

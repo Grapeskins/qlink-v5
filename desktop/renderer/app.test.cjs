@@ -848,11 +848,15 @@ test('remote device unpair, async player.error surfacing, and host unpair error 
   });
   await nextTurn();
 
-  // Paired remote device renders an Unpair button that confirms and invokes api.unpairRemoteHost
+  // Paired remote device moves Unpair into the ··· overflow menu that confirms and invokes api.unpairRemoteHost
   const remoteRow = renderer.element('remote-device-list').children[0];
   const remoteActions = remoteRow.children[3];
-  const unpairRemoteBtn = remoteActions.children.find(b => /unpair|解除配对/i.test(b.textContent));
-  assert.ok(unpairRemoteBtn, 'expected Unpair button on paired remote host row');
+  const collectButtons = (node) => [
+    ...(node?.handlers?.has('click') ? [node] : []),
+    ...((node?.children || []).flatMap(collectButtons))
+  ];
+  const unpairRemoteBtn = collectButtons(remoteActions).find(b => /unpair|解除配对/i.test(b.textContent));
+  assert.ok(unpairRemoteBtn, 'expected Unpair button inside remote host row actions/overflow menu');
   unpairRemoteBtn.handlers.get('click')();
   assert.equal(renderer.element('confirm-dialog').open, true);
   renderer.element('confirm-action').handlers.get('click')();

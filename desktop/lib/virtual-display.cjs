@@ -1,4 +1,5 @@
 const {execFile} = require('node:child_process');
+const {existsSync} = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {promisify} = require('node:util');
@@ -17,7 +18,12 @@ function createWindowsProbe(dataDirectory, probeExecutable) {
   let buildDirectory;
 
   async function build() {
-    if (probeExecutable) return probeExecutable;
+    if (probeExecutable) {
+      if (!existsSync(probeExecutable)) {
+        throw new Error(`Windows display probe executable not found: ${probeExecutable}`);
+      }
+      return probeExecutable;
+    }
     if (!dataDirectory) throw new Error('Windows display probe requires an application data directory.');
     await fs.mkdir(dataDirectory, {recursive: true});
     buildDirectory = await fs.mkdtemp(path.join(dataDirectory, 'vdd-probe-'));

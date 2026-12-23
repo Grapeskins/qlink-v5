@@ -20,10 +20,10 @@ function isPublicIpv4(ip) {
   return true;
 }
 
-function fetchText(url, timeoutMs = 4500) {
+function fetchText(url, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
     const mod = url.startsWith('https') ? https : http;
-    const req = mod.get(url, { timeout: timeoutMs, headers: { 'User-Agent': 'QLink/5.1' } }, (res) => {
+    const req = mod.get(url, { family: 4, timeout: timeoutMs, headers: { 'User-Agent': 'QLink/5.2' } }, (res) => {
       let data = '';
       res.on('data', (chunk) => {
         data += chunk;
@@ -52,25 +52,27 @@ function getLocalIPv4s() {
   return list;
 }
 
-async function detectPublicIPv4({ fetchFn = fetchText } = {}) {
+async function detectPublicIPv4({ fetchFn = fetchText, timeoutMs = 3000 } = {}) {
   const endpoints = [
     'https://4.ipw.cn',
     'https://api-ipv4.ip.sb/ip',
     'https://ifconfig.me/ip'
   ];
-  for (const url of endpoints) {
-    try {
-      const { status, text } = await fetchFn(url, 4500);
-      if (status === 200 && isPublicIpv4(text)) {
-        const locals = getLocalIPv4s();
-        const isDirect = locals.some(l => l.address === text);
-        return { ok: true, ip: text, isDirect, source: url };
-      }
-    } catch {
-      // Try next endpoint
-    }
+  try {
+    return await Promise.any(
+      endpoints.map(async (url) => {
+        const { status, text } = await fetchFn(url, timeoutMs);
+        if (status === 200 && isPublicIpv4(text)) {
+          const locals = getLocalIPv4s();
+          const isDirect = locals.some((l) => l.address === text);
+          return { ok: true, ip: text, isDirect, source: url };
+        }
+        throw new Error(`invalid response from ${url}`);
+      })
+    );
+  } catch {
+    return { ok: false, ip: '', isDirect: false, error: '公网 IPv4 检测失败' };
   }
-  return { ok: false, ip: '', isDirect: false, error: '公网 IPv4 检测失败' };
 }
 
 function probeTcpPort(host, port, timeoutMs = 800) {
@@ -120,10 +122,32 @@ function buildSunshineUpnpPorts(basePort = 47989) {
 function verifyPublicWan({
   detected = null,
   routerExternalIp = '',
-  upnpMapped = false
+  upnpMapped = false,
+  upnpDiagnostics = null,
+  manualMode = false,
+  manualHost = ''
 } = {}) {
   const detectedIp = String(detected?.ip || '').trim();
   const routerIp = String(routerExternalIp || '').trim();
+  const cleanManualHost = String(manualHost || '').trim();
+  const diag = upnpDiagnostics || null;
+
+  if (manualMode) {
+    const effectiveIp = cleanManualHost || detectedIp || routerIp;
+    if (effectiveIp) {
+      return {
+        status: 'ready',
+        reachable: true,
+        ip: effectiveIp,
+        detectedIp,
+        routerIp,
+        mode: 'manual',
+        reason: 'manual_forwarded',
+        label: `公网手动转发/DDNS 已启用 (${effectiveIp})`,
+        diagnostics: diag
+      };
+    }
+  }
 
   if (!detected?.ok || !isPublicIpv4(detectedIp)) {
     return {
@@ -134,7 +158,8 @@ function verifyPublicWan({
       routerIp,
       mode: '',
       reason: 'no_public_ip',
-      label: '未检测到公网 IPv4'
+      label: '未检测到公网 IPv4',
+      diagnostics: diag
     };
   }
 
@@ -147,7 +172,8 @@ function verifyPublicWan({
       routerIp: detectedIp,
       mode: 'direct',
       reason: 'direct_nic',
-      label: `公网直连就绪 (${detectedIp})`
+      label: `公网直连就绪 (${detectedIp})`,
+      diagnostics: diag
     };
   }
 
@@ -161,7 +187,8 @@ function verifyPublicWan({
         routerIp,
         mode: '',
         reason: 'cgnat_or_double_nat',
-        label: `无独立公网 IPv4（路由器 WAN: ${routerIp}）`
+        label: `无独立公网 IPv4（路由器 WAN: ${routerIp}）`,
+        diagnostics: diag
       };
     }
     if (routerIp !== detectedIp) {
@@ -173,7 +200,8 @@ function verifyPublicWan({
         routerIp,
         mode: '',
         reason: 'wan_ip_mismatch',
-        label: `多层 NAT（出口 ${detectedIp} 与路由器 ${routerIp} 不一致）`
+        label: `多层 NAT（出口 ${detectedIp} 与路由器 ${routerIp} 不一致）`,
+        diagnostics: diag
       };
     }
     if (upnpMapped) {
@@ -185,7 +213,8 @@ function verifyPublicWan({
         routerIp,
         mode: 'upnp',
         reason: 'upnp_verified',
-        label: `公网直连就绪 (${detectedIp} · UPnP)`
+        label: `公网直连就绪 (${detectedIp} · UPnP)`,
+        diagnostics: diag
       };
     }
     return {
@@ -196,7 +225,8 @@ function verifyPublicWan({
       routerIp,
       mode: '',
       reason: 'upnp_mapping_failed',
-      label: `有公网 IP (${detectedIp})，但 UPnP 映射未成功`
+      label: `有公网 IP (${detectedIp})，但 UPnP 映射未成功`,
+      diagnostics: diag
     };
   }
 
@@ -208,7 +238,10 @@ function verifyPublicWan({
     routerIp: '',
     mode: '',
     reason: 'no_upnp_or_nat',
-    label: '局域网/NAT 环境（未开启 UPnP 或无独立公网 IP）'
+    label: diag?.summary
+      ? `局域网/NAT 环境（${diag.summary}）`
+      : '局域网/NAT 环境（未开启 UPnP 或无独立公网 IP）',
+    diagnostics: diag
   };
 }
 

@@ -31,6 +31,7 @@ internal static class SetupSupport
     private const string EasytierTcpRule = "QLink-EasyTier-In-TCP";
     private const string DesktopMdnsRule = "QLink-Desktop-In-UDP-5353";
     private const string DesktopMdnsBlockRule = "QLink-Desktop-Block-Public-UDP-5353";
+    private const string DesktopAutoPairRule = "QLink-Desktop-In-TCP-47994";
     private static readonly string[] LegacyFirewallRules = new[]
     {
         "SideLantern-Host-In-TCP",
@@ -43,6 +44,7 @@ internal static class SetupSupport
     };
     private const string TsnetUdpPorts = "41642-41649";
     private const string MdnsUdpPort = "5353";
+    private const string AutoPairTcpPort = "47994";
     private const int AllNetworkProfiles = 0x7fffffff; // NET_FW_PROFILE2_ALL
     private const int PrivateDomainProfiles = 0x00000003; // NET_FW_PROFILE2_DOMAIN | NET_FW_PROFILE2_PRIVATE
     private const int PublicProfile = 0x00000004; // NET_FW_PROFILE2_PUBLIC
@@ -628,6 +630,12 @@ internal static class SetupSupport
             "*", "在公用网络上静默阻止 QLink 桌面端局域网主机发现，避免弹出防火墙提示。");
     }
 
+    private static void AddDesktopAutoPairRule(dynamic rules, string appPath)
+    {
+        AddScopedAppRule(rules, DesktopAutoPairRule, appPath, 6, AutoPairTcpPort, PrivateDomainProfiles, ActionAllow,
+            "*", "允许 QLink 桌面端接收同一房间内的自动配对验证请求（TCP 47994）。");
+    }
+
     private static string ValidateUpgradeDir(string path)
     {
         string full = Path.GetFullPath(path);
@@ -769,9 +777,10 @@ internal static class SetupSupport
         RuleOwnership easytierTcpRuleState = InspectAppRule(rules, EasytierTcpRule, EasytierPath, isUpgrade);
         RuleOwnership desktopMdnsRuleState = InspectAppRule(rules, DesktopMdnsRule, AppPath, isUpgrade);
         RuleOwnership desktopMdnsBlockRuleState = InspectAppRule(rules, DesktopMdnsBlockRule, AppPath, isUpgrade);
+        RuleOwnership desktopAutoPairRuleState = InspectAppRule(rules, DesktopAutoPairRule, AppPath, isUpgrade);
         bool createdService = false, createdBootTask = false, createdTcp = false, createdUdp = false, createdTsnet = false,
             createdEasytierUdp = false, createdEasytierTcp = false,
-            createdDesktopMdns = false, createdDesktopMdnsBlock = false, createdMarker = false;
+            createdDesktopMdns = false, createdDesktopMdnsBlock = false, createdDesktopAutoPair = false, createdMarker = false;
         try
         {
             using (var marker = Registry.LocalMachine.CreateSubKey(SetupKey))
@@ -857,11 +866,19 @@ internal static class SetupSupport
                 AddDesktopMdnsBlockRule(rules, AppPath);
                 createdDesktopMdnsBlock = true;
             }
+            if (desktopAutoPairRuleState != RuleOwnership.OwnedExact)
+            {
+                if (desktopAutoPairRuleState == RuleOwnership.OwnedStale)
+                    RemoveAllRulesByName(rules, DesktopAutoPairRule);
+                AddDesktopAutoPairRule(rules, AppPath);
+                createdDesktopAutoPair = true;
+            }
             RemoveOwnedLegacyFirewallRules(rules);
         }
         catch (Exception cause)
         {
             bool rolledBack = true;
+            if (createdDesktopAutoPair) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, DesktopAutoPairRule));
             if (createdDesktopMdnsBlock) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, DesktopMdnsBlockRule));
             if (createdDesktopMdns) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, DesktopMdnsRule));
             if (createdEasytierTcp) rolledBack &= TryCleanup(() => RemoveAllRulesByName(rules, EasytierTcpRule));
@@ -920,6 +937,7 @@ internal static class SetupSupport
         RuleOwnership easytierTcpRuleState = InspectAppRule(rules, EasytierTcpRule, EasytierPath, true);
         RuleOwnership desktopMdnsRuleState = InspectAppRule(rules, DesktopMdnsRule, AppPath, true);
         RuleOwnership desktopMdnsBlockRuleState = InspectAppRule(rules, DesktopMdnsBlockRule, AppPath, true);
+        RuleOwnership desktopAutoPairRuleState = InspectAppRule(rules, DesktopAutoPairRule, AppPath, true);
         if (image != null)
         {
             using (var service = new ServiceController(ServiceName))
@@ -942,6 +960,7 @@ internal static class SetupSupport
         if (easytierTcpRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, EasytierTcpRule);
         if (desktopMdnsRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, DesktopMdnsRule);
         if (desktopMdnsBlockRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, DesktopMdnsBlockRule);
+        if (desktopAutoPairRuleState != RuleOwnership.Absent) RemoveAllRulesByName(rules, DesktopAutoPairRule);
         Registry.LocalMachine.DeleteSubKey(SetupKey, false);
     }
 

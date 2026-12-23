@@ -330,10 +330,13 @@ function createSunshineClient({ port, username, password, certificate }) {
       const cleanIp = String(ip || '').trim();
       const writeThisConfig = configWrite.then(async () => {
         const config = await getConfig();
-        if (String(config.external_ip || '').trim() === cleanIp && config.upnp === 'enabled') {
+        const sanitized = Object.fromEntries(
+          Object.entries(config).filter(([key]) => !CONFIG_METADATA.has(key))
+        );
+        if (String(sanitized.external_ip || '').trim() === cleanIp && sanitized.upnp === 'disabled') {
           return { changed: false, externalIp: cleanIp };
         }
-        const next = { ...config, external_ip: cleanIp, upnp: 'enabled' };
+        const next = { ...sanitized, external_ip: cleanIp, upnp: 'disabled' };
         const response = await write('/api/config', 'POST', next);
         requireSuccess(response, '无法同步公网 IP 到串流引擎。');
         return { changed: true, externalIp: cleanIp };

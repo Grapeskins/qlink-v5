@@ -136,11 +136,20 @@ function logDesktop(message) {
   void diagnosticsLog.append('desktop', message);
 }
 
+let lastSyncedHostPhase = '';
+
 const host = createHostController({
   open: openPrivateHost,
   onChange: () => {
+    const hs = host.getState();
+    if (hs.phase !== lastSyncedHostPhase) {
+      lastSyncedHostPhase = hs.phase;
+      const shouldHost = hs.phase === 'running';
+      void networkRouter.setHosting(shouldHost, hostPort).catch(() => {});
+    }
     publish();
-    pairingPrompt.sync(host.getState());
+    pairingPrompt.sync(hs);
+    updateTrayMenu();
   },
   onRecovered: async ({reason, attempt}) => {
     logDesktop(`host auto-recovered (reason=${reason}, attempt=${attempt}); syncing remote access and display`);
@@ -294,11 +303,12 @@ const player = createPlayerController({
   },
   onChange: () => {
     if (!isPlayerActive() && activeRemoteSession) {
-      const wasOverlay = activeRemoteSession.isOverlay;
-      const prevProviderId = activeRemoteSession.providerId;
+      const prevSession = activeRemoteSession;
       activeRemoteSession = null;
-      if (wasOverlay) {
-        void networkRouter.clearTarget(prevProviderId).catch(() => {});
+      if (prevSession.endpoint?.lease) {
+        void prevSession.endpoint.lease.release().catch(() => {});
+      } else if (prevSession.isOverlay) {
+        void networkRouter.clearTarget(prevSession.providerId).catch(() => {});
       }
     }
     syncClipboardLifecycle('stream_phase_changed');
@@ -643,18 +653,25 @@ const roomAutoPairServer = createRoomAutoPairServer({
 async function syncLocalPublicWan(reason = 'startup') {
   try {
     const pub = await publicWan.detectPublicIPv4();
+    const hostingAllowed = Boolean(clientStore.getState().allowRemoteControl);
+    const wanCfg = clientStore.getState().publicWanConfig || { mode: 'auto', manualHost: '' };
+    const manualMode = wanCfg.mode === 'manual';
     let upnpRes = null;
-    if (pub.ok && pub.ip && !pub.isDirect && typeof upnp.autoMapPorts === 'function') {
+    if (hostingAllowed && !manualMode && pub.ok && pub.ip && !pub.isDirect && typeof upnp.autoMapPorts === 'function') {
       const ports = publicWan.buildSunshineUpnpPorts(hostPort);
       upnpRes = await upnp.autoMapPorts({ ports }).catch(() => null);
     }
     const verified = publicWan.verifyPublicWan({
       detected: pub,
       routerExternalIp: upnpRes?.externalIp || '',
-      upnpMapped: Boolean(upnpRes?.ok && upnpRes.mappedCount > 0)
+      upnpMapped: Boolean(upnpRes?.ok && upnpRes.mappedCount > 0),
+      upnpDiagnostics: upnpRes?.diagnostics || null,
+      manualMode,
+      manualHost: wanCfg.manualHost
     });
-    localPublicWanState = { ...verified, checkedAt: Date.now() };
-    logDesktop(`[wan] local check (${reason}): status=${verified.status} reachable=${verified.reachable} ip=${verified.ip || '-'} detected=${verified.detectedIp || '-'} router=${verified.routerIp || '-'}`);
+    localPublicWanState = { ...verified, checkedAt: Date.now(), config: wanCfg };
+    const diagSummary = upnpRes?.diagnostics?.summary ? ` diag="${upnpRes.diagnostics.summary}"` : '';
+    logDesktop(`[wan] local check (${reason}): status=${verified.status} reachable=${verified.reachable} ip=${verified.ip || '-'} detected=${verified.detectedIp || '-'} router=${verified.routerIp || '-'}${diagSummary}`);
 
     if (host.getState().phase === 'running') {
       const desiredExternalIp = verified.reachable && verified.ip ? verified.ip : '';
@@ -682,11 +699,14 @@ async function probeRemotePublicHosts(reason = 'refresh') {
 
     for (const h of hosts) {
       let pubIp = String(h.publicHost || '').trim();
-      // If we don't know this paired peer's public IP yet, query its /serverinfo over its current route
-      if (!pubIp && h.paired && identity && !isPlayerActive()) {
+      // If we don't know this paired peer's public IP yet, query its /serverinfo using a background lease
+      // (never preempts an active stream or interactive handshake!).
+      if (!pubIp && h.paired && identity && !isPlayerActive() && !networkRouter.hasActiveLease()) {
         try {
-          const info = await withRemoteFileEndpoint(h.id, (ep, id) =>
-            gamestream.fetchServerInfo(ep, id, { timeoutMs: 3500 })
+          const info = await withRemoteFileEndpoint(
+            h.id,
+            (ep, id) => gamestream.fetchServerInfo(ep, id, { timeoutMs: 3500 }),
+            { owner: 'wan-probe', priority: 'background' }
           );
           if (info?.externalIp && publicWan.isPublicIpv4(info.externalIp)) {
             pubIp = info.externalIp;
@@ -762,7 +782,10 @@ function state() {
     virtualMic: virtualMic.getStatus(),
     remoteAccess: {...ts, displayAddress, providers: networkRouter.getState().providers},
     easytier: {...et, displayAddress: easytierDisplayAddress},
-    publicWan: localPublicWanState,
+    publicWan: {
+      ...localPublicWanState,
+      config: clientStore.getState().publicWanConfig || { mode: 'auto', manualHost: '' }
+    },
     allowRemoteControl: cs.allowRemoteControl,
     migratedFromLegacyHost: cs.migratedFromLegacyHost,
     clientSettings: cs.streamSettings,
@@ -843,38 +866,36 @@ function findRemoteDevice(hostId) {
   };
 }
 
-async function resolveEndpointForDevice(device) {
-  const isOverlay = isOverlayRoute(device.route);
+async function resolveEndpointForDevice(device, { owner = 'interactive', priority = 'interactive', streaming = false } = {}) {
+  const matchedProvider = networkRouter.resolveProviderForAddress(device.address);
+  const isOverlay = isOverlayRoute(device.route) || Boolean(matchedProvider);
   if (isOverlay) {
-    const providerId = device.providerId ||
-      networkRouter.resolveProviderForAddress(device.address)?.id ||
-      'tailscale';
-    if (isPlayerActive() && activeRemoteSession?.isOverlay) {
-      if (
-        activeRemoteSession.providerId === providerId &&
-        activeRemoteSession.targetIp === device.address &&
-        activeRemoteSession.basePort === device.port &&
-        activeRemoteSession.endpoint
-      ) {
-        return {
-          ...activeRemoteSession.endpoint,
-          serverCertPem: device.serverCertPem || activeRemoteSession.endpoint.serverCertPem || ''
-        };
-      }
-      throw new Error('当前正在通过远程网络串流其他设备，请先断开当前串流后再切换目标主机。');
+    const providerId = device.providerId || matchedProvider?.id || 'easytier';
+    const lease = await networkRouter.acquireTarget(providerId, {
+      targetIp: device.address,
+      basePort: device.port,
+      owner,
+      priority,
+      streaming
+    });
+    if (lease?.skipped) {
+      return { skipped: true, reason: lease.reason || 'busy', isOverlay: true, providerId, lease: null };
     }
-    const target = await networkRouter.selectTarget(providerId, {targetIp: device.address, basePort: device.port});
-    if (!target?.localPorts) throw new Error('无法建立远程网络本地代理端口。');
+    if (!lease?.localPorts) {
+      await lease?.release?.().catch(() => {});
+      throw new Error('无法建立远程网络本地代理端口。');
+    }
     return {
       host: '127.0.0.1',
-      httpPort: target.localPorts.http,
-      httpsPort: target.localPorts.https,
+      httpPort: lease.localPorts.http,
+      httpsPort: lease.localPorts.https,
       hostHeader: device.address,
       serverCertPem: device.serverCertPem || '',
-      localPorts: target.localPorts,
+      localPorts: lease.localPorts,
       isOverlay: true,
       isTailscale: providerId === 'tailscale',
-      providerId
+      providerId,
+      lease
     };
   }
   return {
@@ -885,7 +906,8 @@ async function resolveEndpointForDevice(device) {
     localPorts: null,
     isOverlay: false,
     isTailscale: false,
-    providerId: ''
+    providerId: '',
+    lease: null
   };
 }
 
@@ -904,7 +926,6 @@ async function setAllowRemoteControl(enabled) {
   const next = Boolean(enabled);
   logDesktop(`allowRemoteControl -> ${next}`);
   await clientStore.setAllowRemoteControl(next);
-  await networkRouter.setHosting(next, hostPort).catch(() => {});
   if (next) {
     if (host.getState().phase !== 'running') {
       await host.start();
@@ -913,6 +934,7 @@ async function setAllowRemoteControl(enabled) {
       await refreshDisplay(true);
     }
   } else {
+    await networkRouter.setHosting(false, hostPort).catch(() => {});
     if (host.getState().phase !== 'stopped' || host.isDesiredRunning()) {
       await host.stop();
       await refreshDisplay(true);
@@ -975,6 +997,9 @@ const setHostPort = createSerializedRunner(async (rawPort) => {
     translateError: (key, values) => translate(preferences.language, key, values),
     onApplied: nextPort => { hostPort = nextPort; }
   });
+  if (clientStore.getState().allowRemoteControl && hostPort !== previousPort) {
+    void syncLocalPublicWan('port-changed');
+  }
   updateTrayMenu();
   publish();
   logDesktop(`hostPort active=${hostPort}`);
@@ -1141,7 +1166,7 @@ const quitGuard = createQuitGuard({
       {name: 'quitAllowed', run: () => { quitAllowed = true; }},
       {name: 'pairingPrompt', run: () => pairingPrompt.dispose()},
       {name: 'activePairingNotifications', run: () => activePairingNotifications.clear()},
-      {name: 'timer', run: () => clearInterval(timer)},
+      {name: 'timer', run: () => { clearInterval(timer); if (publicWanSyncTimer) { clearInterval(publicWanSyncTimer); publicWanSyncTimer = null; } }},
       {name: 'tray', run: () => tray?.destroy()}
     ],
     onRecoverableError: () => openDesktop(),
@@ -1158,19 +1183,24 @@ function requestQuit(options = {}) {
 }
 
 function formatRemoteActionError(error, {device = null, endpoint = null, hostName = '', hostAddress = '', isOverlay} = {}) {
+  const resolvedIsOverlay = isOverlay !== undefined
+    ? Boolean(isOverlay)
+    : Boolean(endpoint?.isOverlay ?? (device ? isOverlayRoute(device.route) : false));
+  const overlayOnline = Boolean(resolvedIsOverlay && device?.online);
   return toFriendlyRemoteError(error, {
     hostName: hostName || device?.name || '',
     hostAddress: hostAddress || device?.address || '',
-    isOverlay: isOverlay !== undefined
-      ? Boolean(isOverlay)
-      : Boolean(endpoint?.isOverlay ?? (device ? isOverlayRoute(device.route) : false)),
+    isOverlay: resolvedIsOverlay,
+    overlayOnline,
+    overlayMode: device?.connectionMode || '',
+    overlayRttMs: Number(device?.rttMs || 0),
+    hostReady: typeof device?.hostReady === 'boolean' ? device.hostReady : undefined,
     language: preferences.language,
     translate
   });
 }
 
 let activeFileManagerAbort = null;
-const remoteEndpointRefCounts = new Map();
 const WIN_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
 
 function sanitizeLocalDownloadName(rawName) {
@@ -1254,16 +1284,14 @@ async function listLocalDirectory(rawDirPath) {
   return { currentDir: resolved, parentDir, quickPaths, entries };
 }
 
-async function withRemoteFileEndpoint(hostId, fn) {
+async function withRemoteFileEndpoint(hostId, fn, { owner = 'file-manager', priority = 'interactive' } = {}) {
   const device = findRemoteDevice(hostId);
   const identity = await ensureClientIdentity();
   let endpoint = null;
-  let trackedProvider = '';
   try {
-    endpoint = await resolveEndpointForDevice(device);
-    if (endpoint?.isOverlay && endpoint.providerId) {
-      trackedProvider = endpoint.providerId;
-      remoteEndpointRefCounts.set(trackedProvider, (remoteEndpointRefCounts.get(trackedProvider) || 0) + 1);
+    endpoint = await resolveEndpointForDevice(device, { owner, priority });
+    if (endpoint?.skipped) {
+      return null;
     }
     let activeEndpoint = endpoint;
     if (!endpoint.isOverlay && !endpoint.httpsPort) {
@@ -1272,16 +1300,8 @@ async function withRemoteFileEndpoint(hostId, fn) {
     }
     return await fn(activeEndpoint, identity, device);
   } finally {
-    if (trackedProvider) {
-      const remaining = Math.max(0, (remoteEndpointRefCounts.get(trackedProvider) || 1) - 1);
-      if (remaining === 0) {
-        remoteEndpointRefCounts.delete(trackedProvider);
-        if (!isPlayerActive()) {
-          await networkRouter.clearTarget(trackedProvider).catch(() => {});
-        }
-      } else {
-        remoteEndpointRefCounts.set(trackedProvider, remaining);
-      }
+    if (endpoint?.lease) {
+      await endpoint.lease.release().catch(() => {});
     }
   }
 }
@@ -1585,21 +1605,22 @@ function registerIpc() {
         : 'manual';
       const providerId = providerRunning ? matchedProvider.id : '';
       let info = null;
-      let usedOverlayTarget = false;
+      let addEndpoint = null;
       try {
         const identity = await ensureClientIdentity();
         if (providerRunning) {
           if (!isPlayerActive()) {
-            const endpoint = await resolveEndpointForDevice({
+            addEndpoint = await resolveEndpointForDevice({
               address,
               port: customPort,
               httpsPort: customPort - 5,
               route,
               providerId,
               serverCertPem: ''
-            });
-            usedOverlayTarget = endpoint.isOverlay;
-            info = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 3000});
+            }, { owner: 'add-host', priority: 'interactive' });
+            if (!addEndpoint?.skipped) {
+              info = await gamestream.fetchServerInfo(addEndpoint, identity, {timeoutMs: 3000});
+            }
           }
         } else {
           info = await gamestream.fetchServerInfo({host: address, httpPort: customPort}, identity, {timeoutMs: 3000});
@@ -1607,8 +1628,8 @@ function registerIpc() {
       } catch {
         // Offline or unreachable host can still be added manually.
       } finally {
-        if (usedOverlayTarget && !isPlayerActive()) {
-          await networkRouter.clearTarget(providerId).catch(() => {});
+        if (addEndpoint?.lease) {
+          await addEndpoint.lease.release().catch(() => {});
         }
       }
       try {
@@ -1741,8 +1762,8 @@ function registerIpc() {
         throw formatRemoteActionError(error, {device, endpoint});
       } finally {
         if (activePairAbort === controller) activePairAbort = null;
-        if (endpoint?.isOverlay && !isPlayerActive()) {
-          await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
+        if (endpoint?.lease) {
+          await endpoint.lease.release().catch(() => {});
         }
       }
     },
@@ -1755,10 +1776,15 @@ function registerIpc() {
       const device = findRemoteDevice(id);
       const identity = await ensureClientIdentity();
       try {
-        const endpoint = await resolveEndpointForDevice(device);
-        await gamestream.unpairHost(endpoint, identity).catch(() => {});
-        if (endpoint.isOverlay && !isPlayerActive()) {
-          await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
+        const endpoint = await resolveEndpointForDevice(device, { owner: 'unpair', priority: 'interactive' });
+        try {
+          if (!endpoint?.skipped) {
+            await gamestream.unpairHost(endpoint, identity).catch(() => {});
+          }
+        } finally {
+          if (endpoint?.lease) {
+            await endpoint.lease.release().catch(() => {});
+          }
         }
       } catch {
         // Local unpair succeeds even if remote host is offline.
@@ -1784,8 +1810,8 @@ function registerIpc() {
       } catch (error) {
         throw formatRemoteActionError(error, {device, endpoint});
       } finally {
-        if (endpoint?.isOverlay && !isPlayerActive()) {
-          await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
+        if (endpoint?.lease) {
+          await endpoint.lease.release().catch(() => {});
         }
       }
     },
@@ -1822,7 +1848,10 @@ function registerIpc() {
       let endpoint = null;
       let savedHost = null;
       try {
-        endpoint = await resolveEndpointForDevice(device);
+        endpoint = await resolveEndpointForDevice(device, { owner: 'stream', priority: 'stream', streaming: true });
+        if (endpoint?.skipped) {
+          throw new Error('网络通道正忙，请稍后重试。');
+        }
         logDesktop(
           `starting remote stream host=${device.name} (${device.address}:${device.port}) route=${device.route}${endpoint.providerId ? ` provider=${endpoint.providerId}` : ''} ` +
           `${width}x${height}@${clientSettings.fps}fps bitrate=${effectiveBitrateKbps}kbps packetSize=${launchPlan.packetSize} ` +
@@ -1837,6 +1866,9 @@ function registerIpc() {
         let effectiveWidth = width;
         let effectiveHeight = height;
         let effectiveFps = clientSettings.fps;
+        if (effectiveFps === 0 && (isOverlay || device.route === 'wan')) {
+          effectiveFps = launchPlan.relayMode ? 60 : 120;
+        }
         if (clientSettings.resolution === 'match-host') {
           const nativeMode = serverInfo.nativeDisplayMode;
           if (nativeMode?.width && nativeMode?.height) {
@@ -1949,11 +1981,11 @@ function registerIpc() {
 
         return state();
       } catch (error) {
-        if (endpoint?.isOverlay && !isPlayerActive()) {
-          if (activeRemoteSession?.hostId === (savedHost?.id || device.id)) {
-            activeRemoteSession = null;
-          }
-          await networkRouter.clearTarget(endpoint.providerId).catch(() => {});
+        if (activeRemoteSession?.hostId === (savedHost?.id || device.id)) {
+          activeRemoteSession = null;
+        }
+        if (endpoint?.lease) {
+          await endpoint.lease.release().catch(() => {});
         }
         throw formatRemoteActionError(error, {device, endpoint, isOverlay});
       }
@@ -1969,7 +2001,9 @@ function registerIpc() {
           const identity = await ensureClientIdentity();
           await gamestream.cancelApp(current.endpoint, identity).catch(() => {});
         }
-        if (current?.isOverlay) {
+        if (current?.endpoint?.lease) {
+          await current.endpoint.lease.release().catch(() => {});
+        } else if (current?.isOverlay) {
           await networkRouter.clearTarget(current.providerId).catch(() => {});
         }
         return state();
@@ -2066,7 +2100,9 @@ function registerIpc() {
     pickCoverImage: async value => pickCoverImage(value),
     powerGetConfigs: async () => powerStore.getAllMasked(),
     powerSaveConfig: async value => powerStore.saveConfig(value?.hostId, value?.config),
-    powerDiscoverBemfa: async value => powerCard.discoverBemfaDevices(value?.uid),
+    powerDiscoverBemfa: async value => powerCard.discoverBemfaDevices(
+      value?.uid || powerStore.getDecrypted(value?.hostId)?.bemfa?.uid || ''
+    ),
     powerVerifyBemfa: async value => powerCard.verifyBemfaDevice({
       uid: value?.uid || powerStore.getDecrypted(value?.hostId)?.bemfa?.uid || '',
       topic: value?.topic,
@@ -2074,20 +2110,40 @@ function registerIpc() {
     }),
     powerCheckOnline: async value => {
       const cfg = powerStore.getDecrypted(value?.hostId);
-      return powerCard.checkPowerCardOnline(cfg, { hostOnline: Boolean(value?.hostOnline) });
+      const dev = getMergedRemoteDevices().find(d => d.id === value?.hostId);
+      const authOnline = dev ? Boolean(dev.online) : Boolean(value?.hostOnline);
+      return powerCard.checkPowerCardOnline(cfg, { hostOnline: authOnline });
     },
     powerExecuteAction: async value => {
-      const cfg = powerStore.getDecrypted(value?.hostId);
+      const hostId = String(value?.hostId || 'local').trim();
+      const cfg = powerStore.getDecrypted(hostId);
+      const dev = hostId !== 'local' ? getMergedRemoteDevices().find(d => d.id === hostId) : null;
+      const authHostOnline = hostId === 'local' ? true : Boolean(dev?.online);
+      const actionName = String(value?.action || '');
+      if (hostId !== 'local' && (actionName === 'shutdown' || actionName === 'reboot') && !cfg?.bemfa?.uid) {
+        throw new Error('远程设备未配置巴法云开机卡，为安全起见拒绝执行本机关机/重启命令。');
+      }
       return powerCard.executePowerAction({
-        deviceId: value?.hostId || 'local',
-        action: value?.action,
-        isHostOnline: Boolean(value?.isHostOnline),
+        deviceId: hostId,
+        action: actionName,
+        isHostOnline: authHostOnline,
         powerControl: cfg,
         allowForce: Boolean(value?.allowForce),
         forceRebootWaitSec: value?.forceRebootWaitSec
       });
     },
     powerCheckWolReadiness: async () => wol.checkLocalWolReadiness(),
+    refreshPublicWan: async () => {
+      await syncLocalPublicWan('manual-refresh');
+      return state();
+    },
+    setPublicWanConfig: async value => {
+      const mode = value?.mode === 'manual' ? 'manual' : 'auto';
+      const manualHost = typeof value?.manualHost === 'string' ? value.manualHost.trim() : '';
+      await clientStore.setPublicWanConfig({ mode, manualHost });
+      await syncLocalPublicWan('config-change');
+      return state();
+    },
     fileManagerListLocal: async value => listLocalDirectory(value?.dirPath),
     fileManagerListRemote: async value => handleFileManagerListRemote(value),
     fileManagerUpload: async value => handleFileManagerUpload(value),
@@ -2453,7 +2509,10 @@ async function createWindow() {
       void host.refresh().finally(publish);
     }
   });
-  view.on('minimize', () => view.close());
+  view.on('minimize', () => {
+    if (smoke) view.close();
+    else view.hide();
+  });
   view.once('closed', () => {
     window = undefined;
     windowLoading = undefined;
@@ -2502,14 +2561,19 @@ function createTray() {
 function updateTrayMenu() {
   updateApplicationMenu();
   if (!tray) return;
-  const hosting = clientStore.getState().allowRemoteControl;
   const hostState = host.getState();
   const pendingPairings = hostState.phase === 'running' && Array.isArray(hostState.pairings) ? hostState.pairings : [];
   const lang = preferences.language;
   if (pendingPairings.length > 0) {
     tray.setToolTip(translate(lang, 'trayPairingTooltip', { count: pendingPairings.length }));
+  } else if (hostState.phase === 'running') {
+    tray.setToolTip(lang === 'zh-CN' ? 'QLink · 主机就绪' : 'QLink · Host Ready');
+  } else if (hostState.phase === 'starting') {
+    tray.setToolTip(lang === 'zh-CN' ? 'QLink · 主机启动中' : 'QLink · Host Starting');
+  } else if (hostState.phase === 'error') {
+    tray.setToolTip(lang === 'zh-CN' ? 'QLink · 主机服务异常' : 'QLink · Host Error');
   } else {
-    tray.setToolTip(hosting ? 'QLink · 主机就绪' : 'QLink');
+    tray.setToolTip(lang === 'zh-CN' ? 'QLink · 仅客户端模式' : 'QLink · Client Mode');
   }
   const pairingItems = pendingPairings.slice(0, 5).map(pairing => ({
     label: translate(lang, 'trayPairingItem', {
@@ -2567,7 +2631,7 @@ async function boot() {
     logDesktop(`client identity init failed: ${err.message}`);
   });
   if (!smoke) {
-    await networkRouter.setHosting(clientState.allowRemoteControl, hostPort).catch(() => {});
+    await networkRouter.setHosting(false, hostPort).catch(() => {});
     await networkRouter.load();
     lanDiscovery.start();
     registerPowerMonitor();
@@ -2687,32 +2751,33 @@ if (!app.requestSingleInstanceLock()) {
     });
   }
   app.whenReady().then(async () => {
-    await migrateLegacyQLinkV4({
-      dataDir,
-      powerStore,
-      onEasyTierRoom: async ({ networkName, networkSecret, peers }) => {
-        const cleanPeers = Array.isArray(peers) ? peers.map(p => String(p || '').trim()).filter(Boolean) : [];
-        if (networkName && networkSecret && typeof easytierProvider?.importInviteToken === 'function') {
-          const effectivePeers = cleanPeers.length > 0 ? cleanPeers : ['tcp://easytier.weiai.org.cn:11010'];
-          const token = encodeInviteToken({ networkName, networkSecret, peers: effectivePeers });
-          await easytierProvider.importInviteToken(token);
-        } else if (cleanPeers.length > 0 && typeof easytierProvider?.setCustomPeers === 'function') {
-          await easytierProvider.setCustomPeers(cleanPeers);
-        }
-      },
-      onDevice: async (dev) => {
-        if (dev?.address) {
-          clientStore.upsertHost({
-            id: dev.id,
-            name: dev.name,
-            address: dev.address,
-            httpPort: dev.httpPort
-          });
-        }
-      },
-      onLog: msg => logDesktop(msg)
-    }).catch(err => logDesktop(`legacy v4 migration error: ${err?.message || err}`));
-    return boot().then(() => {
+    logDesktop(`starting QLink core=v${coreVersion} active=v${activeAppVersion}`);
+    return boot().then(async () => {
+      await migrateLegacyQLinkV4({
+        dataDir,
+        powerStore,
+        onEasyTierRoom: async ({ networkName, networkSecret, peers }) => {
+          const cleanPeers = Array.isArray(peers) ? peers.map(p => String(p || '').trim()).filter(Boolean) : [];
+          if (networkName && networkSecret && typeof easytierProvider?.importInviteToken === 'function') {
+            const effectivePeers = cleanPeers.length > 0 ? cleanPeers : ['tcp://easytier.weiai.org.cn:11010'];
+            const token = encodeInviteToken({ networkName, networkSecret, peers: effectivePeers });
+            await easytierProvider.importInviteToken(token);
+          } else if (cleanPeers.length > 0 && typeof easytierProvider?.setCustomPeers === 'function') {
+            await easytierProvider.setCustomPeers(cleanPeers);
+          }
+        },
+        onDevice: async (dev) => {
+          if (dev?.address) {
+            await clientStore.upsertHost({
+              id: dev.id,
+              name: dev.name,
+              address: dev.address,
+              port: Number(dev.port || dev.httpPort || 47989)
+            });
+          }
+        },
+        onLog: msg => logDesktop(msg)
+      }).catch(err => logDesktop(`legacy v4 migration error: ${err?.message || err}`));
       confirmHotPatchBoot(activeAppVersion);
       if (isWin) {
         void sessionDropHelper.start().catch(err => logDesktop(`[drop-helper] start failed: ${err?.message || err}`));

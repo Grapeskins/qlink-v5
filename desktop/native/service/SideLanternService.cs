@@ -189,10 +189,13 @@ namespace SideLantern.HostService
             if (!environment.TryGetValue("LOCALAPPDATA", out localAppData) ||
                 localAppData.Length < 3 || localAppData[1] != ':' || localAppData[2] != '\\')
                 throw new Win32Exception(87);
-            environment["SIDELANTERN_ENGINE_CONFIG_DIR"] = Path.Combine(localAppData, "SideLantern", "host", "config");
+            string configDir = Path.Combine(localAppData, "SideLantern", "host", "config");
+            string configPath = Path.Combine(configDir, "sunshine.conf");
+            environment["SIDELANTERN_ENGINE_CONFIG_DIR"] = configDir;
             environment.Remove("ProgramData");
             environment.Remove("ELECTRON_RUN_AS_NODE");
             string[] args = {
+                configPath,
                 "port=" + port.ToString(CultureInfo.InvariantCulture), "origin_web_ui_allowed=pc",
                 "system_tray=disabled", "upnp=disabled", "credentials_file=sl-management.json",
                 "file_state=sunshine_state.json", "file_apps=apps.json", "pkey=credentials/cakey.pem",

@@ -18,20 +18,23 @@ function parsePeerHostPort(peerUrl) {
     const u = new URL(String(peerUrl || '').trim());
     const port = Number(u.port);
     if (!u.hostname || !Number.isInteger(port) || port < 1 || port > 65535) return null;
-    return { url: String(peerUrl).trim(), host: u.hostname, port };
+    const protocol = u.protocol.replace(':', '').toLowerCase();
+    return { url: String(peerUrl).trim(), protocol, host: u.hostname, port };
   } catch {
     return null;
   }
 }
 
 /**
- * Concurrently probes candidate EasyTier public relay nodes and returns the fastest reachable ones.
+ * Concurrently probes candidate EasyTier public relay nodes and returns the fastest stable ones.
+ * - UDP nodes are preserved without TCP mis-probing.
+ * - TCP nodes are probed twice (1500ms default) to filter out flapping/timeout nodes.
  */
 async function probeBestEasyTierPeers({
   candidates = CANDIDATE_EASYTIER_PEERS,
   extraPeers = [],
   maxCount = 2,
-  timeoutMs = 2000,
+  timeoutMs = 1500,
   probeFn = probeTcpPort
 } = {}) {
   const unique = [];
@@ -45,17 +48,34 @@ async function probeBestEasyTierPeers({
 
   const results = await Promise.all(
     unique.map(async (item) => {
-      const res = await probeFn(item.host, item.port, timeoutMs);
-      return { ...item, reachable: Boolean(res?.reachable), rttMs: Number(res?.rttMs || 0) };
+      if (item.protocol === 'udp') {
+        return { ...item, reachable: true, skippedProbe: true, rttMs: 0, stable: true };
+      }
+      const first = await probeFn(item.host, item.port, timeoutMs);
+      if (!first?.reachable) {
+        return { ...item, reachable: false, stable: false, rttMs: 0 };
+      }
+      const second = await probeFn(item.host, item.port, timeoutMs);
+      if (!second?.reachable) {
+        return { ...item, reachable: false, stable: false, rttMs: Number(first?.rttMs || 0) };
+      }
+      const avgRtt = Math.round((Number(first?.rttMs || 0) + Number(second?.rttMs || 0)) / 2);
+      return { ...item, reachable: true, stable: true, rttMs: avgRtt };
     })
   );
 
-  const reachable = results
-    .filter(r => r.reachable)
+  const reachableTcp = results
+    .filter((r) => r.reachable && !r.skippedProbe)
     .sort((a, b) => a.rttMs - b.rttMs);
+  const preservedUdp = results.filter((r) => r.skippedProbe).map((r) => r.url);
+
+  const bestPeers = [
+    ...reachableTcp.slice(0, Math.max(1, maxCount)).map((r) => r.url),
+    ...preservedUdp
+  ].slice(0, Math.max(1, maxCount + preservedUdp.length));
 
   return {
-    bestPeers: reachable.slice(0, Math.max(1, maxCount)).map(r => r.url),
+    bestPeers,
     allResults: results
   };
 }

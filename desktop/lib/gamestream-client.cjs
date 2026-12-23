@@ -375,7 +375,10 @@ async function fetchServerInfo(endpoint, identity = null, options = {}) {
         const parsed = parseServerInfoXml(res.body);
         if (parsed.pairStatus) return parsed;
       }
-    } catch {
+    } catch (error) {
+      if (ep.serverCertPem && error?.code === 'SIDELANTERN_CERT_MISMATCH') {
+        throw error;
+      }
       // Fall back to HTTP serverinfo (unpaired host or non-standard HTTPS port).
     }
   }

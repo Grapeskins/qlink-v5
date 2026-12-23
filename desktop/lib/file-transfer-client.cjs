@@ -233,6 +233,7 @@ async function downloadRemoteFile(endpoint, identity, {
   chunkBytes = DEFAULT_DOWNLOAD_CHUNK_BYTES,
   requestFn = requestGameStream,
   agent = undefined,
+  overwrite = false,
   onProgress = () => {},
   signal
 } = {}) {
@@ -313,8 +314,20 @@ async function downloadRemoteFile(endpoint, identity, {
 
     await fh.close();
     fh = null;
-    await fsp.rm(localDestPath, { force: true }).catch(() => {});
-    await fsp.rename(tmpDest, localDestPath);
+    let finalDest = localDestPath;
+    if (!overwrite && fs.existsSync(finalDest)) {
+      const parsed = path.parse(localDestPath);
+      let idx = 1;
+      while (idx < 1000) {
+        const candidate = path.join(parsed.dir, `${parsed.name} (${idx})${parsed.ext}`);
+        if (!fs.existsSync(candidate)) {
+          finalDest = candidate;
+          break;
+        }
+        idx += 1;
+      }
+    }
+    await fsp.rename(tmpDest, finalDest);
     const elapsedSec = Math.max(0.05, (Date.now() - startTime) / 1000);
     onProgress({
       receivedBytes: totalSize,
@@ -322,7 +335,7 @@ async function downloadRemoteFile(endpoint, identity, {
       bytesPerSec: Math.round(totalSize / elapsedSec),
       percent: 100
     });
-    return { ok: true, localPath: localDestPath, size: totalSize };
+    return { ok: true, localPath: finalDest, renamed: finalDest !== localDestPath, size: totalSize };
   } catch (err) {
     if (fh) await fh.close().catch(() => {});
     await fsp.rm(tmpDest, { force: true }).catch(() => {});

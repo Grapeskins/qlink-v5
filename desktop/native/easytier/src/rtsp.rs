@@ -77,7 +77,19 @@ pub fn rewrite_rtsp_server_ports_bytes(data: &[u8], port_map: &HashMap<u16, u16>
             .iter()
             .take_while(|b| b.is_ascii_digit())
             .count();
-        let token_len = RTSP_SERVER_PORT_PREFIX.len() + digits;
+        let after_start = &after_prefix[digits..];
+        let (has_range, end_digits) = if after_start.first() == Some(&b'-') {
+            let count = after_start[1..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            (count > 0, count)
+        } else {
+            (false, 0)
+        };
+        let token_len = RTSP_SERVER_PORT_PREFIX.len()
+            + digits
+            + if has_range { 1 + end_digits } else { 0 };
         let mut rewritten = false;
         if (1..=5).contains(&digits)
             && let Ok(num_str) = std::str::from_utf8(&after_prefix[..digits])
@@ -86,6 +98,19 @@ pub fn rewrite_rtsp_server_ports_bytes(data: &[u8], port_map: &HashMap<u16, u16>
         {
             out.extend_from_slice(RTSP_SERVER_PORT_PREFIX);
             out.extend_from_slice(local_port.to_string().as_bytes());
+            if has_range {
+                out.push(b'-');
+                let end_slice = &after_start[1..1 + end_digits];
+                if (1..=5).contains(&end_digits)
+                    && let Ok(end_str) = std::str::from_utf8(end_slice)
+                    && let Ok(remote_end) = end_str.parse::<u16>()
+                    && let Some(&local_end) = port_map.get(&remote_end)
+                {
+                    out.extend_from_slice(local_end.to_string().as_bytes());
+                } else {
+                    out.extend_from_slice(end_slice);
+                }
+            }
             rewritten = true;
         }
         if !rewritten {

@@ -260,14 +260,63 @@ function createLanDiscovery({
     rebuildHosts();
   }
 
+  function getPhysicalIpv4Interfaces() {
+    const os = require('node:os');
+    const result = [];
+    const seen = new Set();
+    let ifaces = {};
+    try {
+      ifaces = os.networkInterfaces();
+    } catch {
+      return result;
+    }
+    for (const [name, addrs] of Object.entries(ifaces)) {
+      if (!Array.isArray(addrs)) continue;
+      if (/(?:vEthernet|WSL|Hyper-V|Docker|VMware|VirtualBox|Loopback|Tailscale|EasyTier|ZeroTier|Mihomo|Clash|TAP|TUN)/i.test(name)) {
+        continue;
+      }
+      for (const addr of addrs) {
+        if (addr.family !== 'IPv4' && addr.family !== 4) continue;
+        if (addr.internal) continue;
+        if (/^127\.|^169\.254\.|^10\.126\.|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(addr.address)) continue;
+        if (seen.has(addr.address)) continue;
+        seen.add(addr.address);
+        result.push(addr.address);
+      }
+    }
+    return result;
+  }
+
   function sendQuery() {
     if (!socket || !running) return;
-    try {
-      const query = buildMdnsQuery(serviceName);
-      socket.send(query, 0, query.length, MDNS_PORT, MDNS_ADDRESS, () => {});
-    } catch {
-      // Ignore transient network errors when offline.
+    const activeSocket = socket;
+    const query = buildMdnsQuery(serviceName);
+    const ifaces = getPhysicalIpv4Interfaces();
+    if (ifaces.length === 0) {
+      try {
+        activeSocket.send(query, 0, query.length, MDNS_PORT, MDNS_ADDRESS, () => {});
+      } catch {
+        // Ignore transient network errors when offline.
+      }
+      return;
     }
+    let idx = 0;
+    const sendNext = () => {
+      if (socket !== activeSocket || !running || idx >= ifaces.length) return;
+      const ifaceIp = ifaces[idx++];
+      try {
+        if (typeof activeSocket.setMulticastInterface === 'function') {
+          activeSocket.setMulticastInterface(ifaceIp);
+        }
+        activeSocket.send(query, 0, query.length, MDNS_PORT, MDNS_ADDRESS, () => {
+          sendNext();
+        });
+      } catch {
+        // Ignore per-interface transient errors and continue to next NIC.
+        sendNext();
+      }
+    };
+    sendNext();
   }
 
   function bindSocket(bindPort, allowFallback) {
@@ -296,10 +345,21 @@ function createLanDiscovery({
     const onBound = () => {
       if (socket !== sock || !running) return;
       bound = true;
-      try {
-        sock.addMembership(MDNS_ADDRESS);
-      } catch {
-        // Multicast membership may fail if no network interface is up yet.
+      const ifaces = getPhysicalIpv4Interfaces();
+      if (ifaces.length === 0) {
+        try {
+          sock.addMembership(MDNS_ADDRESS);
+        } catch {
+          // Multicast membership may fail if no network interface is up yet.
+        }
+      } else {
+        for (const ifaceIp of ifaces) {
+          try {
+            sock.addMembership(MDNS_ADDRESS, ifaceIp);
+          } catch {
+            // Skip interfaces that reject multicast membership.
+          }
+        }
       }
       sendQuery();
     };

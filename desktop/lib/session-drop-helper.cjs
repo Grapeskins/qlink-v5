@@ -158,17 +158,21 @@ function Set-ClipboardFiles([object[]]$paths) {
 
 while (($line = [Console]::In.ReadLine()) -ne $null) {
   if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  $reqId = $null
   try {
     $req = $line | ConvertFrom-Json
+    if ($null -ne $req.reqId) { $reqId = $req.reqId }
     $res = switch ($req.cmd) {
       'info' { Get-KnownUserFolders }
       'resolve_drop' { Resolve-DropAt ([double]$req.norm_x) ([double]$req.norm_y) }
       'clipboard_files' { Set-ClipboardFiles @($req.paths) }
       default { @{ ok = $false; error = 'unknown_cmd' } }
     }
+    if ($null -ne $reqId) { $res.reqId = $reqId }
     [Console]::Out.WriteLine(($res | ConvertTo-Json -Compress))
   } catch {
     $errObj = @{ ok = $false; error = $_.Exception.Message }
+    if ($null -ne $reqId) { $errObj.reqId = $reqId }
     [Console]::Out.WriteLine(($errObj | ConvertTo-Json -Compress))
   }
   [Console]::Out.Flush()
@@ -185,10 +189,18 @@ function timingSafeEqualStr(a, b) {
 function createPowerShellWorker({ onLog = () => {} } = {}) {
   let child = null;
   let readyPromise = null;
-  let buffer = '';
   let pending = null;
+  let nextReqId = 1;
   let queue = Promise.resolve();
   let disposed = false;
+
+  function resetChild(targetChild) {
+    if (child === targetChild) {
+      child = null;
+      readyPromise = null;
+    }
+    try { targetChild?.kill(); } catch {}
+  }
 
   function failPending(err) {
     if (pending) {
@@ -217,7 +229,7 @@ function createPowerShellWorker({ onLog = () => {} } = {}) {
         stdio: ['pipe', 'pipe', 'pipe']
       });
       child = ps;
-      buffer = '';
+      let buffer = '';
       let isReady = false;
 
       const startTimer = setTimeout(() => {
@@ -230,6 +242,7 @@ function createPowerShellWorker({ onLog = () => {} } = {}) {
 
       ps.stdout.setEncoding('utf8');
       ps.stdout.on('data', (chunk) => {
+        if (child !== ps) return;
         buffer += chunk;
         let idx;
         while ((idx = buffer.indexOf('\n')) !== -1) {
@@ -248,14 +261,24 @@ function createPowerShellWorker({ onLog = () => {} } = {}) {
             } catch {}
           }
           if (pending) {
+            let parsed;
+            try {
+              parsed = JSON.parse(line);
+            } catch (err) {
+              const p = pending;
+              pending = null;
+              clearTimeout(p.timer);
+              p.reject(err);
+              continue;
+            }
+            if (parsed && parsed.reqId != null && parsed.reqId !== pending.reqId) {
+              onLog(`[drop-helper] ignored stale response reqId=${parsed.reqId} (expected=${pending.reqId})`);
+              continue;
+            }
             const p = pending;
             pending = null;
             clearTimeout(p.timer);
-            try {
-              p.resolve(JSON.parse(line));
-            } catch (err) {
-              p.reject(err);
-            }
+            p.resolve(parsed);
           }
         }
       });
@@ -270,22 +293,22 @@ function createPowerShellWorker({ onLog = () => {} } = {}) {
 
       ps.on('exit', (code) => {
         clearTimeout(startTimer);
+        if (!isReady) reject(new Error(`session drop worker exited (${code})`));
         if (child === ps) {
           child = null;
           readyPromise = null;
+          failPending(new Error(`session drop worker exited (${code})`));
         }
-        if (!isReady) reject(new Error(`session drop worker exited (${code})`));
-        failPending(new Error(`session drop worker exited (${code})`));
       });
 
       ps.on('error', (err) => {
         clearTimeout(startTimer);
+        if (!isReady) reject(err);
         if (child === ps) {
           child = null;
           readyPromise = null;
+          failPending(err);
         }
-        if (!isReady) reject(err);
-        failPending(err);
       });
     });
 
@@ -299,15 +322,19 @@ function createPowerShellWorker({ onLog = () => {} } = {}) {
         throw new Error('session drop worker unavailable');
       }
       return new Promise((resolve, reject) => {
+        const reqId = nextReqId++;
+        const activeChild = child;
         const timer = setTimeout(() => {
-          if (pending && pending.resolve === resolve) {
+          if (pending && pending.reqId === reqId) {
             pending = null;
+            onLog(`[drop-helper] request timeout (reqId=${reqId}), restarting PowerShell worker`);
+            resetChild(activeChild);
             reject(new Error('session drop worker request timeout'));
           }
         }, timeoutMs);
         timer.unref?.();
-        pending = { resolve, reject, timer };
-        child.stdin.write(`${JSON.stringify(payload)}\n`, 'utf8');
+        pending = { reqId, resolve, reject, timer };
+        activeChild.stdin.write(`${JSON.stringify({ ...payload, reqId })}\n`, 'utf8');
       });
     });
     queue = task.catch(() => {});

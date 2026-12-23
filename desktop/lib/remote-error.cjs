@@ -153,7 +153,7 @@ function isPreservedDomainError(details) {
   return false;
 }
 
-function classifyRemoteError(error, { isOverlay = false } = {}) {
+function classifyRemoteError(error, { isOverlay = false, overlayOnline = false, hostReady } = {}) {
   const details = extractErrorDetails(error);
   if (isPreservedDomainError(details)) {
     return null;
@@ -189,10 +189,16 @@ function classifyRemoteError(error, { isOverlay = false } = {}) {
     /\b(?:connection refused|connection reset|broken pipe|socket closed|failed to connect|unable to connect|cannot connect)\b/i.test(combined) ||
     /无法建立远程网络本地代理端口/i.test(combined)
   ) {
+    if (overlayOnline || hostReady === false) {
+      return 'host_service_unavailable';
+    }
     return 'connection_failed';
   }
 
   if (hasLoopbackEndpoint(combined) && (isOverlay || TRANSPORT_KEYWORD_RE.test(combined))) {
+    if (overlayOnline || hostReady === false) {
+      return 'host_service_unavailable';
+    }
     return 'connection_failed';
   }
 
@@ -215,12 +221,34 @@ function formatRemoteError(error, {
   hostName = '',
   hostAddress = '',
   isOverlay = false,
+  overlayOnline = false,
+  overlayMode = '',
+  overlayRttMs = 0,
+  hostReady,
   language = 'en',
   translate = defaultTranslate
 } = {}) {
   const details = extractErrorDetails(error);
   const hostLabel = resolveHostLabel({ hostName, hostAddress });
-  const kind = classifyRemoteError(error, { isOverlay });
+  const kind = classifyRemoteError(error, { isOverlay, overlayOnline, hostReady });
+
+  if (kind === 'host_service_unavailable') {
+    const rttText = Number.isFinite(overlayRttMs) && overlayRttMs > 0 ? `${Math.round(overlayRttMs)}ms` : '';
+    const modeLabel = overlayMode === 'relay'
+      ? (language === 'zh-CN' ? '中转' : 'relay')
+      : (language === 'zh-CN' ? '直连' : 'direct');
+    const localized = translate(language, 'remoteErrorHostServiceUnavailable', {
+      host: hostLabel || (language === 'zh-CN' ? '对方设备' : 'remote host'),
+      mode: modeLabel,
+      rtt: rttText
+    });
+    if (localized && localized !== 'remoteErrorHostServiceUnavailable') {
+      return localized;
+    }
+    return language === 'zh-CN'
+      ? `已通过 EasyTier ${modeLabel}连通「${hostLabel || '对方设备'}」${rttText ? `（${rttText}）` : ''}，但对方串流主机服务未就绪或已异常退出，请在对方电脑检查「主机设置」并重试启动。`
+      : `Connected to "${hostLabel || 'remote host'}" via EasyTier ${modeLabel}${rttText ? ` (${rttText})` : ''}, but the host streaming service is not ready or stopped unexpectedly. Check Host Settings on the remote PC and retry.`;
+  }
 
   if (kind === 'timeout') {
     return hostLabel

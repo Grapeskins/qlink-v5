@@ -118,6 +118,147 @@ function computeFilesDigest(entries) {
   return hash.digest('hex');
 }
 
+async function cleanupClipboardStageDir(keepRev = null) {
+  const baseDir = path.join(os.tmpdir(), 'QLink-Clipboard');
+  const keepName = keepRev == null ? null : String(keepRev);
+  let entries;
+  try {
+    entries = await fsp.readdir(baseDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  await Promise.all(entries.map(async (entry) => {
+    if (keepName !== null && entry.name === keepName) return;
+    try {
+      await fsp.rm(path.join(baseDir, entry.name), { recursive: true, force: true });
+    } catch {
+      // Ignore locked/in-use clipboard temp entries.
+    }
+  }));
+  if (keepName === null) {
+    try {
+      await fsp.rmdir(baseDir);
+    } catch {
+      // Ignore non-empty or missing directory.
+    }
+  }
+}
+
+function computeLowCostBufferSample(buf) {
+  const hash = crypto.createHash('sha256');
+  hash.update(`len:${buf.length}:`, 'utf8');
+  if (buf.length <= 65536) {
+    hash.update(buf);
+  } else {
+    const chunk = 4096;
+    const step = Math.max(chunk, Math.floor((buf.length - chunk) / 15));
+    for (let offset = 0; offset < buf.length; offset += step) {
+      hash.update(buf.subarray(offset, Math.min(offset + chunk, buf.length)));
+    }
+    hash.update(buf.subarray(buf.length - chunk));
+  }
+  return hash.digest('hex');
+}
+
+async function readLocalRichFingerprint(clipboard) {
+  if (!clipboard) return { status: 'empty', kind: 'none', fingerprint: '' };
+  if (await hasConcealedClipboardFormat(clipboard)) {
+    return { status: 'concealed', kind: 'none', fingerprint: '' };
+  }
+
+  // 1. Lightweight file stat fingerprint (no full disk read / base64 churn)
+  if (typeof clipboard.has === 'function' && typeof clipboard.readBuffer === 'function') {
+    try {
+      const hasFileNameW = await clipboard.has('FileNameW');
+      if (hasFileNameW) {
+        const buf = await clipboard.readBuffer('FileNameW');
+        const paths = parseWindowsFileNameW(buf).slice(0, 32);
+        if (paths.length > 0) {
+          const statParts = [];
+          let totalBytes = 0;
+          let oversized = false;
+          for (const filePath of paths) {
+            let st;
+            try { st = await fsp.stat(filePath); } catch { continue; }
+            if (!st.isFile()) continue;
+            if (st.size > MAX_FILES_TOTAL_BYTES || totalBytes + st.size > MAX_FILES_TOTAL_BYTES) {
+              oversized = true;
+              break;
+            }
+            totalBytes += st.size;
+            statParts.push(`${filePath}|${st.size}|${Math.trunc(st.mtimeMs)}`);
+          }
+          if (oversized) return { status: 'too_large', kind: 'files', fingerprint: '' };
+          if (statParts.length > 0) {
+            if (await hasConcealedClipboardFormat(clipboard)) {
+              return { status: 'concealed', kind: 'none', fingerprint: '' };
+            }
+            return {
+              status: 'ok',
+              kind: 'files',
+              bytes: totalBytes,
+              fingerprint: `files:${sha256Hex(statParts.join('\n'))}`
+            };
+          }
+        }
+      }
+    } catch {
+      // Ignore file clipboard read errors and fall through to text/image.
+    }
+  }
+
+  // 2. Plain text fast path
+  const textSnap = await readLocalTextSnapshot(clipboard);
+  if (textSnap.status === 'ok' || textSnap.status === 'concealed' || textSnap.status === 'too_large' || textSnap.status === 'invalid') {
+    return {
+      ...textSnap,
+      kind: textSnap.status === 'ok' ? 'text' : 'none',
+      fingerprint: textSnap.status === 'ok' ? `text:${textSnap.hash}` : ''
+    };
+  }
+
+  // 3. Low-cost image fingerprint (avoids PNG + DIB + base64 encoding every tick)
+  if (typeof clipboard.readImage === 'function') {
+    try {
+      const img = await clipboard.readImage();
+      if (img && typeof img.isEmpty === 'function' && !img.isEmpty()) {
+        if (await hasConcealedClipboardFormat(clipboard)) {
+          return { status: 'concealed', kind: 'none', fingerprint: '' };
+        }
+        const size = typeof img.getSize === 'function' ? img.getSize() : null;
+        const dims = size ? `${Number(size.width || 0)}x${Number(size.height || 0)}` : 'unknown';
+        if (typeof img.toBitmap === 'function') {
+          const bmp = img.toBitmap();
+          if (Buffer.isBuffer(bmp) && bmp.length > 0) {
+            return {
+              status: 'ok',
+              kind: 'image',
+              fingerprint: `img-bmp:${dims}:${computeLowCostBufferSample(bmp)}`
+            };
+          }
+        }
+        if (typeof img.toPNG === 'function') {
+          const pngBuf = img.toPNG();
+          if (Buffer.isBuffer(pngBuf) && pngBuf.length > 0) {
+            if (pngBuf.length > MAX_IMAGE_BYTES) {
+              return { status: 'too_large', kind: 'image', fingerprint: '' };
+            }
+            return {
+              status: 'ok',
+              kind: 'image',
+              fingerprint: `img-png:${dims}:${computeLowCostBufferSample(pngBuf)}`
+            };
+          }
+        }
+      }
+    } catch {
+      // Ignore image read errors.
+    }
+  }
+
+  return { status: textSnap.status, kind: 'none', fingerprint: '' };
+}
+
 async function readLocalRichSnapshot(clipboard) {
   if (!clipboard) return { status: 'empty', kind: 'none', hash: '' };
   if (await hasConcealedClipboardFormat(clipboard)) {
@@ -336,6 +477,7 @@ function createClipboardSyncController({
   let hostDisabled = false;
   let lastHostRevision = 0;
   let lastLocalHash = '';
+  let lastLocalFingerprint = '';
   let lastAppliedFromHostHash = '';
   let lastSentToHostHash = '';
   let localChangeSeq = 0;
@@ -376,6 +518,7 @@ function createClipboardSyncController({
     hostDisabled = false;
     lastHostRevision = 0;
     lastLocalHash = '';
+    lastLocalFingerprint = '';
     lastAppliedFromHostHash = '';
     lastSentToHostHash = '';
     localChangeSeq = 0;
@@ -396,6 +539,7 @@ function createClipboardSyncController({
     if (wasActive && reason) {
       onLog(`clipboard sync stopped (${reason})`);
     }
+    void cleanupClipboardStageDir(null);
   }
 
   function scheduleHostPoll(runGen, delayMs) {
@@ -462,10 +606,10 @@ function createClipboardSyncController({
     let nextDelay = hostIntervalMs;
     try {
       const preFetchLocalSeq = localChangeSeq;
-      const preFetchSnap = await readLocalRichSnapshot(clipboard);
+      const preFetchSnap = await readLocalRichFingerprint(clipboard);
       if (!active || runGen !== generation) return;
       const preFetchStatus = preFetchSnap.status;
-      const preFetchHash = preFetchStatus === 'ok' ? preFetchSnap.hash : '';
+      const preFetchFingerprint = preFetchStatus === 'ok' ? preFetchSnap.fingerprint : '';
 
       const res = await fetchClipboard(session.endpoint, session.identity, {
         since: lastHostRevision,
@@ -498,22 +642,24 @@ function createClipboardSyncController({
               const pngNorm = typeof img.toPNG === 'function' ? img.toPNG() : imgBuf;
               const hash = sha256Hex(Buffer.concat([Buffer.from('img:image/png:', 'utf8'), pngNorm]));
               if (hash !== lastSentToHostHash && hash !== lastLocalHash) {
-                const freshSnap = await readLocalRichSnapshot(clipboard);
+                const freshSnap = await readLocalRichFingerprint(clipboard);
                 if (!active || runGen !== generation) return;
-                const freshHash = freshSnap.status === 'ok' ? freshSnap.hash : '';
+                const freshFingerprint = freshSnap.status === 'ok' ? freshSnap.fingerprint : '';
                 const localChangedDuringFetch =
                   pushInFlight ||
                   localChangeSeq !== preFetchLocalSeq ||
                   freshSnap.status !== preFetchStatus ||
-                  freshHash !== preFetchHash;
+                  freshFingerprint !== preFetchFingerprint;
                 if (!localChangedDuringFetch) {
                   hostWriteInFlight = true;
                   hostWriteSeq += 1;
                   try {
                     await clipboard.writeImage(img);
                     if (!active || runGen !== generation) return;
+                    const writtenFp = await readLocalRichFingerprint(clipboard);
                     lastAppliedFromHostHash = hash;
                     lastLocalHash = hash;
+                    lastLocalFingerprint = writtenFp.status === 'ok' ? writtenFp.fingerprint : '';
                     lastSentToHostHash = '';
                     localBaselinePrimed = true;
                     advanceHostRevision(rawRev);
@@ -540,14 +686,14 @@ function createClipboardSyncController({
           if (validFiles.length > 0 && totalBytes <= MAX_FILES_TOTAL_BYTES) {
             const hash = computeFilesDigest(validFiles);
             if (hash !== lastSentToHostHash && hash !== lastLocalHash) {
-              const freshSnap = await readLocalRichSnapshot(clipboard);
+              const freshSnap = await readLocalRichFingerprint(clipboard);
               if (!active || runGen !== generation) return;
-              const freshHash = freshSnap.status === 'ok' ? freshSnap.hash : '';
+              const freshFingerprint = freshSnap.status === 'ok' ? freshSnap.fingerprint : '';
               const localChangedDuringFetch =
                 pushInFlight ||
                 localChangeSeq !== preFetchLocalSeq ||
                 freshSnap.status !== preFetchStatus ||
-                freshHash !== preFetchHash;
+                freshFingerprint !== preFetchFingerprint;
               if (!localChangedDuringFetch) {
                 const stageDir = path.join(os.tmpdir(), 'QLink-Clipboard', String(rawRev));
                 await fsp.mkdir(stageDir, { recursive: true });
@@ -557,14 +703,17 @@ function createClipboardSyncController({
                   await fsp.writeFile(target, f.buf);
                   writtenPaths.push(target);
                 }
+                void cleanupClipboardStageDir(rawRev);
                 hostWriteInFlight = true;
                 hostWriteSeq += 1;
                 try {
                   const ok = await writeClipboardFiles(writtenPaths);
                   if (!active || runGen !== generation) return;
                   if (ok) {
+                    const writtenFp = await readLocalRichFingerprint(clipboard);
                     lastAppliedFromHostHash = hash;
                     lastLocalHash = hash;
+                    lastLocalFingerprint = writtenFp.status === 'ok' ? writtenFp.fingerprint : '';
                     lastSentToHostHash = '';
                     localBaselinePrimed = true;
                     advanceHostRevision(rawRev);
@@ -582,14 +731,14 @@ function createClipboardSyncController({
           if (bytes <= MAX_TEXT_BYTES) {
             const hash = sha256Hex(data.text);
             if (hash !== lastSentToHostHash && hash !== lastLocalHash) {
-              const freshSnap = await readLocalRichSnapshot(clipboard);
+              const freshSnap = await readLocalRichFingerprint(clipboard);
               if (!active || runGen !== generation) return;
-              const freshHash = freshSnap.status === 'ok' ? freshSnap.hash : '';
+              const freshFingerprint = freshSnap.status === 'ok' ? freshSnap.fingerprint : '';
               const localChangedDuringFetch =
                 pushInFlight ||
                 localChangeSeq !== preFetchLocalSeq ||
                 freshSnap.status !== preFetchStatus ||
-                freshHash !== preFetchHash;
+                freshFingerprint !== preFetchFingerprint;
               if (!localChangedDuringFetch) {
                 hostWriteInFlight = true;
                 hostWriteSeq += 1;
@@ -598,6 +747,7 @@ function createClipboardSyncController({
                   if (!active || runGen !== generation) return;
                   lastAppliedFromHostHash = hash;
                   lastLocalHash = hash;
+                  lastLocalFingerprint = `text:${hash}`;
                   lastSentToHostHash = '';
                   localBaselinePrimed = true;
                   advanceHostRevision(rawRev);
@@ -643,14 +793,27 @@ function createClipboardSyncController({
     if (!active || runGen !== generation) return;
     localCheckInFlight = true;
     try {
-      const initialSnap = await readLocalRichSnapshot(clipboard);
+      const initialFp = await readLocalRichFingerprint(clipboard);
       if (!active || runGen !== generation) return;
       if (!localBaselinePrimed) {
-        lastLocalHash = initialSnap.status === 'ok' ? initialSnap.hash : '';
+        if (initialFp.status === 'ok') {
+          lastLocalFingerprint = initialFp.fingerprint;
+          if (initialFp.kind === 'text') {
+            lastLocalHash = initialFp.fingerprint.slice('text:'.length);
+          } else {
+            const initialSnap = await readLocalRichSnapshot(clipboard);
+            if (!active || runGen !== generation) return;
+            lastLocalHash = initialSnap.status === 'ok' ? initialSnap.hash : '';
+          }
+        } else {
+          lastLocalFingerprint = '';
+          lastLocalHash = '';
+        }
         localBaselinePrimed = true;
       }
     } catch {
       if (active && runGen === generation && !localBaselinePrimed) {
+        lastLocalFingerprint = '';
         lastLocalHash = '';
         localBaselinePrimed = true;
       }
@@ -665,9 +828,13 @@ function createClipboardSyncController({
     if (!active || runGen !== generation || !localBaselinePrimed || localCheckInFlight || hostWriteInFlight || pushInFlight || hostDisabled || !session) return;
     localCheckInFlight = true;
     const writeSeqBeforeRead = hostWriteSeq;
-    let snap;
+    let fp;
+    let snap = null;
     try {
-      snap = await readLocalRichSnapshot(clipboard);
+      fp = await readLocalRichFingerprint(clipboard);
+      if (fp.status === 'ok' && fp.fingerprint !== lastLocalFingerprint) {
+        snap = await readLocalRichSnapshot(clipboard);
+      }
     } finally {
       if (runGen === generation) {
         localCheckInFlight = false;
@@ -675,30 +842,44 @@ function createClipboardSyncController({
     }
     if (!active || runGen !== generation || hostWriteInFlight || hostWriteSeq !== writeSeqBeforeRead || pushInFlight || hostDisabled || !session) return;
 
-    if (snap.status === 'concealed') {
+    if (fp.status === 'concealed') {
       // Never read or push concealed items.
       return;
     }
-    if (snap.status === 'empty') {
-      if (lastLocalHash !== '') {
+    if (fp.status === 'empty') {
+      if (lastLocalHash !== '' || lastLocalFingerprint !== '') {
         localChangeSeq += 1;
       }
       lastLocalHash = '';
+      lastLocalFingerprint = '';
       lastSentToHostHash = '';
       lastAppliedFromHostHash = '';
       return;
     }
+    if (fp.status !== 'ok') {
+      return;
+    }
+    if (fp.fingerprint === lastLocalFingerprint) {
+      return;
+    }
+    if (!snap || snap.status === 'concealed') {
+      return;
+    }
     if (snap.status !== 'ok') {
+      lastLocalFingerprint = fp.fingerprint;
       return;
     }
     if (snap.hash === lastLocalHash || snap.hash === lastAppliedFromHostHash) {
+      lastLocalFingerprint = fp.fingerprint;
       return;
     }
 
     const previousLocalHash = lastLocalHash;
+    const previousLocalFingerprint = lastLocalFingerprint;
     const previousAppliedHash = lastAppliedFromHostHash;
     localChangeSeq += 1;
     lastLocalHash = snap.hash;
+    lastLocalFingerprint = fp.fingerprint;
     lastAppliedFromHostHash = '';
     pushInFlight = true;
     try {
@@ -738,6 +919,7 @@ function createClipboardSyncController({
       } else if (res.httpStatus === 409) {
         // Stream not ready yet; restore hashes so next tick retries once stream is active.
         lastLocalHash = previousLocalHash;
+        lastLocalFingerprint = previousLocalFingerprint;
         lastAppliedFromHostHash = previousAppliedHash;
       } else {
         onLog(`clipboard local->host push rejected (status=${res.httpStatus}, error=${res.data?.error || 'unknown'})`);
@@ -871,11 +1053,13 @@ module.exports = {
   MAX_FILES_TOTAL_BYTES,
   MAX_IMAGE_BYTES,
   MAX_TEXT_BYTES,
+  cleanupClipboardStageDir,
   createClipboardSyncController,
   createClipboardSyncLifecycle,
   hasConcealedClipboardFormat,
   osClipboardFormat,
   parseWindowsFileNameW,
+  readLocalRichFingerprint,
   readLocalRichSnapshot,
   readLocalTextSnapshot,
   sanitizeClipboardFilename,

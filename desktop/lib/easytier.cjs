@@ -360,19 +360,22 @@ function createEasyTierController({
       }
 
       update({ error: message });
-      for (const [id, waiter] of targetReadyWaiters.entries()) {
-        targetReadyWaiters.delete(id);
-        waiter.reject(new Error(message));
-      }
-      for (const waiter of unnamedTargetReadyWaiters.splice(0, unnamedTargetReadyWaiters.length)) {
-        waiter.reject(new Error(message));
-      }
-      for (const [id, waiter] of targetKeyWaiters.entries()) {
-        targetKeyWaiters.delete(id);
-        waiter.reject(new Error(message));
-      }
-      for (const waiter of unnamedTargetKeyWaiters.splice(0, unnamedTargetKeyWaiters.length)) {
-        waiter.reject(new Error(message));
+      emitLog(`unsolicited error (fatal=${Boolean(event.fatal)}): ${message}`);
+      if (event.fatal === true) {
+        for (const [id, waiter] of targetReadyWaiters.entries()) {
+          targetReadyWaiters.delete(id);
+          waiter.reject(new Error(message));
+        }
+        for (const waiter of unnamedTargetReadyWaiters.splice(0, unnamedTargetReadyWaiters.length)) {
+          waiter.reject(new Error(message));
+        }
+        for (const [id, waiter] of targetKeyWaiters.entries()) {
+          targetKeyWaiters.delete(id);
+          waiter.reject(new Error(message));
+        }
+        for (const waiter of unnamedTargetKeyWaiters.splice(0, unnamedTargetKeyWaiters.length)) {
+          waiter.reject(new Error(message));
+        }
       }
       return;
     }
@@ -562,7 +565,7 @@ function createEasyTierController({
         peers: [...config.customPeers],
         hostname: formattedHostname,
         basePort: currentPort,
-        hostingEnabled: true,
+        hostingEnabled: Boolean(desiredHostingEnabled),
         stateDir: path.join(bootDir, 'easytier-state')
       };
       const bootTmp = `${bootConfigPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
@@ -883,6 +886,7 @@ function createEasyTierController({
         await syncBootConfig();
       }
       update({ hostingEnabled: desiredHostingEnabled });
+      syncBootConfig().catch(() => {});
       if (child) {
         const payload = { type: 'set_hosting', enabled: desiredHostingEnabled };
         if (Number.isInteger(overrideBasePort) && overrideBasePort >= 1029 && overrideBasePort <= 65514) {

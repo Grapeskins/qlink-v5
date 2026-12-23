@@ -42,6 +42,8 @@ struct HostDiscoveryInfo {
     version: u8,
     #[serde(rename = "uniqueId", default, skip_serializing_if = "Option::is_none")]
     unique_id: Option<String>,
+    #[serde(rename = "hostReady", default, skip_serializing_if = "Option::is_none")]
+    host_ready: Option<bool>,
 }
 
 /// Metadata advertised by a SideLantern host on virtual discovery port `47980`.
@@ -49,6 +51,7 @@ struct HostDiscoveryInfo {
 pub struct PeerDiscoveryResult {
     pub base_port: u16,
     pub unique_id: Option<String>,
+    pub host_ready: Option<bool>,
 }
 
 fn sanitize_unique_id(raw: &str) -> Option<String> {
@@ -457,9 +460,18 @@ async fn run_inbound_tcp_listener(
                     TcpStream::connect((Ipv4Addr::LOCALHOST, target_port)),
                 ) => res,
             };
-            let Ok(Ok(mut dst)) = dst_res else {
-                return;
+            let dst = match dst_res {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    eprintln!("[easytier] inbound tcp dial 127.0.0.1:{target_port} failed: {err}");
+                    return;
+                }
+                Err(_) => {
+                    eprintln!("[easytier] inbound tcp dial 127.0.0.1:{target_port} timed out");
+                    return;
+                }
             };
+            let mut dst = dst;
             let _ = dst.set_nodelay(true);
             tokio::select! {
                 biased;
@@ -675,10 +687,12 @@ async fn run_discovery_listener(
                     _ = conn_cancel.cancelled() => return,
                     id = uid_cache.get() => id,
                 };
+                let host_ready = unique_id.is_some();
                 let mut body = serde_json::to_vec(&HostDiscoveryInfo {
                     base_port,
                     version: 1,
                     unique_id,
+                    host_ready: Some(host_ready),
                 })
                 .unwrap_or_default();
                 body.push(b'\n');
@@ -950,8 +964,12 @@ async fn run_outbound_tcp_forwarder(
                 _ = conn_cancel.cancelled() => return,
                 res = inst.data_plane_tcp_connect(target_addr, OUTBOUND_DIAL_TIMEOUT) => res,
             };
-            let Ok(dst) = dst_res else {
-                return;
+            let dst = match dst_res {
+                Ok(stream) => stream,
+                Err(err) => {
+                    eprintln!("[easytier] outbound tcp connect {target_addr} failed: {err}");
+                    return;
+                }
             };
             if let Some((port_map, key_lock)) = rtsp {
                 let key_snapshot = *key_lock.read().unwrap();
@@ -1124,7 +1142,10 @@ async fn run_outbound_udp_forwarder(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            _ = sess.dp_sock.send_to(&buf[..n], target_addr) => {}
+            _ = tokio::time::timeout(
+                Duration::from_millis(50),
+                sess.dp_sock.send_to(&buf[..n], target_addr),
+            ) => {}
         }
     }
 
@@ -1186,6 +1207,7 @@ fn parse_discovery_response(raw: &[u8]) -> std::result::Result<PeerDiscoveryResu
     Ok(PeerDiscoveryResult {
         base_port: info.base_port,
         unique_id: info.unique_id.as_deref().and_then(sanitize_unique_id),
+        host_ready: info.host_ready,
     })
 }
 
@@ -1304,6 +1326,7 @@ mod tests {
             PeerDiscoveryResult {
                 base_port: 48989,
                 unique_id: Some("UID-001".to_string()),
+                host_ready: None,
             }
         );
 
@@ -1314,6 +1337,7 @@ mod tests {
             PeerDiscoveryResult {
                 base_port: 47989,
                 unique_id: None,
+                host_ready: None,
             }
         );
 

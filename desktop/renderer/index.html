@@ -46,6 +46,10 @@
             <span data-i18n="thisHost">主机设置</span>
             <span class="nav-badge" id="host-pairing-badge" hidden></span>
           </button>
+          <button type="button" class="nav-button" data-page="network">
+            <svg class="icon" aria-hidden="true"><use href="#i-easytier"/></svg>
+            <span data-i18n="networkAndWan">网络与公网</span>
+          </button>
           <button type="button" class="nav-button" data-page="client-settings">
             <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>
             <span data-i18n="clientSettings">客户端设置</span>
@@ -75,7 +79,10 @@
       <div class="page-content">
         <div id="action-notice" class="notice" role="alert" hidden>
           <span id="action-message"></span>
-          <button type="button" id="dismiss-notice" class="text-button" data-i18n="close">关闭</button>
+          <div class="notice-actions">
+            <button type="button" id="retry-notice" class="text-button" hidden>重试</button>
+            <button type="button" id="dismiss-notice" class="text-button" data-i18n="close">关闭</button>
+          </div>
         </div>
 
         <section data-panel="devices" aria-labelledby="devices-title">
@@ -104,7 +111,35 @@
             </div>
           </div>
 
-          <div class="dashboard">
+          <div class="status-strip" id="status-strip" aria-label="本机与网络状态">
+            <div class="status-chip" id="strip-host-chip">
+              <button type="button" class="status-chip-link" id="go-manage-host" data-go="host">
+                <span class="status-chip-label" data-i18n="thisHostCardTitle">本机被控</span>
+                <span class="status-pill" id="summary-host-status" data-i18n="hostStatusOff">已关闭</span>
+              </button>
+              <button type="button" class="switch switch-compact" role="switch" id="summary-host-switch" aria-checked="false" aria-label="允许本机被控" data-i18n-label="allowRemoteControl"></button>
+            </div>
+            <button type="button" class="status-chip status-chip-button" id="strip-easytier-chip" data-go="network">
+              <span class="status-chip-label">EasyTier</span>
+              <span class="status-pill" id="strip-easytier-status" data-phase="stopped">未开启</span>
+            </button>
+            <button type="button" class="status-chip status-chip-button" id="strip-wan-chip" data-go="network">
+              <span class="status-chip-label">公网状态</span>
+              <span class="status-pill" id="strip-wan-status" data-phase="checking">检测中</span>
+            </button>
+          </div>
+          <p class="aside-note status-strip-note" id="summary-host-note" hidden></p>
+          <p class="aside-note status-strip-note" id="summary-host-wan" hidden></p>
+          <p class="aside-note status-strip-note tray-note" id="summary-tray-note" hidden data-i18n="hostTrayNotice">开启本机被控后，关闭窗口会驻留托盘以保持随时可连。</p>
+          <div class="port-conflict-inline card" id="summary-port-conflict" hidden>
+            <p class="aside-note error-text" id="summary-port-conflict-text"></p>
+            <div class="inline-controls">
+              <button type="button" class="button small primary" id="summary-port-conflict-switch"></button>
+              <button type="button" class="button small" id="summary-port-conflict-settings" data-i18n="hostPortConflictOpenSettings">前往设置修改端口</button>
+            </div>
+          </div>
+
+          <div class="dashboard dashboard-single">
             <div class="dashboard-main">
               <section class="hero" id="recent-card" aria-labelledby="recent-name">
                 <div class="hero-content">
@@ -122,17 +157,17 @@
               </section>
 
               <section class="device-section" aria-labelledby="remote-list-heading">
-                <div class="section-head">
+                <div class="section-head" id="device-section-head">
                   <div class="list-title">
                     <h2 id="remote-list-heading" data-i18n="deviceList">设备列表</h2>
                     <span class="count" id="remote-device-count" aria-live="polite">0</span>
                   </div>
-                  <label class="search">
+                  <label class="search" id="device-search-wrap">
                     <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
                     <input id="device-search" type="search" aria-label="搜索设备" data-i18n-label="searchDevices" data-i18n-placeholder="searchDevices" placeholder="搜索设备">
                   </label>
                 </div>
-                <div class="filters" role="group" aria-label="筛选连接方式">
+                <div class="filters" id="device-filters" role="group" aria-label="筛选连接方式">
                   <button type="button" class="filter" data-filter="all" aria-pressed="true" data-i18n="filterAll">全部</button>
                   <button type="button" class="filter" data-filter="lan" aria-pressed="false" data-i18n="filterLan">局域网</button>
                   <button type="button" class="filter" data-filter="tailscale" aria-pressed="false" data-i18n="filterTailscale" hidden>Tailscale</button>
@@ -142,111 +177,11 @@
                 <ul class="device-list" id="remote-device-list"></ul>
               </section>
             </div>
+          </div>
 
-            <aside class="side-stack" aria-label="本机与网络状态">
-              <section class="card side-card" aria-labelledby="summary-host-heading">
-                <div class="card-heading">
-                  <h2 id="summary-host-heading" data-i18n="thisHostCardTitle">本机被控</h2>
-                  <span class="status-pill" id="summary-host-status" data-i18n="hostStatusOff">已关闭</span>
-                </div>
-                <div class="local-name">
-                  <span class="device-icon mac"><svg class="icon" aria-hidden="true"><use href="#i-laptop"/></svg></span>
-                  <div>
-                    <strong id="summary-local-name">QLink</strong>
-                    <small id="summary-local-meta"></small>
-                  </div>
-                </div>
-                <div class="host-control">
-                  <strong data-i18n="allowRemoteControl">允许本机被控</strong>
-                  <button type="button" class="switch" role="switch" id="summary-host-switch" aria-checked="false" aria-label="允许本机被控" data-i18n-label="allowRemoteControl"></button>
-                </div>
-                <p class="aside-note" id="summary-host-note" data-i18n="hostSummaryOff">关闭时其他设备无法连接本机，但你仍可主动连接其他电脑。</p>
-                <p class="aside-note" id="summary-host-wan" hidden></p>
-                <div class="port-conflict-inline" id="summary-port-conflict" hidden>
-                  <p class="aside-note error-text" id="summary-port-conflict-text"></p>
-                  <div class="inline-controls">
-                    <button type="button" class="button small primary" id="summary-port-conflict-switch"></button>
-                    <button type="button" class="button small" id="summary-port-conflict-settings" data-i18n="hostPortConflictOpenSettings">前往设置修改端口</button>
-                  </div>
-                </div>
-                <p class="aside-note tray-note" id="summary-tray-note" hidden data-i18n="hostTrayNotice">开启本机被控后，关闭窗口会驻留托盘以保持随时可连。</p>
-                <button type="button" class="text-link quiet-action" id="go-manage-host" data-go="host">
-                  <span data-i18n="manageThisHost">管理主机设置</span>
-                  <svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg>
-                </button>
-              </section>
-
-              <section class="card side-card network-card" id="tailscale-summary-card" aria-labelledby="tailscale-summary-heading">
-                <div class="card-heading">
-                  <div class="network-title">
-                    <svg class="icon" aria-hidden="true"><use href="#i-tailscale"/></svg>
-                    <h2 id="tailscale-summary-heading" data-i18n="tailscaleCardTitle">Tailscale</h2>
-                  </div>
-                  <span class="status-pill" id="tailscale-summary-status" data-i18n="remoteAccessStopped">未启用</span>
-                </div>
-                <p class="aside-note" id="tailscale-summary-detail" data-i18n="tailscaleCardHelp">可选的跨网连接。关闭后仍可通过局域网串流。</p>
-                <p class="host-error notice" id="tailscale-summary-error" role="status" hidden></p>
-                <div class="network-controls">
-                  <div class="network-meta">
-                    <span class="muted small-text" id="tailscale-summary-ip"></span>
-                    <span class="muted small-text" id="tailscale-summary-port" hidden></span>
-                  </div>
-                  <button type="button" class="switch" role="switch" id="tailscale-summary-switch" aria-checked="false" aria-label="开启内置 Tailscale" data-i18n-label="tailscaleToggleLabel"></button>
-                </div>
-                <div class="inline-controls network-actions">
-                  <button type="button" class="button small primary" id="tailscale-summary-login" hidden data-i18n="remoteAccessSignIn">浏览器登录 Tailscale</button>
-                  <button type="button" class="button small" id="tailscale-summary-copy" hidden data-i18n="copyRemoteAddress">复制远程地址</button>
-                  <button type="button" class="button small destructive" id="tailscale-summary-logout" hidden data-i18n="remoteAccessSignOut">退出账号</button>
-                </div>
-              </section>
-
-              <section class="card side-card network-card easytier-card secondary-network-card" id="easytier-summary-card" aria-labelledby="easytier-summary-heading">
-                <div class="card-heading">
-                  <div class="network-title">
-                    <svg class="icon" aria-hidden="true"><use href="#i-easytier"/></svg>
-                    <h2 id="easytier-summary-heading" data-i18n="easytierCardTitle">自带节点直连（EasyTier）</h2>
-                  </div>
-                  <span class="status-pill" id="easytier-summary-status" data-i18n="easytierPhaseStopped">未开启</span>
-                </div>
-                <p class="aside-note" id="easytier-summary-detail" data-i18n="easytierCardHelp">免注册账号，填写自有节点（轻量云 / 公网 IP / IPv6）即可跨网 P2P 打洞；复制口令会自动附带节点地址。</p>
-                <p class="host-error notice" id="easytier-summary-error" role="status" hidden></p>
-                <div class="network-controls">
-                  <div class="easytier-meta">
-                    <span class="muted small-text" id="easytier-summary-ip"></span>
-                    <span class="muted small-text" id="easytier-summary-peers" hidden></span>
-                  </div>
-                  <button type="button" class="switch" role="switch" id="easytier-summary-switch" aria-checked="false" aria-label="开启自带节点直连（EasyTier）" data-i18n-label="easytierToggleLabel"></button>
-                </div>
-                <details class="easytier-details" id="easytier-details">
-                  <summary data-i18n="easytierConfigureSummary">展开配置（节点与口令）</summary>
-                  <div class="easytier-section" id="easytier-controls">
-                    <form class="easytier-block easytier-peers-form" id="easytier-peers-form">
-                      <label class="easytier-label" for="easytier-peers-input" data-i18n="easytierNodesHeading">节点地址</label>
-                      <textarea id="easytier-peers-input" rows="2" spellcheck="false" data-i18n-placeholder="easytierNodesPlaceholder" placeholder="例如 tcp://your-node.com:11010 或 tcp://[240e:...]:11010"></textarea>
-                      <div class="inline-controls">
-                        <button type="submit" class="button small" id="easytier-save-peers" data-i18n="easytierSaveAndConnect">保存并连接</button>
-                        <button type="button" class="button small" id="easytier-auto-peers">一键优选节点</button>
-                      </div>
-                    </form>
-                    <div class="easytier-block">
-                      <span class="easytier-label" data-i18n="easytierInviteHeading">组网口令（跨网互联）</span>
-                      <div class="inline-controls">
-                        <button type="button" class="button small" id="easytier-copy-invite" data-i18n="easytierCopyInvite">复制组网口令</button>
-                        <button type="button" class="button small" id="easytier-regenerate" data-i18n="easytierRegenerate">重新生成</button>
-                      </div>
-                    </div>
-                    <form class="easytier-block" id="easytier-import-form">
-                      <label class="easytier-label" for="easytier-invite-input" data-i18n="easytierJoinHeading">加入已有网络</label>
-                      <div class="easytier-input-row">
-                        <input id="easytier-invite-input" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="easytierInvitePlaceholder" placeholder="粘贴其他设备的 sl-et://v1/... 口令">
-                        <button type="submit" class="button small" id="easytier-import-invite" data-i18n="easytierImportInvite">粘贴加入</button>
-                      </div>
-                    </form>
-                    <p class="inline-message easytier-feedback" id="easytier-feedback" role="status" hidden></p>
-                  </div>
-                </details>
-              </section>
-            </aside>
+          <div hidden aria-hidden="true">
+            <strong id="summary-local-name">QLink</strong>
+            <small id="summary-local-meta"></small>
           </div>
 
           <p class="footnote"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span data-i18n="firstPairFootnote">首次连接需要配对。同时兼容 QLink 与原版 Sunshine 主机。</span></p>
@@ -554,6 +489,118 @@
           </div>
         </section>
 
+        <section data-panel="network" aria-labelledby="network-title" hidden>
+          <header class="page-heading">
+            <div>
+              <h1 id="network-title" data-i18n="networkAndWan">网络与公网</h1>
+              <p class="page-subtitle">统一管理 EasyTier 跨网组网、公网 IP / UPnP 诊断与手动端口转发。</p>
+            </div>
+            <div class="inline-controls">
+              <button type="button" class="button" id="wan-refresh-btn">重新检测公网 / UPnP</button>
+              <button type="button" class="button" data-go="devices" data-i18n="backToDevices">返回远程设备</button>
+            </div>
+          </header>
+
+          <div class="network-panel-grid">
+            <section class="card network-card" id="tailscale-summary-card" aria-labelledby="tailscale-summary-heading" hidden>
+              <div class="card-heading">
+                <div class="network-title">
+                  <svg class="icon" aria-hidden="true"><use href="#i-tailscale"/></svg>
+                  <h2 id="tailscale-summary-heading" data-i18n="tailscaleCardTitle">Tailscale</h2>
+                </div>
+                <span class="status-pill" id="tailscale-summary-status" data-i18n="remoteAccessStopped">未启用</span>
+              </div>
+              <p class="aside-note" id="tailscale-summary-detail" data-i18n="tailscaleCardHelp">可选的跨网连接。关闭后仍可通过局域网串流。</p>
+              <p class="host-error notice" id="tailscale-summary-error" role="status" hidden></p>
+              <div class="network-controls">
+                <div class="network-meta">
+                  <span class="muted small-text" id="tailscale-summary-ip"></span>
+                  <span class="muted small-text" id="tailscale-summary-port" hidden></span>
+                </div>
+                <button type="button" class="switch" role="switch" id="tailscale-summary-switch" aria-checked="false" aria-label="开启内置 Tailscale" data-i18n-label="tailscaleToggleLabel"></button>
+              </div>
+              <div class="inline-controls network-actions">
+                <button type="button" class="button small primary" id="tailscale-summary-login" hidden data-i18n="remoteAccessSignIn">浏览器登录 Tailscale</button>
+                <button type="button" class="button small" id="tailscale-summary-copy" hidden data-i18n="copyRemoteAddress">复制远程地址</button>
+                <button type="button" class="button small destructive" id="tailscale-summary-logout" hidden data-i18n="remoteAccessSignOut">退出账号</button>
+              </div>
+            </section>
+
+            <section class="card network-card easytier-card" id="easytier-summary-card" aria-labelledby="easytier-summary-heading">
+              <div class="card-heading">
+                <div class="network-title">
+                  <svg class="icon" aria-hidden="true"><use href="#i-easytier"/></svg>
+                  <h2 id="easytier-summary-heading" data-i18n="easytierCardTitle">自带节点直连（EasyTier）</h2>
+                </div>
+                <span class="status-pill" id="easytier-summary-status" data-i18n="easytierPhaseStopped">未开启</span>
+              </div>
+              <p class="aside-note" id="easytier-summary-detail" data-i18n="easytierCardHelp">免注册账号，填写自有节点（轻量云 / 公网 IP / IPv6）即可跨网 P2P 打洞；复制口令会自动附带节点地址。</p>
+              <p class="host-error notice" id="easytier-summary-error" role="status" hidden></p>
+              <div class="network-controls">
+                <div class="easytier-meta">
+                  <span class="muted small-text" id="easytier-summary-ip"></span>
+                  <span class="muted small-text" id="easytier-summary-peers" hidden></span>
+                </div>
+                <button type="button" class="switch" role="switch" id="easytier-summary-switch" aria-checked="false" aria-label="开启自带节点直连（EasyTier）" data-i18n-label="easytierToggleLabel"></button>
+              </div>
+              <details class="easytier-details" id="easytier-details">
+                <summary data-i18n="easytierConfigureSummary">配置节点与组网口令</summary>
+                <div class="easytier-section" id="easytier-controls">
+                  <form class="easytier-block easytier-peers-form" id="easytier-peers-form">
+                    <label class="easytier-label" for="easytier-peers-input" data-i18n="easytierNodesHeading">节点地址</label>
+                    <textarea id="easytier-peers-input" rows="2" spellcheck="false" data-i18n-placeholder="easytierNodesPlaceholder" placeholder="例如 tcp://your-node.com:11010 或 tcp://[240e:...]:11010"></textarea>
+                    <div class="inline-controls">
+                      <button type="submit" class="button small primary" id="easytier-save-peers" data-i18n="easytierSaveAndConnect">保存并连接</button>
+                      <button type="button" class="button small" id="easytier-auto-peers">一键优选节点</button>
+                    </div>
+                  </form>
+                  <div class="easytier-block">
+                    <span class="easytier-label" data-i18n="easytierInviteHeading">组网口令（跨网互联）</span>
+                    <div class="inline-controls">
+                      <button type="button" class="button small" id="easytier-copy-invite" data-i18n="easytierCopyInvite">复制组网口令</button>
+                      <button type="button" class="button small" id="easytier-regenerate" data-i18n="easytierRegenerate">重新生成</button>
+                    </div>
+                  </div>
+                  <form class="easytier-block" id="easytier-import-form">
+                    <label class="easytier-label" for="easytier-invite-input" data-i18n="easytierJoinHeading">加入已有网络</label>
+                    <div class="easytier-input-row">
+                      <input id="easytier-invite-input" type="text" spellcheck="false" autocomplete="off" data-i18n-placeholder="easytierInvitePlaceholder" placeholder="粘贴其他设备的 sl-et://v1/... 口令">
+                      <button type="submit" class="button small" id="easytier-import-invite" data-i18n="easytierImportInvite">粘贴加入</button>
+                    </div>
+                  </form>
+                  <p class="inline-message easytier-feedback" id="easytier-feedback" role="status" hidden></p>
+                </div>
+              </details>
+            </section>
+
+            <section class="card network-card" id="public-wan-card" aria-labelledby="wan-heading">
+              <div class="card-heading">
+                <h2 id="wan-heading">公网与 UPnP 诊断</h2>
+                <span class="status-pill" id="wan-status-pill" data-phase="checking">检测中</span>
+              </div>
+              <p class="aside-note" id="wan-status-detail">正在检测本机公网 IPv4 与路由器 UPnP 映射状态…</p>
+              <p class="muted small-text" id="wan-diagnostics-text" hidden></p>
+              <form class="wan-config-form" id="wan-config-form">
+                <div class="field-group">
+                  <label class="field-label" for="wan-mode-select">公网直连模式</label>
+                  <select id="wan-mode-select" class="field-select">
+                    <option value="auto">自动检测（公网直连 / UPnP）</option>
+                    <option value="manual">手动端口转发 / DMZ / DDNS</option>
+                  </select>
+                </div>
+                <div class="field-group" id="wan-manual-host-group" hidden>
+                  <label class="field-label" for="wan-manual-host">手动公网 IP 或 DDNS 域名（留空则使用探测到的公网 IP）</label>
+                  <input id="wan-manual-host" type="text" spellcheck="false" autocomplete="off" placeholder="例如 home.example.com 或 36.24.218.144">
+                </div>
+                <div class="inline-controls">
+                  <button type="submit" class="button small primary" id="wan-save-config">保存公网设置</button>
+                </div>
+                <p class="inline-message" id="wan-feedback" role="status" hidden></p>
+              </form>
+            </section>
+          </div>
+        </section>
+
         <section data-panel="client-settings" aria-labelledby="client-settings-title" hidden>
           <header class="page-heading">
             <div>
@@ -777,7 +824,7 @@
         <button type="button" class="button primary small" id="install-update-btn" data-i18n="installUpdate" hidden>一键更新</button>
       </div>
     </div>
-    <progress id="update-progress" max="100" value="0" hidden style="width:100%;height:8px;margin-top:6px;"></progress>
+    <progress id="update-progress" class="update-progress-bar" max="100" value="0" hidden></progress>
     <p class="inline-message" id="preferences-feedback" role="status" hidden></p>
   </dialog>
 
@@ -805,7 +852,7 @@
           </select>
           <button type="button" class="button small" id="power-verify-btn" data-i18n="powerVerifyBtn">检测在线</button>
         </div>
-        <select id="power-discovered-topics" hidden style="margin-top:6px;width:100%;"></select>
+        <select id="power-discovered-topics" class="power-discovered-topics" hidden></select>
       </div>
       <div class="field-group">
         <label for="power-wol-mac" data-i18n="powerMacLabel">第 3 步 · 有线网卡 MAC（局域网 WoL 备用）</label>
@@ -982,5 +1029,7 @@
     <p class="dialog-detail" id="confirm-detail"></p>
     <div class="dialog-actions"><button type="button" class="button" data-close autofocus data-i18n="back">返回</button><button type="button" class="button primary" id="confirm-action"></button></div>
   </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

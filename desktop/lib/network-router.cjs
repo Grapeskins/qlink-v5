@@ -103,9 +103,23 @@ function arbitrateRoute({
   };
 }
 
-function createNetworkRouter({ providers = [], onChange = () => {} } = {}) {
+function createNetworkRouter({ providers = [], onChange = () => {}, onLog = () => {} } = {}) {
   const providerMap = new Map();
   let activeTarget = null;
+  let nextLeaseId = 1;
+  // Map<providerId, { key: string, targetIp: string, basePort: number, leases: Map<number, { id, owner, priority, streaming, timer, released }>, localPorts: any, selectedAt: number }>
+  const providerLeases = new Map();
+  let transitionQueue = Promise.resolve();
+
+  function runExclusive(fn) {
+    const run = transitionQueue.then(fn, fn);
+    transitionQueue = run.catch(() => {});
+    return run;
+  }
+
+  function makeTargetKey(targetIp, basePort) {
+    return `${String(targetIp || '').trim()}::${Number(basePort) || 47989}`;
+  }
 
   function registerProvider(provider) {
     if (!provider || typeof provider.id !== 'string' || !provider.id.trim()) {
@@ -232,6 +246,187 @@ function createNetworkRouter({ providers = [], onChange = () => {} } = {}) {
     return provider.probeHost(params);
   }
 
+  function getPriorityRank(priority) {
+    if (priority === 'stream') return 3;
+    if (priority === 'interactive') return 2;
+    return 1; // background
+  }
+
+  function clearLeaseTimers(entry) {
+    if (!entry) return;
+    for (const lease of entry.leases.values()) {
+      if (lease.timer) {
+        clearTimeout(lease.timer);
+        lease.timer = null;
+      }
+      lease.released = true;
+    }
+    entry.leases.clear();
+  }
+
+  function hasActiveLease(providerId, { owner = '', streamingOnly = false } = {}) {
+    const entries = providerId ? [providerLeases.get(providerId)].filter(Boolean) : [...providerLeases.values()];
+    for (const entry of entries) {
+      for (const lease of entry.leases.values()) {
+        if (lease.released) continue;
+        if (owner && lease.owner !== owner) continue;
+        if (streamingOnly && !lease.streaming) continue;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function releaseLeaseInternal(providerId, entry, leaseId) {
+    return runExclusive(async () => {
+      const current = providerLeases.get(providerId);
+      if (!current || current !== entry) return;
+      const lease = current.leases.get(leaseId);
+      if (!lease || lease.released) return;
+      lease.released = true;
+      if (lease.timer) {
+        clearTimeout(lease.timer);
+        lease.timer = null;
+      }
+      current.leases.delete(leaseId);
+      if (current.leases.size === 0) {
+        providerLeases.delete(providerId);
+        await clearTarget(providerId);
+      }
+    });
+  }
+
+  async function acquireTarget(providerId, {
+    targetIp,
+    basePort = 47989,
+    owner = 'unknown',
+    priority = 'interactive',
+    streaming = false,
+    maxTtlMs = streaming ? 0 : 20000
+  } = {}) {
+    const provider = getProvider(providerId);
+    if (!provider || typeof provider.selectTarget !== 'function') {
+      throw new Error(`找不到远程网络提供方：${providerId || 'default'}`);
+    }
+    const normalizedIp = String(targetIp || '').trim();
+    const normalizedPort = Number(basePort) || 47989;
+    const targetKey = makeTargetKey(normalizedIp, normalizedPort);
+    const effectivePriority = streaming ? 'stream' : (priority === 'background' ? 'background' : 'interactive');
+    const reqRank = getPriorityRank(effectivePriority);
+
+    return runExclusive(async () => {
+      const existing = providerLeases.get(provider.id);
+
+      if (existing && existing.key === targetKey && existing.leases.size > 0) {
+        const leaseId = nextLeaseId++;
+        const lease = {
+          id: leaseId,
+          owner,
+          priority: effectivePriority,
+          streaming: Boolean(streaming),
+          timer: null,
+          released: false
+        };
+        if (maxTtlMs > 0) {
+          lease.timer = setTimeout(() => {
+            onLog('warn', `[network-router] lease timeout provider=${provider.id} owner=${owner} target=${targetKey} ttl=${maxTtlMs}ms`);
+            releaseLeaseInternal(provider.id, existing, leaseId).catch(() => {});
+          }, maxTtlMs);
+          if (typeof lease.timer.unref === 'function') lease.timer.unref();
+        }
+        existing.leases.set(leaseId, lease);
+        let releasePromise = null;
+        return {
+          skipped: false,
+          reused: true,
+          providerId: provider.id,
+          targetIp: normalizedIp,
+          basePort: normalizedPort,
+          localPorts: existing.localPorts,
+          ...(existing.selectResult || {}),
+          release: () => {
+            if (!releasePromise) {
+              releasePromise = releaseLeaseInternal(provider.id, existing, leaseId);
+            }
+            return releasePromise;
+          }
+        };
+      }
+
+      if (existing && existing.leases.size > 0) {
+        let maxActiveRank = 0;
+        let hasStream = false;
+        for (const lease of existing.leases.values()) {
+          if (lease.released) continue;
+          const r = getPriorityRank(lease.priority);
+          if (r > maxActiveRank) maxActiveRank = r;
+          if (lease.streaming) hasStream = true;
+        }
+        if (effectivePriority === 'background') {
+          return { skipped: true, reason: 'busy', activeTarget: { targetIp: existing.targetIp, basePort: existing.basePort } };
+        }
+        if (hasStream || maxActiveRank >= 3) {
+          const err = new Error(`当前正在通过 ${provider.id} 串流其他设备（${existing.targetIp}），请先断开后再操作。`);
+          err.code = 'OVERLAY_TARGET_BUSY';
+          err.activeTarget = { targetIp: existing.targetIp, basePort: existing.basePort };
+          throw err;
+        }
+        if (maxActiveRank > reqRank) {
+          return { skipped: true, reason: 'busy', activeTarget: { targetIp: existing.targetIp, basePort: existing.basePort } };
+        }
+        // Preempt lower-priority (background) or previous non-streaming interactive lease
+        onLog('info', `[network-router] preempting provider=${provider.id} oldTarget=${existing.key} newTarget=${targetKey} by owner=${owner}`);
+        clearLeaseTimers(existing);
+        providerLeases.delete(provider.id);
+      }
+
+      const selectResult = await selectTarget(provider.id, { targetIp: normalizedIp, basePort: normalizedPort });
+      const entry = {
+        key: targetKey,
+        targetIp: normalizedIp,
+        basePort: normalizedPort,
+        localPorts: selectResult?.localPorts || null,
+        selectResult,
+        leases: new Map(),
+        selectedAt: Date.now()
+      };
+      const leaseId = nextLeaseId++;
+      const lease = {
+        id: leaseId,
+        owner,
+        priority: effectivePriority,
+        streaming: Boolean(streaming),
+        timer: null,
+        released: false
+      };
+      if (maxTtlMs > 0) {
+        lease.timer = setTimeout(() => {
+          onLog('warn', `[network-router] lease timeout provider=${provider.id} owner=${owner} target=${targetKey} ttl=${maxTtlMs}ms`);
+          releaseLeaseInternal(provider.id, entry, leaseId).catch(() => {});
+        }, maxTtlMs);
+        if (typeof lease.timer.unref === 'function') lease.timer.unref();
+      }
+      entry.leases.set(leaseId, lease);
+      providerLeases.set(provider.id, entry);
+
+      let releasePromise = null;
+      return {
+        skipped: false,
+        reused: false,
+        ...selectResult,
+        providerId: provider.id,
+        targetIp: normalizedIp,
+        basePort: normalizedPort,
+        release: () => {
+          if (!releasePromise) {
+            releasePromise = releaseLeaseInternal(provider.id, entry, leaseId);
+          }
+          return releasePromise;
+        }
+      };
+    });
+  }
+
   async function selectTarget(providerId, params) {
     const provider = getProvider(providerId);
     if (!provider || typeof provider.selectTarget !== 'function') {
@@ -281,6 +476,10 @@ function createNetworkRouter({ providers = [], onChange = () => {} } = {}) {
   }
 
   async function teardown() {
+    for (const entry of providerLeases.values()) {
+      clearLeaseTimers(entry);
+    }
+    providerLeases.clear();
     activeTarget = null;
     for (const provider of providerMap.values()) {
       if (typeof provider.teardown === 'function') {
@@ -304,6 +503,8 @@ function createNetworkRouter({ providers = [], onChange = () => {} } = {}) {
     warmupPeers,
     waitForDirect,
     probeHost,
+    acquireTarget,
+    hasActiveLease,
     selectTarget,
     setTargetRtspKey,
     clearTarget,

@@ -13,19 +13,24 @@ if (!isPackaged) {
   process.env.QLINK_ACTIVE_APP_VERSION = coreVersion;
   require(builtinMain);
 } else {
-  const entry = resolveStartupEntry({ coreVersion, builtinMain });
-  process.env.QLINK_ACTIVE_APP_VERSION = entry.version;
-  if (entry.isHotPatch) {
-    beginHotPatchBoot(entry.version);
-    try {
-      require(entry.mainPath);
-    } catch (err) {
-      console.error(`[hot-patch] failed to load v${entry.version}, rolling back to built-in v${coreVersion}:`, err);
-      markHotPatchFailed(entry.version);
-      app.relaunch();
-      app.exit(1);
-    }
+  const hasLock = app.requestSingleInstanceLock();
+  if (!hasLock) {
+    app.quit();
   } else {
-    require(builtinMain);
+    const entry = resolveStartupEntry({ coreVersion, builtinMain });
+    process.env.QLINK_ACTIVE_APP_VERSION = entry.version;
+    if (entry.isHotPatch) {
+      beginHotPatchBoot(entry.version);
+      try {
+        require(entry.mainPath);
+      } catch (err) {
+        console.error(`[hot-patch] failed to load v${entry.version}, rolling back to built-in v${coreVersion}:`, err);
+        markHotPatchFailed(entry.version);
+        app.relaunch();
+        app.exit(1);
+      }
+    } else {
+      require(builtinMain);
+    }
   }
 }

@@ -362,8 +362,10 @@ function createHostController({
 
   async function startInternal({isRecovery = false, recoveryMeta = null, expectedStopGen = null} = {}) {
     if (state.phase === 'running') return state;
-    if (current) throw new Error('上一个测试引擎仍在退出。');
+    if (current) throw new Error('上一个串流引擎仍在退出。');
+    const startStopGen = stopGeneration;
     if (!isRecovery) {
+      desiredRunning = true;
       clearRecoveryTimer();
     }
     update({
@@ -432,7 +434,16 @@ function createHostController({
         clearStabilityTimer();
       }
       if (!isRecovery || nonRecoverable) {
-        update({phase: 'error', error: error.message, portConflict, recovery: null});
+        const baseUpdate = {phase: 'error', error: error.message, portConflict, recovery: null};
+        if (!nonRecoverable && !isRecovery && desiredRunning && canRecover() && startStopGen === stopGeneration) {
+          scheduleBackoffRecovery({
+            reason: `start_failed:${error.code || 'error'}`,
+            baseUpdate,
+            logPrefix: `initial start failed (${error.message})`
+          });
+        } else {
+          update(baseUpdate);
+        }
       }
       throw error;
     }

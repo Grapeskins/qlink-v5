@@ -1,21 +1,21 @@
 :root {
   color-scheme: light dark;
-  --canvas: light-dark(#f4f6f2, #101412);
-  --surface: light-dark(#ffffff, #1a221d);
-  --stroke: light-dark(#d9e2d9, #323e35);
-  --ink: light-dark(#17241d, #e9f0e9);
-  --muted: light-dark(#536558, #a6b9aa);
-  --accent: light-dark(#245f45, #a3d8b2);
-  --on-accent: light-dark(#ffffff, #102717);
-  --focus: light-dark(#008554, #b4df72);
-  --badge-lan-bg: light-dark(#e6efe8, #24332a);
-  --badge-lan-ink: light-dark(#206247, #9bd5ad);
+  --canvas: light-dark(#f4f7fb, #0b0f17);
+  --surface: light-dark(#ffffff, #131b29);
+  --stroke: light-dark(#dce4f0, #233047);
+  --ink: light-dark(#0f172a, #edf2f8);
+  --muted: light-dark(#5b6b82, #8b9bb4);
+  --accent: light-dark(#2563eb, #3b82f6);
+  --on-accent: #ffffff;
+  --focus: light-dark(#2563eb, #60a5fa);
+  --badge-lan-bg: light-dark(#e0ecff, #192944);
+  --badge-lan-ink: light-dark(#1d4ed8, #93c5fd);
   --badge-ts-bg: light-dark(#e5eefb, #1d2d44);
   --badge-ts-ink: light-dark(#1d55a0, #9bc2ff);
-  --error: light-dark(#962e2e, #ffb5a9);
-  --error-surface: light-dark(#fff2ec, #32231e);
-  --success: light-dark(#1e6b46, #9bd5ad);
-  --success-surface: light-dark(#e8f5ec, #1b3325);
+  --error: light-dark(#dc2626, #f87171);
+  --error-surface: light-dark(#fee2e2, #2b181d);
+  --success: light-dark(#15803d, #4ade80);
+  --success-surface: light-dark(#dcfce7, #12291c);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
   font-size: 13px;
   line-height: 1.45;
@@ -77,17 +77,17 @@ button:focus-visible, input:focus-visible {
   width: 24px;
   height: 24px;
   border-radius: 7px;
-  background: #214638;
+  background: linear-gradient(135deg, #38bdf8, #3b82f6);
 }
 
 .brand-mark::before {
   width: 8px;
   height: 8px;
   content: "";
-  background: #ffe29e;
+  background: #ffffff;
   border-radius: 2px;
   transform: rotate(45deg);
-  box-shadow: 0 0 8px #ffe29e94;
+  box-shadow: 0 0 8px rgba(255, 255, 255, 0.55);
 }
 
 .popup-header h1 {

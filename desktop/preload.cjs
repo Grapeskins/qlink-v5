@@ -58,6 +58,8 @@ contextBridge.exposeInMainWorld('sideLantern', {
   powerCheckOnline: input => invoke('powerCheckOnline', input),
   powerExecuteAction: input => invoke('powerExecuteAction', input),
   powerCheckWolReadiness: () => invoke('powerCheckWolReadiness'),
+  refreshPublicWan: () => invoke('refreshPublicWan'),
+  setPublicWanConfig: value => invoke('setPublicWanConfig', value),
   updaterCheck: () => invoke('updaterCheck'),
   updaterDownloadAndInstall: () => invoke('updaterDownloadAndInstall'),
   fileManagerListLocal: input => invoke('fileManagerListLocal', input),

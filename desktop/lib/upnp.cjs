@@ -16,6 +16,9 @@ const SSDP_SEARCH_TARGETS = [
 const DIRECT_GATEWAY_ENDPOINTS = [
   { port: 1900, paths: ['/igd.xml', '/rootDesc.xml', '/gatedesc.xml'] },
   { port: 5000, paths: ['/rootDesc.xml', '/igd.xml', '/gatedesc.xml', '/upnp/IGD.xml'] },
+  { port: 37215, paths: ['/upnp/IGD.xml', '/igd.xml', '/rootDesc.xml', '/gatedesc.xml'] },
+  { port: 5200, paths: ['/igd.xml', '/rootDesc.xml', '/gatedesc.xml'] },
+  { port: 5555, paths: ['/igd.xml', '/rootDesc.xml', '/gatedesc.xml'] },
   { port: 49000, paths: ['/igddesc.xml', '/igd.xml', '/rootDesc.xml'] },
   { port: 49152, paths: ['/gatedesc.xml', '/igd.xml', '/rootDesc.xml', '/description.xml'] },
   { port: 49153, paths: ['/gatedesc.xml', '/igd.xml', '/rootDesc.xml'] },
@@ -25,28 +28,25 @@ const DIRECT_GATEWAY_ENDPOINTS = [
 ]
 
 const PORTS_TO_MAP = [
-  { port: 47984, proto: 'TCP', desc: 'QLink-Apollo-HTTPS' },
-  { port: 47989, proto: 'TCP', desc: 'QLink-Apollo-HTTP' },
-  { port: 48010, proto: 'TCP', desc: 'QLink-Apollo-RTSP' },
-  { port: 47998, proto: 'UDP', desc: 'QLink-Apollo-Video' },
-  { port: 47999, proto: 'UDP', desc: 'QLink-Apollo-Control' },
-  { port: 48000, proto: 'UDP', desc: 'QLink-Apollo-Audio' },
-  { port: 48002, proto: 'UDP', desc: 'QLink-Apollo-Mic' },
-  { port: 48010, proto: 'UDP', desc: 'QLink-Apollo-Ping' },
-  { port: 11010, proto: 'TCP', desc: 'QLink-EasyTier-TCP' },
-  { port: 11010, proto: 'UDP', desc: 'QLink-EasyTier-UDP' },
-  { port: 47996, proto: 'TCP', desc: 'QLink-Mobile-HTTPS' },
-  { port: 9009, internalPort: 9, proto: 'UDP', desc: 'QLink-WoL' },
+  { port: 47984, proto: 'TCP', desc: 'QLink-Host-HTTPS' },
+  { port: 47989, proto: 'TCP', desc: 'QLink-Host-HTTP' },
+  { port: 48010, proto: 'TCP', desc: 'QLink-Host-RTSP' },
+  { port: 47998, proto: 'UDP', desc: 'QLink-Host-Video' },
+  { port: 47999, proto: 'UDP', desc: 'QLink-Host-Control' },
+  { port: 48000, proto: 'UDP', desc: 'QLink-Host-Audio' },
+  { port: 48002, proto: 'UDP', desc: 'QLink-Host-Mic' },
+  { port: 48010, proto: 'UDP', desc: 'QLink-Host-Ping' },
+  { port: 47994, proto: 'TCP', desc: 'QLink-AutoPair' },
 ]
 
 function isPhysicalLanIpv4(ip) {
   if (!ip || typeof ip !== 'string') return false
   const parts = ip.split('.').map(Number)
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false
-  const [a, b] = parts
+  const [a, b, c] = parts
   if (a === 127 || a === 0) return false
   if (a === 169 && b === 254) return false
-  if (a === 10 && b === 144) return false
+  if (a === 10 && b === 126 && c === 126) return false // EasyTier virtual subnet
   if (a === 100 && b >= 64 && b <= 127) return false
   if (a === 192 && b === 168) return true
   if (a === 10) return true
@@ -266,18 +266,19 @@ function httpRequest(urlStr, method = 'GET', headers = {}, body = null, timeoutM
   })
 }
 
-// Full XML parser: respects <URLBase> and parses every <service>...</service> block cleanly
-function extractControlInfo(xml, locationUrl) {
+// Full XML parser: respects <URLBase> and extracts ALL candidate WAN services
+// (both WANPPPConnection and WANIPConnection) so PPPoE routers aren't skipped.
+function extractControlServices(xml, locationUrl) {
   const text = String(xml || '')
-  if (!text) return null
+  if (!text) return []
 
   const urlBaseMatch = text.match(/<URLBase[^>]*>([^<]+)<\/URLBase>/i)
   const effectiveBase = (urlBaseMatch && urlBaseMatch[1].trim()) ? urlBaseMatch[1].trim() : locationUrl
 
-  const preferredTypes = [
+  const preferredOrder = [
+    'urn:schemas-upnp-org:service:WANPPPConnection:1',
     'urn:schemas-upnp-org:service:WANIPConnection:2',
     'urn:schemas-upnp-org:service:WANIPConnection:1',
-    'urn:schemas-upnp-org:service:WANPPPConnection:1',
   ]
 
   const services = []
@@ -288,33 +289,26 @@ function extractControlInfo(xml, locationUrl) {
     const stM = block.match(/<serviceType[^>]*>([^<]+)<\/serviceType>/i)
     const ctrlM = block.match(/<controlURL[^>]*>([^<]+)<\/controlURL>/i)
     if (stM && ctrlM) {
-      services.push({
-        serviceType: stM[1].trim(),
-        rawControlUrl: ctrlM[1].trim(),
-      })
-    }
-  }
-
-  for (const targetType of preferredTypes) {
-    const found = services.find((s) => s.serviceType.toLowerCase() === targetType.toLowerCase())
-    if (found) {
+      const serviceType = stM[1].trim()
+      if (!/WAN(IP|PPP)Connection/i.test(serviceType)) continue
       try {
-        const controlUrl = new URL(found.rawControlUrl, effectiveBase).toString()
-        return { serviceType: found.serviceType, controlUrl, urlBase: effectiveBase }
+        const controlUrl = new URL(ctrlM[1].trim(), effectiveBase).toString()
+        services.push({ serviceType, controlUrl, urlBase: effectiveBase })
       } catch {}
     }
   }
 
-  // Fallback: match any WANIPConnection / WANPPPConnection service even if version differs
-  const fuzzy = services.find((s) => /WAN(IP|PPP)Connection/i.test(s.serviceType))
-  if (fuzzy) {
-    try {
-      const controlUrl = new URL(fuzzy.rawControlUrl, effectiveBase).toString()
-      return { serviceType: fuzzy.serviceType, controlUrl, urlBase: effectiveBase }
-    } catch {}
-  }
+  services.sort((a, b) => {
+    const ai = preferredOrder.findIndex((t) => t.toLowerCase() === a.serviceType.toLowerCase())
+    const bi = preferredOrder.findIndex((t) => t.toLowerCase() === b.serviceType.toLowerCase())
+    return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi)
+  })
+  return services
+}
 
-  return null
+function extractControlInfo(xml, locationUrl) {
+  const services = extractControlServices(xml, locationUrl)
+  return services.length > 0 ? services[0] : null
 }
 
 // Direct HTTP fallback against default gateway(s) when Windows Public Firewall blocks UDP SSDP replies
@@ -517,20 +511,34 @@ async function autoMapPorts({ ports = null, httpReq = httpRequest, discoverFn = 
   let matchedCtrl = null
   let matchedVia = 'none'
   let matchedLocalNic = null
+  let matchedExternalIp = ''
 
   // 1. Inspect all SSDP responders in priority order (default gateway IP first)
+  // Try all WAN services on each responder (both WANPPPConnection and WANIPConnection)
+  // and prefer the one returning a valid non-empty external IPv4.
   for (const r of responders) {
     try {
       const xmlRes = await httpReq(r.location, 'GET', {}, null, 2500)
       if (xmlRes.status >= 200 && xmlRes.status < 300 && xmlRes.body) {
-        const ctrl = extractControlInfo(xmlRes.body, r.location)
-        if (ctrl) {
-          matchedLocation = r.location
-          matchedCtrl = ctrl
-          matchedVia = 'ssdp'
-          matchedLocalNic = r.localNic || null
-          break
+        const services = extractControlServices(xmlRes.body, r.location)
+        for (const ctrl of services) {
+          const ipProbe = await getExternalIpAddress(ctrl.controlUrl, ctrl.serviceType, { httpReq }).catch(() => null)
+          if (ipProbe?.ok && ipProbe.ip && ipProbe.ip !== '0.0.0.0') {
+            matchedLocation = r.location
+            matchedCtrl = ctrl
+            matchedVia = 'ssdp'
+            matchedLocalNic = r.localNic || null
+            matchedExternalIp = ipProbe.ip
+            break
+          }
+          if (!matchedCtrl) {
+            matchedLocation = r.location
+            matchedCtrl = ctrl
+            matchedVia = 'ssdp'
+            matchedLocalNic = r.localNic || null
+          }
         }
+        if (matchedExternalIp) break
       }
     } catch {}
   }
@@ -564,7 +572,7 @@ async function autoMapPorts({ ports = null, httpReq = httpRequest, discoverFn = 
     const gwDisplay = gatewayIps[0] || '路由器管理页'
     const diagHint = firewallSuspected
       ? `已连通路由器 (${gwDisplay})，但未收到 UPnP 广播响应：请先检查 Windows 网络配置是否为「专用网络」（公用网络防火墙会拦截 UPnP），并在路由器后台确认已开启 UPnP。`
-      : `已在物理网卡 (${lanIp}) 探测路由器 (${gwDisplay})，未发现可用的 WAN 端口映射服务：请确认家用路由器已开启 UPnP，或手动将 TCP 47996、UDP 9009→9 及串流端口 47984-48010 转发到 ${lanIp}。`
+      : `已在物理网卡 (${lanIp}) 探测路由器 (${gwDisplay})，未发现可用的 WAN 端口映射服务：请确认家用路由器已开启 UPnP，或手动将串流端口 47984-48010 及自动配对端口 TCP 47994 转发到 ${lanIp}。`
 
     return {
       ok: false,
@@ -586,13 +594,7 @@ async function autoMapPorts({ ports = null, httpReq = httpRequest, discoverFn = 
   }
 
   // Query router's WAN external IP (distinguishes true public IPv4 from CGNAT / double NAT)
-  const extIpRes = await getExternalIpAddress(matchedCtrl.controlUrl, matchedCtrl.serviceType, { httpReq })
-  const externalIp = extIpRes?.ok ? extIpRes.ip : ''
-
-  // Clean up legacy insecure plaintext TCP 47995 mapping if present
-  try {
-    await deletePortMapping(matchedCtrl.controlUrl, matchedCtrl.serviceType, { port: 47995, proto: 'TCP' }, { httpReq })
-  } catch {}
+  const externalIp = matchedExternalIp || ((await getExternalIpAddress(matchedCtrl.controlUrl, matchedCtrl.serviceType, { httpReq }))?.ip || '')
 
   let okCount = 0
   const failed = []
@@ -659,6 +661,7 @@ module.exports = {
   parseDefaultGatewaysFromRouteOutput,
   discoverSsdpResponders,
   probeGatewayHttpFallback,
+  extractControlServices,
   extractControlInfo,
   parseSoapError,
   addPortMapping,

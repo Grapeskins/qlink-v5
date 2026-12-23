@@ -208,13 +208,13 @@ function launchEngine(profile, port, options = {}) {
       if (worker.connected) worker.disconnect();
       const marker = Symbol('timeout');
       if (await Promise.race([exited, delay(15000, marker, {ref: false})]) === marker) {
-        throw new Error('等待测试串流引擎退出超时。');
+        throw new Error('等待本机串流服务退出超时。');
       }
     }
   };
 }
 
-async function waitForEngine({engine, profile, port, createClient, timeout = 20000}) {
+async function waitForEngine({engine, profile, port, createClient, timeout = 30000}) {
   const expiredAt = Date.now() + timeout;
   let exited = false;
   engine.exited.then(() => { exited = true; });
@@ -223,15 +223,27 @@ async function waitForEngine({engine, profile, port, createClient, timeout = 200
     try {
       const certificate = await readFile(profile.certificate);
       const client = createClient({port: port + 1, username: profile.username, password: profile.password, certificate});
+      if (typeof client.ping === 'function') {
+        await client.ping();
+      }
       const settings = await client.getSettings();
       if (!exited) return {client, settings};
     } catch (error) {
       lastError = error;
+      const statusCode = error?.statusCode;
+      const msg = String(error?.message || '');
+      if (statusCode === 401 || statusCode === 403) {
+        throw new Error(`本机串流服务管理凭据校验失败（HTTP ${statusCode}），请重启 QLink 自动修复。`, {cause: error});
+      }
+      if (error?.code === 'SIDELANTERN_CERT_MISMATCH' || /证书与私有实例不匹配/.test(msg)) {
+        throw new Error(`本机串流服务证书与当前实例不匹配（${msg}）。请查看引擎日志。`, {cause: error});
+      }
     }
     await Promise.race([delay(400), engine.exited]);
   }
-  if (exited) throw new Error(`测试串流引擎已退出（${engine.failure()}）。请查看引擎日志。`);
-  throw new Error(`测试串流引擎未就绪。请查看引擎日志。`, {cause: lastError});
+  if (exited) throw new Error(`本机串流服务已退出（${engine.failure()}）。请查看引擎日志。`);
+  const detail = lastError?.code || lastError?.statusCode || lastError?.message || '超时无响应';
+  throw new Error(`本机串流服务启动超时或未就绪（原因：${detail}）。请查看引擎日志。`, {cause: lastError});
 }
 
 module.exports = {engineArguments, ensurePortsAvailable, launchEngine, parseWindowsNetstatPorts, waitForEngine};

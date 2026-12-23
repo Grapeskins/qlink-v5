@@ -177,9 +177,30 @@ async function prepareProfile({source, target, port, storage, installed = false,
     await createIfMissing(secretFile, await storage.encryptString(randomBytes(32).toString('base64url')));
     password = await storage.decryptString(await fs.readFile(secretFile));
   }
-  const salt = randomBytes(16).toString('hex');
-  const hash = createHash('sha256').update(password + salt).digest().reverse().toString('hex').toUpperCase();
-  await createIfMissing(credentials, JSON.stringify({username, salt, password: hash}));
+  const computeHash = (pwd, saltHex) =>
+    createHash('sha256').update(pwd + saltHex).digest().reverse().toString('hex').toUpperCase();
+  let shouldWriteCredentials = true;
+  try {
+    const existingCreds = JSON.parse(await fs.readFile(credentials, 'utf8'));
+    if (
+      existingCreds
+      && existingCreds.username === username
+      && typeof existingCreds.salt === 'string'
+      && existingCreds.salt.length > 0
+      && existingCreds.password === computeHash(password, existingCreds.salt)
+    ) {
+      shouldWriteCredentials = false;
+    }
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+  }
+  if (shouldWriteCredentials) {
+    const salt = randomBytes(16).toString('hex');
+    const hash = computeHash(password, salt);
+    const tempCredentials = `${credentials}.${process.pid}.${Date.now()}.tmp`;
+    await fs.writeFile(tempCredentials, JSON.stringify({username, salt, password: hash}), 'utf8');
+    await fs.rename(tempCredentials, credentials);
+  }
   const initialConfig = [
     `port = ${port}`,
     'origin_web_ui_allowed = pc',

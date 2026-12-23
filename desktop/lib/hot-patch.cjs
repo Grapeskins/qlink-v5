@@ -45,10 +45,21 @@ function readMetaSync(baseDir) {
   }
 }
 
+function isProcessAlive(pid) {
+  const num = Number(pid);
+  if (!Number.isInteger(num) || num <= 0) return false;
+  try {
+    process.kill(num, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 function writeMetaSync(baseDir, meta) {
   fs.mkdirSync(baseDir, { recursive: true });
   const target = path.join(baseDir, ACTIVE_META_FILE);
-  const tmp = `${target}.tmp`;
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(meta, null, 2) + '\n', 'utf8');
   fs.renameSync(tmp, target);
 }
@@ -78,8 +89,18 @@ function resolveStartupEntry({ coreVersion, builtinMain, baseDir = getHotPatchBa
   const minCoreVersion = typeof meta.minCoreVersion === 'string' ? meta.minCoreVersion.trim() : '0.0.0';
   const failed = Array.isArray(meta.failedVersions) ? meta.failedVersions : [];
 
-  // If the previous boot started this hot-patch version and never confirmed ready, auto-rollback!
+  // If a previous boot started this hot-patch version and that process is no longer alive without confirming ready, auto-rollback!
   if (activeVersion && meta.pendingBootVersion === activeVersion) {
+    const pid = Number(meta.pendingBootPid || 0);
+    if (pid > 0 && pid !== process.pid && isProcessAlive(pid)) {
+      // Another live instance is currently booting this version; do not blacklist it!
+      return {
+        isHotPatch: false,
+        version: coreVersion,
+        mainPath: builtinMain,
+        appDir: path.dirname(builtinMain)
+      };
+    }
     markHotPatchFailed(activeVersion, baseDir);
     return {
       isHotPatch: false,
@@ -122,7 +143,7 @@ function resolveStartupEntry({ coreVersion, builtinMain, baseDir = getHotPatchBa
 function beginHotPatchBoot(version, baseDir = getHotPatchBaseDir()) {
   try {
     const meta = readMetaSync(baseDir);
-    writeMetaSync(baseDir, { ...meta, pendingBootVersion: String(version || '') });
+    writeMetaSync(baseDir, { ...meta, pendingBootVersion: String(version || ''), pendingBootPid: process.pid });
   } catch {
     // Best-effort boot guard.
   }
@@ -132,7 +153,7 @@ function confirmHotPatchBoot(version, baseDir = getHotPatchBaseDir()) {
   try {
     const meta = readMetaSync(baseDir);
     if (meta.pendingBootVersion && (!version || meta.pendingBootVersion === String(version))) {
-      writeMetaSync(baseDir, { ...meta, pendingBootVersion: '' });
+      writeMetaSync(baseDir, { ...meta, pendingBootVersion: '', pendingBootPid: 0 });
     }
   } catch {
     // Best-effort boot confirmation.
@@ -149,6 +170,7 @@ function markHotPatchFailed(version, baseDir = getHotPatchBaseDir()) {
       activeVersion: '',
       dirName: '',
       pendingBootVersion: '',
+      pendingBootPid: 0,
       failedVersions: [...failed]
     });
   } catch {
@@ -183,6 +205,14 @@ async function defaultExtractZip(zipPath, destDir) {
       }
     );
     return;
+  }
+  const { stdout: entryList } = await execFileAsync('unzip', ['-Z1', zipPath], { timeout: 15000 });
+  for (const line of String(entryList || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (path.isAbsolute(trimmed) || trimmed.startsWith('/') || trimmed.split(/[\\/]/).includes('..')) {
+      throw new Error(`Zip-Slip entry rejected: ${trimmed}`);
+    }
   }
   await execFileAsync('unzip', ['-oq', zipPath, '-d', destDir], { timeout: 60000 });
 }

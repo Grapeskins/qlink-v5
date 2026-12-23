@@ -33,9 +33,15 @@ function isTailscaleAddress(address) {
   return Boolean(octets && octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127);
 }
 
+function isEasyTierAddress(address) {
+  const octets = parseIpv4Octets(address);
+  return Boolean(octets && octets[0] === 10 && octets[1] === 126 && octets[2] === 126);
+}
+
 function isRfc1918LanAddress(address) {
   const octets = parseIpv4Octets(address);
   if (!octets) return false;
+  if (isEasyTierAddress(address)) return false;
   if (octets[0] === 10) return true;
   if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true;
   if (octets[0] === 192 && octets[1] === 168) return true;

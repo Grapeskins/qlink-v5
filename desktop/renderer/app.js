@@ -16,6 +16,7 @@ const PRESET_RESOLUTIONS = ['match-host', '1280x720', '1920x1080', '2560x1440', 
 const pageTitles = {
   devices: 'remoteDevices',
   host: 'thisHost',
+  network: 'networkAndWan',
   'client-settings': 'clientSettings'
 };
 const hostTabTitles = {
@@ -199,17 +200,48 @@ function setText(id, text) {
   if (target && target.textContent !== text) target.textContent = text;
 }
 
-function setStatusMessage(id, message) {
+function setStatusMessage(id, message, isError = false) {
   const target = byId(id);
   if (!target) return;
   if (target.textContent !== message) target.textContent = message;
+  target.classList?.toggle('error-text', Boolean(isError && message));
   target.hidden = !message;
 }
 
-function showNotice(message, { tone = 'error', key = '' } = {}) {
+let toastTimer = null;
+let activeNoticeRetry = null;
+
+function showToast(message, tone = 'info', durationMs = 2600) {
+  const el = byId('toast');
+  if (!el) return;
+  if (toastTimer) {
+    clearTimeout(toastTimer);
+    toastTimer = null;
+  }
+  if (!message) {
+    el.hidden = true;
+    el.textContent = '';
+    return;
+  }
+  el.textContent = message;
+  el.className = tone === 'error'
+    ? 'toast toast-error'
+    : (tone === 'ok' ? 'toast toast-ok' : 'toast');
+  el.hidden = false;
+  toastTimer = setTimeout(() => {
+    toastTimer = null;
+    el.hidden = true;
+  }, durationMs);
+  toastTimer.unref?.();
+}
+
+function showNotice(message, { tone = 'error', key = '', onRetry = null } = {}) {
   activeNoticeKey = message ? key : '';
   activeNoticeTone = message ? tone : 'error';
+  activeNoticeRetry = message && typeof onRetry === 'function' ? onRetry : null;
   setText('action-message', message);
+  const retryBtn = byId('retry-notice');
+  if (retryBtn) retryBtn.hidden = !activeNoticeRetry;
   const notice = byId('action-notice');
   if (notice) {
     notice.className = tone === 'info' ? 'notice notice-info' : 'notice';
@@ -218,8 +250,8 @@ function showNotice(message, { tone = 'error', key = '' } = {}) {
   }
 }
 
-function showError(message) {
-  showNotice(message, { tone: 'error' });
+function showError(message, options = {}) {
+  showNotice(message, { tone: 'error', ...options });
 }
 
 function errorText(error) {
@@ -244,6 +276,9 @@ function showPage(page) {
   }
   for (const panel of panels) panel.hidden = panel.dataset.panel !== page;
   setBreadcrumb();
+  if (activeNoticeKey && activeNoticeKey !== 'relayBitrateCappedNotice' && activeNoticeKey !== 'relayActiveNotice') {
+    showNotice('');
+  }
   if (currentPage === 'devices') void api?.warmupRemoteDevices?.()?.catch?.(() => {});
   if (currentPage === 'host' && currentHostTab === 'apps') void refreshApplications();
 }
@@ -377,7 +412,8 @@ function renderDevicesDashboard(snapshot) {
   setText('summary-local-name', localName);
   setText('summary-local-meta', snapshot.address ? `${localOs} · ${snapshot.address}` : localOs);
 
-  const allowRemote = snapshot.allowRemoteControl === true || snapshot.phase === 'running';
+  const phase = snapshot.phase || 'stopped';
+  const allowRemote = snapshot.allowRemoteControl === true || phase === 'running';
   const summarySwitch = byId('summary-host-switch');
   if (summarySwitch) {
     summarySwitch.setAttribute('aria-checked', String(allowRemote));
@@ -385,10 +421,25 @@ function renderDevicesDashboard(snapshot) {
   }
   const summaryStatus = byId('summary-host-status');
   if (summaryStatus) {
-    summaryStatus.textContent = t(allowRemote ? 'hostStatusOn' : 'hostStatusOff');
-    summaryStatus.className = `status-pill${allowRemote ? ' on' : ''}`;
+    if (phase === 'running') {
+      summaryStatus.textContent = t('hostStatusOn');
+      summaryStatus.className = 'status-pill on';
+    } else if (phase === 'starting') {
+      summaryStatus.textContent = state?.preferences?.language === 'en' ? 'Starting…' : '启动中…';
+      summaryStatus.className = 'status-pill caution';
+    } else if (phase === 'error' && allowRemote) {
+      summaryStatus.textContent = state?.preferences?.language === 'en' ? 'Service Error' : '服务异常';
+      summaryStatus.className = 'status-pill error';
+    } else {
+      summaryStatus.textContent = t('hostStatusOff');
+      summaryStatus.className = 'status-pill';
+    }
   }
-  setText('summary-host-note', t(allowRemote ? 'hostSummaryOn' : 'hostSummaryOff'));
+  if (phase === 'error' && allowRemote && snapshot.error) {
+    setText('summary-host-note', snapshot.error);
+  } else {
+    setText('summary-host-note', t(phase === 'running' ? 'hostSummaryOn' : 'hostSummaryOff'));
+  }
   const summaryWan = byId('summary-host-wan');
   if (summaryWan) {
     const wan = snapshot.publicWan;
@@ -467,7 +518,11 @@ function renderDevicesDashboard(snapshot) {
     }
   }
 
-  // Recent connected device hero
+  // Recent connected device hero: hide when devices.length <= 1 to eliminate duplication
+  const recentCard = byId('recent-card');
+  if (recentCard) {
+    recentCard.hidden = devices.length <= 1;
+  }
   const recent = devices.find((d) => d.id === snapshot.recentHostId)
     || devices.find((d) => d.paired && isDeviceAvailable(d, snapshot))
     || null;
@@ -497,9 +552,19 @@ function renderDevicesDashboard(snapshot) {
     if (recentApps) recentApps.hidden = true;
   }
 
-  // EasyTier & Tailscale summary cards on Remote Devices page
+  // Compact top status strip + Network & WAN panel
+  renderStatusStrip(snapshot);
+  renderPublicWanCard(snapshot);
+  // EasyTier & Tailscale summary cards on Network & WAN page
   renderEasyTierSummaryCard(snapshot);
   renderTailscaleSummaryCard(snapshot);
+
+  // Hide search & filter bar when devices.length <= 2
+  const searchWrap = byId('device-search-wrap');
+  const filtersEl = byId('device-filters');
+  const showFilterUi = devices.length > 2 || Boolean((byId('device-search')?.value || '').trim());
+  if (searchWrap) searchWrap.hidden = !showFilterUi;
+  if (filtersEl) filtersEl.hidden = !showFilterUi;
 
   // Filter & search remote devices
   const query = (byId('device-search')?.value || '').trim().toLowerCase();
@@ -556,8 +621,122 @@ function renderDevicesDashboard(snapshot) {
 
           const actions = ui.createElement('div');
           actions.className = 'inline-controls';
+
+          const menuItems = [];
           if (avail && device.paired) {
-            if (typeof api.setRemoteHostRoute === 'function' && Array.isArray(device.availableRoutes) && device.availableRoutes.length > 0) {
+            actions.append(
+              itemButton(t('actionConnect'), () => startQuickStream(device), { primary: true, small: true, disabled: busy })
+            );
+            if (typeof api.fileManagerListRemote === 'function') {
+              actions.append(
+                itemButton(t('actionFiles'), () => openFileManagerDialog(device), { small: true, disabled: busy })
+              );
+            }
+            menuItems.push({ label: t('actionApps'), onClick: () => openLaunchDialog(device), disabled: busy });
+            if (typeof api.powerSaveConfig === 'function') {
+              menuItems.push({ label: t('actionPowerConfig'), onClick: () => openPowerWakeDialog(device), disabled: busy });
+            }
+          } else if (avail) {
+            actions.append(
+              itemButton(t('actionPair'), () => startClientPairing(device), { primary: true, small: true, disabled: busy })
+            );
+          } else {
+            if (typeof api.powerExecuteAction === 'function') {
+              actions.append(
+                itemButton(t('actionWake'), () => triggerQuickRemoteWake(device), { primary: true, small: true, disabled: busy })
+              );
+              menuItems.push({ label: t('actionPowerConfig'), onClick: () => openPowerWakeDialog(device), disabled: busy });
+            } else {
+              actions.append(
+                itemButton(t('actionUnavailable'), () => {}, { small: true, disabled: true })
+              );
+            }
+          }
+
+          const hasRouteSelector = avail && device.paired &&
+            typeof api.setRemoteHostRoute === 'function' &&
+            Array.isArray(device.availableRoutes) &&
+            device.availableRoutes.length > 1;
+          const dangerItems = [];
+          if (device.paired) {
+            dangerItems.push({
+              label: t('unpair'),
+              danger: true,
+              disabled: busy,
+              onClick: () => ask({
+                title: 'unpairRemoteTitle',
+                detail: 'unpairRemoteDetail',
+                values: { device: device.name },
+                label: 'unpair',
+                command: () => run(() => api.unpairRemoteHost(device.id))
+              })
+            });
+          }
+          if (device.manual) {
+            dangerItems.push({
+              label: t('actionRemove'),
+              danger: true,
+              disabled: busy,
+              onClick: () => ask({
+                title: 'removeHostTitle',
+                detail: 'removeHostDetail',
+                values: { device: device.name },
+                label: 'actionRemove',
+                command: () => run(() => api.removeRemoteHost(device.id))
+              })
+            });
+          }
+
+          if (menuItems.length > 0 || hasRouteSelector || dangerItems.length > 0) {
+            const moreWrap = ui.createElement('div');
+            moreWrap.className = 'device-more-wrap';
+            const moreBtn = ui.createElement('button');
+            moreBtn.type = 'button';
+            moreBtn.className = 'button small device-more-btn';
+            moreBtn.textContent = '···';
+            moreBtn.title = '更多操作';
+            moreBtn.setAttribute('aria-haspopup', 'menu');
+            moreBtn.setAttribute('aria-expanded', 'false');
+
+            const menu = ui.createElement('div');
+            menu.className = 'device-more-menu';
+            menu.setAttribute('role', 'menu');
+            menu.hidden = true;
+
+            const closeMenu = () => {
+              menu.hidden = true;
+              moreBtn.setAttribute('aria-expanded', 'false');
+            };
+
+            moreBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              const willOpen = menu.hidden;
+              for (const other of ui.querySelectorAll('.device-more-menu')) other.hidden = true;
+              for (const btn of ui.querySelectorAll('.device-more-btn')) btn.setAttribute('aria-expanded', 'false');
+              menu.hidden = !willOpen;
+              moreBtn.setAttribute('aria-expanded', String(willOpen));
+            });
+
+            for (const entry of menuItems) {
+              const btn = ui.createElement('button');
+              btn.type = 'button';
+              btn.className = 'device-more-item';
+              btn.setAttribute('role', 'menuitem');
+              btn.textContent = entry.label;
+              btn.disabled = Boolean(entry.disabled);
+              btn.addEventListener('click', () => {
+                closeMenu();
+                entry.onClick();
+              });
+              menu.append(btn);
+            }
+
+            if (hasRouteSelector) {
+              const routeWrap = ui.createElement('div');
+              routeWrap.className = 'device-more-route';
+              const routeLbl = ui.createElement('span');
+              routeLbl.className = 'field-label';
+              routeLbl.textContent = '连接路线';
               const routeSel = ui.createElement('select');
               routeSel.className = 'route-select';
               routeSel.title = '切换连接路线（智能选路或手动指定）';
@@ -583,57 +762,35 @@ function renderDevicesDashboard(snapshot) {
               }
               routeSel.disabled = busy;
               routeSel.addEventListener('change', () => {
+                closeMenu();
                 void run(() => api.setRemoteHostRoute({ hostId: device.id, preferredRoute: routeSel.value }));
               });
-              actions.append(routeSel);
+              routeWrap.append(routeLbl, routeSel);
+              menu.append(routeWrap);
             }
-            actions.append(
-              itemButton(t('actionConnect'), () => startQuickStream(device), { primary: true, small: true, disabled: busy }),
-              itemButton(t('actionApps'), () => openLaunchDialog(device), { small: true, disabled: busy })
-            );
-            if (typeof api.fileManagerListRemote === 'function') {
-              actions.append(
-                itemButton(t('actionFiles'), () => openFileManagerDialog(device), { small: true, disabled: busy })
-              );
+
+            if (dangerItems.length > 0 && (menuItems.length > 0 || hasRouteSelector)) {
+              const div = ui.createElement('div');
+              div.className = 'device-more-divider';
+              menu.append(div);
             }
-            if (typeof api.powerSaveConfig === 'function') {
-              actions.append(
-                itemButton(t('actionPowerConfig'), () => openPowerWakeDialog(device), { small: true, disabled: busy })
-              );
+
+            for (const entry of dangerItems) {
+              const btn = ui.createElement('button');
+              btn.type = 'button';
+              btn.className = 'device-more-item destructive';
+              btn.setAttribute('role', 'menuitem');
+              btn.textContent = entry.label;
+              btn.disabled = Boolean(entry.disabled);
+              btn.addEventListener('click', () => {
+                closeMenu();
+                entry.onClick();
+              });
+              menu.append(btn);
             }
-          } else if (avail) {
-            actions.append(
-              itemButton(t('actionPair'), () => startClientPairing(device), { small: true, disabled: busy })
-            );
-          } else {
-            if (typeof api.powerExecuteAction === 'function') {
-              actions.append(
-                itemButton(t('actionWake'), () => triggerQuickRemoteWake(device), { primary: true, small: true, disabled: busy }),
-                itemButton(t('actionPowerConfig'), () => openPowerWakeDialog(device), { small: true, disabled: busy })
-              );
-            } else {
-              actions.append(
-                itemButton(t('actionUnavailable'), () => {}, { small: true, disabled: true })
-              );
-            }
-          }
-          if (device.paired) {
-            actions.append(itemButton(t('unpair'), () => ask({
-              title: 'unpairRemoteTitle',
-              detail: 'unpairRemoteDetail',
-              values: { device: device.name },
-              label: 'unpair',
-              command: () => run(() => api.unpairRemoteHost(device.id))
-            }), { danger: true, small: true, disabled: busy }));
-          }
-          if (device.manual) {
-            actions.append(itemButton(t('actionRemove'), () => ask({
-              title: 'removeHostTitle',
-              detail: 'removeHostDetail',
-              values: { device: device.name },
-              label: 'actionRemove',
-              command: () => run(() => api.removeRemoteHost(device.id))
-            }), { danger: true, small: true, disabled: busy }));
+
+            moreWrap.append(moreBtn, menu);
+            actions.append(moreWrap);
           }
 
           item.append(badgeIcon, info, routeBadge, actions);
@@ -642,6 +799,78 @@ function renderDevicesDashboard(snapshot) {
       }
       listData.set(list, renderKey);
     }
+  }
+}
+
+function renderStatusStrip(snapshot) {
+  const et = snapshot.easytier || {};
+  const etPill = byId('strip-easytier-status');
+  if (etPill) {
+    const etPhase = et.phase || 'stopped';
+    etPill.dataset.phase = etPhase;
+    if (etPhase === 'running') {
+      const online = Array.isArray(et.peers) ? et.peers.length : 0;
+      const ip = et.displayAddress || et.ip || '';
+      etPill.textContent = ip ? `${ip}${online > 0 ? ` · ${online}台在线` : ''}` : '运行中';
+    } else if (etPhase === 'error') {
+      etPill.textContent = '异常';
+    } else if (etPhase === 'starting' || etPhase === 'reconnecting') {
+      etPill.textContent = '连接中';
+    } else {
+      etPill.textContent = '未开启';
+    }
+  }
+
+  const wan = snapshot.publicWan || {};
+  const wanPill = byId('strip-wan-status');
+  if (wanPill) {
+    wanPill.dataset.phase = wan.reachable ? 'running' : (wan.status === 'checking' ? 'starting' : 'stopped');
+    if (wan.reachable && wan.ip) {
+      wanPill.textContent = wan.mode === 'manual' ? `手动 · ${wan.ip}` : (wan.mode === 'upnp' ? `UPnP · ${wan.ip}` : `直连 · ${wan.ip}`);
+    } else if (wan.status === 'cgnat') {
+      wanPill.textContent = 'CGNAT（走EasyTier）';
+    } else if (wan.status === 'upnp_failed') {
+      wanPill.textContent = 'UPnP 失败';
+    } else if (wan.status === 'checking') {
+      wanPill.textContent = '检测中';
+    } else {
+      wanPill.textContent = '局域网/NAT';
+    }
+  }
+}
+
+let wanManualDirty = false;
+
+function renderPublicWanCard(snapshot) {
+  const wan = snapshot.publicWan || {};
+  const cfg = wan.config || { mode: 'auto', manualHost: '' };
+  const pill = byId('wan-status-pill');
+  if (pill) {
+    pill.dataset.phase = wan.reachable ? 'running' : (wan.status === 'checking' ? 'starting' : (wan.status === 'upnp_failed' ? 'error' : 'stopped'));
+    pill.textContent = wan.reachable ? '公网可达' : (wan.status === 'checking' ? '检测中' : (wan.status === 'cgnat' ? 'CGNAT' : (wan.status === 'upnp_failed' ? 'UPnP 失败' : '未验证')));
+  }
+  setText('wan-status-detail', wan.label || '尚未完成公网 IPv4 / UPnP 检测。');
+  const diagEl = byId('wan-diagnostics-text');
+  if (diagEl) {
+    const parts = [];
+    if (wan.detectedIp) parts.push(`出口 IPv4: ${wan.detectedIp}`);
+    if (wan.routerIp) parts.push(`路由器 WAN: ${wan.routerIp}`);
+    if (wan.diagnostics?.summary) parts.push(`UPnP 诊断: ${wan.diagnostics.summary}`);
+    const text = parts.join(' · ');
+    diagEl.textContent = text;
+    diagEl.hidden = !text;
+  }
+  const modeSel = byId('wan-mode-select');
+  const manualGroup = byId('wan-manual-host-group');
+  const manualInput = byId('wan-manual-host');
+  if (!wanManualDirty) {
+    if (modeSel) modeSel.value = cfg.mode === 'manual' ? 'manual' : 'auto';
+    if (manualInput && manualInput.value !== (cfg.manualHost || '')) {
+      manualInput.value = cfg.manualHost || '';
+    }
+  }
+  if (manualGroup && modeSel) {
+    manualGroup.hidden = modeSel.value !== 'manual';
   }
 }
 
@@ -749,9 +978,6 @@ function renderEasyTierSummaryCard(snapshot) {
   const details = byId('easytier-details');
   if (details) {
     details.hidden = !available;
-    if (enabled || Boolean(et.error)) {
-      details.open = true;
-    }
   }
   const controls = byId('easytier-controls');
   if (controls) {
@@ -894,7 +1120,7 @@ function renderHost(snapshot) {
       if (settingsBtn) settingsBtn.disabled = busy || hostPortSaving;
     }
   }
-  setStatusMessage('host-error', conflict ? '' : (snapshot.error || ''));
+  setStatusMessage('host-error', conflict ? '' : (snapshot.error || ''), Boolean(!conflict && snapshot.error));
 
   const trayNote = byId('host-tray-note');
   if (trayNote) trayNote.hidden = !allowRemote;
@@ -908,8 +1134,12 @@ function renderHost(snapshot) {
   }
 
   const serviceButton = byId('service-toggle');
-  serviceButton.disabled = busy || snapshot.phase === 'starting' || snapshot.phase === 'stopping';
-  serviceButton.textContent = t(running ? 'stopService' : 'startService');
+  if (serviceButton) {
+    serviceButton.hidden = !allowRemote && !running;
+    serviceButton.disabled = busy || snapshot.phase === 'starting' || snapshot.phase === 'stopping';
+    serviceButton.className = running ? 'button' : 'button primary';
+    serviceButton.textContent = running ? '重启服务' : t('startService');
+  }
 
   const navBadge = byId('host-pairing-badge');
   if (navBadge) {
@@ -2285,7 +2515,7 @@ byId('tailscale-summary-copy')?.addEventListener('click', () => {
   if (!target || busy || !api?.copyText) return;
   void run(async () => {
     await api.copyText(target);
-    showError(t('remoteAccessCopied'));
+    showToast(t('remoteAccessCopied'), 'ok');
     return state;
   });
 });
@@ -2425,6 +2655,51 @@ confirmDialog.addEventListener('close', () => { confirmation = undefined; });
 
 byId('refresh').addEventListener('click', () => run(() => api.getState()));
 byId('dismiss-notice').addEventListener('click', () => showError(''));
+byId('retry-notice')?.addEventListener('click', () => {
+  const retry = activeNoticeRetry;
+  showNotice('');
+  if (typeof retry === 'function') void retry();
+});
+byId('wan-mode-select')?.addEventListener('change', (ev) => {
+  wanManualDirty = true;
+  const manualGroup = byId('wan-manual-host-group');
+  if (manualGroup) manualGroup.hidden = ev.target.value !== 'manual';
+});
+byId('wan-manual-host')?.addEventListener('input', () => {
+  wanManualDirty = true;
+});
+const handleWanRefresh = async () => {
+  if (typeof api.refreshPublicWan !== 'function') return;
+  setStatusMessage('wan-feedback', '正在检测公网 IPv4 与 UPnP…');
+  try {
+    const next = await api.refreshPublicWan();
+    if (next) render(next);
+    setStatusMessage('wan-feedback', next?.publicWan?.label || '检测完成', !next?.publicWan?.reachable && next?.publicWan?.status !== 'cgnat');
+  } catch (err) {
+    setStatusMessage('wan-feedback', `检测失败：${errorText(err)}`, true);
+  }
+};
+byId('wan-refresh-btn')?.addEventListener('click', () => { void handleWanRefresh(); });
+byId('wan-config-form')?.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  if (typeof api.setPublicWanConfig !== 'function') return;
+  const mode = byId('wan-mode-select')?.value === 'manual' ? 'manual' : 'auto';
+  const manualHost = (byId('wan-manual-host')?.value || '').trim();
+  setStatusMessage('wan-feedback', '正在保存公网设置并重新验证…');
+  try {
+    const next = await api.setPublicWanConfig({ mode, manualHost });
+    wanManualDirty = false;
+    if (next) render(next);
+    showToast('公网设置已保存', 'ok');
+    setStatusMessage('wan-feedback', next?.publicWan?.label || '已保存');
+  } catch (err) {
+    setStatusMessage('wan-feedback', `保存失败：${errorText(err)}`, true);
+  }
+});
+ui.addEventListener?.('click', () => {
+  for (const menu of ui.querySelectorAll?.('.device-more-menu') || []) menu.hidden = true;
+  for (const btn of ui.querySelectorAll?.('.device-more-btn') || []) btn.setAttribute('aria-expanded', 'false');
+});
 byId('refresh-apps').addEventListener('click', refreshApplications);
 byId('add-stream-app').addEventListener('click', () => openApplication());
 byId('stream-app-image-browse').addEventListener('click', async () => {
@@ -2462,10 +2737,13 @@ byId('service-toggle').addEventListener('click', () => {
     return;
   }
   ask({
-    title: 'stopServiceTitle',
-    detail: 'stopServiceDetail',
-    label: 'stopService',
-    command: () => run(() => api.stop())
+    title: 'restartServiceTitle',
+    detail: 'restartServiceDetail',
+    label: 'restartService',
+    command: () => run(async () => {
+      await api.stop();
+      return api.start();
+    })
   });
 });
 
@@ -2770,7 +3048,10 @@ async function openPowerWakeDialog(device) {
   const topicInput = byId('power-bemfa-topic');
   const protoSel = byId('power-bemfa-proto');
   const macInput = byId('power-wol-mac');
-  if (uidInput) uidInput.value = '';
+  if (uidInput) {
+    uidInput.value = '';
+    uidInput.placeholder = '输入 32 位巴法云私钥 (UID)';
+  }
   if (topicInput) topicInput.value = '';
   if (protoSel) protoSel.value = '1';
   if (macInput) macInput.value = device.mac || '';
@@ -2796,17 +3077,22 @@ async function openPowerWakeDialog(device) {
 
 async function triggerQuickRemoteWake(device) {
   if (!device || typeof api.powerExecuteAction !== 'function') return;
+  const isOnline = isDeviceAvailable(device, state);
+  if (isOnline) {
+    showToast(`「${device.name}」当前已在线，无需发送开机指令`, 'info');
+    return;
+  }
   try {
     const res = await api.powerExecuteAction({
       hostId: device.id,
       action: 'boot',
-      isHostOnline: Boolean(device.available)
+      isHostOnline: isOnline
     });
     if (!res?.ok) {
       await openPowerWakeDialog(device);
       setPowerFeedback(res?.message || res?.error || '请先配置巴法云开机卡或 WoL MAC', true);
     } else {
-      setStatusMessage('remote-feedback', res.message || `已向 ${device.name} 发送远程开机指令`);
+      showToast(res.message || `已向 ${device.name} 发送远程开机指令`, 'ok');
     }
   } catch (err) {
     await openPowerWakeDialog(device);
@@ -2816,32 +3102,40 @@ async function triggerQuickRemoteWake(device) {
 
 byId('power-discover-btn')?.addEventListener('click', async () => {
   if (typeof api.powerDiscoverBemfa !== 'function') return;
+  const btn = byId('power-discover-btn');
   const uid = (byId('power-bemfa-uid')?.value || '').trim();
   if (!uid) {
     setPowerFeedback('请先粘贴 32 位巴法云私钥 (UID)', true);
     return;
   }
+  if (btn) btn.disabled = true;
   setPowerFeedback('正在向巴法云拉取已绑定的开机卡主题…');
-  const res = await api.powerDiscoverBemfa({ uid });
-  if (!res?.ok || !Array.isArray(res.devices) || res.devices.length === 0) {
-    setPowerFeedback(res?.message || res?.error || '未找到开机卡主题，请确认私钥正确', true);
-    return;
-  }
-  const topicsSel = byId('power-discovered-topics');
-  if (topicsSel) {
-    topicsSel.replaceChildren();
-    for (const dev of res.devices) {
-      const opt = ui.createElement('option');
-      opt.value = `${dev.topic}|${dev.protocolType || 1}`;
-      opt.textContent = `${dev.name || dev.topic} (${dev.topic} · ${dev.online ? '在线' : '离线'})`;
-      topicsSel.append(opt);
+  try {
+    const res = await api.powerDiscoverBemfa({ uid });
+    if (!res?.ok || !Array.isArray(res.devices) || res.devices.length === 0) {
+      setPowerFeedback(res?.message || res?.error || '未找到开机卡主题，请确认私钥正确', true);
+      return;
     }
-    topicsSel.hidden = false;
-    const first = res.devices[0];
-    if (byId('power-bemfa-topic')) byId('power-bemfa-topic').value = first.topic || '';
-    if (byId('power-bemfa-proto')) byId('power-bemfa-proto').value = String(first.protocolType || 1);
+    const topicsSel = byId('power-discovered-topics');
+    if (topicsSel) {
+      topicsSel.replaceChildren();
+      for (const dev of res.devices) {
+        const opt = ui.createElement('option');
+        opt.value = `${dev.topic}|${dev.protocolType || 1}`;
+        opt.textContent = `${dev.name || dev.topic} (${dev.topic} · ${dev.online ? '在线' : '离线'})`;
+        topicsSel.append(opt);
+      }
+      topicsSel.hidden = false;
+      const first = res.devices[0];
+      if (byId('power-bemfa-topic')) byId('power-bemfa-topic').value = first.topic || '';
+      if (byId('power-bemfa-proto')) byId('power-bemfa-proto').value = String(first.protocolType || 1);
+    }
+    setPowerFeedback(`已自动发现 ${res.devices.length} 个巴法云设备`);
+  } catch (err) {
+    setPowerFeedback(err?.message || '拉取巴法云设备失败', true);
+  } finally {
+    if (btn) btn.disabled = false;
   }
-  setPowerFeedback(`已自动发现 ${res.devices.length} 个巴法云设备`);
 });
 
 byId('power-discovered-topics')?.addEventListener('change', (ev) => {
@@ -2852,6 +3146,7 @@ byId('power-discovered-topics')?.addEventListener('change', (ev) => {
 
 byId('power-verify-btn')?.addEventListener('click', async () => {
   if (typeof api.powerVerifyBemfa !== 'function' || !activePowerDevice) return;
+  const btn = byId('power-verify-btn');
   const uid = (byId('power-bemfa-uid')?.value || '').trim();
   const topic = (byId('power-bemfa-topic')?.value || '').trim();
   const protocolType = Number(byId('power-bemfa-proto')?.value || 1);
@@ -2859,14 +3154,22 @@ byId('power-verify-btn')?.addEventListener('click', async () => {
     setPowerFeedback('请填写巴法云主题名称', true);
     return;
   }
+  if (btn) btn.disabled = true;
   setPowerFeedback('正在检测开机卡在线状态…');
-  const res = await api.powerVerifyBemfa({ hostId: activePowerDevice.id, uid, topic, protocolType });
-  setPowerFeedback(res?.message || (res?.online ? '开机卡在线，可远程唤醒' : '开机卡当前离线'), !res?.ok);
+  try {
+    const res = await api.powerVerifyBemfa({ hostId: activePowerDevice.id, uid, topic, protocolType });
+    setPowerFeedback(res?.message || (res?.online ? '开机卡在线，可远程唤醒' : '开机卡当前离线'), !res?.ok);
+  } catch (err) {
+    setPowerFeedback(err?.message || '检测开机卡失败', true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 });
 
 byId('power-wake-form')?.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   if (typeof api.powerSaveConfig !== 'function' || !activePowerDevice) return;
+  const saveBtn = ev.submitter || null;
   const uid = (byId('power-bemfa-uid')?.value || '').trim();
   const topic = (byId('power-bemfa-topic')?.value || '').trim();
   const protocolType = Number(byId('power-bemfa-proto')?.value || 1);
@@ -2883,31 +3186,70 @@ byId('power-wake-form')?.addEventListener('submit', async (ev) => {
       mac
     }
   };
-  await api.powerSaveConfig({ hostId: activePowerDevice.id, config: cfg });
-  setPowerFeedback('远程开机配置已加密保存（DPAPI）');
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    await api.powerSaveConfig({ hostId: activePowerDevice.id, config: cfg });
+    setPowerFeedback('远程开机配置已加密保存（DPAPI）');
+  } catch (err) {
+    setPowerFeedback(err?.message || '保存配置失败', true);
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
 });
 
 byId('power-wake-now-btn')?.addEventListener('click', async () => {
   if (typeof api.powerExecuteAction !== 'function' || !activePowerDevice) return;
+  const btn = byId('power-wake-now-btn');
+  const isOnline = isDeviceAvailable(activePowerDevice, state);
+  if (isOnline) {
+    setPowerFeedback('该设备当前已在线，无需发送开机指令（为防止误按关机已拦截）。', true);
+    return;
+  }
+  if (btn) btn.disabled = true;
   setPowerFeedback('正在发送远程开机指令…');
-  const res = await api.powerExecuteAction({
-    hostId: activePowerDevice.id,
-    action: 'boot',
-    isHostOnline: Boolean(activePowerDevice.available)
-  });
-  setPowerFeedback(res?.message || (res?.ok ? '远程开机指令已发送' : '发送失败'), !res?.ok);
+  try {
+    const res = await api.powerExecuteAction({
+      hostId: activePowerDevice.id,
+      action: 'boot',
+      isHostOnline: isOnline
+    });
+    setPowerFeedback(res?.message || (res?.ok ? '远程开机指令已发送' : '发送失败'), !res?.ok);
+  } catch (err) {
+    setPowerFeedback(err?.message || '发送开机指令失败', true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 });
 
-byId('power-force-reboot-btn')?.addEventListener('click', async () => {
+byId('power-force-reboot-btn')?.addEventListener('click', () => {
   if (typeof api.powerExecuteAction !== 'function' || !activePowerDevice) return;
-  setPowerFeedback('正在执行两段式强制重启（断电 -> 延迟重通电）…');
-  const res = await api.powerExecuteAction({
-    hostId: activePowerDevice.id,
-    action: 'force-reboot',
-    allowForce: true,
-    isHostOnline: Boolean(activePowerDevice.available)
+  const targetDevice = activePowerDevice;
+  const btn = byId('power-force-reboot-btn');
+  const deviceLabel = targetDevice.name || targetDevice.address || '目标设备';
+  ask({
+    title: 'forceRebootConfirmTitle',
+    detail: 'forceRebootConfirmDetail',
+    values: { device: deviceLabel },
+    label: 'forceRebootConfirmAction',
+    command: async () => {
+      const isOnline = isDeviceAvailable(targetDevice, state);
+      if (btn) btn.disabled = true;
+      setPowerFeedback('正在执行两段式强制重启（断电 -> 延迟重通电）…');
+      try {
+        const res = await api.powerExecuteAction({
+          hostId: targetDevice.id,
+          action: 'force-reboot',
+          allowForce: true,
+          isHostOnline: isOnline
+        });
+        setPowerFeedback(res?.message || (res?.ok ? '强制重启指令已发送' : '发送失败'), !res?.ok);
+      } catch (err) {
+        setPowerFeedback(err?.message || '强制重启失败', true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
   });
-  setPowerFeedback(res?.message || (res?.ok ? '强制重启指令已发送' : '发送失败'), !res?.ok);
 });
 
 function setLogsFeedback(message, isError = false) {
@@ -3057,7 +3399,7 @@ byId('remote-access-copy')?.addEventListener('click', () => {
   if (!target || busy || !api?.copyText) return;
   void run(async () => {
     await api.copyText(target);
-    showError(t('remoteAccessCopied'));
+    showToast(t('remoteAccessCopied'), 'ok');
     return state;
   });
 });
@@ -3178,8 +3520,8 @@ function updateFmSelectionButtons() {
   const downloadBtn = byId('fm-download-btn');
   if (localSelEl) localSelEl.textContent = fmState.localSelected.size > 0 ? `已选 ${fmState.localSelected.size} 项` : '双击进入文件夹';
   if (remoteSelEl) remoteSelEl.textContent = fmState.remoteSelected.size > 0 ? `已选 ${fmState.remoteSelected.size} 项` : '双击进入文件夹';
-  if (uploadBtn) uploadBtn.disabled = fmState.transferring || fmState.localSelected.size === 0 || fmState.remoteRoot === '__drives__';
-  if (downloadBtn) downloadBtn.disabled = fmState.transferring || fmState.remoteSelected.size === 0 || fmState.remoteRoot === '__drives__';
+  if (uploadBtn) uploadBtn.disabled = fmState.transferring || fmState.localSelected.size === 0 || !fmState.remoteRoot || fmState.remoteRoot === '__drives__';
+  if (downloadBtn) downloadBtn.disabled = fmState.transferring || fmState.remoteSelected.size === 0 || !fmState.remoteRoot || fmState.remoteRoot === '__drives__';
 }
 
 function renderFmLocalList(quickPaths = []) {
@@ -3205,8 +3547,7 @@ function renderFmLocalList(quickPaths = []) {
   list.replaceChildren();
   if (fmState.localEntries.length === 0) {
     const empty = ui.createElement('li');
-    empty.className = 'muted small-text';
-    empty.style.padding = '12px';
+    empty.className = 'muted small-text fm-empty-row';
     empty.textContent = '空文件夹';
     list.append(empty);
   } else {
@@ -3329,8 +3670,7 @@ function renderFmRemoteList(quickPaths = fmState.remoteQuickPaths) {
   list.replaceChildren();
   if (fmState.remoteEntries.length === 0) {
     const empty = ui.createElement('li');
-    empty.className = 'muted small-text';
-    empty.style.padding = '12px';
+    empty.className = 'muted small-text fm-empty-row';
     empty.textContent = '空文件夹';
     list.append(empty);
   } else {
@@ -3385,28 +3725,37 @@ function renderFmRemoteList(quickPaths = fmState.remoteQuickPaths) {
   updateFmSelectionButtons();
 }
 
+let fmLocalReqId = 0;
+let fmRemoteReqId = 0;
+
 async function loadFmLocal(dirPath) {
   if (!api?.fileManagerListLocal) return;
+  const reqId = ++fmLocalReqId;
   try {
     const res = await api.fileManagerListLocal({ dirPath });
+    if (reqId !== fmLocalReqId) return;
     fmState.localDir = res.currentDir || '';
     fmState.localParent = res.parentDir || '';
     fmState.localEntries = Array.isArray(res.entries) ? res.entries : [];
     fmState.localSelected.clear();
     renderFmLocalList(res.quickPaths || []);
   } catch (err) {
+    if (reqId !== fmLocalReqId) return;
     setFmFeedback(`读取本机目录失败：${errorText(err)}`, true);
   }
 }
 
 async function loadFmRemote(root = fmState.remoteRoot, remotePath = fmState.remotePath) {
   if (!api?.fileManagerListRemote || !fmState.device) return;
+  const reqId = ++fmRemoteReqId;
+  const targetHostId = fmState.device.id;
   try {
     const res = await api.fileManagerListRemote({
-      hostId: fmState.device.id,
+      hostId: targetHostId,
       root,
       remotePath
     });
+    if (reqId !== fmRemoteReqId || fmState.device?.id !== targetHostId) return;
     fmState.remoteRoots = Array.isArray(res.roots) ? res.roots : [];
     fmState.remoteQuickPaths = Array.isArray(res.quickPaths) ? res.quickPaths : [];
     fmState.remoteRoot = res.currentRoot || '';
@@ -3415,15 +3764,25 @@ async function loadFmRemote(root = fmState.remoteRoot, remotePath = fmState.remo
     fmState.remoteSelected.clear();
     renderFmRemoteList(fmState.remoteQuickPaths);
   } catch (err) {
+    if (reqId !== fmRemoteReqId || fmState.device?.id !== targetHostId) return;
     setFmFeedback(`读取远端目录失败：${errorText(err)}`, true);
   }
 }
 
 async function openFileManagerDialog(device) {
   if (!fileManagerDialog || !device) return;
+  fmLocalReqId += 1;
+  fmRemoteReqId += 1;
   fmState.device = device;
   fmState.remoteRoot = '';
   fmState.remotePath = '';
+  fmState.remoteRoots = [];
+  fmState.remoteQuickPaths = [];
+  fmState.remoteEntries = [];
+  fmState.remoteSelected.clear();
+  fmState.localSelected.clear();
+  renderFmRemoteList([]);
+  updateFmSelectionButtons();
   setFmFeedback('', false);
   const sub = byId('fm-subtitle');
   if (sub) sub.textContent = `远端主机：${device.name} (${device.address})`;
@@ -3583,6 +3942,7 @@ byId('easytier-auto-peers')?.addEventListener('click', async () => {
   }
   try {
     const res = await api.autoSelectEasyTierPeers();
+    easytierPeersDirty = false;
     if (res?.state) receiveState(res.state);
     if (feedback) {
       feedback.textContent = res?.summary ? `已自动切换最快节点：${res.summary}` : '已自动优选最快节点';
