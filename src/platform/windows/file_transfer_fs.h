@@ -72,15 +72,27 @@ namespace file_transfer::storage {
   struct drop_target_result {
     std::filesystem::path directory;  ///< Destination directory on the host.
     bool fallback_to_clipboard = false;  ///< True when dropped on a non-Explorer app window.
+    std::string kind;  ///< "explorer", "desktop", or "clipboard_fallback".
+    std::string label;  ///< Client-safe destination folder display name.
   };
+
+  /** @brief Interactive Session 1 user quick-jump folders reported by the desktop helper. */
+  struct user_quick_folders {
+    std::filesystem::path desktop;
+    std::filesystem::path downloads;
+    std::filesystem::path documents;
+  };
+
+  /** @brief Read Session 1 user Desktop/Downloads/Documents paths from helper state file when present. */
+  user_quick_folders read_session_quick_folders(const std::filesystem::path &helper_state_file = {});
 
   /**
    * @brief Resolve normalized screen coordinates (0.0..1.0) to an open Explorer folder or Desktop.
    */
-  std::optional<drop_target_result> resolve_drop_directory(double norm_x, double norm_y);
+  std::optional<drop_target_result> resolve_drop_directory(double norm_x, double norm_y, const std::filesystem::path &helper_state_file = {});
 
   /** @brief Copy a committed file path to the Windows clipboard as CF_HDROP. */
-  void copy_file_to_clipboard(const std::filesystem::path &file_path);
+  void copy_file_to_clipboard(const std::filesystem::path &file_path, std::string_view batch_id = {}, const std::filesystem::path &helper_state_file = {});
 
   /**
    * @brief Enumerate children of an authorized Windows directory.

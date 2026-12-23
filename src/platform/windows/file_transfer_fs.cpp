@@ -9,14 +9,18 @@
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <system_error>
 #include <utility>
 
 // lib includes
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <Windows.h>
 #include <exdisp.h>
+#include <nlohmann/json.hpp>
 #include <shldisp.h>
 #include <shlobj.h>
 #include <winternl.h>
@@ -494,6 +498,133 @@ namespace file_transfer::storage {
       }
       return std::nullopt;
     }
+    struct helper_endpoint {
+      int port = 0;
+      std::string token;
+      std::filesystem::path desktop;
+      std::filesystem::path downloads;
+      std::filesystem::path documents;
+    };
+
+    std::filesystem::path utf8_to_fs_path(const std::string &text) {
+      if (text.empty()) return {};
+      return std::filesystem::path {std::u8string(text.begin(), text.end())};
+    }
+
+    std::string fs_path_to_utf8(const std::filesystem::path &p) {
+      const auto u8 = p.u8string();
+      return std::string(reinterpret_cast<const char *>(u8.data()), u8.size());
+    }
+
+    std::optional<helper_endpoint> load_helper_endpoint(const std::filesystem::path &state_file) {
+      if (state_file.empty()) return std::nullopt;
+      std::ifstream in {state_file, std::ios::binary};
+      if (!in) return std::nullopt;
+      std::string raw(8192, '\0');
+      in.read(raw.data(), static_cast<std::streamsize>(raw.size()));
+      raw.resize(static_cast<size_t>(in.gcount()));
+      if (raw.empty()) return std::nullopt;
+      try {
+        const auto doc = nlohmann::json::parse(raw);
+        if (!doc.is_object()) return std::nullopt;
+        helper_endpoint ep;
+        if (doc.contains("port") && doc["port"].is_number_integer()) {
+          ep.port = doc["port"].get<int>();
+        }
+        if (doc.contains("token") && doc["token"].is_string()) {
+          ep.token = doc["token"].get<std::string>();
+        }
+        if (doc.contains("desktop") && doc["desktop"].is_string()) {
+          ep.desktop = utf8_to_fs_path(doc["desktop"].get<std::string>());
+        }
+        if (doc.contains("downloads") && doc["downloads"].is_string()) {
+          ep.downloads = utf8_to_fs_path(doc["downloads"].get<std::string>());
+        }
+        if (doc.contains("documents") && doc["documents"].is_string()) {
+          ep.documents = utf8_to_fs_path(doc["documents"].get<std::string>());
+        }
+        return ep;
+      } catch (...) {
+        return std::nullopt;
+      }
+    }
+
+    std::optional<nlohmann::json> post_session_drop_helper(
+      const std::filesystem::path &state_file,
+      std::string_view endpoint_path,
+      const nlohmann::json &payload
+    ) {
+      const auto ep = load_helper_endpoint(state_file);
+      if (!ep || ep->port <= 0 || ep->port > 65535 || ep->token.empty()) {
+        return std::nullopt;
+      }
+      static const bool wsa_ready = [] {
+        WSADATA wsa {};
+        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+      }();
+      if (!wsa_ready) return std::nullopt;
+
+      SOCKET sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+      if (sock == INVALID_SOCKET) return std::nullopt;
+      struct socket_guard {
+        SOCKET s;
+        ~socket_guard() {
+          if (s != INVALID_SOCKET) closesocket(s);
+        }
+      } guard {sock};
+
+      const DWORD send_timeout = 1500;
+      const DWORD recv_timeout = 2500;
+      setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&send_timeout), sizeof(send_timeout));
+      setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&recv_timeout), sizeof(recv_timeout));
+
+      sockaddr_in addr {};
+      addr.sin_family = AF_INET;
+      addr.sin_port = htons(static_cast<u_short>(ep->port));
+      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      if (connect(sock, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
+        return std::nullopt;
+      }
+
+      const std::string body = payload.dump();
+      std::string req;
+      req.reserve(256 + body.size());
+      req += "POST ";
+      req += endpoint_path;
+      req += " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nX-QLink-Helper-Token: ";
+      req += ep->token;
+      req += "\r\nContent-Length: ";
+      req += std::to_string(body.size());
+      req += "\r\nConnection: close\r\n\r\n";
+      req += body;
+
+      size_t sent = 0;
+      while (sent < req.size()) {
+        const int n = send(sock, req.data() + sent, static_cast<int>(req.size() - sent), 0);
+        if (n <= 0) return std::nullopt;
+        sent += static_cast<size_t>(n);
+      }
+
+      std::string resp;
+      resp.reserve(1024);
+      char buf[1024];
+      while (resp.size() < 16384) {
+        const int n = recv(sock, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+      }
+      const auto sep = resp.find("\r\n\r\n");
+      if (sep == std::string::npos) return std::nullopt;
+      const std::string_view status_line {resp.data(), std::min(resp.find("\r\n"), sep)};
+      if (status_line.find(" 200 ") == std::string_view::npos && !status_line.ends_with(" 200")) {
+        return std::nullopt;
+      }
+      try {
+        return nlohmann::json::parse(resp.substr(sep + 4));
+      } catch (...) {
+        return std::nullopt;
+      }
+    }
   }  // namespace
 
   error::error(error_code code):
@@ -524,7 +655,43 @@ namespace file_transfer::storage {
     return known_folder_directory(FOLDERID_Desktop);
   }
 
-  std::optional<drop_target_result> resolve_drop_directory(double norm_x, double norm_y) {
+  user_quick_folders read_session_quick_folders(const std::filesystem::path &helper_state_file) {
+    user_quick_folders out;
+    if (const auto ep = load_helper_endpoint(helper_state_file)) {
+      std::error_code ec;
+      if (!ep->desktop.empty() && std::filesystem::is_directory(ep->desktop, ec)) out.desktop = ep->desktop;
+      ec.clear();
+      if (!ep->downloads.empty() && std::filesystem::is_directory(ep->downloads, ec)) out.downloads = ep->downloads;
+      ec.clear();
+      if (!ep->documents.empty() && std::filesystem::is_directory(ep->documents, ec)) out.documents = ep->documents;
+    }
+    return out;
+  }
+
+  std::optional<drop_target_result> resolve_drop_directory(double norm_x, double norm_y, const std::filesystem::path &helper_state_file) {
+    // 1. Prefer Session 1 interactive QLink desktop helper (solves Session 0 service isolation)
+    if (!helper_state_file.empty()) {
+      if (auto reply = post_session_drop_helper(
+            helper_state_file,
+            "/resolve-drop",
+            {{"norm_x", norm_x}, {"norm_y", norm_y}}
+          )) {
+        if (reply->value("ok", false) && reply->contains("directory") && (*reply)["directory"].is_string()) {
+          const auto dir = utf8_to_fs_path((*reply)["directory"].get<std::string>());
+          std::error_code ec;
+          if (dir.is_absolute() && std::filesystem::is_directory(dir, ec)) {
+            return drop_target_result {
+              dir,
+              reply->value("fallback_to_clipboard", false),
+              reply->value("kind", std::string {"desktop"}),
+              reply->value("label", std::string {"Desktop"})
+            };
+          }
+        }
+      }
+    }
+
+    // 2. Fallback: in-process Win32 resolution (works when Sunshine runs in interactive session)
     const double cx = std::clamp(norm_x, 0.0, 1.0);
     const double cy = std::clamp(norm_y, 0.0, 1.0);
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -544,26 +711,41 @@ namespace file_transfer::storage {
         const std::wstring_view class_name {cls, len > 0 ? static_cast<size_t>(len) : 0};
         if (class_name == L"CabinetWClass" || class_name == L"ExploreWClass") {
           if (auto dir = explorer_window_directory(root)) {
-            return drop_target_result {std::move(*dir), false};
+            const auto label = fs_path_to_utf8(dir->filename());
+            return drop_target_result {std::move(*dir), false, "explorer", label.empty() ? "Folder" : label};
           }
         }
         if (class_name == L"Progman" || class_name == L"WorkerW") {
           if (auto desk = desktop_directory()) {
-            return drop_target_result {std::move(*desk), false};
+            return drop_target_result {std::move(*desk), false, "desktop", "Desktop"};
           }
         }
         if (auto desk = desktop_directory()) {
-          return drop_target_result {std::move(*desk), true};
+          return drop_target_result {std::move(*desk), true, "clipboard_fallback", "Desktop"};
         }
       }
     }
     if (auto desk = desktop_directory()) {
-      return drop_target_result {std::move(*desk), false};
+      return drop_target_result {std::move(*desk), false, "desktop", "Desktop"};
     }
     return std::nullopt;
   }
 
-  void copy_file_to_clipboard(const std::filesystem::path &file_path) {
+  void copy_file_to_clipboard(const std::filesystem::path &file_path, std::string_view batch_id, const std::filesystem::path &helper_state_file) {
+    if (!helper_state_file.empty() && !file_path.empty()) {
+      nlohmann::json payload = {
+        {"paths", nlohmann::json::array({fs_path_to_utf8(file_path)})}
+      };
+      if (!batch_id.empty()) {
+        payload["batch_id"] = std::string {batch_id};
+      }
+      if (auto reply = post_session_drop_helper(helper_state_file, "/clipboard-files", payload)) {
+        if (reply->value("ok", false)) {
+          return;
+        }
+      }
+    }
+
     const std::wstring wpath = file_path.wstring();
     if (wpath.empty()) return;
     const size_t bytes = sizeof(DROPFILES) + (wpath.size() + 2) * sizeof(wchar_t);

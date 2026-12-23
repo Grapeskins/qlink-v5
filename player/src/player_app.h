@@ -309,6 +309,7 @@ namespace sidelantern::player {
     std::vector<std::string> pending_drop_paths_;  ///< Files/folders collected between DROP_BEGIN and DROP_COMPLETE.
 #ifdef _WIN32
     WinDropTarget win_drop_target_;  ///< Native Windows OLE drag-and-drop handler with translucent ghost preview.
+    bool ole_initialized_ = false;  ///< `true` when `OleInitialize` succeeded before `SDL_Init`.
 #endif
     TransferToast transfer_toast_ {};  ///< Current drag-and-drop transfer progress toast.
     bool transfer_toast_dirty_ = false;  ///< True when transfer toast changed and needs redraw.

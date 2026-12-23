@@ -73,6 +73,9 @@ namespace file_transfer {
       fs::path inbox;  ///< Folder authorized when the upload was created.
       fs::path final_path;  ///< Final committed path on disk.
       bool copy_to_clipboard = false;  ///< Whether to place committed file into CF_HDROP clipboard.
+      std::string drop_kind;  ///< Resolved drop destination category.
+      std::string drop_label;  ///< Client-safe resolved folder display label.
+      std::string drop_batch_id;  ///< Batch ID for multi-file clipboard drops.
       std::uint64_t size;  ///< Declared number of bytes.
       std::uint64_t offset = 0;  ///< Number of bytes accepted from the client.
       clock::time_point touched = clock::now();  ///< Last successful request.
@@ -132,20 +135,25 @@ namespace file_transfer {
     }
 
     /** @brief Receive uploads in the user's Windows Downloads folder when none is configured. */
-    void apply_default_inbox(settings &config) {
+    void apply_default_inbox(settings &config, const fs::path &helper_state_file) {
       if (config.inbox.empty()) {
-        config.inbox = storage::downloads_directory().value_or(fs::path {});
+        const auto quick = storage::read_session_quick_folders(helper_state_file);
+        if (!quick.downloads.empty()) {
+          config.inbox = quick.downloads;
+        } else {
+          config.inbox = storage::downloads_directory().value_or(fs::path {});
+        }
       }
     }
 
     /** @brief Load optional file settings. A fresh profile uses automatic local drive browsing. */
-    settings read_settings(const fs::path &path) {
+    settings read_settings(const fs::path &path, const fs::path &helper_state_file) {
       settings config;
       std::ifstream stream {path, std::ios::binary};
       if (!stream) {
         std::error_code ec;
         if (!fs::exists(path, ec) && !ec) {
-          apply_default_inbox(config);
+          apply_default_inbox(config, helper_state_file);
           return config;
         }
         throw rejection {503, "invalid_configuration"};
@@ -183,7 +191,7 @@ namespace file_transfer {
             }
           }
         }
-        apply_default_inbox(config);
+        apply_default_inbox(config, helper_state_file);
         return config;
       } catch (const json::exception &) {
         throw rejection {503, "invalid_configuration"};
@@ -220,9 +228,37 @@ namespace file_transfer {
       throw rejection {404, "root_not_found"};
     }
 
+    /** @brief Convert an absolute host directory into a browse-root + relative path pair. */
+    json quick_paths_json(const settings &config, const fs::path &helper_state_file) {
+      auto arr = json::array();
+      if (!config.browse_drives) return arr;
+      const auto quick = storage::read_session_quick_folders(helper_state_file);
+      auto push_dir = [&](std::string_view id, std::string_view label, const fs::path &dir) {
+        if (dir.empty() || !dir.is_absolute()) return;
+        const auto root_name = dir.root_name().string();
+        if (root_name.size() < 2 || root_name[1] != ':') return;
+        char letter = root_name[0];
+        if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 'a' + 'A');
+        if (letter < 'A' || letter > 'Z') return;
+        const auto rel_u8 = dir.relative_path().generic_u8string();
+        const std::string rel(reinterpret_cast<const char *>(rel_u8.data()), rel_u8.size());
+        arr.push_back({{"id", id}, {"label", label}, {"root", std::string("drive-") + letter}, {"path", rel}});
+      };
+      push_dir("desktop", "\xe6\xa1\x8c\xe9\x9d\xa2", !quick.desktop.empty() ? quick.desktop : storage::desktop_directory().value_or(fs::path {}));
+      push_dir("downloads", "\xe4\xb8\x8b\xe8\xbd\xbd", !quick.downloads.empty() ? quick.downloads : storage::downloads_directory().value_or(fs::path {}));
+      if (!quick.documents.empty()) {
+        push_dir("documents", "\xe6\x96\x87\xe6\xa1\xa3", quick.documents);
+      }
+      return arr;
+    }
+
     /** @brief Return the public fields of an upload without exposing the owner's identity. */
     json upload_status(std::string_view id, const upload_job &job) {
-      return {{"id", id}, {"name", job.name}, {"size", job.size}, {"offset", job.offset}, {"complete", !job.file}};
+      json out = {{"id", id}, {"name", job.name}, {"size", job.size}, {"offset", job.offset}, {"complete", !job.file}};
+      if (!job.drop_kind.empty()) out["drop_kind"] = job.drop_kind;
+      if (!job.drop_label.empty()) out["drop_label"] = job.drop_label;
+      if (job.copy_to_clipboard) out["copied_to_clipboard"] = true;
+      return out;
     }
 
     /** @brief Reject uploads with an unexpected media type. */
@@ -271,6 +307,7 @@ namespace file_transfer {
   /** @brief Bounds the upload queue and serializes each job's filesystem updates. */
   struct service::impl {
     fs::path settings_file;  ///< Local file configured by the Windows user.
+    fs::path helper_state_file;  ///< Session 1 drop/clipboard helper state file.
     fs::path private_directory;  ///< Host profile excluded from browse requests.
     std::mutex mutex;  ///< Protects the upload map from concurrent requests.
     std::map<std::string, upload_job, std::less<>> jobs;  ///< Upload state scoped to the current engine process.
@@ -278,6 +315,7 @@ namespace file_transfer {
     /** @brief Initialize storage for the given host settings path. */
     explicit impl(fs::path path, fs::path private_path):
         settings_file {std::move(path)},
+        helper_state_file {settings_file.parent_path() / "session-drop-helper.json"},
         private_directory {std::move(private_path)} {}
 
     /** @brief Discard expired jobs and files whose owner or inbox has lost access. */
@@ -317,6 +355,12 @@ namespace file_transfer {
       }
       fs::path target_dir = config.inbox;
       bool copy_to_clipboard = false;
+      std::string drop_kind;
+      std::string drop_label;
+      std::string drop_batch_id;
+      if (request.contains("drop_batch_id") && request["drop_batch_id"].is_string()) {
+        drop_batch_id = request["drop_batch_id"].get<std::string>().substr(0, 64);
+      }
       if (request.contains("target_root") && request["target_root"].is_string()) {
         const auto root_id = request["target_root"].get<std::string>();
         if (!root_id.empty()) {
@@ -330,9 +374,11 @@ namespace file_transfer {
         }
       } else if (request.contains("drop_x") && request.contains("drop_y") &&
                  request["drop_x"].is_number() && request["drop_y"].is_number()) {
-        if (auto resolved = storage::resolve_drop_directory(request["drop_x"].get<double>(), request["drop_y"].get<double>())) {
+        if (auto resolved = storage::resolve_drop_directory(request["drop_x"].get<double>(), request["drop_y"].get<double>(), helper_state_file)) {
           target_dir = std::move(resolved->directory);
           copy_to_clipboard = resolved->fallback_to_clipboard;
+          drop_kind = std::move(resolved->kind);
+          drop_label = std::move(resolved->label);
         }
       }
       std::size_t owner_pending = 0;
@@ -368,6 +414,9 @@ namespace file_transfer {
         .inbox = config.inbox,
         .final_path = final_path,
         .copy_to_clipboard = copy_to_clipboard,
+        .drop_kind = std::move(drop_kind),
+        .drop_label = std::move(drop_label),
+        .drop_batch_id = std::move(drop_batch_id),
         .size = size,
         .file = std::move(file),
       }).first;
@@ -423,7 +472,7 @@ namespace file_transfer {
         }
         job.file.reset();
         if (job.copy_to_clipboard && !job.final_path.empty()) {
-          storage::copy_file_to_clipboard(job.final_path);
+          storage::copy_file_to_clipboard(job.final_path, job.drop_batch_id, helper_state_file);
         }
       }
       job.touched = clock::now();
@@ -444,16 +493,17 @@ namespace file_transfer {
   reply service::execute(std::string_view device, operation action, const query_t &query, std::string_view type, std::string_view body) {
     std::lock_guard lock {data->mutex};
     try {
-      const auto config = read_settings(data->settings_file);
+      const auto config = read_settings(data->settings_file, data->helper_state_file);
       data->prune(config);
       if (!config.allows(device)) {
         throw rejection {403, "device_forbidden"};
       }
       if (action == operation::capabilities) {
         auto roots = public_roots(config);
+        auto quick = quick_paths_json(config, data->helper_state_file);
         const bool enabled = !config.inbox.empty() || !roots.empty();
         return json_reply(200, {
-          {"version", 1}, {"enabled", enabled}, {"roots", std::move(roots)}, {"upload", !config.inbox.empty()},
+          {"version", 1}, {"enabled", enabled}, {"roots", std::move(roots)}, {"quick_paths", std::move(quick)}, {"upload", !config.inbox.empty()},
           {"upload_chunk_bytes", upload_chunk_bytes}, {"download_chunk_bytes", download_chunk_bytes},
           {"max_upload_bytes", max_upload_bytes}, {"upload_idle_seconds", std::chrono::duration_cast<std::chrono::seconds>(job_timeout).count()},
         });

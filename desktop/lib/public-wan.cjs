@@ -117,9 +117,106 @@ function buildSunshineUpnpPorts(basePort = 47989) {
   ];
 }
 
+function verifyPublicWan({
+  detected = null,
+  routerExternalIp = '',
+  upnpMapped = false
+} = {}) {
+  const detectedIp = String(detected?.ip || '').trim();
+  const routerIp = String(routerExternalIp || '').trim();
+
+  if (!detected?.ok || !isPublicIpv4(detectedIp)) {
+    return {
+      status: 'unavailable',
+      reachable: false,
+      ip: '',
+      detectedIp: '',
+      routerIp,
+      mode: '',
+      reason: 'no_public_ip',
+      label: '未检测到公网 IPv4'
+    };
+  }
+
+  if (detected.isDirect) {
+    return {
+      status: 'ready',
+      reachable: true,
+      ip: detectedIp,
+      detectedIp,
+      routerIp: detectedIp,
+      mode: 'direct',
+      reason: 'direct_nic',
+      label: `公网直连就绪 (${detectedIp})`
+    };
+  }
+
+  if (routerIp) {
+    if (!isPublicIpv4(routerIp)) {
+      return {
+        status: 'cgnat',
+        reachable: false,
+        ip: '',
+        detectedIp,
+        routerIp,
+        mode: '',
+        reason: 'cgnat_or_double_nat',
+        label: `无独立公网 IPv4（路由器 WAN: ${routerIp}）`
+      };
+    }
+    if (routerIp !== detectedIp) {
+      return {
+        status: 'nat_mismatch',
+        reachable: false,
+        ip: '',
+        detectedIp,
+        routerIp,
+        mode: '',
+        reason: 'wan_ip_mismatch',
+        label: `多层 NAT（出口 ${detectedIp} 与路由器 ${routerIp} 不一致）`
+      };
+    }
+    if (upnpMapped) {
+      return {
+        status: 'ready',
+        reachable: true,
+        ip: detectedIp,
+        detectedIp,
+        routerIp,
+        mode: 'upnp',
+        reason: 'upnp_verified',
+        label: `公网直连就绪 (${detectedIp} · UPnP)`
+      };
+    }
+    return {
+      status: 'upnp_failed',
+      reachable: false,
+      ip: '',
+      detectedIp,
+      routerIp,
+      mode: '',
+      reason: 'upnp_mapping_failed',
+      label: `有公网 IP (${detectedIp})，但 UPnP 映射未成功`
+    };
+  }
+
+  return {
+    status: 'unverified',
+    reachable: false,
+    ip: '',
+    detectedIp,
+    routerIp: '',
+    mode: '',
+    reason: 'no_upnp_or_nat',
+    label: '局域网/NAT 环境（未开启 UPnP 或无独立公网 IP）'
+  };
+}
+
 module.exports = {
   buildSunshineUpnpPorts,
   detectPublicIPv4,
+  getLocalIPv4s,
   isPublicIpv4,
-  probeTcpPort
+  probeTcpPort,
+  verifyPublicWan
 };

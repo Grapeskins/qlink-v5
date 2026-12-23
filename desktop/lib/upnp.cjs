@@ -354,6 +354,32 @@ function parseSoapError(xml) {
   }
 }
 
+async function getExternalIpAddress(controlUrl, serviceType, { httpReq = httpRequest } = {}) {
+  const soap = `<?xml version="1.0"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+  <s:Body>
+    <u:GetExternalIPAddress xmlns:u="${serviceType}"></u:GetExternalIPAddress>
+  </s:Body>
+</s:Envelope>`
+
+  try {
+    const res = await httpReq(controlUrl, 'POST', {
+      'Content-Type': 'text/xml; charset="utf-8"',
+      'Content-Length': Buffer.byteLength(soap),
+      SOAPAction: `"${serviceType}#GetExternalIPAddress"`,
+    }, soap)
+    if (res.status >= 200 && res.status < 300) {
+      const m = String(res.body || '').match(/<NewExternalIPAddress[^>]*>\s*([^<\s]+)\s*<\/NewExternalIPAddress>/i)
+      const ip = m ? m[1].trim() : ''
+      return { ok: Boolean(ip), ip }
+    }
+    const err = parseSoapError(res.body)
+    return { ok: false, ip: '', errorCode: err.code, errorDescription: err.description }
+  } catch (err) {
+    return { ok: false, ip: '', errorDescription: err?.message || 'error' }
+  }
+}
+
 async function deletePortMapping(controlUrl, serviceType, { port, proto }, { httpReq = httpRequest } = {}) {
   const soap = `<?xml version="1.0"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -469,7 +495,8 @@ function resolveLanIpForRouter(localIfaces, matchedLocalNic, matchedLocation, ga
   return localIfaces.length ? localIfaces[0].address : null
 }
 
-async function autoMapPorts({ httpReq = httpRequest, discoverFn = null, gatewayFn = null, netsOverride = null } = {}) {
+async function autoMapPorts({ ports = null, httpReq = httpRequest, discoverFn = null, gatewayFn = null, netsOverride = null } = {}) {
+  const targetPorts = Array.isArray(ports) && ports.length > 0 ? ports : PORTS_TO_MAP
   const localIfaces = getPhysicalLanInterfaces(netsOverride)
   let lanIp = localIfaces.length ? localIfaces[0].address : null
   if (!lanIp) {
@@ -558,6 +585,10 @@ async function autoMapPorts({ httpReq = httpRequest, discoverFn = null, gatewayF
     }
   }
 
+  // Query router's WAN external IP (distinguishes true public IPv4 from CGNAT / double NAT)
+  const extIpRes = await getExternalIpAddress(matchedCtrl.controlUrl, matchedCtrl.serviceType, { httpReq })
+  const externalIp = extIpRes?.ok ? extIpRes.ip : ''
+
   // Clean up legacy insecure plaintext TCP 47995 mapping if present
   try {
     await deletePortMapping(matchedCtrl.controlUrl, matchedCtrl.serviceType, { port: 47995, proto: 'TCP' }, { httpReq })
@@ -568,7 +599,7 @@ async function autoMapPorts({ httpReq = httpRequest, discoverFn = null, gatewayF
   const recovered = []
   const soapErrors = []
 
-  for (const item of PORTS_TO_MAP) {
+  for (const item of targetPorts) {
     try {
       const res = await addPortMapping(matchedCtrl.controlUrl, matchedCtrl.serviceType, { ...item, lanIp }, { httpReq })
       if (res.ok) {
@@ -593,27 +624,29 @@ async function autoMapPorts({ httpReq = httpRequest, discoverFn = null, gatewayF
   return {
     ok: okCount > 0,
     lanIp,
+    externalIp,
     gateway: matchedLocation,
     gatewayIps,
     serviceType: matchedCtrl.serviceType,
     mappedCount: okCount,
-    total: PORTS_TO_MAP.length,
+    total: targetPorts.length,
     failed,
     diagnostics: {
       lanIp,
+      externalIp,
       localNics: localIfaces.map((i) => `${i.name}:${i.address}`),
       gatewayIps,
       ssdpResponders: responders.length,
       matchedVia,
       recovered,
       soapErrors,
-      summary: okCount === PORTS_TO_MAP.length
+      summary: okCount === targetPorts.length
         ? `全部 ${okCount} 条规则映射成功${viaLabel}`
-        : `成功 ${okCount}/${PORTS_TO_MAP.length} 条${viaLabel}`,
+        : `成功 ${okCount}/${targetPorts.length} 条${viaLabel}`,
     },
-    message: okCount === PORTS_TO_MAP.length
+    message: okCount === targetPorts.length
       ? `成功为本机 (${lanIp}) 一键映射全部 ${okCount} 条端口规则${viaLabel}！`
-      : `已映射 ${okCount}/${PORTS_TO_MAP.length} 条端口到 ${lanIp}${viaLabel}${failed.length ? `（失败：${failed.join(', ')}）` : ''}`,
+      : `已映射 ${okCount}/${targetPorts.length} 条端口到 ${lanIp}${viaLabel}${failed.length ? `（失败：${failed.join(', ')}）` : ''}`,
   }
 }
 
@@ -630,5 +663,6 @@ module.exports = {
   parseSoapError,
   addPortMapping,
   deletePortMapping,
+  getExternalIpAddress,
   autoMapPorts,
 }

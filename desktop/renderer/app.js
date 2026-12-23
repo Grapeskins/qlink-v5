@@ -389,6 +389,20 @@ function renderDevicesDashboard(snapshot) {
     summaryStatus.className = `status-pill${allowRemote ? ' on' : ''}`;
   }
   setText('summary-host-note', t(allowRemote ? 'hostSummaryOn' : 'hostSummaryOff'));
+  const summaryWan = byId('summary-host-wan');
+  if (summaryWan) {
+    const wan = snapshot.publicWan;
+    if (allowRemote && wan && wan.label) {
+      summaryWan.hidden = false;
+      summaryWan.textContent = wan.reachable
+        ? `公网状态：${wan.label}`
+        : `公网状态：${wan.label}（自动走局域网 / EasyTier）`;
+      summaryWan.classList.toggle('wan-ready', Boolean(wan.reachable));
+    } else {
+      summaryWan.hidden = true;
+      summaryWan.classList.remove('wan-ready');
+    }
+  }
   const summaryConflict = byId('summary-port-conflict');
   if (summaryConflict) {
     const conflict = snapshot.portConflict;
@@ -550,14 +564,14 @@ function renderDevicesDashboard(snapshot) {
               const opts = [{ value: 'auto', label: '智能选路' }];
               for (const r of device.availableRoutes) {
                 if (r.key === 'lan') opts.push({ value: 'lan', label: '局域网直连' });
-                else if (r.key === 'wan') {
+                else if (r.key === 'wan' && r.reachable !== false) {
                   const rtt = r.rttMs > 0 ? ` · ${r.rttMs}ms` : '';
                   opts.push({ value: 'wan', label: `公网直连${rtt}` });
                 } else if (r.key === 'easytier') {
                   const rtt = r.rttMs > 0 ? ` · ${r.rttMs}ms` : '';
                   opts.push({ value: 'easytier', label: `EasyTier P2P${rtt}` });
                 } else if (r.key === 'manual') {
-                  opts.push({ value: 'manual', label: `手动/公网 (${r.address})` });
+                  opts.push({ value: 'manual', label: `手动地址 (${r.address})` });
                 }
               }
               for (const o of opts) {
@@ -3132,10 +3146,11 @@ const fmState = {
   localEntries: [],
   localSelected: new Set(),
   remoteRoots: [],
+  remoteQuickPaths: [],
   remoteRoot: '',
   remotePath: '',
   remoteEntries: [],
-  remoteSelected: new Set(),
+  remoteSelected: new Map(),
   transferring: false
 };
 
@@ -3163,8 +3178,8 @@ function updateFmSelectionButtons() {
   const downloadBtn = byId('fm-download-btn');
   if (localSelEl) localSelEl.textContent = fmState.localSelected.size > 0 ? `已选 ${fmState.localSelected.size} 项` : '双击进入文件夹';
   if (remoteSelEl) remoteSelEl.textContent = fmState.remoteSelected.size > 0 ? `已选 ${fmState.remoteSelected.size} 项` : '双击进入文件夹';
-  if (uploadBtn) uploadBtn.disabled = fmState.transferring || fmState.localSelected.size === 0;
-  if (downloadBtn) downloadBtn.disabled = fmState.transferring || fmState.remoteSelected.size === 0;
+  if (uploadBtn) uploadBtn.disabled = fmState.transferring || fmState.localSelected.size === 0 || fmState.remoteRoot === '__drives__';
+  if (downloadBtn) downloadBtn.disabled = fmState.transferring || fmState.remoteSelected.size === 0 || fmState.remoteRoot === '__drives__';
 }
 
 function renderFmLocalList(quickPaths = []) {
@@ -3181,7 +3196,7 @@ function renderFmLocalList(quickPaths = []) {
     }
   }
   const pathEl = byId('fm-local-path');
-  if (pathEl) pathEl.textContent = fmState.localDir || '此电脑（所有磁盘）';
+  if (pathEl) pathEl.value = fmState.localDir || '';
   const upBtn = byId('fm-local-up');
   if (upBtn) upBtn.disabled = !fmState.localDir;
 
@@ -3230,10 +3245,56 @@ function renderFmLocalList(quickPaths = []) {
   updateFmSelectionButtons();
 }
 
-function renderFmRemoteList() {
+function formatRemoteDisplayPath() {
+  if (fmState.remoteRoot === '__drives__') return '';
+  const rootLabel = fmState.remoteRoots.find(r => r.id === fmState.remoteRoot)?.label || fmState.remoteRoot || '';
+  if (!rootLabel) return '';
+  const cleanRoot = rootLabel.replace(/[\\/]+$/, '');
+  if (!fmState.remotePath) return /^[a-zA-Z]:$/.test(cleanRoot) ? `${cleanRoot}\\` : cleanRoot;
+  const rel = String(fmState.remotePath).replace(/\//g, '\\');
+  return `${cleanRoot}\\${rel}`;
+}
+
+function parseRemotePathInput(rawInput) {
+  const text = String(rawInput || '').trim();
+  if (!text) return { root: '__drives__', remotePath: '' };
+  const normalized = text.replace(/\\/g, '/');
+  const driveMatch = normalized.match(/^([a-zA-Z]:)(?:\/(.*))?$/);
+  if (driveMatch) {
+    const drivePrefix = driveMatch[1].toUpperCase();
+    const matched = fmState.remoteRoots.find(r => String(r.label || '').toUpperCase().startsWith(drivePrefix));
+    if (matched) {
+      const rel = String(driveMatch[2] || '').replace(/^\/+|\/+$/g, '');
+      return { root: matched.id, remotePath: rel };
+    }
+  }
+  const activeRoot = fmState.remoteRoot && fmState.remoteRoot !== '__drives__'
+    ? fmState.remoteRoot
+    : (fmState.remoteRoots[0]?.id || '');
+  return { root: activeRoot, remotePath: normalized.replace(/^\/+|\/+$/g, '') };
+}
+
+function renderFmRemoteList(quickPaths = fmState.remoteQuickPaths) {
+  const quickEl = byId('fm-remote-quick');
+  if (quickEl && Array.isArray(quickPaths)) {
+    quickEl.replaceChildren();
+    for (const q of quickPaths) {
+      const btn = ui.createElement('button');
+      btn.type = 'button';
+      btn.className = 'button small';
+      btn.textContent = q.label;
+      btn.addEventListener('click', () => { void loadFmRemote(q.root, q.remotePath || ''); });
+      quickEl.append(btn);
+    }
+  }
   const rootSel = byId('fm-remote-root');
   if (rootSel) {
     rootSel.replaceChildren();
+    const allOpt = ui.createElement('option');
+    allOpt.value = '__drives__';
+    allOpt.textContent = '所有磁盘';
+    if (fmState.remoteRoot === '__drives__') allOpt.selected = true;
+    rootSel.append(allOpt);
     for (const r of fmState.remoteRoots) {
       const opt = ui.createElement('option');
       opt.value = r.id;
@@ -3244,11 +3305,10 @@ function renderFmRemoteList() {
   }
   const pathEl = byId('fm-remote-path');
   if (pathEl) {
-    const rootLabel = fmState.remoteRoots.find(r => r.id === fmState.remoteRoot)?.label || fmState.remoteRoot || '';
-    pathEl.textContent = fmState.remotePath ? `${rootLabel}/${fmState.remotePath}` : (rootLabel || '未选择磁盘');
+    pathEl.value = formatRemoteDisplayPath();
   }
   const upBtn = byId('fm-remote-up');
-  if (upBtn) upBtn.disabled = !fmState.remotePath;
+  if (upBtn) upBtn.disabled = fmState.remoteRoot === '__drives__' || (!fmState.remotePath && !fmState.remoteRoot);
 
   const list = byId('fm-remote-list');
   if (!list) return;
@@ -3260,22 +3320,31 @@ function renderFmRemoteList() {
     empty.textContent = '空文件夹';
     list.append(empty);
   } else {
+    const isDrivesView = fmState.remoteRoot === '__drives__';
     for (const entry of fmState.remoteEntries) {
       const relPath = fmState.remotePath ? `${fmState.remotePath}/${entry.name}` : entry.name;
       const li = ui.createElement('li');
       li.className = 'fm-item';
       const cb = ui.createElement('input');
       cb.type = 'checkbox';
-      cb.disabled = entry.kind === 'directory';
-      cb.checked = fmState.remoteSelected.has(relPath);
+      cb.disabled = isDrivesView;
+      cb.checked = !isDrivesView && fmState.remoteSelected.has(relPath);
       cb.addEventListener('click', (e) => e.stopPropagation());
       cb.addEventListener('change', () => {
-        if (cb.checked) fmState.remoteSelected.add(relPath);
-        else fmState.remoteSelected.delete(relPath);
+        if (cb.checked) {
+          fmState.remoteSelected.set(relPath, {
+            remotePath: relPath,
+            name: entry.name,
+            kind: entry.kind,
+            size: Number(entry.size || 0)
+          });
+        } else {
+          fmState.remoteSelected.delete(relPath);
+        }
         updateFmSelectionButtons();
       });
       const icon = ui.createElement('span');
-      icon.textContent = entry.kind === 'directory' ? '📁' : '📄';
+      icon.textContent = isDrivesView ? '💽' : (entry.kind === 'directory' ? '📁' : '📄');
       const name = ui.createElement('span');
       name.className = 'fm-item-name';
       name.textContent = entry.name;
@@ -3284,10 +3353,14 @@ function renderFmRemoteList() {
       size.className = 'fm-item-size';
       size.textContent = entry.kind === 'directory' ? '' : formatBytesShort(entry.size);
       li.addEventListener('dblclick', () => {
-        if (entry.kind === 'directory') void loadFmRemote(fmState.remoteRoot, relPath);
+        if (isDrivesView && entry.rootId) {
+          void loadFmRemote(entry.rootId, '');
+        } else if (entry.kind === 'directory') {
+          void loadFmRemote(fmState.remoteRoot, relPath);
+        }
       });
       li.addEventListener('click', () => {
-        if (entry.kind === 'directory') return;
+        if (isDrivesView) return;
         cb.checked = !cb.checked;
         cb.dispatchEvent(new Event('change'));
       });
@@ -3321,11 +3394,12 @@ async function loadFmRemote(root = fmState.remoteRoot, remotePath = fmState.remo
       remotePath
     });
     fmState.remoteRoots = Array.isArray(res.roots) ? res.roots : [];
+    fmState.remoteQuickPaths = Array.isArray(res.quickPaths) ? res.quickPaths : [];
     fmState.remoteRoot = res.currentRoot || '';
     fmState.remotePath = res.currentPath || '';
     fmState.remoteEntries = Array.isArray(res.entries) ? res.entries : [];
     fmState.remoteSelected.clear();
-    renderFmRemoteList();
+    renderFmRemoteList(fmState.remoteQuickPaths);
   } catch (err) {
     setFmFeedback(`读取远端目录失败：${errorText(err)}`, true);
   }
@@ -3350,16 +3424,33 @@ async function openFileManagerDialog(device) {
   ]);
 }
 
+byId('fm-local-path')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    void loadFmLocal(e.target.value.trim());
+  }
+});
 byId('fm-local-up')?.addEventListener('click', () => {
   void loadFmLocal(fmState.localParent || '');
 });
 byId('fm-local-refresh')?.addEventListener('click', () => {
   void loadFmLocal(fmState.localDir);
 });
+byId('fm-remote-path')?.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    const parsed = parseRemotePathInput(e.target.value);
+    void loadFmRemote(parsed.root, parsed.remotePath);
+  }
+});
 byId('fm-remote-root')?.addEventListener('change', (e) => {
   void loadFmRemote(e.target.value, '');
 });
 byId('fm-remote-up')?.addEventListener('click', () => {
+  if (!fmState.remotePath) {
+    void loadFmRemote('__drives__', '');
+    return;
+  }
   const parts = String(fmState.remotePath || '').split('/').filter(Boolean);
   parts.pop();
   void loadFmRemote(fmState.remoteRoot, parts.join('/'));
@@ -3408,9 +3499,11 @@ byId('fm-download-btn')?.addEventListener('click', async () => {
   if (bar) bar.hidden = false;
   updateFmSelectionButtons();
   try {
-    const remoteItems = [...fmState.remoteSelected].map(rel => ({
-      remotePath: rel,
-      name: rel.split('/').pop() || 'file.bin'
+    const remoteItems = [...fmState.remoteSelected.values()].map(item => ({
+      remotePath: item.remotePath,
+      name: item.name || item.remotePath.split('/').pop() || 'file.bin',
+      kind: item.kind || 'file',
+      size: item.size || 0
     }));
     const res = await api.fileManagerDownload({
       hostId: fmState.device.id,

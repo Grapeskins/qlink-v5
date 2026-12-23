@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <windows.h>
 #include <ole2.h>
 #include <shellapi.h>
@@ -89,13 +90,17 @@ namespace sidelantern::player {
           hwnd_(hwnd),
           on_drop_(std::move(on_drop)),
           on_hover_(std::move(on_hover)) {
-        CoCreateInstance(
+        const HRESULT helper_hr = CoCreateInstance(
           kClsidDragDropHelper,
           nullptr,
           CLSCTX_INPROC_SERVER,
           kIidDropTargetHelper,
           reinterpret_cast<void **>(&helper_)
         );
+        if (FAILED(helper_hr) || !helper_) {
+          std::fprintf(stderr, "[drop-target] IDropTargetHelper unavailable: hr=0x%08lx\n", static_cast<unsigned long>(helper_hr));
+          std::fflush(stderr);
+        }
       }
 
       ~OleDropTargetImpl() {
@@ -232,12 +237,21 @@ namespace sidelantern::player {
     impl->hwnd = hwnd;
     const HRESULT ole_hr = OleInitialize(nullptr);
     impl->ole_initialized = SUCCEEDED(ole_hr);
+    if (FAILED(ole_hr)) {
+      std::fprintf(stderr, "[drop-target] OleInitialize failed: hr=0x%08lx\n", static_cast<unsigned long>(ole_hr));
+      std::fflush(stderr);
+    }
 
-    // Disable SDL's legacy WM_DROPFILES hook so RegisterDragDrop receives OLE drag events with ghost previews.
+    // Revoke any pre-existing OLE target (e.g. from SDL3) and disable legacy WM_DROPFILES
+    // so RegisterDragDrop receives OLE drag events with native translucent ghost previews.
+    RevokeDragDrop(hwnd);
     DragAcceptFiles(hwnd, FALSE);
 
     impl->target = new OleDropTargetImpl(hwnd, std::move(on_drop), std::move(on_hover));
-    if (FAILED(RegisterDragDrop(hwnd, impl->target))) {
+    const HRESULT reg_hr = RegisterDragDrop(hwnd, impl->target);
+    if (FAILED(reg_hr)) {
+      std::fprintf(stderr, "[drop-target] RegisterDragDrop failed: hr=0x%08lx\n", static_cast<unsigned long>(reg_hr));
+      std::fflush(stderr);
       impl->target->Release();
       impl->target = nullptr;
       if (impl->ole_initialized) {

@@ -161,6 +161,7 @@
                   <button type="button" class="switch" role="switch" id="summary-host-switch" aria-checked="false" aria-label="允许本机被控" data-i18n-label="allowRemoteControl"></button>
                 </div>
                 <p class="aside-note" id="summary-host-note" data-i18n="hostSummaryOff">关闭时其他设备无法连接本机，但你仍可主动连接其他电脑。</p>
+                <p class="aside-note" id="summary-host-wan" hidden></p>
                 <div class="port-conflict-inline" id="summary-port-conflict" hidden>
                   <p class="aside-note error-text" id="summary-port-conflict-text"></p>
                   <div class="inline-controls">
@@ -939,7 +940,7 @@
         </div>
         <div class="fm-path-bar">
           <button type="button" class="button small" id="fm-local-up" data-i18n="fileManagerUp">上级</button>
-          <code class="fm-path" id="fm-local-path"></code>
+          <input type="text" class="fm-path fm-path-input" id="fm-local-path" placeholder="输入本机路径后按回车，如 C:\Users" aria-label="本机路径" spellcheck="false">
           <button type="button" class="button small" id="fm-local-refresh" data-i18n="refreshDevices">刷新</button>
         </div>
         <ul class="fm-list" id="fm-local-list"></ul>
@@ -951,11 +952,12 @@
       <section class="fm-pane" aria-label="远端文件夹">
         <div class="fm-pane-head">
           <strong id="fm-remote-title" data-i18n="fileManagerRemote">远端电脑</strong>
+          <div class="fm-quick" id="fm-remote-quick"></div>
           <select id="fm-remote-root" class="fm-root-select" aria-label="远端磁盘"></select>
         </div>
         <div class="fm-path-bar">
           <button type="button" class="button small" id="fm-remote-up" data-i18n="fileManagerUp">上级</button>
-          <code class="fm-path" id="fm-remote-path"></code>
+          <input type="text" class="fm-path fm-path-input" id="fm-remote-path" placeholder="输入远端路径后按回车，如 C:\Users" aria-label="远端路径" spellcheck="false">
           <button type="button" class="button small" id="fm-remote-refresh" data-i18n="refreshDevices">刷新</button>
         </div>
         <ul class="fm-list" id="fm-remote-list"></ul>

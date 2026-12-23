@@ -13,6 +13,16 @@
 #include <cstdio>
 #include <optional>
 #include <utility>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <ole2.h>
+#endif
 
 namespace sidelantern::player {
 
@@ -312,9 +322,23 @@ namespace sidelantern::player {
 #if defined(__APPLE__)
     SDL_SetHint(SDL_HINT_MAC_CTRL_CLICK_EMULATE_RIGHT_CLICK, "0");
 #endif
+#ifdef _WIN32
+    // Initialize OLE STA on the main thread BEFORE SDL_Init so COM is never locked into MTA,
+    // enabling RegisterDragDrop + IDropTargetHelper translucent drag ghost previews.
+    const HRESULT ole_hr = OleInitialize(nullptr);
+    ole_initialized_ = SUCCEEDED(ole_hr);
+    std::fprintf(stderr, "[player] OleInitialize before SDL_Init: hr=0x%08lx ok=%d\n", static_cast<unsigned long>(ole_hr), ole_initialized_ ? 1 : 0);
+    std::fflush(stderr);
+#endif
 
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD)) {
       error_out = std::string("SDL_Init failed: ") + SDL_GetError();
+#ifdef _WIN32
+      if (ole_initialized_) {
+        OleUninitialize();
+        ole_initialized_ = false;
+      }
+#endif
       return false;
     }
     sdl_initialized_ = true;
@@ -362,7 +386,7 @@ namespace sidelantern::player {
       return false;
     }
 #ifdef _WIN32
-    win_drop_target_.attach(
+    const bool drop_ok = win_drop_target_.attach(
       window_,
       [this](const std::vector<std::string> &paths, double nx, double ny) {
         if (!paths.empty() && shared_ && shared_->emitter) {
@@ -382,6 +406,8 @@ namespace sidelantern::player {
         render_if_needed(true);
       }
     );
+    std::fprintf(stderr, "[player] WinDropTarget attach=%s\n", drop_ok ? "ok (OLE ghost enabled)" : "failed (fallback WM_DROPFILES)");
+    std::fflush(stderr);
 #endif
 
     // Disable SDL text-input/IME composition so Windows Chinese IME never intercepts
@@ -558,6 +584,12 @@ namespace sidelantern::player {
       SDL_Quit();
       sdl_initialized_ = false;
     }
+#ifdef _WIN32
+    if (ole_initialized_) {
+      OleUninitialize();
+      ole_initialized_ = false;
+    }
+#endif
   }
 
   void PlayerApp::start_connection_worker() {

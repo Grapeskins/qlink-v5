@@ -39,12 +39,14 @@ const { createLanDiscovery } = require('./lib/lan-discovery.cjs');
 const { createPlayerController, resolveLaunchNetworkPlan } = require('./lib/player-controller.cjs');
 const { createClipboardSyncController, createClipboardSyncLifecycle } = require('./lib/clipboard-sync.cjs');
 const {
+  collectRemoteFiles,
   downloadRemoteFile,
   fetchFileCapabilities,
   listRemoteDirectory,
   sanitizeUploadName,
   uploadDroppedPaths
 } = require('./lib/file-transfer-client.cjs');
+const { createSessionDropHelper } = require('./lib/session-drop-helper.cjs');
 const { confirmHotPatchBoot } = require('./lib/hot-patch.cjs');
 const publicWan = require('./lib/public-wan.cjs');
 const upnp = require('./lib/upnp.cjs');
@@ -245,10 +247,27 @@ async function handlePlayerDropFiles(droppedPaths, dropCoords = null) {
     });
     if (res.ok) {
       const count = res.uploaded.length;
-      logDesktop(`drag-drop uploaded ${count} file(s), ${res.totalBytes} bytes`);
+      const asciiLabel = String(res.dropLabel || '').replace(/[^\x20-\x7e]/g, '').trim().slice(0, 20);
+      let toastText;
+      if (res.copiedToClipboard) {
+        toastText = count === 1
+          ? 'SAVED TO DESKTOP + COPIED (CTRL+V)'
+          : `SAVED ${count} FILES + COPIED (CTRL+V)`;
+      } else if (res.dropKind === 'explorer' && asciiLabel) {
+        toastText = count === 1
+          ? `DROPPED 1 FILE -> ${asciiLabel}`
+          : `DROPPED ${count} FILES -> ${asciiLabel}`;
+      } else if (res.dropKind === 'desktop') {
+        toastText = count === 1
+          ? 'DROPPED 1 FILE -> DESKTOP'
+          : `DROPPED ${count} FILES -> DESKTOP`;
+      } else {
+        toastText = count === 1 ? 'SENT 1 FILE TO REMOTE' : `SENT ${count} FILES TO REMOTE`;
+      }
+      logDesktop(`drag-drop uploaded ${count} file(s), ${res.totalBytes} bytes (kind=${res.dropKind || 'default'}, label=${res.dropLabel || ''}, clip=${Boolean(res.copiedToClipboard)})`);
       player.setTransferToast({
         visible: true,
-        text: count === 1 ? 'SENT 1 FILE TO REMOTE' : `SENT ${count} FILES TO REMOTE`,
+        text: toastText,
         percent: 100
       });
     } else {
@@ -588,6 +607,22 @@ function getLocalIPv4Addresses() {
 const publicWanProbes = new Map();
 let publicWanSyncTimer = null;
 let publicWanProbeInFlight = false;
+let localPublicWanState = {
+  status: 'checking',
+  reachable: false,
+  ip: '',
+  detectedIp: '',
+  routerIp: '',
+  mode: '',
+  reason: '',
+  label: '正在检测公网环境…',
+  checkedAt: 0
+};
+
+const sessionDropHelper = createSessionDropHelper({
+  stateFile: path.join(privateHost, 'config', 'session-drop-helper.json'),
+  onLog: msg => logDesktop(msg)
+});
 
 const roomAutoPairServer = createRoomAutoPairServer({
   getRoomSecret: () => easytierProvider.getNetworkSecret(),
@@ -607,17 +642,29 @@ const roomAutoPairServer = createRoomAutoPairServer({
 async function syncLocalPublicWan(reason = 'startup') {
   try {
     const pub = await publicWan.detectPublicIPv4();
-    if (!pub.ok || !pub.ip) return;
-    if (host.getState().phase === 'running') {
+    let upnpRes = null;
+    if (pub.ok && pub.ip && !pub.isDirect && typeof upnp.autoMapPorts === 'function') {
       const ports = publicWan.buildSunshineUpnpPorts(hostPort);
-      if (typeof upnp.autoMapPorts === 'function') {
-        await upnp.autoMapPorts({ ports }).catch(() => {});
-      }
-      const res = await host.setExternalIp(pub.ip).catch(() => ({ changed: false }));
+      upnpRes = await upnp.autoMapPorts({ ports }).catch(() => null);
+    }
+    const verified = publicWan.verifyPublicWan({
+      detected: pub,
+      routerExternalIp: upnpRes?.externalIp || '',
+      upnpMapped: Boolean(upnpRes?.ok && upnpRes.mappedCount > 0)
+    });
+    localPublicWanState = { ...verified, checkedAt: Date.now() };
+    logDesktop(`[wan] local check (${reason}): status=${verified.status} reachable=${verified.reachable} ip=${verified.ip || '-'} detected=${verified.detectedIp || '-'} router=${verified.routerIp || '-'}`);
+
+    if (host.getState().phase === 'running') {
+      const desiredExternalIp = verified.reachable && verified.ip ? verified.ip : '';
+      const res = await host.setExternalIp(desiredExternalIp).catch(() => ({ changed: false }));
       if (res?.changed) {
-        logDesktop(`[wan] synced local public IPv4 ${pub.ip} to host engine (${reason})`);
+        logDesktop(desiredExternalIp
+          ? `[wan] synced verified public IPv4 ${desiredExternalIp} to host engine (${reason})`
+          : `[wan] cleared unverified external_ip on host engine (${verified.status}, ${reason})`);
       }
     }
+    publish();
   } catch (err) {
     logDesktop(`[wan] public IPv4 sync error: ${err?.message || err}`);
   }
@@ -714,6 +761,7 @@ function state() {
     virtualMic: virtualMic.getStatus(),
     remoteAccess: {...ts, displayAddress, providers: networkRouter.getState().providers},
     easytier: {...et, displayAddress: easytierDisplayAddress},
+    publicWan: localPublicWanState,
     allowRemoteControl: cs.allowRemoteControl,
     migratedFromLegacyHost: cs.migratedFromLegacyHost,
     clientSettings: cs.streamSettings,
@@ -860,6 +908,7 @@ async function setAllowRemoteControl(enabled) {
     if (host.getState().phase !== 'running') {
       await host.start();
       await syncRemoteAccessToEngine();
+      void syncLocalPublicWan('host-started');
       await refreshDisplay(true);
     }
   } else {
@@ -1079,6 +1128,8 @@ const quitGuard = createQuitGuard({
       {name: 'activePairAbort', run: () => activePairAbort?.abort()},
       {name: 'lanDiscovery', run: () => lanDiscovery.stop()},
       {name: 'clipboardSync', run: () => stopClipboardSync('app_quit')},
+      {name: 'sessionDropHelper', run: () => sessionDropHelper.stop().catch(() => {})},
+      {name: 'roomAutoPair', run: () => roomAutoPairServer.stop().catch(() => {})},
       {name: 'player', run: () => player.teardown()},
       {name: 'host', run: () => host.stop()},
       {name: 'networkRouter', run: () => networkRouter.teardown()},
@@ -1168,16 +1219,18 @@ async function listLocalDirectory(rawDirPath) {
     return { currentDir: '', parentDir: '', quickPaths, entries: drives };
   }
 
-  const resolved = path.resolve(trimmed);
+  const normalizedInput = isWin && /^[a-zA-Z]:$/.test(trimmed) ? `${trimmed}\\` : trimmed;
+  const resolved = path.resolve(normalizedInput);
   const dirents = await fs.readdir(resolved, { withFileTypes: true });
   const entries = [];
   for (const d of dirents) {
     if (d.name.startsWith('$') || d.name === 'System Volume Information') continue;
     const full = path.join(resolved, d.name);
+    let st;
     let size = 0;
     let modifiedMs = 0;
     try {
-      const st = await fs.stat(full);
+      st = await fs.stat(full);
       size = st.isFile() ? st.size : 0;
       modifiedMs = st.mtimeMs || 0;
     } catch {
@@ -1239,9 +1292,42 @@ async function handleFileManagerListRemote({ hostId, root = '', remotePath = '' 
       throw new Error('远端主机未开启文件传输服务，请确认对方已更新到 QLink v5。');
     }
     const roots = Array.isArray(cap.data.roots) ? cap.data.roots : [];
+    const quickPaths = [];
+    const capQuick = Array.isArray(cap.data.quick_paths) ? cap.data.quick_paths : [];
+    for (const q of capQuick) {
+      if (q && typeof q.root === 'string' && roots.some(r => r.id === q.root)) {
+        quickPaths.push({
+          id: String(q.id || ''),
+          label: String(q.label || q.id || ''),
+          root: q.root,
+          remotePath: String(q.path || '')
+        });
+      }
+    }
+    quickPaths.push({ id: 'drives', label: '所有磁盘', root: '__drives__', remotePath: '' });
+
+    if (root === '__drives__') {
+      const driveEntries = roots.map(r => ({
+        name: r.label || r.id,
+        kind: 'directory',
+        size: 0,
+        modified_ms: 0,
+        rootId: r.id
+      }));
+      return {
+        roots,
+        quickPaths,
+        currentRoot: '__drives__',
+        currentPath: '',
+        uploadEnabled: Boolean(cap.data.upload),
+        entries: driveEntries,
+        truncated: false
+      };
+    }
+
     const activeRoot = root && roots.some(r => r.id === root) ? root : (roots[0]?.id || '');
     if (!activeRoot) {
-      return { roots, currentRoot: '', currentPath: '', uploadEnabled: Boolean(cap.data.upload), entries: [] };
+      return { roots, quickPaths, currentRoot: '', currentPath: '', uploadEnabled: Boolean(cap.data.upload), entries: [] };
     }
     const listing = await listRemoteDirectory(endpoint, identity, {
       root: activeRoot,
@@ -1253,6 +1339,7 @@ async function handleFileManagerListRemote({ hostId, root = '', remotePath = '' 
     });
     return {
       roots,
+      quickPaths,
       currentRoot: activeRoot,
       currentPath: String(remotePath || ''),
       uploadEnabled: Boolean(cap.data.upload),
@@ -1286,8 +1373,8 @@ async function handleFileManagerUpload({ hostId, localPaths = [], targetRoot = '
 }
 
 async function handleFileManagerDownload({ hostId, root, remoteItems = [], localDir = '' } = {}) {
-  if (!root || !Array.isArray(remoteItems) || remoteItems.length === 0) {
-    return { ok: false, error: '请先在右侧选择要下载的文件' };
+  if (!root || root === '__drives__' || !Array.isArray(remoteItems) || remoteItems.length === 0) {
+    return { ok: false, error: '请先在右侧选择要下载的文件或文件夹' };
   }
   let destDir = path.join(os.homedir(), 'Downloads');
   if (localDir) {
@@ -1307,15 +1394,37 @@ async function handleFileManagerDownload({ hostId, root, remoteItems = [], local
         maxSockets: 2
       });
       try {
-        const downloaded = [];
-        for (let i = 0; i < remoteItems.length; i += 1) {
-          const item = remoteItems[i];
-          const safeName = sanitizeLocalDownloadName(item.name || item.remotePath || 'download.bin');
-          const localDestPath = path.resolve(destDir, safeName);
-          const rel = path.relative(path.resolve(destDir), localDestPath);
-          if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
-            throw new Error(`非法下载文件名：${safeName}`);
+        const expanded = await collectRemoteFiles(endpoint, identity, {
+          root,
+          items: remoteItems,
+          agent: sharedAgent,
+          signal: controller.signal
+        });
+        const resolvedBase = path.resolve(destDir);
+        for (const relDir of expanded.directories) {
+          const segments = String(relDir || '').split('/').filter(Boolean).map(sanitizeLocalDownloadName);
+          if (segments.length === 0) continue;
+          const localDirPath = path.resolve(resolvedBase, ...segments);
+          const relCheck = path.relative(resolvedBase, localDirPath);
+          if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+            throw new Error(`非法下载目录名：${relDir}`);
           }
+          await fs.mkdir(localDirPath, { recursive: true });
+        }
+        const filesToDownload = expanded.files;
+        const downloaded = [];
+        for (let i = 0; i < filesToDownload.length; i += 1) {
+          const item = filesToDownload[i];
+          const segments = String(item.relativeDestPath || item.name || 'download.bin')
+            .split('/')
+            .filter(Boolean)
+            .map(sanitizeLocalDownloadName);
+          const localDestPath = path.resolve(resolvedBase, ...segments);
+          const rel = path.relative(resolvedBase, localDestPath);
+          if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+            throw new Error(`非法下载文件名：${item.relativeDestPath || item.name}`);
+          }
+          const displayName = segments[segments.length - 1] || 'download.bin';
           await downloadRemoteFile(endpoint, identity, {
             root,
             remotePath: item.remotePath,
@@ -1326,8 +1435,8 @@ async function handleFileManagerDownload({ hostId, root, remoteItems = [], local
               sendFileManagerProgress({
                 direction: 'download',
                 fileIndex: i + 1,
-                totalFiles: remoteItems.length,
-                fileName: safeName,
+                totalFiles: filesToDownload.length,
+                fileName: displayName,
                 percent: prog.percent,
                 sentBytes: prog.receivedBytes,
                 totalBytes: prog.totalBytes,
@@ -1335,9 +1444,9 @@ async function handleFileManagerDownload({ hostId, root, remoteItems = [], local
               });
             }
           });
-          downloaded.push({ name: safeName, localPath: localDestPath });
+          downloaded.push({ name: displayName, localPath: localDestPath });
         }
-        return { ok: true, downloaded, destDir };
+        return { ok: true, downloaded, directories: expanded.directories.length, destDir: resolvedBase };
       } finally {
         sharedAgent.destroy();
       }
@@ -1356,6 +1465,7 @@ function registerIpc() {
       await networkRouter.setHosting(true, hostPort).catch(() => {});
       await host.start();
       await syncRemoteAccessToEngine();
+      void syncLocalPublicWan('host-started');
       await refreshDisplay(true);
       await virtualMic.refreshStatus().catch(() => {});
       updateTrayMenu();
@@ -1384,6 +1494,7 @@ function registerIpc() {
       await host.stop();
       await host.start();
       await syncRemoteAccessToEngine();
+      void syncLocalPublicWan('host-started');
       await refreshDisplay(true);
       await virtualMic.refreshStatus().catch(() => {});
       logDesktop('host restarted');
@@ -2599,6 +2710,9 @@ if (!app.requestSingleInstanceLock()) {
     }).catch(err => logDesktop(`legacy v4 migration error: ${err?.message || err}`));
     return boot().then(() => {
       confirmHotPatchBoot(activeAppVersion);
+      if (isWin) {
+        void sessionDropHelper.start().catch(err => logDesktop(`[drop-helper] start failed: ${err?.message || err}`));
+      }
       void roomAutoPairServer.start();
       void syncLocalPublicWan('startup');
       void probeRemotePublicHosts('startup');

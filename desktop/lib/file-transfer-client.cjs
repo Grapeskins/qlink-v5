@@ -1,3 +1,4 @@
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const path = require('node:path');
@@ -148,6 +149,83 @@ async function listRemoteDirectory(endpoint, identity, {
   };
 }
 
+/**
+ * Recursively expand selected remote files and folders into concrete downloadable files
+ * while preserving relative directory hierarchy.
+ */
+async function collectRemoteFiles(endpoint, identity, {
+  root,
+  items = [],
+  maxFiles = 500,
+  requestFn = requestGameStream,
+  agent = undefined,
+  signal
+} = {}) {
+  const files = [];
+  const directories = [];
+  const queue = [];
+
+  for (const item of Array.isArray(items) ? items : []) {
+    const remotePath = String(item?.remotePath || '').replace(/^\/+|\/+$/g, '');
+    if (!remotePath) continue;
+    const rawName = String(item?.name || remotePath.split('/').pop() || 'item');
+    const safeSeg = sanitizeUploadName(rawName);
+    if (item?.kind === 'directory') {
+      queue.push({ remotePath, relDest: safeSeg });
+    } else {
+      files.push({
+        remotePath,
+        relativeDestPath: safeSeg,
+        name: rawName,
+        size: Number(item?.size || 0)
+      });
+    }
+  }
+
+  while (queue.length > 0 && files.length < maxFiles) {
+    if (signal?.aborted) throw new Error('文件下载已取消');
+    const current = queue.shift();
+    directories.push(current.relDest);
+
+    let offset = 0;
+    while (files.length < maxFiles) {
+      const page = await listRemoteDirectory(endpoint, identity, {
+        root,
+        remotePath: current.remotePath,
+        offset,
+        requestFn,
+        agent,
+        signal
+      });
+      for (const entry of page.entries) {
+        if (files.length >= maxFiles) break;
+        const entryName = String(entry?.name || '').trim();
+        if (!entryName || entryName === '.' || entryName === '..') continue;
+        const childRemote = current.remotePath ? `${current.remotePath}/${entryName}` : entryName;
+        const childRel = `${current.relDest}/${sanitizeUploadName(entryName)}`;
+        if (entry.kind === 'directory') {
+          if (queue.length + files.length < maxFiles * 2) {
+            queue.push({ remotePath: childRemote, relDest: childRel });
+          }
+        } else {
+          files.push({
+            remotePath: childRemote,
+            relativeDestPath: childRel,
+            name: entryName,
+            size: Number(entry?.size || 0)
+          });
+        }
+      }
+      if (page.nextOffset === null || page.nextOffset === undefined || page.nextOffset <= offset) {
+        break;
+      }
+      offset = Number(page.nextOffset);
+    }
+  }
+
+  return { files, directories };
+}
+
 async function downloadRemoteFile(endpoint, identity, {
   root,
   remotePath,
@@ -260,6 +338,7 @@ async function uploadSingleFile(endpoint, identity, fileEntry, {
   agent = undefined,
   dropX = undefined,
   dropY = undefined,
+  dropBatchId = '',
   targetRoot = '',
   targetPath = '',
   onProgress = () => {},
@@ -278,6 +357,7 @@ async function uploadSingleFile(endpoint, identity, fileEntry, {
     } else if (Number.isFinite(Number(dropX)) && Number.isFinite(Number(dropY))) {
       createPayload.drop_x = Number(dropX);
       createPayload.drop_y = Number(dropY);
+      if (dropBatchId) createPayload.drop_batch_id = String(dropBatchId);
     }
     const createRes = await requestFn({
       protocol: 'https',
@@ -363,11 +443,22 @@ async function uploadSingleFile(endpoint, identity, fileEntry, {
         timeoutMs: 15000,
         signal
       });
+      let completeJson = null;
+      try { completeJson = completeRes.body ? JSON.parse(completeRes.body) : null; } catch {}
       if (completeRes.httpStatus !== 200) {
-        let completeJson = null;
-        try { completeJson = completeRes.body ? JSON.parse(completeRes.body) : null; } catch {}
         throw new Error(`完成远端文件写入失败：${completeJson?.error || `HTTP ${completeRes.httpStatus}`}`);
       }
+      const dropKind = String(completeJson?.drop_kind || createJson?.drop_kind || '');
+      const dropLabel = String(completeJson?.drop_label || createJson?.drop_label || '');
+      const copiedToClipboard = Boolean(completeJson?.copied_to_clipboard ?? createJson?.copied_to_clipboard);
+      const elapsedSec = Math.max(0.05, (Date.now() - startTime) / 1000);
+      onProgress({
+        sentBytes: fileEntry.size,
+        totalBytes: fileEntry.size,
+        bytesPerSec: Math.round(fileEntry.size / elapsedSec),
+        percent: 100
+      });
+      return { id: uploadId, name: fileEntry.uploadName, size: fileEntry.size, dropKind, dropLabel, copiedToClipboard };
     } catch (err) {
       // Best-effort cancel on any failure after uploadId was created
       await requestFn({
@@ -386,14 +477,6 @@ async function uploadSingleFile(endpoint, identity, fileEntry, {
     } finally {
       if (fh) await fh.close().catch(() => {});
     }
-    const elapsedSec = Math.max(0.05, (Date.now() - startTime) / 1000);
-    onProgress({
-      sentBytes: fileEntry.size,
-      totalBytes: fileEntry.size,
-      bytesPerSec: Math.round(fileEntry.size / elapsedSec),
-      percent: 100
-    });
-    return { id: uploadId, name: fileEntry.uploadName, size: fileEntry.size };
   } finally {
     if (ownedAgent) ownedAgent.destroy();
   }
@@ -434,6 +517,12 @@ async function uploadDroppedPaths(endpoint, identity, droppedPaths, {
     const totalBytesAll = files.reduce((sum, f) => sum + f.size, 0);
     let completedBytesAll = 0;
     const uploaded = [];
+    const dropBatchId = (!targetRoot && Number.isFinite(Number(dropX)) && Number.isFinite(Number(dropY)))
+      ? crypto.randomBytes(8).toString('hex')
+      : '';
+    let lastDropKind = '';
+    let lastDropLabel = '';
+    let copiedToClipboard = false;
 
     for (let i = 0; i < files.length; i += 1) {
       const file = files[i];
@@ -443,6 +532,7 @@ async function uploadDroppedPaths(endpoint, identity, droppedPaths, {
         agent: sharedAgent || undefined,
         dropX,
         dropY,
+        dropBatchId,
         targetRoot,
         targetPath,
         signal,
@@ -464,6 +554,9 @@ async function uploadDroppedPaths(endpoint, identity, droppedPaths, {
         }
       });
       completedBytesAll += file.size;
+      if (result.dropKind) lastDropKind = result.dropKind;
+      if (result.dropLabel) lastDropLabel = result.dropLabel;
+      if (result.copiedToClipboard) copiedToClipboard = true;
       uploaded.push(result);
     }
 
@@ -478,7 +571,14 @@ async function uploadDroppedPaths(endpoint, identity, droppedPaths, {
       bytesPerSec: Math.round(totalBytesAll / elapsedSec)
     });
 
-    return { ok: true, uploaded, totalBytes: totalBytesAll };
+    return {
+      ok: true,
+      uploaded,
+      totalBytes: totalBytesAll,
+      dropKind: lastDropKind,
+      dropLabel: lastDropLabel,
+      copiedToClipboard
+    };
   } finally {
     if (sharedAgent) sharedAgent.destroy();
   }
@@ -489,6 +589,7 @@ module.exports = {
   DEFAULT_DOWNLOAD_CHUNK_BYTES,
   MAX_UPLOAD_CHUNK_BYTES,
   collectDroppedFiles,
+  collectRemoteFiles,
   downloadRemoteFile,
   fetchFileCapabilities,
   listRemoteDirectory,

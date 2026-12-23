@@ -107,14 +107,14 @@ function mergeRemoteDevices({
         connectionMode: 'direct'
       });
     }
-    if (entry._wanEndpoint && entry._wanEndpoint.address) {
+    if (entry._wanEndpoint && entry._wanEndpoint.address && entry._wanEndpoint.reachable) {
       routes.push({
         key: 'wan',
         address: entry._wanEndpoint.address,
         port: entry._wanEndpoint.port,
         httpsPort: entry._wanEndpoint.httpsPort,
         rttMs: Number.isFinite(entry._wanEndpoint.rttMs) && entry._wanEndpoint.rttMs > 0 ? Math.round(entry._wanEndpoint.rttMs) : 0,
-        reachable: Boolean(entry._wanEndpoint.reachable),
+        reachable: true,
         connectionMode: 'direct'
       });
     }
@@ -161,7 +161,7 @@ function mergeRemoteDevices({
       entry.online = true;
       return;
     }
-    if (pref === 'wan' && entry._wanEndpoint?.address) {
+    if (pref === 'wan' && entry._wanEndpoint?.address && entry._wanEndpoint?.reachable) {
       entry.route = 'wan';
       entry.providerId = '';
       entry.connectionMode = 'direct';
