@@ -2265,6 +2265,7 @@ mod tests {
         let initial = Ok(PeerDiscoveryResult {
             base_port: 48989,
             unique_id: Some("HOST-UID-1".to_string()),
+            host_ready: None,
         });
         assert!(apply_peer_discovery_outcome(&mut cache, ip, &initial));
         assert_eq!(
@@ -2272,6 +2273,7 @@ mod tests {
             Some(&PeerDiscoveryResult {
                 base_port: 48989,
                 unique_id: Some("HOST-UID-1".to_string()),
+                host_ready: None,
             })
         );
 
@@ -2279,6 +2281,7 @@ mod tests {
         let transient_empty = Ok(PeerDiscoveryResult {
             base_port: 48989,
             unique_id: None,
+            host_ready: None,
         });
         assert!(!apply_peer_discovery_outcome(
             &mut cache,
@@ -2290,6 +2293,7 @@ mod tests {
             Some(&PeerDiscoveryResult {
                 base_port: 48989,
                 unique_id: Some("HOST-UID-1".to_string()),
+                host_ready: None,
             })
         );
 
@@ -2297,6 +2301,7 @@ mod tests {
         let updated_uid = Ok(PeerDiscoveryResult {
             base_port: 48989,
             unique_id: Some("HOST-UID-2".to_string()),
+            host_ready: None,
         });
         assert!(apply_peer_discovery_outcome(&mut cache, ip, &updated_uid));
         assert_eq!(
@@ -2304,6 +2309,7 @@ mod tests {
             Some(&PeerDiscoveryResult {
                 base_port: 48989,
                 unique_id: Some("HOST-UID-2".to_string()),
+                host_ready: None,
             })
         );
 
@@ -2311,6 +2317,7 @@ mod tests {
         let port_changed = Ok(PeerDiscoveryResult {
             base_port: 49989,
             unique_id: None,
+            host_ready: None,
         });
         assert!(apply_peer_discovery_outcome(&mut cache, ip, &port_changed));
         assert_eq!(
@@ -2318,6 +2325,7 @@ mod tests {
             Some(&PeerDiscoveryResult {
                 base_port: 49989,
                 unique_id: None,
+                host_ready: None,
             })
         );
 

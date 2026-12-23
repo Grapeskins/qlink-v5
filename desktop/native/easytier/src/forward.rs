@@ -460,7 +460,7 @@ async fn run_inbound_tcp_listener(
                     TcpStream::connect((Ipv4Addr::LOCALHOST, target_port)),
                 ) => res,
             };
-            let dst = match dst_res {
+            let mut dst = match dst_res {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(err)) => {
                     eprintln!("[easytier] inbound tcp dial 127.0.0.1:{target_port} failed: {err}");
@@ -471,7 +471,6 @@ async fn run_inbound_tcp_listener(
                     return;
                 }
             };
-            let mut dst = dst;
             let _ = dst.set_nodelay(true);
             tokio::select! {
                 biased;
