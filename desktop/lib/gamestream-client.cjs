@@ -819,6 +819,7 @@ async function startOrResumeApp(verb, endpoint, identity, options = {}) {
     rikey: riKeyHex,
     rikeyid: riKeyId,
     localAudioPlayMode: options.hostAudio ? 1 : 0,
+    continuousAudio: options.continuousAudio === false ? 0 : 1,
     surroundAudioInfo: options.surroundAudioInfo ?? 196610,
     remoteControllersBitmap: 0,
     gcmap: 0,

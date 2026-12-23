@@ -22,6 +22,9 @@
 #endif
 #include <windows.h>
 #include <ole2.h>
+#include <d3d11.h>
+#include <d3d11_4.h>
+#include <dxgi1_4.h>
 #endif
 
 namespace sidelantern::player {
@@ -415,22 +418,33 @@ namespace sidelantern::player {
     SDL_StopTextInput(window_);
 
     const auto create_renderer = [&](std::optional<SDL_Colorspace> output_colorspace) -> SDL_Renderer * {
-      const SDL_PropertiesID props = SDL_CreateProperties();
-      if (props == 0) {
-        return nullptr;
+      const auto try_create = [&](const char *driver_name) -> SDL_Renderer * {
+        const SDL_PropertiesID props = SDL_CreateProperties();
+        if (props == 0) {
+          return nullptr;
+        }
+        SDL_SetPointerProperty(props, SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, window_);
+        if (driver_name != nullptr) {
+          SDL_SetStringProperty(props, SDL_PROP_RENDERER_CREATE_NAME_STRING, driver_name);
+        }
+        SDL_SetNumberProperty(props, SDL_PROP_RENDERER_CREATE_PRESENT_VSYNC_NUMBER, 0);
+        if (output_colorspace.has_value()) {
+          SDL_SetNumberProperty(
+            props,
+            SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
+            static_cast<Sint64>(*output_colorspace)
+          );
+        }
+        SDL_Renderer *ren = SDL_CreateRendererWithProperties(props);
+        SDL_DestroyProperties(props);
+        return ren;
+      };
+#ifdef _WIN32
+      if (SDL_Renderer *d3d11_ren = try_create("direct3d11"); d3d11_ren != nullptr) {
+        return d3d11_ren;
       }
-      SDL_SetPointerProperty(props, SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, window_);
-      SDL_SetNumberProperty(props, SDL_PROP_RENDERER_CREATE_PRESENT_VSYNC_NUMBER, 1);
-      if (output_colorspace.has_value()) {
-        SDL_SetNumberProperty(
-          props,
-          SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
-          static_cast<Sint64>(*output_colorspace)
-        );
-      }
-      SDL_Renderer *ren = SDL_CreateRendererWithProperties(props);
-      SDL_DestroyProperties(props);
-      return ren;
+#endif
+      return try_create(nullptr);
     };
 
     const char *renderer_colorspace_label = "sdr";
@@ -480,6 +494,11 @@ namespace sidelantern::player {
     SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
     SDL_RenderClear(renderer_);
     SDL_RenderPresent(renderer_);
+
+    zero_copy_render_active_ = false;
+#ifdef _WIN32
+    init_d3d11_zero_copy();
+#endif
 
     capture_system_keys_ = cmd.capture_system_keys;
     show_stats_overlay_ = cmd.show_stats_overlay;
@@ -560,6 +579,12 @@ namespace sidelantern::player {
       SDL_SetWindowRelativeMouseMode(window_, false);
       SDL_SetWindowKeyboardGrab(window_, false);
     }
+    render_frame_ = DecodedFrame {};
+    zero_copy_render_active_ = false;
+#ifdef _WIN32
+    video_decoder_.set_d3d11_device(nullptr);
+    shutdown_d3d11_zero_copy();
+#endif
     if (texture_ != nullptr) {
       SDL_DestroyTexture(texture_);
       texture_ = nullptr;
@@ -621,7 +646,11 @@ namespace sidelantern::player {
       dr_callbacks.stop = &PlayerApp::cb_video_stop;
       dr_callbacks.cleanup = &PlayerApp::cb_video_cleanup;
       dr_callbacks.submitDecodeUnit = &PlayerApp::cb_video_submit;
-      dr_callbacks.capabilities = 0;
+      dr_callbacks.capabilities =
+        CAPABILITY_DIRECT_SUBMIT |
+        CAPABILITY_REFERENCE_FRAME_INVALIDATION_AVC |
+        CAPABILITY_REFERENCE_FRAME_INVALIDATION_HEVC |
+        CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1;
 
       AUDIO_RENDERER_CALLBACKS ar_callbacks {};
       LiInitializeAudioCallbacks(&ar_callbacks);
@@ -1262,6 +1291,320 @@ namespace sidelantern::player {
     }
   }
 
+#ifdef _WIN32
+  void PlayerApp::init_d3d11_zero_copy() {
+    shutdown_d3d11_zero_copy();
+    if (renderer_ == nullptr) {
+      return;
+    }
+    const SDL_PropertiesID rprops = SDL_GetRendererProperties(renderer_);
+    if (rprops == 0) {
+      return;
+    }
+    auto *dev = static_cast<ID3D11Device *>(
+      SDL_GetPointerProperty(rprops, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER, nullptr)
+    );
+    if (dev == nullptr) {
+      return;
+    }
+
+    dev->AddRef();
+    d3d11_device_ = dev;
+    d3d11_device_->GetImmediateContext(&d3d11_context_);
+    if (d3d11_context_ == nullptr) {
+      shutdown_d3d11_zero_copy();
+      return;
+    }
+
+    ID3D10Multithread *mt = nullptr;
+    if (SUCCEEDED(d3d11_device_->QueryInterface(IID_PPV_ARGS(&mt))) && mt != nullptr) {
+      mt->SetMultithreadProtected(TRUE);
+      mt->Release();
+    }
+
+    if (FAILED(d3d11_device_->QueryInterface(IID_PPV_ARGS(&d3d11_video_device_))) || d3d11_video_device_ == nullptr) {
+      std::fprintf(stderr, "[player] ID3D11VideoDevice unavailable; D3D11VA will use CPU copy fallback\n");
+      std::fflush(stderr);
+      shutdown_d3d11_zero_copy();
+      return;
+    }
+    if (FAILED(d3d11_context_->QueryInterface(IID_PPV_ARGS(&d3d11_video_context_))) || d3d11_video_context_ == nullptr) {
+      std::fprintf(stderr, "[player] ID3D11VideoContext unavailable; D3D11VA will use CPU copy fallback\n");
+      std::fflush(stderr);
+      shutdown_d3d11_zero_copy();
+      return;
+    }
+    (void) d3d11_video_context_->QueryInterface(IID_PPV_ARGS(&d3d11_video_context1_));
+
+    video_decoder_.set_d3d11_device(d3d11_device_);
+    std::fprintf(stderr, "[player] D3D11 zero-copy GPU rendering armed (shared SDL3 ID3D11Device)\n");
+    std::fflush(stderr);
+  }
+
+  void PlayerApp::release_d3d11_video_processor() {
+    if (d3d11_vp_out_view_ != nullptr) {
+      d3d11_vp_out_view_->Release();
+      d3d11_vp_out_view_ = nullptr;
+    }
+    if (d3d11_vp_ != nullptr) {
+      d3d11_vp_->Release();
+      d3d11_vp_ = nullptr;
+    }
+    if (d3d11_vp_enum_ != nullptr) {
+      d3d11_vp_enum_->Release();
+      d3d11_vp_enum_ = nullptr;
+    }
+  }
+
+  void PlayerApp::shutdown_d3d11_zero_copy() {
+    release_d3d11_video_processor();
+    if (d3d11_video_context1_ != nullptr) {
+      d3d11_video_context1_->Release();
+      d3d11_video_context1_ = nullptr;
+    }
+    if (d3d11_video_context_ != nullptr) {
+      d3d11_video_context_->Release();
+      d3d11_video_context_ = nullptr;
+    }
+    if (d3d11_video_device_ != nullptr) {
+      d3d11_video_device_->Release();
+      d3d11_video_device_ = nullptr;
+    }
+    if (d3d11_context_ != nullptr) {
+      d3d11_context_->Release();
+      d3d11_context_ = nullptr;
+    }
+    if (d3d11_device_ != nullptr) {
+      d3d11_device_->Release();
+      d3d11_device_ = nullptr;
+    }
+  }
+
+  bool PlayerApp::ensure_d3d11_zero_copy_texture(int width, int height, bool hdr) {
+    if (d3d11_video_device_ == nullptr || d3d11_video_context_ == nullptr || width <= 0 || height <= 0) {
+      return false;
+    }
+
+    const bool need_recreate =
+      texture_ == nullptr ||
+      texture_width_ != width ||
+      texture_height_ != height ||
+      texture_format_ != FramePixelFormat::D3D11 ||
+      texture_hdr_ != hdr ||
+      d3d11_vp_out_view_ == nullptr;
+
+    if (!need_recreate) {
+      return true;
+    }
+
+    release_d3d11_video_processor();
+    if (texture_ != nullptr) {
+      SDL_DestroyTexture(texture_);
+      texture_ = nullptr;
+      texture_width_ = 0;
+      texture_height_ = 0;
+      texture_format_ = FramePixelFormat::None;
+      texture_hdr_ = false;
+    }
+
+    const SDL_PixelFormat sdl_fmt = hdr ? SDL_PIXELFORMAT_ABGR2101010 : SDL_PIXELFORMAT_BGRA32;
+    const SDL_Colorspace tex_cs = hdr ? SDL_COLORSPACE_HDR10 : SDL_COLORSPACE_SRGB;
+    const SDL_PropertiesID tex_props = SDL_CreateProperties();
+    if (tex_props != 0) {
+      SDL_SetNumberProperty(tex_props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, static_cast<Sint64>(sdl_fmt));
+      SDL_SetNumberProperty(tex_props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_TARGET);
+      SDL_SetNumberProperty(tex_props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, width);
+      SDL_SetNumberProperty(tex_props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, height);
+      SDL_SetNumberProperty(tex_props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, static_cast<Sint64>(tex_cs));
+      texture_ = SDL_CreateTextureWithProperties(renderer_, tex_props);
+      SDL_DestroyProperties(tex_props);
+    }
+    if (texture_ == nullptr) {
+      std::fprintf(stderr, "[player] D3D11 zero-copy SDL_CreateTextureWithProperties failed: %s\n", SDL_GetError());
+      std::fflush(stderr);
+      return false;
+    }
+    SDL_SetTextureScaleMode(texture_, SDL_SCALEMODE_LINEAR);
+    SDL_SetTextureBlendMode(texture_, SDL_BLENDMODE_NONE);
+
+    const SDL_PropertiesID tprops = SDL_GetTextureProperties(texture_);
+    auto *dst_tex = tprops != 0
+      ? static_cast<ID3D11Texture2D *>(SDL_GetPointerProperty(tprops, SDL_PROP_TEXTURE_D3D11_TEXTURE_POINTER, nullptr))
+      : nullptr;
+    if (dst_tex == nullptr) {
+      SDL_DestroyTexture(texture_);
+      texture_ = nullptr;
+      return false;
+    }
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC content_desc {};
+    content_desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    content_desc.InputWidth = static_cast<UINT>(width);
+    content_desc.InputHeight = static_cast<UINT>(height);
+    content_desc.OutputWidth = static_cast<UINT>(width);
+    content_desc.OutputHeight = static_cast<UINT>(height);
+    content_desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+    HRESULT hr = d3d11_video_device_->CreateVideoProcessorEnumerator(&content_desc, &d3d11_vp_enum_);
+    if (FAILED(hr) || d3d11_vp_enum_ == nullptr) {
+      release_d3d11_video_processor();
+      SDL_DestroyTexture(texture_);
+      texture_ = nullptr;
+      return false;
+    }
+    hr = d3d11_video_device_->CreateVideoProcessor(d3d11_vp_enum_, 0, &d3d11_vp_);
+    if (FAILED(hr) || d3d11_vp_ == nullptr) {
+      release_d3d11_video_processor();
+      SDL_DestroyTexture(texture_);
+      texture_ = nullptr;
+      return false;
+    }
+
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC out_desc {};
+    out_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+    out_desc.Texture2D.MipSlice = 0;
+    hr = d3d11_video_device_->CreateVideoProcessorOutputView(dst_tex, d3d11_vp_enum_, &out_desc, &d3d11_vp_out_view_);
+    if (FAILED(hr) || d3d11_vp_out_view_ == nullptr) {
+      release_d3d11_video_processor();
+      SDL_DestroyTexture(texture_);
+      texture_ = nullptr;
+      return false;
+    }
+
+    const RECT rect {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+    d3d11_video_context_->VideoProcessorSetStreamFrameFormat(d3d11_vp_, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+    d3d11_video_context_->VideoProcessorSetStreamAutoProcessingMode(d3d11_vp_, 0, FALSE);
+    d3d11_video_context_->VideoProcessorSetOutputAlphaFillMode(d3d11_vp_, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0, FALSE);
+    d3d11_video_context_->VideoProcessorSetStreamSourceRect(d3d11_vp_, 0, TRUE, &rect);
+    d3d11_video_context_->VideoProcessorSetStreamDestRect(d3d11_vp_, 0, TRUE, &rect);
+    d3d11_video_context_->VideoProcessorSetOutputTargetRect(d3d11_vp_, TRUE, &rect);
+
+    if (d3d11_video_context1_ != nullptr) {
+      d3d11_video_context1_->VideoProcessorSetStreamColorSpace1(
+        d3d11_vp_,
+        0,
+        hdr ? DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020 : DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+      );
+      d3d11_video_context1_->VideoProcessorSetOutputColorSpace1(
+        d3d11_vp_,
+        hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+      );
+    } else {
+      if (hdr) {
+        // Require ID3D11VideoContext1 for exact BT.2020 PQ colorspace signaling; otherwise fall back to CPU P010 upload.
+        release_d3d11_video_processor();
+        SDL_DestroyTexture(texture_);
+        texture_ = nullptr;
+        return false;
+      }
+      D3D11_VIDEO_PROCESSOR_COLOR_SPACE in_cs {};
+      in_cs.YCbCr_Matrix = 1;  // BT.709
+      D3D11_VIDEO_PROCESSOR_COLOR_SPACE out_cs {};
+      out_cs.RGB_Range = 0;  // Full 0-255
+      d3d11_video_context_->VideoProcessorSetStreamColorSpace(d3d11_vp_, 0, &in_cs);
+      d3d11_video_context_->VideoProcessorSetOutputColorSpace(d3d11_vp_, &out_cs);
+    }
+
+    texture_width_ = width;
+    texture_height_ = height;
+    texture_format_ = FramePixelFormat::D3D11;
+    texture_hdr_ = hdr;
+    return true;
+  }
+
+  bool PlayerApp::render_d3d11_zero_copy_frame(const DecodedFrame &frame, bool current_hdr) {
+    if (!frame.hw_frame || frame.hw_frame->data[0] == nullptr) {
+      return false;
+    }
+    if (!ensure_d3d11_zero_copy_texture(frame.width, frame.height, current_hdr)) {
+      return false;
+    }
+
+    auto *src_tex = reinterpret_cast<ID3D11Texture2D *>(frame.hw_frame->data[0]);
+    const UINT array_slice = static_cast<UINT>(reinterpret_cast<uintptr_t>(frame.hw_frame->data[1]));
+
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in_desc {};
+    in_desc.FourCC = 0;
+    in_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    in_desc.Texture2D.MipSlice = 0;
+    in_desc.Texture2D.ArraySlice = array_slice;
+
+    ID3D11VideoProcessorInputView *in_view = nullptr;
+    HRESULT hr = d3d11_video_device_->CreateVideoProcessorInputView(src_tex, d3d11_vp_enum_, &in_desc, &in_view);
+    if (FAILED(hr) || in_view == nullptr) {
+      std::fprintf(stderr, "[player] CreateVideoProcessorInputView failed (hr=0x%08lx)\n", static_cast<unsigned long>(hr));
+      std::fflush(stderr);
+      return false;
+    }
+
+    D3D11_VIDEO_PROCESSOR_STREAM stream {};
+    stream.Enable = TRUE;
+    stream.pInputSurface = in_view;
+    hr = d3d11_video_context_->VideoProcessorBlt(d3d11_vp_, d3d11_vp_out_view_, 0, 1, &stream);
+    in_view->Release();
+    if (FAILED(hr)) {
+      std::fprintf(stderr, "[player] VideoProcessorBlt failed (hr=0x%08lx)\n", static_cast<unsigned long>(hr));
+      std::fflush(stderr);
+      return false;
+    }
+    return true;
+  }
+
+  bool PlayerApp::fallback_d3d11_frame_to_software(DecodedFrame &frame) {
+    if (!frame.hw_frame) {
+      return false;
+    }
+    AvFramePtr sw(av_frame_alloc());
+    if (!sw) {
+      frame.hw_frame.reset();
+      frame.format = FramePixelFormat::None;
+      return false;
+    }
+    const AVPixelFormat preferred_fmt = frame.is_10bit ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+    sw->format = preferred_fmt;
+    int err = av_hwframe_transfer_data(sw.get(), frame.hw_frame.get(), 0);
+    if (err < 0) {
+      av_frame_unref(sw.get());
+      sw->format = AV_PIX_FMT_NONE;
+      err = av_hwframe_transfer_data(sw.get(), frame.hw_frame.get(), 0);
+    }
+    frame.hw_frame.reset();
+    if (err < 0 || (sw->format != AV_PIX_FMT_NV12 && sw->format != AV_PIX_FMT_P010LE)) {
+      frame.format = FramePixelFormat::None;
+      return false;
+    }
+
+    const int w = sw->width;
+    const int h = sw->height;
+    const int chroma_h = (h + 1) / 2;
+    const int y_row = (sw->format == AV_PIX_FMT_P010LE) ? w * 2 : w;
+    const int uv_row = (sw->format == AV_PIX_FMT_P010LE) ? ((w + 1) / 2) * 4 : w;
+    frame.format = (sw->format == AV_PIX_FMT_P010LE) ? FramePixelFormat::P010 : FramePixelFormat::NV12;
+    frame.width = w;
+    frame.height = h;
+    frame.y_pitch = y_row;
+    frame.uv_pitch = uv_row;
+    frame.y_plane.resize(static_cast<size_t>(y_row) * static_cast<size_t>(h));
+    for (int row = 0; row < h; ++row) {
+      std::memcpy(
+        frame.y_plane.data() + static_cast<size_t>(row) * static_cast<size_t>(y_row),
+        sw->data[0] + static_cast<ptrdiff_t>(row) * static_cast<ptrdiff_t>(sw->linesize[0]),
+        static_cast<size_t>(y_row)
+      );
+    }
+    frame.u_or_uv_plane.resize(static_cast<size_t>(uv_row) * static_cast<size_t>(chroma_h));
+    for (int row = 0; row < chroma_h; ++row) {
+      std::memcpy(
+        frame.u_or_uv_plane.data() + static_cast<size_t>(row) * static_cast<size_t>(uv_row),
+        sw->data[1] + static_cast<ptrdiff_t>(row) * static_cast<ptrdiff_t>(sw->linesize[1]),
+        static_cast<size_t>(uv_row)
+      );
+    }
+    frame.v_plane.clear();
+    return true;
+  }
+#endif
+
   void PlayerApp::render_if_needed(bool force_redraw) {
     if (renderer_ == nullptr) {
       return;
@@ -1280,7 +1623,39 @@ namespace sidelantern::player {
     const auto render_start = got_frame ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 
     if ((got_frame || hdr_changed) && render_frame_.width > 0 && render_frame_.height > 0 && render_frame_.format != FramePixelFormat::None) {
+#ifdef _WIN32
+      if (render_frame_.format == FramePixelFormat::D3D11) {
+        if (render_d3d11_zero_copy_frame(render_frame_, current_hdr)) {
+          zero_copy_render_active_ = true;
+        } else {
+          std::fprintf(stderr, "[player] D3D11 zero-copy blit unavailable; switching to CPU copy fallback\n");
+          std::fflush(stderr);
+          video_decoder_.disable_zero_copy_fallback();
+          release_d3d11_video_processor();
+          zero_copy_render_active_ = false;
+          if (texture_ != nullptr) {
+            SDL_DestroyTexture(texture_);
+            texture_ = nullptr;
+            texture_width_ = 0;
+            texture_height_ = 0;
+            texture_format_ = FramePixelFormat::None;
+            texture_hdr_ = false;
+          }
+          (void) fallback_d3d11_frame_to_software(render_frame_);
+        }
+      } else {
+        zero_copy_render_active_ = false;
+      }
+#else
+      zero_copy_render_active_ = false;
+#endif
+    }
+
+    if ((got_frame || hdr_changed) && render_frame_.width > 0 && render_frame_.height > 0 && render_frame_.format != FramePixelFormat::None && render_frame_.format != FramePixelFormat::D3D11) {
       if (texture_ == nullptr || texture_width_ != render_frame_.width || texture_height_ != render_frame_.height || texture_format_ != render_frame_.format || texture_hdr_ != current_hdr) {
+#ifdef _WIN32
+        release_d3d11_video_processor();
+#endif
         if (texture_ != nullptr) {
           SDL_DestroyTexture(texture_);
           texture_ = nullptr;
@@ -1304,6 +1679,7 @@ namespace sidelantern::player {
         }
         if (texture_ != nullptr) {
           SDL_SetTextureScaleMode(texture_, SDL_SCALEMODE_LINEAR);
+    SDL_SetTextureBlendMode(texture_, SDL_BLENDMODE_NONE);
           texture_width_ = render_frame_.width;
           texture_height_ = render_frame_.height;
           texture_format_ = render_frame_.format;
@@ -1398,6 +1774,7 @@ namespace sidelantern::player {
       metrics.render_latency_ms = last_stats_.render_latency_ms;
       metrics.codec_label = video_format_label(active_video_format_.load(std::memory_order_acquire));
       metrics.hardware_decode = video_decoder_.using_hardware();
+      metrics.zero_copy = metrics.hardware_decode && zero_copy_render_active_;
       metrics.hdr_active = current_hdr;
       metrics.is_10bit = video_decoder_.is_10bit();
       metrics.anchor_top_left = stats_overlay_top_left_;
@@ -1489,6 +1866,7 @@ namespace sidelantern::player {
     stats.host_latency_ms = dec_stats.host_latency_ms;
     stats.decode_latency_ms = dec_stats.decode_latency_ms;
     stats.render_latency_ms = render_latency_ms;
+    stats.zero_copy = video_decoder_.using_hardware() && zero_copy_render_active_;
     last_stats_ = stats;
     shared_->emitter->emit_stats(stats);
     last_stats_time_ = now;

@@ -9,33 +9,51 @@
 #include <cstdint>
 #include <functional>
 #include <Limelight.h>
+#include <memory>
 #include <mutex>
 #include <vector>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
 #include <libswscale/swscale.h>
 }
 
+#ifdef _WIN32
+struct ID3D11Device;
+#endif
+
 namespace sidelantern::player {
 
   /**
-   * @brief Pixel layout of a decoded software frame ready for SDL texture upload.
+   * @brief Custom deleter for FFmpeg `AVFrame` pointers held across decode/render threads.
+   */
+  struct AvFrameDeleter {
+    void operator()(AVFrame *frame) const noexcept {
+      av_frame_free(&frame);
+    }
+  };
+
+  using AvFramePtr = std::unique_ptr<AVFrame, AvFrameDeleter>;
+
+  /**
+   * @brief Pixel layout of a decoded frame ready for SDL texture upload or D3D11 zero-copy blit.
    */
   enum class FramePixelFormat {
     None,  ///< No valid frame data.
     NV12,  ///< 8-bit semi-planar 4:2:0 (Y plane + interleaved UV plane).
     YUV420P,  ///< 8-bit planar 4:2:0 (separate Y, U, and V planes).
     P010,  ///< 10-bit semi-planar 4:2:0 (16-bit Y plane + interleaved 16-bit UV plane).
+    D3D11,  ///< Windows D3D11VA hardware surface (`AV_PIX_FMT_D3D11`) for GPU zero-copy blit.
   };
 
   /**
    * @brief Self-contained decoded video frame transferred from decoder thread to main thread.
    */
   struct DecodedFrame {
-    FramePixelFormat format = FramePixelFormat::None;  ///< Pixel format of planes below.
+    FramePixelFormat format = FramePixelFormat::None;  ///< Pixel format of planes or HW surface below.
     int width = 0;  ///< Frame width in pixels.
     int height = 0;  ///< Frame height in pixels.
     int y_pitch = 0;  ///< Byte stride of Y plane.
@@ -43,6 +61,8 @@ namespace sidelantern::player {
     std::vector<uint8_t> y_plane;  ///< Y plane samples.
     std::vector<uint8_t> u_or_uv_plane;  ///< Interleaved UV plane (NV12/P010) or U plane (YUV420P).
     std::vector<uint8_t> v_plane;  ///< V plane samples (YUV420P only).
+    AvFramePtr hw_frame;  ///< Referenced `AV_PIX_FMT_D3D11` hardware frame when `format == FramePixelFormat::D3D11`.
+    bool is_10bit = false;  ///< `true` when the decoded frame is 10-bit (P010).
     uint64_t frame_index = 0;  ///< Monotonically increasing decoded frame sequence number.
   };
 
@@ -211,6 +231,20 @@ namespace sidelantern::player {
      */
     void set_frame_ready_callback(std::function<void()> callback);
 
+#ifdef _WIN32
+    /**
+     * @brief Provide SDL3's `ID3D11Device` so FFmpeg D3D11VA shares the same GPU device for zero-copy rendering.
+     *
+     * @param device Non-null `ID3D11Device*` owned by SDL3 renderer, or `nullptr` to detach before renderer teardown.
+     */
+    void set_d3d11_device(ID3D11Device *device);
+#endif
+
+    /**
+     * @brief Disable D3D11VA zero-copy handoff for subsequent frames (falls back to `av_hwframe_transfer_data`).
+     */
+    void disable_zero_copy_fallback();
+
     /**
      * @brief Initialize FFmpeg decoder state for the negotiated Moonlight video format.
      *
@@ -280,6 +314,13 @@ namespace sidelantern::player {
     bool using_hardware() const;
 
     /**
+     * @brief Report whether zero-copy GPU surface handoff is currently active.
+     *
+     * @return `true` when decoded hardware frames are handed off without CPU copy.
+     */
+    bool using_zero_copy() const;
+
+    /**
      * @brief Report whether the active video stream is 10-bit (P010 / Main10).
      *
      * @return `true` if decoding a 10-bit stream, `false` for 8-bit SDR streams.
@@ -319,6 +360,14 @@ namespace sidelantern::player {
     bool publish_software_frame(const AVFrame *src_frame);
 
     /**
+     * @brief Publish a decoded D3D11VA hardware AVFrame directly for zero-copy GPU rendering.
+     *
+     * @param src_frame Hardware `AV_PIX_FMT_D3D11` AVFrame.
+     * @return `true` if the frame reference was published cleanly.
+     */
+    bool publish_d3d11_frame(const AVFrame *src_frame);
+
+    /**
      * @brief Check whether a rate-limited recovery diagnostic log should be emitted now.
      *
      * @param suppressed_out Receives the number of suppressed logs since the last emitted warning.
@@ -347,7 +396,12 @@ namespace sidelantern::player {
     SwsContext *sws_ctx_ = nullptr;  ///< Cached color/pixel-format conversion context.
     std::vector<uint8_t> packet_buffer_;  ///< Contiguous Annex B assembly buffer.
     std::atomic<bool> hw_active_ {false};  ///< `true` when hardware decode is active.
+    std::atomic<bool> zero_copy_active_ {false};  ///< `true` when D3D11VA shares SDL3's GPU device without CPU transfer.
+    std::atomic<bool> zero_copy_disabled_ {false};  ///< Set if GPU blit fails to lock onto CPU copy fallback.
     std::atomic<bool> is_10bit_ {false};  ///< `true` when decoding a 10-bit (P010 / Main10) stream.
+#ifdef _WIN32
+    ID3D11Device *shared_d3d11_device_ = nullptr;  ///< AddRef'd SDL3 D3D11 device shared with FFmpeg D3D11VA.
+#endif
     bool has_decoded_hw_frame_ = false;  ///< Tracks whether HW decode has produced at least one frame.
     DecoderRecoveryTracker recovery_;  ///< Tracks zero-output stalls and mid-stream decode error escalation.
     std::chrono::steady_clock::time_point last_recovery_log_time_ {};  ///< Last timestamp a rate-limited recovery warning was logged.

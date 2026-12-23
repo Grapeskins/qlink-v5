@@ -292,6 +292,15 @@ function mergeRemoteDevices({
       if (!existing.uniqueId && entry.uniqueId) {
         existing.uniqueId = entry.uniqueId;
       }
+      if ((!existing.preferredRoute || existing.preferredRoute === 'auto') && entry.preferredRoute && entry.preferredRoute !== 'auto') {
+        existing.preferredRoute = entry.preferredRoute;
+      }
+      if (!existing.publicHost && entry.publicHost) {
+        existing.publicHost = entry.publicHost;
+      }
+      if ((!existing._wanEndpoint || !existing._wanEndpoint.reachable) && entry._wanEndpoint?.address) {
+        existing._wanEndpoint = entry._wanEndpoint;
+      }
       if (!existing.dnsName && entry.dnsName) existing.dnsName = entry.dnsName;
       if (entry.lastConnectedAt > existing.lastConnectedAt) existing.lastConnectedAt = entry.lastConnectedAt;
       indexEntry(existing, addrKey);
@@ -339,13 +348,14 @@ function mergeRemoteDevices({
       : (route === 'tailscale' ? 'tailscale' : '');
     const probe = publicProbes[host.id] || (host.publicHost ? publicProbes[host.publicHost] : null) || null;
     const wanAddress = String(host.publicHost || probe?.address || '').trim();
+    const probeMatches = Boolean(probe && (!host.publicHost || !probe.address || probe.address === host.publicHost));
     const wanEndpoint = wanAddress
       ? {
           address: wanAddress,
           port,
           httpsPort: Number(host.httpsPort || port - 5),
-          reachable: Boolean(probe?.reachable),
-          rttMs: Number(probe?.rttMs || 0)
+          reachable: Boolean(probeMatches && probe.reachable),
+          rttMs: probeMatches ? Number(probe.rttMs || 0) : 0
         }
       : null;
     addOrMerge(key, {

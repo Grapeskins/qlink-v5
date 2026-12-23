@@ -12,7 +12,9 @@
 namespace sidelantern::player {
 
   constexpr int kLanPacketSize = 1392;  ///< Default RTP packet payload size for direct LAN streams.
-  constexpr int kRemotePacketSize = 1024;  ///< Safe RTP packet payload size for Tailscale/WAN streams (fits 1280B WireGuard MTU).
+  constexpr int kWanPacketSize = 1360;  ///< Default RTP packet payload size for direct public WAN streams (fits 1492B PPPoE MTU).
+  constexpr int kOverlayPacketSize = 1200;  ///< Default RTP packet payload size for EasyTier overlay streams.
+  constexpr int kRemotePacketSize = 1024;  ///< Safe RTP packet payload size for Tailscale/loopback-unknown streams (fits 1280B WireGuard MTU).
 
   /**
    * @brief Determine whether a `StartCommand` targets a remote / Tailscale transport path.

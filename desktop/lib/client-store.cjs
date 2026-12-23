@@ -96,6 +96,10 @@ function deduplicateHostsByUniqueId(hosts, recentHostId) {
     const dupCert = dups.find(d => d.serverCertPem)?.serverCertPem || '';
     const dupPlatform = dups.find(d => d.platform)?.platform || '';
     const dupName = dups.find(d => d.name && d.name !== d.address)?.name || '';
+    const dupPublicHost = dups.find(d => d.publicHost)?.publicHost || '';
+    const dupPreferredRoute = dups.find(d => d.preferredRoute && d.preferredRoute !== 'auto')?.preferredRoute || 'auto';
+    const dupManualAddress = dups.find(d => d.manualAddress)?.manualAddress || '';
+    const dupManualPort = dups.find(d => d.manualPort)?.manualPort || 0;
     const maxConnectedAt = Math.max(
       winner.lastConnectedAt || 0,
       ...dups.map(d => d.lastConnectedAt || 0)
@@ -110,6 +114,10 @@ function deduplicateHostsByUniqueId(hosts, recentHostId) {
       paired: Boolean(winner.paired || dups.some(d => d.paired)),
       serverCertPem: winner.serverCertPem || dupCert,
       platform: winner.platform || dupPlatform,
+      publicHost: winner.publicHost || dupPublicHost,
+      preferredRoute: (winner.preferredRoute && winner.preferredRoute !== 'auto') ? winner.preferredRoute : dupPreferredRoute,
+      manualAddress: winner.manualAddress || dupManualAddress,
+      manualPort: winner.manualPort || dupManualPort,
       manual: Boolean(winner.manual || dups.some(d => d.manual)),
       lastConnectedAt: maxConnectedAt
     });
@@ -146,11 +154,21 @@ function applyUpsertHost(state, rawHost) {
     for (const dup of dups) removedDupIds.add(dup.id);
     const dupCert = dups.find(d => d.serverCertPem)?.serverCertPem || '';
     const dupPlatform = dups.find(d => d.platform)?.platform || '';
+    const dupPublicHost = dups.find(d => d.publicHost)?.publicHost || '';
+    const dupPreferredRoute = dups.find(d => d.preferredRoute && d.preferredRoute !== 'auto')?.preferredRoute || 'auto';
+    const dupManualAddress = dups.find(d => d.manualAddress)?.manualAddress || '';
+    const dupManualPort = dups.find(d => d.manualPort)?.manualPort || 0;
     const maxConnectedAt = Math.max(
       normalized.lastConnectedAt || 0,
       prev.lastConnectedAt || 0,
       ...dups.map(d => d.lastConnectedAt || 0)
     );
+    const resolvedPublicHost = rawHost?.clearPublicHost === true
+      ? ''
+      : (normalized.publicHost || prev.publicHost || dupPublicHost || '');
+    const resolvedPreferredRoute = normalized.preferredRoute !== 'auto'
+      ? normalized.preferredRoute
+      : ((prev.preferredRoute && prev.preferredRoute !== 'auto') ? prev.preferredRoute : dupPreferredRoute);
     saved = {
       ...prev,
       ...normalized,
@@ -161,10 +179,10 @@ function applyUpsertHost(state, rawHost) {
       uniqueId: effectiveUniqueId,
       platform: normalized.platform || prev.platform || dupPlatform,
       manual: Boolean(normalized.manual || prev.manual || dups.some(d => d.manual)),
-      preferredRoute: normalized.preferredRoute !== 'auto' ? normalized.preferredRoute : (prev.preferredRoute || 'auto'),
-      publicHost: normalized.publicHost || prev.publicHost || '',
-      manualAddress: normalized.manualAddress || prev.manualAddress || '',
-      manualPort: normalized.manualPort || prev.manualPort || 0,
+      preferredRoute: resolvedPreferredRoute,
+      publicHost: resolvedPublicHost,
+      manualAddress: normalized.manualAddress || prev.manualAddress || dupManualAddress || '',
+      manualPort: normalized.manualPort || prev.manualPort || dupManualPort || 0,
       lastConnectedAt: maxConnectedAt
     };
     nextHosts = [];
@@ -567,6 +585,10 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
         const dupCert = dups.find(d => d.serverCertPem)?.serverCertPem || '';
         const dupPlatform = dups.find(d => d.platform)?.platform || '';
         const dupName = dups.find(d => d.name && d.name !== d.address)?.name || '';
+        const dupPublicHost = dups.find(d => d.publicHost)?.publicHost || '';
+        const dupPreferredRoute = dups.find(d => d.preferredRoute && d.preferredRoute !== 'auto')?.preferredRoute || 'auto';
+        const dupManualAddress = dups.find(d => d.manualAddress)?.manualAddress || '';
+        const dupManualPort = dups.find(d => d.manualPort)?.manualPort || 0;
         const maxConnectedAt = Math.max(
           target.lastConnectedAt || 0,
           ...dups.map(d => d.lastConnectedAt || 0)
@@ -574,6 +596,7 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
         const resolvedName = target.name === target.address
           ? (details.hostname || dupName || target.name)
           : target.name;
+        const detailPublicHost = typeof details?.publicHost === 'string' ? details.publicHost.trim() : '';
         const updated = {
           ...target,
           paired: true,
@@ -582,6 +605,10 @@ function createClientStore({ dataDirectory, onChange = () => {} }) {
           name: resolvedName,
           platform: details.platform || target.platform || dupPlatform,
           httpsPort: details.httpsPort || target.httpsPort,
+          publicHost: detailPublicHost || target.publicHost || dupPublicHost || '',
+          preferredRoute: (target.preferredRoute && target.preferredRoute !== 'auto') ? target.preferredRoute : dupPreferredRoute,
+          manualAddress: target.manualAddress || dupManualAddress || '',
+          manualPort: target.manualPort || dupManualPort || 0,
           manual: Boolean(target.manual || dups.some(d => d.manual)),
           lastConnectedAt: maxConnectedAt
         };

@@ -18,8 +18,10 @@ const { mergeRemoteDevices } = require('../lib/remote-devices.cjs');
 const { createClientStore, normalizeHostEntry, resolveStreamBitrateKbps } = require('../lib/client-store.cjs');
 const {
   LAN_PACKET_SIZE,
+  OVERLAY_PACKET_SIZE,
   RELAY_SAFE_BITRATE_KBPS,
   REMOTE_PACKET_SIZE,
+  WAN_PACKET_SIZE,
   resolveLaunchNetworkPlan,
   resolvePacketSize
 } = require('../lib/player-controller.cjs');
@@ -286,9 +288,11 @@ test('client-store migrates legacy tailscale entries and supports generic remote
 });
 
 test('player-controller applies overlay packet sizing and 6 Mbps relay cap for any overlay route', async () => {
-  assert.equal(resolvePacketSize({ route: 'remote', hostAddress: '10.126.126.1' }), REMOTE_PACKET_SIZE);
-  assert.equal(resolvePacketSize({ route: 'overlay', hostAddress: '10.126.126.1' }), REMOTE_PACKET_SIZE);
-  assert.equal(resolvePacketSize({ route: 'mesh:easytier', hostAddress: '10.126.126.1' }), REMOTE_PACKET_SIZE);
+  assert.equal(resolvePacketSize({ route: 'remote', hostAddress: '10.126.126.1' }), OVERLAY_PACKET_SIZE);
+  assert.equal(resolvePacketSize({ route: 'overlay', hostAddress: '10.126.126.1' }), OVERLAY_PACKET_SIZE);
+  assert.equal(resolvePacketSize({ route: 'mesh:easytier', hostAddress: '10.126.126.1' }), OVERLAY_PACKET_SIZE);
+  assert.equal(resolvePacketSize({ route: 'tailscale', hostAddress: '100.64.0.21' }), REMOTE_PACKET_SIZE);
+  assert.equal(resolvePacketSize({ route: 'wan', hostAddress: '101.67.158.80' }), WAN_PACKET_SIZE);
   assert.equal(resolvePacketSize({ route: 'lan', hostAddress: '192.168.1.50' }), LAN_PACKET_SIZE);
 
   const relayPlan = await resolveLaunchNetworkPlan({
@@ -301,5 +305,5 @@ test('player-controller applies overlay packet sizing and 6 Mbps relay cap for a
   assert.equal(relayPlan.relayMode, true);
   assert.equal(relayPlan.relayBitrateCapped, true);
   assert.equal(relayPlan.effectiveBitrateKbps, RELAY_SAFE_BITRATE_KBPS);
-  assert.equal(relayPlan.packetSize, REMOTE_PACKET_SIZE);
+  assert.equal(relayPlan.packetSize, OVERLAY_PACKET_SIZE);
 });

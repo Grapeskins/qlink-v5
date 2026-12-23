@@ -2717,6 +2717,51 @@ TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesMicForwardingToggle) {
   EXPECT_TRUE(mic_relay::global_service()->is_enabled());
 }
 
+/**
+ * @brief Verify `/api/config` persists `external_ip` and updates `config::get_external_ip()` immediately without restart.
+ */
+TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesExternalIp) {
+  const auto original_config_file = config::sunshine.config_file;
+  const std::string original_external_ip = config::get_external_ip();
+  const auto temp_config_file = std::filesystem::temp_directory_path() / "sunshine_test_external_ip_config.conf";
+  auto cleanup = util::fail_guard([&] {
+    config::sunshine.config_file = original_config_file;
+    config::set_external_ip(original_external_ip);
+    std::error_code ec;
+    std::filesystem::remove(temp_config_file, ec);
+  });
+
+  {
+    std::ofstream out(temp_config_file);
+    ASSERT_TRUE(out.good());
+  }
+  config::sunshine.config_file = temp_config_file.string();
+  config::set_external_ip("");
+
+  const auto headers = authenticated_json_headers();
+  const auto set_resp = client->request(
+    "POST",
+    "/api/config",
+    nlohmann::json {{"external_ip", "101.67.158.80"}}.dump(),
+    headers
+  );
+  ASSERT_EQ(set_resp->status_code, "200 OK");
+  EXPECT_EQ(config::get_external_ip(), "101.67.158.80");
+
+  const auto get_set = client->request("GET", "/api/config", "", headers);
+  ASSERT_EQ(get_set->status_code, "200 OK");
+  EXPECT_EQ(nlohmann::json::parse(get_set->content.string()).at("external_ip"), "101.67.158.80");
+
+  const auto clear_resp = client->request(
+    "POST",
+    "/api/config",
+    nlohmann::json {{"external_ip", ""}}.dump(),
+    headers
+  );
+  ASSERT_EQ(clear_resp->status_code, "200 OK");
+  EXPECT_EQ(config::get_external_ip(), "");
+}
+
 TEST_F(ConfigHttpTest, VirtualMicEndpointsRequireAuthCsrfAndReturnStatus) {
   confighttp::set_virtual_mic_providers_for_testing(
     []() {

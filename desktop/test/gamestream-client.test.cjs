@@ -288,6 +288,7 @@ test('full 5-step GameStream pairing, serverinfo, applist, stream-modes, launch/
   assert.equal(host.getLastLaunchQuery().mode, '2560x1440x120');
   assert.equal(host.getLastLaunchQuery().sidelantern_mode, 'extend');
   assert.equal(host.getLastLaunchQuery().sidelantern_manual_video, '1');
+  assert.equal(host.getLastLaunchQuery().continuousAudio, '1');
 
   const resumed = await resumeApp(pinnedEndpoint, clientId, { appId: 881448767, width: 1920, height: 1080, fps: 60 });
   assert.equal(resumed.sessionUrl, 'rtspenc://127.0.0.1:48010');

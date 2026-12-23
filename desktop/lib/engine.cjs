@@ -160,6 +160,7 @@ async function ensurePortsAvailable(base, options = {}) {
 function engineArguments(profile, port, platform = process.platform) {
   const args = [
     profile.config, `port=${port}`, 'origin_web_ui_allowed=pc', 'system_tray=disabled', 'upnp=disabled',
+    'minimum_fps_target=5',
     'credentials_file=sl-management.json', 'file_state=sunshine_state.json',
     'file_apps=apps.json', 'pkey=credentials/cakey.pem', 'cert=credentials/cacert.pem', 'log_path=sunshine.log'
   ];

@@ -188,13 +188,18 @@ namespace sidelantern::player {
       codec_desc += " HDR";
     }
 
+    const char *decode_mode = "SW";
+    if (metrics.hardware_decode) {
+      decode_mode = metrics.zero_copy ? "HW ZERO-COPY" : "HW";
+    }
+
     char line2[128];
     std::snprintf(
       line2,
       sizeof(line2),
       "CODEC  %s (%s)  %.1f MBPS",
       codec_desc.c_str(),
-      metrics.hardware_decode ? "HW" : "SW",
+      decode_mode,
       metrics.bitrate_mbps
     );
 

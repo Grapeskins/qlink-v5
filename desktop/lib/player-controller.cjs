@@ -8,6 +8,8 @@ const KILL_GRACE_MS = 2000;
 const RELAY_SAFE_BITRATE_KBPS = 6000;
 const DIRECT_WAIT_TIMEOUT_MS = 1500;
 const LAN_PACKET_SIZE = 1392;
+const WAN_PACKET_SIZE = 1360;
+const OVERLAY_PACKET_SIZE = 1200;
 const REMOTE_PACKET_SIZE = 1024;
 
 function parseIpv4Octets(address) {
@@ -59,19 +61,29 @@ function isOverlayRoute(route) {
 
 function resolvePacketSize({ route = '', hostAddress = '', packetSize = 0 } = {}) {
   const normalizedRoute = String(route || '').trim().toLowerCase();
-  let isRemote;
-  if (isOverlayRoute(normalizedRoute)) {
-    isRemote = true;
+  let defaultSize;
+  if (normalizedRoute === 'tailscale') {
+    defaultSize = REMOTE_PACKET_SIZE;
+  } else if (normalizedRoute === 'remote' || normalizedRoute === 'overlay' || normalizedRoute.startsWith('mesh:')) {
+    defaultSize = OVERLAY_PACKET_SIZE;
+  } else if (normalizedRoute === 'wan') {
+    defaultSize = WAN_PACKET_SIZE;
   } else if (normalizedRoute === 'lan' || normalizedRoute === 'local') {
-    isRemote = false;
+    defaultSize = LAN_PACKET_SIZE;
+  } else if (isTailscaleAddress(hostAddress) || isLoopbackAddress(hostAddress)) {
+    defaultSize = REMOTE_PACKET_SIZE;
+  } else if (isEasyTierAddress(hostAddress)) {
+    defaultSize = OVERLAY_PACKET_SIZE;
+  } else if (isRfc1918LanAddress(hostAddress)) {
+    defaultSize = LAN_PACKET_SIZE;
   } else {
-    isRemote = isLoopbackAddress(hostAddress) || isTailscaleAddress(hostAddress) || !isRfc1918LanAddress(hostAddress);
+    defaultSize = WAN_PACKET_SIZE;
   }
   const explicit = Number(packetSize || 0);
-  if (isRemote) {
-    return Number.isFinite(explicit) && explicit > 0 && explicit <= REMOTE_PACKET_SIZE
+  if (defaultSize !== LAN_PACKET_SIZE) {
+    return Number.isFinite(explicit) && explicit > 0 && explicit <= defaultSize
       ? Math.round(explicit)
-      : REMOTE_PACKET_SIZE;
+      : defaultSize;
   }
   return Number.isFinite(explicit) && explicit > 0
     ? Math.round(explicit)
@@ -249,7 +261,8 @@ function createPlayerController({
           decodedFps: Number(event.decodedFps || 0),
           rttMs: Number(event.rttMs || 0),
           width: Number(event.width || 0),
-          height: Number(event.height || 0)
+          height: Number(event.height || 0),
+          zeroCopy: Boolean(event.zeroCopy)
         }
       });
     }
@@ -520,8 +533,10 @@ function createPlayerController({
 module.exports = {
   DIRECT_WAIT_TIMEOUT_MS,
   LAN_PACKET_SIZE,
+  OVERLAY_PACKET_SIZE,
   RELAY_SAFE_BITRATE_KBPS,
   REMOTE_PACKET_SIZE,
+  WAN_PACKET_SIZE,
   createPlayerController,
   isOverlayRoute,
   resolveLaunchNetworkPlan,

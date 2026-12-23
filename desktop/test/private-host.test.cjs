@@ -99,6 +99,7 @@ test('engine startup pins writable paths to its private profile even if settings
   const config = 'E:\\dev\\host\\config\\sunshine.conf';
   assert.deepEqual(engineArguments({config}, 48989, 'win32'), [
     config, 'port=48989', 'origin_web_ui_allowed=pc', 'system_tray=disabled', 'upnp=disabled',
+    'minimum_fps_target=5',
     'credentials_file=sl-management.json', 'file_state=sunshine_state.json',
     'file_apps=apps.json', 'pkey=credentials/cakey.pem', 'cert=credentials/cacert.pem', 'log_path=sunshine.log',
     'install_steam_audio_drivers=disabled', 'nvenc_opengl_vulkan_on_dxgi=disabled'
@@ -180,6 +181,7 @@ test('macOS engine arguments omit Windows-only settings', () => {
   const config = '/tmp/host/config/sunshine.conf';
   assert.deepEqual(engineArguments({config}, 48989, 'darwin'), [
     config, 'port=48989', 'origin_web_ui_allowed=pc', 'system_tray=disabled', 'upnp=disabled',
+    'minimum_fps_target=5',
     'credentials_file=sl-management.json', 'file_state=sunshine_state.json',
     'file_apps=apps.json', 'pkey=credentials/cakey.pem', 'cert=credentials/cacert.pem', 'log_path=sunshine.log'
   ]);

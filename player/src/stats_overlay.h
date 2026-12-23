@@ -35,6 +35,7 @@ namespace sidelantern::player {
     double render_latency_ms = 0.0;  ///< Average client texture upload + draw latency in ms (excluding VSync).
     std::string codec_label = "H.264";  ///< Active codec display label (`H.264`, `HEVC`, `AV1`).
     bool hardware_decode = false;  ///< `true` when hardware decoding is active.
+    bool zero_copy = false;  ///< `true` when GPU zero-copy D3D11 rendering is active.
     bool hdr_active = false;  ///< `true` when host HDR10 output mode is active.
     bool is_10bit = false;  ///< `true` when decoding a 10-bit (P010) video stream.
     bool anchor_top_left = false;  ///< `false` (default) anchors HUD to top-right; `true` anchors to top-left.

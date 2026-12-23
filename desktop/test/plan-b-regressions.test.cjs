@@ -163,8 +163,10 @@ test('remote-error classifies overlay ECONNRESET as host_service_unavailable whe
   assert.doesNotMatch(text, /QLink 已退出/);
 });
 
-test('player-controller uses remote packet size 1024 for EasyTier 10.126.126.x addresses', () => {
-  assert.equal(resolvePacketSize({ hostAddress: '10.126.126.1' }), 1024);
+test('player-controller uses 1200B for EasyTier overlay, 1360B for pure WAN direct, and 1392B for LAN', () => {
+  assert.equal(resolvePacketSize({ hostAddress: '10.126.126.1' }), 1200);
+  assert.equal(resolvePacketSize({ route: 'remote', hostAddress: '127.0.0.1' }), 1200);
+  assert.equal(resolvePacketSize({ route: 'wan', hostAddress: '101.67.158.80' }), 1360);
   assert.equal(resolvePacketSize({ hostAddress: '192.168.1.10' }), 1392);
 });
 

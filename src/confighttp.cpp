@@ -2288,6 +2288,17 @@ namespace confighttp {
       const bool next_vd_sync = parse_bool_setting("virtual_display_sync_resolution", true);
       config::video.virtual_display_sync_resolution.store(next_vd_sync, std::memory_order_release);
 
+      std::string next_external_ip;
+      if (const auto it = input_tree.find("external_ip"); it != input_tree.end() && !it->is_null()) {
+        if (it->is_string()) {
+          next_external_ip = it->get<std::string>();
+        } else {
+          next_external_ip = it->dump();
+        }
+        boost::trim(next_external_ip);
+      }
+      config::set_external_ip(std::move(next_external_ip));
+
       output_tree["status"] = true;
       send_response(response, output_tree);
     } catch (std::exception &e) {

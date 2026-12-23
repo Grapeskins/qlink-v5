@@ -391,6 +391,9 @@ const easytierProvider = createEasyTierProvider({
       const hasPeers = Array.isArray(et.peers) && et.peers.length > 0;
       pendingInitialEasyTierWarmup = !hasPeers;
       warmupKnownOverlayHosts('easytier-running');
+      if (hasPeers) {
+        void probeRemotePublicHosts('easytier-running');
+      }
     } else if (et.phase !== 'running') {
       pendingInitialEasyTierWarmup = false;
       for (const key of [...lastWarmupByIp.keys()]) {
@@ -399,6 +402,7 @@ const easytierProvider = createEasyTierProvider({
     } else if (pendingInitialEasyTierWarmup && Array.isArray(et.peers) && et.peers.length > 0) {
       pendingInitialEasyTierWarmup = false;
       warmupKnownOverlayHosts('easytier-peers-ready');
+      void probeRemotePublicHosts('easytier-peers-ready');
     }
     publish();
   }
@@ -699,16 +703,30 @@ async function probeRemotePublicHosts(reason = 'refresh') {
 
     for (const h of hosts) {
       let pubIp = String(h.publicHost || '').trim();
-      // If we don't know this paired peer's public IP yet, query its /serverinfo using a background lease
-      // (never preempts an active stream or interactive handshake!).
-      if (!pubIp && h.paired && identity && !isPlayerActive() && !networkRouter.hasActiveLease()) {
+      let probeOk = false;
+
+      if (pubIp && publicWan.isPublicIpv4(pubIp)) {
+        const res = await publicWan.probeTcpPort(pubIp, h.port || 47989, 800);
+        probeOk = res.reachable;
+        const prev = publicWanProbes.get(h.id);
+        const next = { address: pubIp, reachable: res.reachable, rttMs: res.rttMs, checkedAt: Date.now() };
+        publicWanProbes.set(h.id, next);
+        if (!prev || prev.reachable !== next.reachable || prev.address !== next.address) {
+          changed = true;
+          logDesktop(`[wan] probe ${h.name} (${pubIp}:${h.port || 47989}) reachable=${next.reachable} rtt=${next.rttMs}ms`);
+        }
+      }
+
+      // If we don't know this paired peer's public IP yet, or its cached public IP became unreachable,
+      // query its /serverinfo via a background lease (never preempts an active stream/interactive handshake!).
+      if ((!pubIp || !probeOk) && h.paired && identity && !isPlayerActive() && !networkRouter.hasActiveLease()) {
         try {
           const info = await withRemoteFileEndpoint(
             h.id,
             (ep, id) => gamestream.fetchServerInfo(ep, id, { timeoutMs: 3500 }),
             { owner: 'wan-probe', priority: 'background' }
           );
-          if (info?.externalIp && publicWan.isPublicIpv4(info.externalIp)) {
+          if (info?.externalIp && publicWan.isPublicIpv4(info.externalIp) && info.externalIp !== pubIp) {
             pubIp = info.externalIp;
             await clientStore.upsertHost({
               id: h.id,
@@ -726,20 +744,33 @@ async function probeRemotePublicHosts(reason = 'refresh') {
               manual: h.manual
             });
             logDesktop(`[wan] discovered peer ${h.name} public IPv4=${pubIp} (${reason})`);
+            const res = await publicWan.probeTcpPort(pubIp, h.port || 47989, 800);
+            const next = { address: pubIp, reachable: res.reachable, rttMs: res.rttMs, checkedAt: Date.now() };
+            publicWanProbes.set(h.id, next);
+            changed = true;
+            logDesktop(`[wan] probe ${h.name} (${pubIp}:${h.port || 47989}) reachable=${next.reachable} rtt=${next.rttMs}ms`);
+          } else if (info && typeof info.uniqueId === 'string' && !info.externalIp && pubIp) {
+            await clientStore.upsertHost({
+              id: h.id,
+              name: h.name,
+              address: h.address,
+              port: h.port,
+              httpsPort: h.httpsPort,
+              route: h.route,
+              providerId: h.providerId,
+              clearPublicHost: true,
+              uniqueId: info.uniqueId || h.uniqueId,
+              platform: info.hostPlatform || h.platform,
+              paired: true,
+              serverCertPem: h.serverCertPem,
+              manual: h.manual
+            });
+            publicWanProbes.delete(h.id);
+            changed = true;
+            logDesktop(`[wan] cleared stale public IPv4=${pubIp} for ${h.name} (${reason})`);
           }
         } catch {
           // Best-effort discovery
-        }
-      }
-
-      if (pubIp && publicWan.isPublicIpv4(pubIp)) {
-        const res = await publicWan.probeTcpPort(pubIp, h.port || 47989, 800);
-        const prev = publicWanProbes.get(h.id);
-        const next = { address: pubIp, reachable: res.reachable, rttMs: res.rttMs, checkedAt: Date.now() };
-        publicWanProbes.set(h.id, next);
-        if (!prev || prev.reachable !== next.reachable || prev.address !== next.address) {
-          changed = true;
-          logDesktop(`[wan] probe ${h.name} (${pubIp}:${h.port || 47989}) reachable=${next.reachable} rtt=${next.rttMs}ms`);
         }
       }
     }
@@ -1714,8 +1745,12 @@ function registerIpc() {
                 uniqueId: verifiedInfo.uniqueId,
                 hostname: verifiedInfo.hostname || '',
                 platform: verifiedInfo.hostPlatform || '',
-                httpsPort: verifiedInfo.httpsPort || saved.httpsPort
+                httpsPort: verifiedInfo.httpsPort || saved.httpsPort,
+                publicHost: publicWan.isPublicIpv4(verifiedInfo.externalIp) ? verifiedInfo.externalIp : ''
               });
+              if (publicWan.isPublicIpv4(verifiedInfo.externalIp)) {
+                void probeRemotePublicHosts('paired');
+              }
               logDesktop(`reused existing verified pairing for remote host name=${device.name} address=${device.address} uniqueId=${verifiedInfo.uniqueId}`);
               return state();
             }
@@ -1749,13 +1784,18 @@ function registerIpc() {
           deviceName: localDeviceName,
           signal: controller.signal
         });
+        const discoveredPublicIp = publicWan.isPublicIpv4(info?.externalIp) ? info.externalIp : '';
         await clientStore.markHostPaired(saved.id, {
           serverCertPem: result.serverCertPem,
           uniqueId: info?.uniqueId || device.uniqueId || '',
           hostname: info?.hostname || '',
           platform: info?.hostPlatform || '',
-          httpsPort: info?.httpsPort || saved.httpsPort
+          httpsPort: info?.httpsPort || saved.httpsPort,
+          publicHost: discoveredPublicIp
         });
+        if (discoveredPublicIp) {
+          void probeRemotePublicHosts('paired');
+        }
         logDesktop(`paired remote host name=${device.name} address=${device.address}`);
         return state();
       } catch (error) {
@@ -1806,6 +1846,24 @@ function registerIpc() {
           gamestream.fetchAppList(activeEndpoint, identity, {timeoutMs: 8000}),
           gamestream.fetchStreamModes(activeEndpoint, identity, {timeoutMs: 5000})
         ]);
+        if (device.paired && publicWan.isPublicIpv4(serverInfo.externalIp) && serverInfo.externalIp !== device.publicHost) {
+          await clientStore.upsertHost({
+            id: device.id,
+            name: device.name,
+            address: device.address,
+            port: device.port,
+            httpsPort: serverInfo.httpsPort || device.httpsPort,
+            route: device.route,
+            providerId: endpoint.providerId || device.providerId || '',
+            publicHost: serverInfo.externalIp,
+            uniqueId: serverInfo.uniqueId || device.uniqueId,
+            platform: serverInfo.hostPlatform || device.platform,
+            paired: true,
+            serverCertPem: device.serverCertPem,
+            manual: device.manual
+          }).catch(() => {});
+          void probeRemotePublicHosts('host-details');
+        }
         return {device, serverInfo, apps, streamModes};
       } catch (error) {
         throw formatRemoteActionError(error, {device, endpoint});
@@ -1855,7 +1913,7 @@ function registerIpc() {
         logDesktop(
           `starting remote stream host=${device.name} (${device.address}:${device.port}) route=${device.route}${endpoint.providerId ? ` provider=${endpoint.providerId}` : ''} ` +
           `${width}x${height}@${clientSettings.fps}fps bitrate=${effectiveBitrateKbps}kbps packetSize=${launchPlan.packetSize} ` +
-          `(${launchPlan.packetSize <= 1024 ? 'remote' : 'lan'}) codec=${clientSettings.codec} hdr=${Boolean(clientSettings.hdr)}`
+          `(${device.route === 'lan' ? 'lan' : (device.route === 'wan' ? 'wan-direct' : 'overlay')}) codec=${clientSettings.codec} hdr=${Boolean(clientSettings.hdr)}`
         );
 
         const serverInfo = await gamestream.fetchServerInfo(endpoint, identity, {timeoutMs: 6000});
@@ -2694,6 +2752,7 @@ async function boot() {
   if (clientState.allowRemoteControl) {
     void host.start().then(async () => {
       await syncRemoteAccessToEngine();
+      void syncLocalPublicWan('host-started');
       await refreshDisplay(true);
     }).catch(error => {
       console.error(error.message);

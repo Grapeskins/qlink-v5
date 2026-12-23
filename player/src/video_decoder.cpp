@@ -19,6 +19,17 @@ extern "C" {
 #if defined(__APPLE__)
   #include <CoreMedia/CMFormatDescription.h>
   #include <VideoToolbox/VideoToolbox.h>
+#elif defined(_WIN32)
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <d3d11.h>
+  extern "C" {
+  #include <libavutil/hwcontext_d3d11va.h>
+  }
 #endif
 
 namespace sidelantern::player {
@@ -206,11 +217,36 @@ namespace sidelantern::player {
 
   VideoDecoder::~VideoDecoder() {
     cleanup();
+#ifdef _WIN32
+    set_d3d11_device(nullptr);
+#endif
   }
 
   void VideoDecoder::set_frame_ready_callback(std::function<void()> callback) {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     on_frame_ready_ = std::move(callback);
+  }
+
+#ifdef _WIN32
+  void VideoDecoder::set_d3d11_device(ID3D11Device *device) {
+    std::lock_guard<std::mutex> lock(decode_mutex_);
+    if (shared_d3d11_device_ == device) {
+      return;
+    }
+    if (shared_d3d11_device_ != nullptr) {
+      shared_d3d11_device_->Release();
+      shared_d3d11_device_ = nullptr;
+    }
+    if (device != nullptr) {
+      device->AddRef();
+      shared_d3d11_device_ = device;
+    }
+  }
+#endif
+
+  void VideoDecoder::disable_zero_copy_fallback() {
+    zero_copy_disabled_.store(true, std::memory_order_release);
+    zero_copy_active_.store(false, std::memory_order_release);
   }
 
   AVPixelFormat VideoDecoder::select_hw_pixel_format(AVCodecContext *ctx, const AVPixelFormat *pix_fmts) {
@@ -255,12 +291,50 @@ namespace sidelantern::player {
     codec_ctx_->opaque = this;
 
     hw_active_.store(false, std::memory_order_release);
+    zero_copy_active_.store(false, std::memory_order_release);
     hw_pix_fmt_ = AV_PIX_FMT_NONE;
     has_decoded_hw_frame_ = false;
 
     if (hw_type != AV_HWDEVICE_TYPE_NONE && hw_config != nullptr) {
-      const int hw_err = av_hwdevice_ctx_create(&hw_device_ctx_, hw_type, nullptr, nullptr, 0);
-      if (hw_err == 0) {
+      bool hw_ctx_ok = false;
+      int hw_err = 0;
+#ifdef _WIN32
+      if (hw_type == AV_HWDEVICE_TYPE_D3D11VA && shared_d3d11_device_ != nullptr && !zero_copy_disabled_.load(std::memory_order_acquire)) {
+        ID3D10Multithread *mt = nullptr;
+        if (SUCCEEDED(shared_d3d11_device_->QueryInterface(IID_PPV_ARGS(&mt))) && mt != nullptr) {
+          mt->SetMultithreadProtected(TRUE);
+          mt->Release();
+        }
+        AVBufferRef *shared_hw_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+        if (shared_hw_ctx != nullptr) {
+          auto *device_ctx = reinterpret_cast<AVHWDeviceContext *>(shared_hw_ctx->data);
+          auto *d3d11_ctx = static_cast<AVD3D11VADeviceContext *>(device_ctx->hwctx);
+          d3d11_ctx->device = shared_d3d11_device_;
+          shared_d3d11_device_->AddRef();
+          const int init_err = av_hwdevice_ctx_init(shared_hw_ctx);
+          if (init_err == 0) {
+            hw_device_ctx_ = shared_hw_ctx;
+            hw_ctx_ok = true;
+            zero_copy_active_.store(true, std::memory_order_release);
+            codec_ctx_->extra_hw_frames = 4;
+          } else {
+            const std::string err_str = ffmpeg_error_string(init_err);
+            std::fprintf(
+              stderr,
+              "[decoder] shared D3D11VA hwdevice init failed (%s); falling back to standalone D3D11VA copy\n",
+              err_str.c_str()
+            );
+            std::fflush(stderr);
+            av_buffer_unref(&shared_hw_ctx);
+          }
+        }
+      }
+#endif
+      if (!hw_ctx_ok) {
+        hw_err = av_hwdevice_ctx_create(&hw_device_ctx_, hw_type, nullptr, nullptr, 0);
+        hw_ctx_ok = (hw_err == 0);
+      }
+      if (hw_ctx_ok) {
         hw_pix_fmt_ = hw_config->pix_fmt;
         codec_ctx_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
         codec_ctx_->get_format = &VideoDecoder::select_hw_pixel_format;
@@ -352,6 +426,7 @@ namespace sidelantern::player {
     recovery_.reset();
     last_recovery_log_time_ = {};
     suppressed_recovery_logs_ = 0;
+    zero_copy_disabled_.store(false, std::memory_order_release);
     is_10bit_.store(negotiated_10bit, std::memory_order_release);
 
     if (!open_decoder(codec_id, true)) {
@@ -369,20 +444,69 @@ namespace sidelantern::player {
     }
 
     const bool hw = hw_active_.load(std::memory_order_acquire);
+    const bool zc = zero_copy_active_.load(std::memory_order_acquire);
     const char *impl_name = (codec_ctx_ != nullptr && codec_ctx_->codec != nullptr && codec_ctx_->codec->name != nullptr) ? codec_ctx_->codec->name : avcodec_get_name(codec_id);
     std::fprintf(
       stderr,
-      "[decoder] setup ok codec=%s decoder=%s %dx%d@%dfps bitdepth=%d mode=%s\n",
+      "[decoder] setup ok codec=%s decoder=%s %dx%d@%dfps bitdepth=%d mode=%s%s\n",
       avcodec_get_name(codec_id),
       impl_name,
       width,
       height,
       fps,
       negotiated_10bit ? 10 : 8,
-      hw ? hw_device_type_name(preferred_hw_device_type()) : "sw"
+      hw ? hw_device_type_name(preferred_hw_device_type()) : "sw",
+      (hw && zc) ? "+zero-copy" : ""
     );
     std::fflush(stderr);
     return 0;
+  }
+
+  bool VideoDecoder::publish_d3d11_frame(const AVFrame *src_frame) {
+    if (src_frame == nullptr || src_frame->width <= 0 || src_frame->height <= 0 || src_frame->data[0] == nullptr) {
+      return false;
+    }
+
+    bool frame_is_10bit = is_10bit_.load(std::memory_order_acquire);
+    if (src_frame->hw_frames_ctx != nullptr && src_frame->hw_frames_ctx->data != nullptr) {
+      const auto *hw_frames = reinterpret_cast<const AVHWFramesContext *>(src_frame->hw_frames_ctx->data);
+      frame_is_10bit = (hw_frames->sw_format == AV_PIX_FMT_P010LE);
+    }
+
+    std::function<void()> callback;
+    {
+      std::lock_guard<std::mutex> lock(frame_mutex_);
+      if (!latest_frame_.hw_frame) {
+        latest_frame_.hw_frame.reset(av_frame_alloc());
+      } else {
+        av_frame_unref(latest_frame_.hw_frame.get());
+      }
+      if (!latest_frame_.hw_frame || av_frame_ref(latest_frame_.hw_frame.get(), src_frame) < 0) {
+        latest_frame_.hw_frame.reset();
+        return false;
+      }
+
+      latest_frame_.format = FramePixelFormat::D3D11;
+      latest_frame_.width = src_frame->width;
+      latest_frame_.height = src_frame->height;
+      latest_frame_.y_pitch = 0;
+      latest_frame_.uv_pitch = 0;
+      latest_frame_.y_plane.clear();
+      latest_frame_.u_or_uv_plane.clear();
+      latest_frame_.v_plane.clear();
+      latest_frame_.is_10bit = frame_is_10bit;
+      latest_frame_.frame_index = next_frame_index_++;
+      has_new_frame_ = true;
+      callback = on_frame_ready_;
+    }
+
+    is_10bit_.store(frame_is_10bit, std::memory_order_release);
+    active_width_.store(src_frame->width);
+    active_height_.store(src_frame->height);
+    if (callback) {
+      callback();
+    }
+    return true;
   }
 
   bool VideoDecoder::publish_software_frame(const AVFrame *src_frame) {
@@ -441,6 +565,7 @@ namespace sidelantern::player {
     std::function<void()> callback;
     {
       std::lock_guard<std::mutex> lock(frame_mutex_);
+      latest_frame_.hw_frame.reset();
       latest_frame_.width = width;
       latest_frame_.height = height;
 
@@ -470,6 +595,7 @@ namespace sidelantern::player {
         copy_plane_packed(ready->data[2], ready->linesize[2], chroma_width, chroma_height, latest_frame_.v_plane);
       }
 
+      latest_frame_.is_10bit = frame_is_10bit;
       latest_frame_.frame_index = next_frame_index_++;
       has_new_frame_ = true;
       callback = on_frame_ready_;
@@ -681,34 +807,44 @@ namespace sidelantern::player {
         return DR_NEED_IDR;
       }
 
+      bool published_frame = false;
       const AVFrame *software_frame = frame_;
       if (hw_active_.load(std::memory_order_acquire) && frame_->format == hw_pix_fmt_) {
-        av_frame_unref(sw_frame_);
-        AVPixelFormat preferred_sw_fmt = AV_PIX_FMT_NONE;
-        if (frame_->hw_frames_ctx != nullptr && frame_->hw_frames_ctx->data != nullptr) {
-          const auto *hw_frames = reinterpret_cast<const AVHWFramesContext *>(frame_->hw_frames_ctx->data);
-          if (hw_frames->sw_format == AV_PIX_FMT_P010LE || hw_frames->sw_format == AV_PIX_FMT_NV12) {
-            preferred_sw_fmt = hw_frames->sw_format;
+        if (zero_copy_active_.load(std::memory_order_acquire) && frame_->format == AV_PIX_FMT_D3D11 && publish_d3d11_frame(frame_)) {
+          has_decoded_hw_frame_ = true;
+          published_frame = true;
+        } else {
+          if (zero_copy_active_.load(std::memory_order_acquire)) {
+            disable_zero_copy_fallback();
           }
-        }
-        sw_frame_->format = preferred_sw_fmt;
-        int transfer_err = av_hwframe_transfer_data(sw_frame_, frame_, 0);
-        if (transfer_err < 0 && preferred_sw_fmt != AV_PIX_FMT_NONE) {
           av_frame_unref(sw_frame_);
-          sw_frame_->format = AV_PIX_FMT_NONE;
-          transfer_err = av_hwframe_transfer_data(sw_frame_, frame_, 0);
+          AVPixelFormat preferred_sw_fmt = AV_PIX_FMT_NONE;
+          if (frame_->hw_frames_ctx != nullptr && frame_->hw_frames_ctx->data != nullptr) {
+            const auto *hw_frames = reinterpret_cast<const AVHWFramesContext *>(frame_->hw_frames_ctx->data);
+            if (hw_frames->sw_format == AV_PIX_FMT_P010LE || hw_frames->sw_format == AV_PIX_FMT_NV12) {
+              preferred_sw_fmt = hw_frames->sw_format;
+            }
+          }
+          sw_frame_->format = preferred_sw_fmt;
+          int transfer_err = av_hwframe_transfer_data(sw_frame_, frame_, 0);
+          if (transfer_err < 0 && preferred_sw_fmt != AV_PIX_FMT_NONE) {
+            av_frame_unref(sw_frame_);
+            sw_frame_->format = AV_PIX_FMT_NONE;
+            transfer_err = av_hwframe_transfer_data(sw_frame_, frame_, 0);
+          }
+          if (transfer_err < 0) {
+            const auto action = recovery_.on_decode_error(
+              hw_active_.load(std::memory_order_acquire),
+              has_decoded_hw_frame_,
+              is_idr
+            );
+            execute_recovery_action(action, "av_hwframe_transfer_data", transfer_err);
+            return DR_NEED_IDR;
+          }
+          has_decoded_hw_frame_ = true;
+          software_frame = sw_frame_;
+          published_frame = publish_software_frame(software_frame);
         }
-        if (transfer_err < 0) {
-          const auto action = recovery_.on_decode_error(
-            hw_active_.load(std::memory_order_acquire),
-            has_decoded_hw_frame_,
-            is_idr
-          );
-          execute_recovery_action(action, "av_hwframe_transfer_data", transfer_err);
-          return DR_NEED_IDR;
-        }
-        has_decoded_hw_frame_ = true;
-        software_frame = sw_frame_;
       } else if (hw_active_.load(std::memory_order_acquire) && !has_decoded_hw_frame_) {
         // FFmpeg negotiated a software pixel format instead of the hardware surface; reopen
         // cleanly in multi-threaded software mode instead of staying pinned to 1 thread.
@@ -717,9 +853,11 @@ namespace sidelantern::player {
         open_decoder(codec_id_, false);
         recovery_.on_sw_fallback();
         return DR_NEED_IDR;
+      } else {
+        published_frame = publish_software_frame(software_frame);
       }
 
-      if (publish_software_frame(software_frame)) {
+      if (published_frame) {
         published_any = true;
         recovery_.on_frame_published();
         const auto now = std::chrono::steady_clock::now();
@@ -774,12 +912,18 @@ namespace sidelantern::player {
       av_buffer_unref(&hw_device_ctx_);
     }
     hw_active_.store(false, std::memory_order_release);
+    zero_copy_active_.store(false, std::memory_order_release);
     hw_pix_fmt_ = AV_PIX_FMT_NONE;
     has_decoded_hw_frame_ = false;
   }
 
   void VideoDecoder::cleanup() {
     std::lock_guard<std::mutex> lock(decode_mutex_);
+    {
+      std::lock_guard<std::mutex> frame_lock(frame_mutex_);
+      has_new_frame_ = false;
+      latest_frame_ = DecodedFrame {};
+    }
     release_ffmpeg();
     is_10bit_.store(false, std::memory_order_release);
     {
@@ -793,11 +937,6 @@ namespace sidelantern::player {
     suppressed_recovery_logs_ = 0;
     packet_buffer_.clear();
     packet_buffer_.shrink_to_fit();
-    {
-      std::lock_guard<std::mutex> frame_lock(frame_mutex_);
-      has_new_frame_ = false;
-      latest_frame_ = DecodedFrame {};
-    }
   }
 
   bool VideoDecoder::consume_latest_frame(DecodedFrame &out) {
@@ -871,6 +1010,10 @@ namespace sidelantern::player {
 
   bool VideoDecoder::using_hardware() const {
     return hw_active_.load(std::memory_order_acquire);
+  }
+
+  bool VideoDecoder::using_zero_copy() const {
+    return zero_copy_active_.load(std::memory_order_acquire);
   }
 
   bool VideoDecoder::is_10bit() const {

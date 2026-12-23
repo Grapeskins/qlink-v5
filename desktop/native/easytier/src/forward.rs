@@ -10,7 +10,7 @@ use easytier_core::gateway::{DataPlaneErrorKind, DataPlaneTcpListener, DataPlane
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -21,6 +21,8 @@ use crate::rtsp::{copy_with_rtsp_rewrite_or_encrypted, parse_rtsp_key_hex};
 use crate::udp_buf::tune_local_udp_socket;
 
 const UDP_BUFFER_SIZE: usize = 65536;
+const UDP_SEND_QUEUE_CAPACITY: usize = 512;
+const UDP_DP_SEND_TIMEOUT: Duration = Duration::from_millis(50);
 const DEFAULT_UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const TCP_LOCAL_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const DATA_PLANE_BIND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -484,8 +486,15 @@ async fn run_inbound_tcp_listener(
     while conns.join_next().await.is_some() {}
 }
 
+fn enqueue_udp_drop_on_full<T>(tx: &mpsc::Sender<T>, item: T) -> bool {
+    match tx.try_send(item) {
+        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 struct InboundUdpSession {
-    local_sock: Arc<UdpSocket>,
+    local_tx: mpsc::Sender<Vec<u8>>,
     last_active_ms: AtomicU64,
     cancel: CancellationToken,
 }
@@ -500,10 +509,36 @@ async fn run_inbound_udp_forwarder(
     let epoch = Instant::now();
     let sessions: Arc<Mutex<HashMap<SocketAddr, Arc<InboundUdpSession>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    // Serialize outbound send_to calls on the shared smoltcp DataPlaneUdpSocket because
-    // tokio_smoltcp::UdpSocket only retains a single send waker per socket.
-    let dp_send_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
     let mut session_tasks = JoinSet::new();
+
+    // Decouple DataPlaneUdpSocket send_to into a dedicated bounded-channel writer task so
+    // smoltcp send backpressure never stalls local_sock.recv or dp_sock.recv_from, while also
+    // preserving tokio_smoltcp::UdpSocket's single-send-waker invariant without a shared mutex.
+    let (dp_send_tx, mut dp_send_rx) =
+        mpsc::channel::<(Vec<u8>, SocketAddr)>(UDP_SEND_QUEUE_CAPACITY);
+    let dp_writer_sock = dp_sock.clone();
+    let dp_writer_cancel = cancel.child_token();
+    let _dp_writer_guard = dp_writer_cancel.clone().drop_guard();
+    let dp_writer_handle = tokio::spawn(async move {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = dp_writer_cancel.cancelled() => break,
+                res = dp_send_rx.recv() => res,
+            };
+            let Some((pkt, remote_addr)) = item else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                _ = dp_writer_cancel.cancelled() => break,
+                _ = tokio::time::timeout(
+                    UDP_DP_SEND_TIMEOUT,
+                    dp_writer_sock.send_to(&pkt, remote_addr),
+                ) => {}
+            }
+        }
+    });
 
     // Reaper task
     let reaper_sessions = sessions.clone();
@@ -568,16 +603,34 @@ async fn run_inbound_udp_forwarder(
                 }
                 let local_sock = Arc::new(local_sock);
                 let sess_cancel = cancel.child_token();
+                let (local_tx, mut local_rx) = mpsc::channel::<Vec<u8>>(UDP_SEND_QUEUE_CAPACITY);
                 let sess = Arc::new(InboundUdpSession {
-                    local_sock: local_sock.clone(),
+                    local_tx,
                     last_active_ms: AtomicU64::new(now_ms),
                     cancel: sess_cancel.clone(),
                 });
                 guard.insert(remote_addr, sess.clone());
 
                 while session_tasks.try_join_next().is_some() {}
-                let reply_dp = dp_sock.clone();
-                let reply_send_lock = dp_send_lock.clone();
+                let local_writer_sock = local_sock.clone();
+                let local_writer_cancel = sess_cancel.clone();
+                session_tasks.spawn(async move {
+                    loop {
+                        let pkt = tokio::select! {
+                            biased;
+                            _ = local_writer_cancel.cancelled() => break,
+                            res = local_rx.recv() => res,
+                        };
+                        let Some(pkt) = pkt else {
+                            break;
+                        };
+                        if local_writer_sock.send(&pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+
+                let reply_dp_tx = dp_send_tx.clone();
                 let reply_sessions = sessions.clone();
                 let reply_sess = sess.clone();
                 session_tasks.spawn(async move {
@@ -595,18 +648,10 @@ async fn run_inbound_udp_forwarder(
                             reply_sess
                                 .last_active_ms
                                 .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                            let send_guard = tokio::select! {
-                                biased;
-                                _ = sess_cancel.cancelled() => break,
-                                g = reply_send_lock.lock() => g,
-                            };
-                            let send_res = tokio::select! {
-                                biased;
-                                _ = sess_cancel.cancelled() => break,
-                                res = reply_dp.send_to(&rbuf[..rn], remote_addr) => res,
-                            };
-                            drop(send_guard);
-                            if send_res.is_err() {
+                            if !enqueue_udp_drop_on_full(
+                                &reply_dp_tx,
+                                (rbuf[..rn].to_vec(), remote_addr),
+                            ) {
                                 break;
                             }
                         }
@@ -622,11 +667,21 @@ async fn run_inbound_udp_forwarder(
             }
         };
         sess.last_active_ms.store(now_ms, Ordering::Relaxed);
-        let _ = sess.local_sock.send(&buf[..n]).await;
+        if !enqueue_udp_drop_on_full(&sess.local_tx, buf[..n].to_vec()) {
+            sess.cancel.cancel();
+            let mut g = sessions.lock().await;
+            if let Some(cur) = g.get(&remote_addr)
+                && Arc::ptr_eq(cur, &sess)
+            {
+                g.remove(&remote_addr);
+            }
+        }
     }
 
     alive.store(false, Ordering::Release);
     cancel.cancel();
+    drop(dp_send_tx);
+    let _ = dp_writer_handle.await;
     let _ = reaper_handle.await;
     while session_tasks.join_next().await.is_some() {}
 }
@@ -1010,7 +1065,7 @@ async fn run_outbound_tcp_forwarder(
 }
 
 struct OutboundUdpSession {
-    dp_sock: Arc<DataPlaneUdpSocket>,
+    dp_send_tx: mpsc::Sender<Vec<u8>>,
     last_active_ms: AtomicU64,
     cancel: CancellationToken,
 }
@@ -1027,6 +1082,27 @@ async fn run_outbound_udp_forwarder(
     let sessions: Arc<Mutex<HashMap<SocketAddr, Arc<OutboundUdpSession>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let mut session_tasks = JoinSet::new();
+
+    // Decouple local_sock.send_to into a dedicated bounded-channel writer task so local UDP
+    // backpressure never stalls dp_sock.recv_from.
+    let (local_send_tx, mut local_send_rx) =
+        mpsc::channel::<(Vec<u8>, SocketAddr)>(UDP_SEND_QUEUE_CAPACITY);
+    let local_writer_sock = local_sock.clone();
+    let local_writer_cancel = cancel.child_token();
+    let _local_writer_guard = local_writer_cancel.clone().drop_guard();
+    let local_writer_handle = tokio::spawn(async move {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = local_writer_cancel.cancelled() => break,
+                res = local_send_rx.recv() => res,
+            };
+            let Some((pkt, client_addr)) = item else {
+                break;
+            };
+            let _ = local_writer_sock.send_to(&pkt, client_addr).await;
+        }
+    });
 
     let reaper_sessions = sessions.clone();
     let reaper_cancel = cancel.child_token();
@@ -1097,15 +1173,44 @@ async fn run_outbound_udp_forwarder(
                     race.clone()
                 } else {
                     let sess_cancel = cancel.child_token();
+                    let (dp_send_tx, mut dp_send_rx) =
+                        mpsc::channel::<Vec<u8>>(UDP_SEND_QUEUE_CAPACITY);
                     let sess = Arc::new(OutboundUdpSession {
-                        dp_sock: dp_sock.clone(),
+                        dp_send_tx,
                         last_active_ms: AtomicU64::new(now_ms),
                         cancel: sess_cancel.clone(),
                     });
                     guard.insert(client_addr, sess.clone());
 
                     while session_tasks.try_join_next().is_some() {}
-                    let reply_local = local_sock.clone();
+                    let dp_writer_sock = dp_sock.clone();
+                    let dp_writer_cancel = sess_cancel.clone();
+                    session_tasks.spawn(async move {
+                        loop {
+                            let pkt = tokio::select! {
+                                biased;
+                                _ = dp_writer_cancel.cancelled() => break,
+                                res = dp_send_rx.recv() => res,
+                            };
+                            let Some(pkt) = pkt else {
+                                break;
+                            };
+                            tokio::select! {
+                                biased;
+                                _ = dp_writer_cancel.cancelled() => break,
+                                res = tokio::time::timeout(
+                                    UDP_DP_SEND_TIMEOUT,
+                                    dp_writer_sock.send_to(&pkt, target_addr),
+                                ) => {
+                                    if let Ok(Err(_)) = res {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                    let reply_local_tx = local_send_tx.clone();
                     let reply_sessions = sessions.clone();
                     let reply_sess = sess.clone();
                     session_tasks.spawn(async move {
@@ -1123,7 +1228,12 @@ async fn run_outbound_udp_forwarder(
                                 reply_sess
                                     .last_active_ms
                                     .store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-                                let _ = reply_local.send_to(&rbuf[..rn], client_addr).await;
+                                if !enqueue_udp_drop_on_full(
+                                    &reply_local_tx,
+                                    (rbuf[..rn].to_vec(), client_addr),
+                                ) {
+                                    break;
+                                }
                             }
                         }
                         let mut g = reply_sessions.lock().await;
@@ -1138,18 +1248,21 @@ async fn run_outbound_udp_forwarder(
             }
         };
         sess.last_active_ms.store(now_ms, Ordering::Relaxed);
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break,
-            _ = tokio::time::timeout(
-                Duration::from_millis(50),
-                sess.dp_sock.send_to(&buf[..n], target_addr),
-            ) => {}
+        if !enqueue_udp_drop_on_full(&sess.dp_send_tx, buf[..n].to_vec()) {
+            sess.cancel.cancel();
+            let mut g = sessions.lock().await;
+            if let Some(cur) = g.get(&client_addr)
+                && Arc::ptr_eq(cur, &sess)
+            {
+                g.remove(&client_addr);
+            }
         }
     }
 
     alive.store(false, Ordering::Release);
     cancel.cancel();
+    drop(local_send_tx);
+    let _ = local_writer_handle.await;
     let _ = reaper_handle.await;
     while session_tasks.join_next().await.is_some() {}
 }
@@ -1494,5 +1607,22 @@ mod tests {
             .expect("waiter task should succeed");
         assert_eq!(waiter_res, Some("RECOVERED-AFTER-CANCEL".to_string()));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn enqueue_udp_drop_on_full_never_blocks_recv_and_reports_closed() {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(2);
+        assert!(enqueue_udp_drop_on_full(&tx, vec![1]));
+        assert!(enqueue_udp_drop_on_full(&tx, vec![2]));
+        // Full queue drops new item immediately without blocking, keeping receiver alive
+        assert!(enqueue_udp_drop_on_full(&tx, vec![3]));
+
+        assert_eq!(rx.recv().await, Some(vec![1]));
+        assert_eq!(rx.recv().await, Some(vec![2]));
+        assert!(enqueue_udp_drop_on_full(&tx, vec![4]));
+        assert_eq!(rx.recv().await, Some(vec![4]));
+
+        drop(rx);
+        assert!(!enqueue_udp_drop_on_full(&tx, vec![5]));
     }
 }

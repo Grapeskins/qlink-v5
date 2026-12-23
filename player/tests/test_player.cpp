@@ -225,6 +225,16 @@ namespace {
     CHECK(!parse_ipc_command(bad_hdr, cmd, code, msg));
     CHECK(code == "INVALID_START_PARAMS");
 
+    std::string wan_start =
+      R"({"type":"start","hostAddress":"101.67.158.80","rtspSessionUrl":"rtsp://101.67.158.80:48010","riKeyHex":"00112233445566778899AABBCCDDEEFF","route":"wan"})";
+    CHECK(parse_ipc_command(wan_start, cmd, code, msg));
+    CHECK(cmd.start.route == "wan");
+
+    std::string mesh_start =
+      R"({"type":"start","hostAddress":"127.0.0.1","rtspSessionUrl":"rtsp://127.0.0.1:50003","riKeyHex":"00112233445566778899AABBCCDDEEFF","route":"mesh:easytier"})";
+    CHECK(parse_ipc_command(mesh_start, cmd, code, msg));
+    CHECK(cmd.start.route == "mesh:easytier");
+
     std::string bad_route =
       R"({"type":"start","hostAddress":"127.0.0.1","rtspSessionUrl":"rtsp://127.0.0.1:48010","riKeyHex":"00112233445566778899AABBCCDDEEFF","route":"bluetooth"})";
     CHECK(!parse_ipc_command(bad_route, cmd, code, msg));
@@ -256,6 +266,7 @@ namespace {
     stats.host_latency_ms = 3.66;
     stats.decode_latency_ms = 1.44;
     stats.render_latency_ms = 0.52;
+    stats.zero_copy = true;
     auto stats_json = nlohmann::json::parse(serialize_stats_event(stats));
     CHECK(stats_json["type"] == "stats");
     CHECK(stats_json["fps"] == 59.9);
@@ -271,6 +282,7 @@ namespace {
     CHECK(stats_json["hostLatencyMs"] == 3.7);
     CHECK(stats_json["decodeLatencyMs"] == 1.4);
     CHECK(stats_json["renderLatencyMs"] == 0.5);
+    CHECK(stats_json["zeroCopy"] == true);
     CHECK(stats_json["width"] == 1920);
     CHECK(stats_json["height"] == 1080);
 
@@ -421,16 +433,25 @@ namespace {
     CHECK(ts_ula_sc.streamingRemotely == STREAM_CFG_REMOTE);
     CHECK(ts_ula_sc.packetSize == kRemotePacketSize);
 
-    // Public WAN address resolves to STREAM_CFG_REMOTE + 1024B
+    // Public WAN address resolves to STREAM_CFG_REMOTE + 1360B (kWanPacketSize)
     StartCommand wan_cmd;
     wan_cmd.host_address = "203.0.113.10";
     wan_cmd.route = "manual";
     STREAM_CONFIGURATION wan_sc {};
     populate_stream_configuration(wan_cmd, wan_sc);
     CHECK(wan_sc.streamingRemotely == STREAM_CFG_REMOTE);
-    CHECK(wan_sc.packetSize == kRemotePacketSize);
+    CHECK(wan_sc.packetSize == kWanPacketSize);
 
-    // Generic overlay / mesh:* routes also resolve to STREAM_CFG_REMOTE + 1024B
+    StartCommand explicit_wan_cmd;
+    explicit_wan_cmd.host_address = "101.67.158.80";
+    explicit_wan_cmd.route = "wan";
+    STREAM_CONFIGURATION explicit_wan_sc {};
+    populate_stream_configuration(explicit_wan_cmd, explicit_wan_sc);
+    CHECK(is_remote_stream_route(explicit_wan_cmd));
+    CHECK(explicit_wan_sc.streamingRemotely == STREAM_CFG_REMOTE);
+    CHECK(explicit_wan_sc.packetSize == kWanPacketSize);
+
+    // EasyTier / overlay / mesh:* routes resolve to STREAM_CFG_REMOTE + 1200B (kOverlayPacketSize)
     StartCommand overlay_cmd;
     overlay_cmd.host_address = "10.126.126.1";
     overlay_cmd.route = "overlay";
@@ -439,7 +460,7 @@ namespace {
     populate_stream_configuration(overlay_cmd, overlay_sc);
     CHECK(is_remote_stream_route(overlay_cmd));
     CHECK(overlay_sc.streamingRemotely == STREAM_CFG_REMOTE);
-    CHECK(overlay_sc.packetSize == kRemotePacketSize);
+    CHECK(overlay_sc.packetSize == kOverlayPacketSize);
 
     StartCommand mesh_cmd;
     mesh_cmd.host_address = "10.126.126.2";
@@ -448,7 +469,16 @@ namespace {
     populate_stream_configuration(mesh_cmd, mesh_sc);
     CHECK(is_remote_stream_route(mesh_cmd));
     CHECK(mesh_sc.streamingRemotely == STREAM_CFG_REMOTE);
-    CHECK(mesh_sc.packetSize == kRemotePacketSize);
+    CHECK(mesh_sc.packetSize == kOverlayPacketSize);
+
+    StartCommand easytier_auto_cmd;
+    easytier_auto_cmd.host_address = "10.126.126.1";
+    easytier_auto_cmd.route = "auto";
+    STREAM_CONFIGURATION easytier_auto_sc {};
+    populate_stream_configuration(easytier_auto_cmd, easytier_auto_sc);
+    CHECK(is_remote_stream_route(easytier_auto_cmd));
+    CHECK(easytier_auto_sc.streamingRemotely == STREAM_CFG_REMOTE);
+    CHECK(easytier_auto_sc.packetSize == kOverlayPacketSize);
 
     // Direct LAN connection (explicit route or RFC1918 auto) keeps STREAM_CFG_LOCAL + 1392B packets
     StartCommand lan_cmd;
@@ -953,6 +983,10 @@ namespace {
     metrics.hdr_active = true;
     const auto lines_hdr = format_stats_overlay_lines(metrics);
     CHECK(lines_hdr[1] == "CODEC  HEVC 10B HDR (HW)  22.5 MBPS");
+
+    metrics.zero_copy = true;
+    const auto lines_zc = format_stats_overlay_lines(metrics);
+    CHECK(lines_zc[1] == "CODEC  HEVC 10B HDR (HW ZERO-COPY)  22.5 MBPS");
   }
 
   /**

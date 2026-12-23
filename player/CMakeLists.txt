@@ -228,6 +228,8 @@ elseif(WIN32)
         ws2_32
         winmm
         bcrypt
+        d3d11
+        dxgi
         mfplat
         ole32
         shell32

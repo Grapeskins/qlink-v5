@@ -346,7 +346,7 @@ namespace sidelantern::player {
     if (cmd.start.route.empty()) {
       cmd.start.route = "auto";
     }
-    if (cmd.start.route != "auto" && cmd.start.route != "lan" && cmd.start.route != "local" && cmd.start.route != "tailscale" && cmd.start.route != "remote" && cmd.start.route != "manual") {
+    if (cmd.start.route != "auto" && cmd.start.route != "lan" && cmd.start.route != "local" && cmd.start.route != "wan" && cmd.start.route != "tailscale" && cmd.start.route != "remote" && cmd.start.route != "overlay" && cmd.start.route != "manual" && cmd.start.route.rfind("mesh:", 0) != 0) {
       error_code = "INVALID_START_PARAMS";
       error_message = "Unsupported route: " + cmd.start.route;
       return false;
@@ -426,6 +426,7 @@ namespace sidelantern::player {
       {"pendingFrames", stats.pending_frames},
       {"decodeLatencyMs", round1(stats.decode_latency_ms)},
       {"renderLatencyMs", round1(stats.render_latency_ms)},
+      {"zeroCopy", stats.zero_copy},
       {"width", stats.width},
       {"height", stats.height},
     };

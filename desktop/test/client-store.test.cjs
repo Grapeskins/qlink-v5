@@ -7,6 +7,7 @@ const {
   applyRemoveHost,
   applyUpsertHost,
   createClientStore,
+  deduplicateHostsByUniqueId,
   DEFAULT_STREAM_SETTINGS,
   PRESET_RESOLUTIONS,
   parseAndValidateResolution,
@@ -541,4 +542,79 @@ test('validateStreamSettings handles micMode defaults, valid modes, and rejects 
   assert.equal(disabled.streamSettings.micMode, 'off');
 
   await assert.rejects(store.updateStreamSettings({ micMode: 'always_on' }), /无效的麦克风模式/);
+});
+
+test('deduplicateHostsByUniqueId, applyUpsertHost, and markHostPaired preserve publicHost and preferredRoute across duplicates', async (t) => {
+  const deduped = deduplicateHostsByUniqueId([
+    {
+      id: 'dup-unpaired',
+      name: 'jarvis',
+      address: '10.126.126.1',
+      port: 47989,
+      route: 'remote',
+      providerId: 'easytier',
+      uniqueId: 'UID-WAN-KEEP',
+      publicHost: '101.67.158.80',
+      preferredRoute: 'wan',
+      manualAddress: '203.0.113.5',
+      manualPort: 48989,
+      paired: false,
+      lastConnectedAt: 100
+    },
+    {
+      id: 'winner-paired',
+      name: 'jarvis',
+      address: '10.126.126.1',
+      port: 47989,
+      route: 'remote',
+      providerId: 'easytier',
+      uniqueId: 'uid-wan-keep',
+      publicHost: '',
+      preferredRoute: 'auto',
+      paired: true,
+      serverCertPem: 'CERT-1',
+      lastConnectedAt: 200
+    }
+  ], 'dup-unpaired');
+  assert.equal(deduped.changed, true);
+  assert.equal(deduped.hosts.length, 1);
+  assert.equal(deduped.hosts[0].publicHost, '101.67.158.80');
+  assert.equal(deduped.hosts[0].preferredRoute, 'wan');
+  assert.equal(deduped.hosts[0].manualAddress, '203.0.113.5');
+  assert.equal(deduped.hosts[0].manualPort, 48989);
+  assert.equal(deduped.recentHostId, 'winner-paired');
+
+  const cleared = applyUpsertHost({ hosts: deduped.hosts, recentHostId: deduped.recentHostId }, {
+    id: 'winner-paired',
+    name: 'jarvis',
+    address: '10.126.126.1',
+    port: 47989,
+    route: 'remote',
+    providerId: 'easytier',
+    uniqueId: 'UID-WAN-KEEP',
+    paired: true,
+    clearPublicHost: true
+  });
+  assert.equal(cleared.saved.publicHost, '');
+  assert.equal(cleared.saved.preferredRoute, 'wan');
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sl-cstore-pair-wan-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const store = createClientStore({ dataDirectory: dir });
+  await store.load();
+  const h = await store.upsertHost({
+    id: 'mesh:easytier:10.126.126.1:47989',
+    name: 'jarvis',
+    address: '10.126.126.1',
+    port: 47989,
+    route: 'remote',
+    providerId: 'easytier',
+    uniqueId: 'UID-PAIR-WAN'
+  });
+  const paired = await store.markHostPaired(h.id, {
+    serverCertPem: 'CERT-2',
+    uniqueId: 'UID-PAIR-WAN',
+    publicHost: '101.67.158.80'
+  });
+  assert.equal(paired.publicHost, '101.67.158.80');
 });

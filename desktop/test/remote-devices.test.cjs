@@ -428,3 +428,45 @@ test('mergeRemoteDevices keeps coherent endpoint tuple when deduplicating offlin
   assert.equal(scenario3[0].online, false);
   assert.equal(scenario3[0].paired, true);
 });
+
+test('mergeRemoteDevices auto-prefers verified WAN over EasyTier and rejects mismatched stale WAN probes', () => {
+  const saved = [{
+    id: 'mesh:easytier:10.126.126.1:47989',
+    name: 'jarvis',
+    address: '10.126.126.1',
+    port: 47989,
+    httpsPort: 47984,
+    route: 'remote',
+    providerId: 'easytier',
+    publicHost: '101.67.158.80',
+    preferredRoute: 'auto',
+    uniqueId: 'JARVIS-UID',
+    paired: true
+  }];
+  const peers = [{
+    providerId: 'easytier',
+    enabled: true,
+    selfIp: '10.126.126.2',
+    peers: [{ ip: '10.126.126.1', hostname: 'jarvis-sl-server', uniqueId: 'JARVIS-UID', online: true, sideLanternHost: true, connectionMode: 'direct', rttMs: 12 }]
+  }];
+
+  const autoWan = mergeRemoteDevices({
+    savedHosts: saved,
+    providerPeers: peers,
+    publicProbes: { 'mesh:easytier:10.126.126.1:47989': { address: '101.67.158.80', reachable: true, rttMs: 10 } }
+  });
+  assert.equal(autoWan.length, 1);
+  assert.equal(autoWan[0].route, 'wan');
+  assert.equal(autoWan[0].address, '101.67.158.80');
+  assert.equal(autoWan[0].connectionMode, 'direct');
+
+  // Stale probe for an old IP must not mark updated publicHost as reachable
+  const staleProbe = mergeRemoteDevices({
+    savedHosts: saved,
+    providerPeers: peers,
+    publicProbes: { 'mesh:easytier:10.126.126.1:47989': { address: '198.51.100.99', reachable: true, rttMs: 10 } }
+  });
+  assert.equal(staleProbe[0].route, 'remote');
+  assert.equal(staleProbe[0].providerId, 'easytier');
+  assert.equal(staleProbe[0].address, '10.126.126.1');
+});

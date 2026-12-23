@@ -253,6 +253,10 @@ test('resolveLaunchNetworkPlan waits for direct P2P on Tailscale and caps sessio
 
 test('player controller enforces route-aware packetSize (1392B LAN vs 1024B Tailscale/loopback) and tracks relay state', async () => {
   assert.equal(resolvePacketSize({ route: 'lan', hostAddress: '192.168.1.28' }), 1392);
+  assert.equal(resolvePacketSize({ route: 'wan', hostAddress: '101.67.158.80' }), 1360);
+  assert.equal(resolvePacketSize({ route: 'auto', hostAddress: '101.67.158.80' }), 1360);
+  assert.equal(resolvePacketSize({ route: 'remote', hostAddress: '127.0.0.1', packetSize: 1392 }), 1200);
+  assert.equal(resolvePacketSize({ route: 'mesh:easytier', hostAddress: '10.126.126.1' }), 1200);
   assert.equal(resolvePacketSize({ route: 'tailscale', hostAddress: '127.0.0.1', packetSize: 1392 }), 1024);
   assert.equal(resolvePacketSize({ route: 'auto', hostAddress: '127.0.0.1' }), 1024);
   assert.equal(resolvePacketSize({ route: 'auto', hostAddress: '100.64.0.42' }), 1024);

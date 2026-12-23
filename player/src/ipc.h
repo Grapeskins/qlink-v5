@@ -98,6 +98,7 @@ namespace sidelantern::player {
     double host_latency_ms = -1.0;  ///< Average host capture/encode latency in ms (`< 0` if unavailable).
     double decode_latency_ms = 0.0;  ///< Average client decode + transfer latency in ms.
     double render_latency_ms = 0.0;  ///< Average client texture upload + draw latency in ms (excluding VSync).
+    bool zero_copy = false;  ///< `true` when GPU zero-copy D3D11 rendering is active.
   };
 
   /**

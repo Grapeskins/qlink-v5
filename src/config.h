@@ -566,4 +566,18 @@ namespace config {
    * @return `true` when the resolution was capped.
    */
   bool cap_stream_resolution(int &width, int &height);
+
+  /**
+   * @brief Thread-safe read of the configured external IP advertised by `/serverinfo`.
+   *
+   * @return Copy of `nvhttp.external_ip`.
+   */
+  std::string get_external_ip();
+
+  /**
+   * @brief Thread-safe runtime update of the external IP advertised by `/serverinfo`.
+   *
+   * @param ip New external IPv4/hostname string (empty string clears it).
+   */
+  void set_external_ip(std::string ip);
 }  // namespace config

@@ -67,6 +67,22 @@ const std::string CERTIFICATE_FILE = std::string(CA_DIR) + "/cacert.pem";  ///< 
 const std::string APPS_JSON_PATH = platf::appdata().string() + "/apps.json";  ///< Default path to the applications JSON file.
 
 namespace config {
+  namespace {
+    std::mutex external_ip_mutex;
+  }  // namespace
+
+  std::string get_external_ip() {
+    std::lock_guard<std::mutex> lock(external_ip_mutex);
+    return nvhttp.external_ip;
+  }
+
+  void set_external_ip(std::string ip) {
+    std::lock_guard<std::mutex> lock(external_ip_mutex);
+    nvhttp.external_ip = std::move(ip);
+  }
+}  // namespace config
+
+namespace config {
 
   namespace nv {
 
@@ -1976,7 +1992,15 @@ namespace config {
     config::sunshine.credentials_file = config::nvhttp.file_state;
     path_f(vars, "credentials_file", config::sunshine.credentials_file);
 
-    string_f(vars, "external_ip", nvhttp.external_ip);
+    {
+      std::string parsed_external_ip;
+      {
+        std::lock_guard<std::mutex> lock(external_ip_mutex);
+        parsed_external_ip = nvhttp.external_ip;
+      }
+      string_f(vars, "external_ip", parsed_external_ip);
+      set_external_ip(std::move(parsed_external_ip));
+    }
     list_prep_cmd_f(vars, "global_prep_cmd", config::sunshine.prep_cmds);
 
     string_f(vars, "audio_sink", audio.sink);

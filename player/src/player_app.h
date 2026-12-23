@@ -15,6 +15,15 @@
 
 #if defined(__APPLE__)
   #include "macos_key_capture.h"
+#elif defined(_WIN32)
+struct ID3D11Device;
+struct ID3D11DeviceContext;
+struct ID3D11VideoDevice;
+struct ID3D11VideoContext;
+struct ID3D11VideoContext1;
+struct ID3D11VideoProcessorEnumerator;
+struct ID3D11VideoProcessor;
+struct ID3D11VideoProcessorOutputView;
 #endif
 
 #include <array>
@@ -184,6 +193,15 @@ namespace sidelantern::player {
      */
     void toggle_fullscreen();
 
+#ifdef _WIN32
+    void init_d3d11_zero_copy();
+    void release_d3d11_video_processor();
+    void shutdown_d3d11_zero_copy();
+    bool ensure_d3d11_zero_copy_texture(int width, int height, bool hdr);
+    bool render_d3d11_zero_copy_frame(const DecodedFrame &frame, bool current_hdr);
+    bool fallback_d3d11_frame_to_software(DecodedFrame &frame);
+#endif
+
     /**
      * @brief Upload the latest decoded frame (if any) and present to the SDL renderer.
      *
@@ -310,7 +328,16 @@ namespace sidelantern::player {
 #ifdef _WIN32
     WinDropTarget win_drop_target_;  ///< Native Windows OLE drag-and-drop handler with translucent ghost preview.
     bool ole_initialized_ = false;  ///< `true` when `OleInitialize` succeeded before `SDL_Init`.
+    ID3D11Device *d3d11_device_ = nullptr;  ///< AddRef'd SDL3 D3D11 device for zero-copy rendering.
+    ID3D11DeviceContext *d3d11_context_ = nullptr;  ///< Immediate D3D11 context.
+    ID3D11VideoDevice *d3d11_video_device_ = nullptr;  ///< D3D11 video device interface for VideoProcessorBlt.
+    ID3D11VideoContext *d3d11_video_context_ = nullptr;  ///< D3D11 video context interface.
+    ID3D11VideoContext1 *d3d11_video_context1_ = nullptr;  ///< Optional D3D11.1 video context for DXGI colorspace control.
+    ID3D11VideoProcessorEnumerator *d3d11_vp_enum_ = nullptr;  ///< Cached video processor enumerator.
+    ID3D11VideoProcessor *d3d11_vp_ = nullptr;  ///< Cached hardware video processor.
+    ID3D11VideoProcessorOutputView *d3d11_vp_out_view_ = nullptr;  ///< Output view bound to `texture_`.
 #endif
+    bool zero_copy_render_active_ = false;  ///< `true` when the active frame was presented via GPU zero-copy.
     TransferToast transfer_toast_ {};  ///< Current drag-and-drop transfer progress toast.
     bool transfer_toast_dirty_ = false;  ///< True when transfer toast changed and needs redraw.
 

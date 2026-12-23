@@ -109,12 +109,28 @@ namespace sidelantern::player {
     }
 
     /**
+     * @brief Report whether a normalized host string belongs to EasyTier's overlay subnet (`10.126.126.0/24`).
+     *
+     * @param addr Normalized lowercase host address.
+     * @return `true` for `10.126.126.0/24`.
+     */
+    bool is_easytier_address(const std::string &addr) {
+      std::array<int, 4> octets {};
+      return parse_ipv4(addr, octets) && octets[0] == 10 && octets[1] == 126 && octets[2] == 126;
+    }
+
+    /**
      * @brief Report whether a normalized host string is a private RFC1918 or link-local LAN IPv4 address.
+     *
+     * Excludes EasyTier's `10.126.126.0/24` virtual subnet.
      *
      * @param addr Normalized lowercase host address.
      * @return `true` for `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, or `169.254.0.0/16`.
      */
     bool is_rfc1918_lan_address(const std::string &addr) {
+      if (is_easytier_address(addr)) {
+        return false;
+      }
       std::array<int, 4> octets {};
       if (!parse_ipv4(addr, octets)) {
         return false;
@@ -134,6 +150,43 @@ namespace sidelantern::player {
       return false;
     }
 
+    int resolve_default_packet_size(const StartCommand &cmd) {
+      std::string route = cmd.route;
+      std::transform(
+        route.begin(),
+        route.end(),
+        route.begin(),
+        [](unsigned char ch) {
+          return static_cast<char>(std::tolower(ch));
+        }
+      );
+
+      if (route == "tailscale") {
+        return kRemotePacketSize;
+      }
+      if (route == "remote" || route == "overlay" || route.rfind("mesh:", 0) == 0) {
+        return kOverlayPacketSize;
+      }
+      if (route == "wan") {
+        return kWanPacketSize;
+      }
+      if (route == "lan" || route == "local") {
+        return kLanPacketSize;
+      }
+
+      const std::string addr = normalize_address(cmd.host_address);
+      if (is_tailscale_address(addr) || is_loopback_address(addr)) {
+        return kRemotePacketSize;
+      }
+      if (is_easytier_address(addr)) {
+        return kOverlayPacketSize;
+      }
+      if (is_rfc1918_lan_address(addr)) {
+        return kLanPacketSize;
+      }
+      return kWanPacketSize;
+    }
+
   }  // namespace
 
   bool is_remote_stream_route(const StartCommand &cmd) {
@@ -147,7 +200,7 @@ namespace sidelantern::player {
       }
     );
 
-    if (route == "tailscale" || route == "remote" || route == "overlay" || route.rfind("mesh:", 0) == 0) {
+    if (route == "tailscale" || route == "remote" || route == "overlay" || route == "wan" || route.rfind("mesh:", 0) == 0) {
       return true;
     }
     if (route == "lan" || route == "local") {
@@ -155,7 +208,7 @@ namespace sidelantern::player {
     }
 
     const std::string addr = normalize_address(cmd.host_address);
-    if (is_loopback_address(addr) || is_tailscale_address(addr)) {
+    if (is_loopback_address(addr) || is_tailscale_address(addr) || is_easytier_address(addr)) {
       return true;
     }
     return !is_rfc1918_lan_address(addr);
@@ -210,11 +263,12 @@ namespace sidelantern::player {
     config.fps = cmd.fps;
     config.bitrate = cmd.bitrate_kbps;
     const bool remote = is_remote_stream_route(cmd);
+    const int default_pkt_size = resolve_default_packet_size(cmd);
     config.streamingRemotely = remote ? STREAM_CFG_REMOTE : STREAM_CFG_LOCAL;
     if (remote) {
-      config.packetSize = (cmd.packet_size > 0 && cmd.packet_size <= kRemotePacketSize)
+      config.packetSize = (cmd.packet_size > 0 && cmd.packet_size <= default_pkt_size)
         ? cmd.packet_size
-        : kRemotePacketSize;
+        : default_pkt_size;
     } else {
       config.packetSize = cmd.packet_size > 0 ? cmd.packet_size : kLanPacketSize;
     }
