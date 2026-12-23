@@ -436,4 +436,8 @@ test('Phase 3 & 4 contracts: drop-helper reqId/respawn, lan-discovery serial NIC
   assert.match(popupJs, /if \(closeTimer\) \{\s*clearTimeout\(closeTimer\);\s*closeTimer = null;\s*\}/);
   assert.match(popupCss, /#2563eb/);
   assert.doesNotMatch(popupCss, /#245f45/);
+
+  // startup boot log must use declared coreAppVersion (not undeclared coreVersion)
+  assert.doesNotMatch(main, /\$\{coreVersion\}/);
+  assert.match(main, /starting QLink core=v\$\{coreAppVersion\} active=v\$\{activeAppVersion\}/);
 });

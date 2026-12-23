@@ -2751,7 +2751,7 @@ if (!app.requestSingleInstanceLock()) {
     });
   }
   app.whenReady().then(async () => {
-    logDesktop(`starting QLink core=v${coreVersion} active=v${activeAppVersion}`);
+    logDesktop(`starting QLink core=v${coreAppVersion} active=v${activeAppVersion}`);
     return boot().then(async () => {
       await migrateLegacyQLinkV4({
         dataDir,
