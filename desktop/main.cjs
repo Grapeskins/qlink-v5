@@ -253,10 +253,11 @@ async function handlePlayerDropFiles(droppedPaths, dropCoords = null) {
         toastText = count === 1
           ? 'SAVED TO DESKTOP + COPIED (CTRL+V)'
           : `SAVED ${count} FILES + COPIED (CTRL+V)`;
-      } else if (res.dropKind === 'explorer' && asciiLabel) {
+      } else if (res.dropKind === 'explorer') {
+        const destLabel = asciiLabel || 'FOLDER';
         toastText = count === 1
-          ? `DROPPED 1 FILE -> ${asciiLabel}`
-          : `DROPPED ${count} FILES -> ${asciiLabel}`;
+          ? `DROPPED 1 FILE -> ${destLabel}`
+          : `DROPPED ${count} FILES -> ${destLabel}`;
       } else if (res.dropKind === 'desktop') {
         toastText = count === 1
           ? 'DROPPED 1 FILE -> DESKTOP'
@@ -1352,6 +1353,9 @@ async function handleFileManagerListRemote({ hostId, root = '', remotePath = '' 
 async function handleFileManagerUpload({ hostId, localPaths = [], targetRoot = '', targetPath = '' } = {}) {
   if (!Array.isArray(localPaths) || localPaths.length === 0) {
     return { ok: false, error: '请先在左侧选择要上传的文件或文件夹' };
+  }
+  if (targetRoot === '__drives__') {
+    return { ok: false, error: '请先在右侧进入具体磁盘或文件夹后再上传' };
   }
   if (activeFileManagerAbort) activeFileManagerAbort.abort();
   const controller = new AbortController();

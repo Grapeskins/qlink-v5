@@ -208,6 +208,7 @@ function createPowerShellWorker({ onLog = () => {} } = {}) {
       const ps = spawn('powershell.exe', [
         '-NoProfile',
         '-NonInteractive',
+        '-OutputFormat', 'Text',
         '-ExecutionPolicy', 'Bypass',
         '-STA',
         '-EncodedCommand', encoded
@@ -262,7 +263,9 @@ function createPowerShellWorker({ onLog = () => {} } = {}) {
       ps.stderr.setEncoding('utf8');
       ps.stderr.on('data', (chunk) => {
         const msg = chunk.trim();
-        if (msg) onLog(`[drop-helper] ps stderr: ${msg.slice(0, 300)}`);
+        if (msg && !msg.startsWith('#< CLIXML')) {
+          onLog(`[drop-helper] ps stderr: ${msg.slice(0, 300)}`);
+        }
       });
 
       ps.on('exit', (code) => {
@@ -336,6 +339,7 @@ function createSessionDropHelper({
   const batches = new Map(); // batchId -> { paths: string[], expiresAt: number }
   let server = null;
   let boundPort = 0;
+  let stopped = false;
 
   function pruneBatches(now) {
     for (const [id, entry] of batches.entries()) {
@@ -480,6 +484,7 @@ function createSessionDropHelper({
         return { ok: false, error: 'unsupported_platform' };
       }
       if (server) return { ok: true, port: boundPort, token };
+      stopped = false;
 
       const folders = {
         desktop: path.join(os.homedir(), 'Desktop'),
@@ -510,17 +515,22 @@ function createSessionDropHelper({
       if (activeWorker) {
         void activeWorker.invoke({ cmd: 'info' }, 10000)
           .then(async (info) => {
+            if (stopped || !server) return;
             if (info?.ok) {
               const updated = {
                 desktop: info.desktop || folders.desktop,
                 downloads: info.downloads || folders.downloads,
                 documents: info.documents || folders.documents
               };
-              await writeStateFile(updated).catch(() => {});
+              if (!stopped && server) {
+                await writeStateFile(updated).catch(() => {});
+              }
             }
           })
           .catch((err) => {
-            onLog(`[drop-helper] worker warm-up note: ${err?.message || err}`);
+            if (!stopped) {
+              onLog(`[drop-helper] worker warm-up note: ${err?.message || err}`);
+            }
           });
       }
 
@@ -529,6 +539,7 @@ function createSessionDropHelper({
     },
 
     async stop() {
+      stopped = true;
       if (activeWorker && typeof activeWorker.stop === 'function') {
         activeWorker.stop();
       }

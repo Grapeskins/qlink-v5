@@ -508,7 +508,9 @@ namespace file_transfer::storage {
 
     std::filesystem::path utf8_to_fs_path(const std::string &text) {
       if (text.empty()) return {};
-      return std::filesystem::path {std::u8string(text.begin(), text.end())};
+      return std::filesystem::path {
+        std::u8string(reinterpret_cast<const char8_t *>(text.data()), text.size())
+      };
     }
 
     std::string fs_path_to_utf8(const std::filesystem::path &p) {

@@ -359,4 +359,40 @@ test('static regression checks: route labels, editable file manager paths, listL
   const oleIdx = playerCpp.indexOf('OleInitialize(nullptr)');
   const sdlIdx = playerCpp.indexOf('SDL_Init(SDL_INIT_VIDEO');
   assert.ok(oleIdx > 0 && sdlIdx > 0 && oleIdx < sdlIdx, 'OleInitialize must be called before SDL_Init');
+
+  // Local drives view disables checkboxes, unknown remote drives return an error, and upload guards __drives__
+  assert.ok(appJs.includes('const isDrivesView = !fmState.localDir;'));
+  assert.ok(appJs.includes('远端电脑未找到磁盘'));
+  assert.ok(mainCjs.includes("if (targetRoot === '__drives__')"));
+  assert.ok(mainCjs.includes("const destLabel = asciiLabel || 'FOLDER';"));
+
+  const winDropCpp = fs.readFileSync(path.join(root, 'player', 'src', 'win_drop_target.cpp'), 'utf8');
+  assert.ok(winDropCpp.includes('#define NOMINMAX') && winDropCpp.indexOf('#define NOMINMAX') < winDropCpp.indexOf('#include <windows.h>'));
+});
+
+test('createSessionDropHelper does not recreate state file if info warm-up resolves after stop()', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qlink-drop-race-'));
+  const stateFile = path.join(tmpDir, 'session-drop-helper.json');
+  let resolveInfo;
+  const slowWorker = {
+    invoke: (payload) => {
+      if (payload.cmd === 'info') {
+        return new Promise((resolve) => { resolveInfo = resolve; });
+      }
+      return Promise.resolve({ ok: true });
+    },
+    stop: () => {}
+  };
+
+  const helper = createSessionDropHelper({ stateFile, platform: 'win32', worker: slowWorker });
+  await helper.start();
+  assert.equal(fs.existsSync(stateFile), true);
+  await helper.stop();
+  assert.equal(fs.existsSync(stateFile), false);
+
+  // Now the delayed info warm-up resolves after stop()
+  resolveInfo({ ok: true, desktop: 'C:\\Users\\Test\\Desktop', downloads: 'C:\\Users\\Test\\Downloads', documents: 'C:\\Users\\Test\\Documents' });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(fs.existsSync(stateFile), false, 'stateFile must not be recreated after stop()');
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
