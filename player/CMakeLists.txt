@@ -223,6 +223,9 @@ elseif(WIN32)
     target_compile_definitions(sidelantern_player_core PUBLIC
         WIN32_LEAN_AND_MEAN
         NOMINMAX
+        _WIN32_WINNT=0x0A00
+        WINVER=0x0A00
+        NTDDI_VERSION=0x0A000000
     )
     target_link_libraries(sidelantern_player_core PUBLIC
         ws2_32

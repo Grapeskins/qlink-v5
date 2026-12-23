@@ -1491,7 +1491,7 @@ namespace sidelantern::player {
     const RECT rect {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     d3d11_video_context_->VideoProcessorSetStreamFrameFormat(d3d11_vp_, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
     d3d11_video_context_->VideoProcessorSetStreamAutoProcessingMode(d3d11_vp_, 0, FALSE);
-    d3d11_video_context_->VideoProcessorSetOutputAlphaFillMode(d3d11_vp_, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0, FALSE);
+    d3d11_video_context_->VideoProcessorSetOutputAlphaFillMode(d3d11_vp_, D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE, 0);
     d3d11_video_context_->VideoProcessorSetStreamSourceRect(d3d11_vp_, 0, TRUE, &rect);
     d3d11_video_context_->VideoProcessorSetStreamDestRect(d3d11_vp_, 0, TRUE, &rect);
     d3d11_video_context_->VideoProcessorSetOutputTargetRect(d3d11_vp_, TRUE, &rect);
