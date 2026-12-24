@@ -522,3 +522,11 @@ test('v5.2.3: EasyTier setHosting serializes boot config writes without EPERM or
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('v5.2.3: upnp diagnostics avoid blaming Windows Public firewall unconditionally and home strip stays compact', () => {
+  const upnpSrc = fs.readFileSync(path.join(__dirname, '..', 'lib', 'upnp.cjs'), 'utf8');
+  assert.doesNotMatch(upnpSrc, /疑似 Windows 公用网络防火墙拦截/);
+  assert.match(upnpSrc, /路由器未响应 UPnP/);
+  const appJs = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+  assert.match(appJs, /if \(summaryWan\) \{\s*\/\/ Full public WAN diagnostics live in the dedicated Network panel/);
+});

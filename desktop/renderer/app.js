@@ -442,17 +442,10 @@ function renderDevicesDashboard(snapshot) {
   }
   const summaryWan = byId('summary-host-wan');
   if (summaryWan) {
-    const wan = snapshot.publicWan;
-    if (allowRemote && wan && wan.label) {
-      summaryWan.hidden = false;
-      summaryWan.textContent = wan.reachable
-        ? `公网状态：${wan.label}`
-        : `公网状态：${wan.label}（自动走局域网 / EasyTier）`;
-      summaryWan.className = wan.reachable ? 'aside-note wan-ready' : 'aside-note';
-    } else {
-      summaryWan.hidden = true;
-      summaryWan.className = 'aside-note';
-    }
+    // Full public WAN diagnostics live in the dedicated Network panel; keep the home strip compact.
+    summaryWan.hidden = true;
+    summaryWan.textContent = '';
+    summaryWan.className = 'aside-note status-strip-note';
   }
   const summaryConflict = byId('summary-port-conflict');
   if (summaryConflict) {

@@ -571,7 +571,7 @@ async function autoMapPorts({ ports = null, httpReq = httpRequest, discoverFn = 
 
     const gwDisplay = gatewayIps[0] || '路由器管理页'
     const diagHint = firewallSuspected
-      ? `已连通路由器 (${gwDisplay})，但未收到 UPnP 广播响应：请先检查 Windows 网络配置是否为「专用网络」（公用网络防火墙会拦截 UPnP），并在路由器后台确认已开启 UPnP。`
+      ? `已连通路由器 (${gwDisplay})，但未收到 UPnP 响应：请确认路由器已开启 UPnP，或检查系统防火墙是否拦截了局域网组播/UPnP 响应；也可手动将串流端口 47984-48010 及自动配对端口 TCP 47994 转发到 ${lanIp}。`
       : `已在物理网卡 (${lanIp}) 探测路由器 (${gwDisplay})，未发现可用的 WAN 端口映射服务：请确认家用路由器已开启 UPnP，或手动将串流端口 47984-48010 及自动配对端口 TCP 47994 转发到 ${lanIp}。`
 
     return {
@@ -588,7 +588,7 @@ async function autoMapPorts({ ports = null, httpReq = httpRequest, discoverFn = 
         gatewayHttpReachable,
         firewallSuspected,
         upnpDisabledSuspected,
-        summary: firewallSuspected ? '疑似 Windows 公用网络防火墙拦截或路由器未开 UPnP' : '路由器未提供 UPnP 端口映射服务',
+        summary: firewallSuspected ? '路由器未响应 UPnP（请确认已开启 UPnP 或检查防火墙）' : '路由器未提供 UPnP 端口映射服务',
       },
     }
   }
