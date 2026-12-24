@@ -369,6 +369,70 @@ jobs:
           "SETUP_SHA256=$setupHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "SETUP_SIZE=$setupSize" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Run Pre-Release Upgrade Smoke Test (Dirty Legacy Config)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolsDir = Join-Path $env:RUNNER_TEMP 'sidelantern-tools'
+          $electronExe = Join-Path $toolsDir 'electron-win32-x64\electron.exe'
+          $engineDir = Join-Path $PWD 'build\sunshine-stage'
+          $appDir = Join-Path $PWD 'desktop'
+          $smokeData = Join-Path $env:RUNNER_TEMP ('qlink-upgrade-smoke-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+          $smokeCfgDir = Join-Path $smokeData 'host\config'
+          $smokeConf = Join-Path $smokeCfgDir 'sunshine.conf'
+          New-Item -ItemType Directory -Path $smokeCfgDir -Force | Out-Null
+
+          @(
+            'credentials_file = sl-management.json'
+            'external_ip = 36.24.218.144'
+            'gamepad_driver = vigembus'
+            'origin_web_ui_allowed = pc'
+            'platform = windows'
+            'port = 47989'
+            'status = true'
+            'system_tray = disabled'
+            'upnp = enabled'
+            'version = 5.1.1'
+          ) | Set-Content -LiteralPath $smokeConf -Encoding utf8
+
+          $env:SIDELANTERN_DATA_DIR = $smokeData
+          $env:SIDELANTERN_ENGINE_DIR = $engineDir
+          $env:SIDELANTERN_TEST_PORT = '49120'
+          try {
+            $smokeOut = Join-Path $smokeData 'smoke-stdout.log'
+            $smokeErr = Join-Path $smokeData 'smoke-stderr.log'
+            $proc = Start-Process -FilePath $electronExe -ArgumentList @("`"$appDir`"", '--smoke-test') -PassThru -NoNewWindow -RedirectStandardOutput $smokeOut -RedirectStandardError $smokeErr
+            if (-not $proc.WaitForExit(90000)) {
+              $proc.Kill($true)
+              throw 'Pre-release Electron smoke test timed out after 90s.'
+            }
+            if (Test-Path -LiteralPath $smokeOut) { Get-Content -LiteralPath $smokeOut }
+            if (Test-Path -LiteralPath $smokeErr) { Get-Content -LiteralPath $smokeErr }
+            if ($proc.ExitCode -ne 0) {
+              throw "Pre-release Electron smoke test failed with exit code $($proc.ExitCode)."
+            }
+            $cleaned = Get-Content -LiteralPath $smokeConf -Raw
+            if ($cleaned -match '(?im)^(status|platform|version)\s*=') {
+              throw "Legacy metadata keys were not sanitized from sunshine.conf:`n$cleaned"
+            }
+            if ($cleaned -notmatch '(?im)^external_ip\s*=\s*36\.24\.218\.144') {
+              throw "Valid external_ip setting was lost during sanitization:`n$cleaned"
+            }
+            Write-Host 'Pre-release dirty-config upgrade smoke test passed.'
+          } finally {
+            $sunLog = Join-Path $smokeCfgDir 'sunshine.log'
+            if (Test-Path -LiteralPath $sunLog) {
+              Write-Host '=== smoke sunshine.log (tail 40) ==='
+              Get-Content -LiteralPath $sunLog -Tail 40
+            }
+            $deskLog = Join-Path $smokeData 'logs\desktop.log'
+            if (Test-Path -LiteralPath $deskLog) {
+              Write-Host '=== smoke desktop.log (tail 40) ==='
+              Get-Content -LiteralPath $deskLog -Tail 40
+            }
+            Remove-Item -LiteralPath $smokeData -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Generate and Publish Release Assets (Installer + version-windows.json)
         shell: pwsh
         env:

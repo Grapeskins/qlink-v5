@@ -2762,6 +2762,63 @@ TEST_F(ConfigHttpTest, ConfigEndpointLiveUpdatesExternalIp) {
   EXPECT_EQ(config::get_external_ip(), "");
 }
 
+/**
+ * @brief Verify `/api/config` never lets stale metadata keys in sunshine.conf override API metadata
+ *        and strips reserved metadata keys when saving.
+ */
+TEST_F(ConfigHttpTest, ConfigEndpointProtectsReservedMetadataKeys) {
+  const auto original_config_file = config::sunshine.config_file;
+  const std::string original_external_ip = config::get_external_ip();
+  const auto temp_config_file = std::filesystem::temp_directory_path() / "sunshine_test_reserved_metadata.conf";
+  auto cleanup = util::fail_guard([&] {
+    config::sunshine.config_file = original_config_file;
+    config::set_external_ip(original_external_ip);
+    std::error_code ec;
+    std::filesystem::remove(temp_config_file, ec);
+  });
+
+  {
+    std::ofstream out(temp_config_file);
+    ASSERT_TRUE(out.good());
+    out << "external_ip = 36.24.218.144\n"
+        << "platform = legacy\n"
+        << "status = true\n"
+        << "version = 5.1.1\n";
+  }
+  config::sunshine.config_file = temp_config_file.string();
+  config::set_external_ip("");
+
+  const auto headers = authenticated_json_headers();
+  const auto get_dirty = client->request("GET", "/api/config", "", headers);
+  ASSERT_EQ(get_dirty->status_code, "200 OK");
+  const auto dirty_json = nlohmann::json::parse(get_dirty->content.string());
+  ASSERT_TRUE(dirty_json.at("status").is_boolean());
+  EXPECT_TRUE(dirty_json.at("status").get<bool>());
+  EXPECT_EQ(dirty_json.at("platform"), SUNSHINE_PLATFORM);
+  EXPECT_EQ(dirty_json.at("version"), PROJECT_VERSION);
+  EXPECT_EQ(dirty_json.at("external_ip"), "36.24.218.144");
+
+  const auto save_resp = client->request(
+    "POST",
+    "/api/config",
+    nlohmann::json {
+      {"status", "false"},
+      {"platform", "legacy"},
+      {"version", "5.1.1"},
+      {"external_ip", "101.67.158.80"}
+    }.dump(),
+    headers
+  );
+  ASSERT_EQ(save_resp->status_code, "200 OK");
+  EXPECT_EQ(config::get_external_ip(), "101.67.158.80");
+
+  const auto saved_vars = config::parse_config(file_handler::read_file(temp_config_file.string().c_str()));
+  EXPECT_EQ(saved_vars.count("status"), 0u);
+  EXPECT_EQ(saved_vars.count("platform"), 0u);
+  EXPECT_EQ(saved_vars.count("version"), 0u);
+  EXPECT_EQ(saved_vars.at("external_ip"), "101.67.158.80");
+}
+
 TEST_F(ConfigHttpTest, VirtualMicEndpointsRequireAuthCsrfAndReturnStatus) {
   confighttp::set_virtual_mic_providers_for_testing(
     []() {

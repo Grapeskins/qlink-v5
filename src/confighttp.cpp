@@ -2178,15 +2178,17 @@ namespace confighttp {
     print_req(request);
 
     nlohmann::json output_tree;
-    output_tree["status"] = true;
-    output_tree["platform"] = SUNSHINE_PLATFORM;
-    output_tree["version"] = PROJECT_VERSION;
 
     auto vars = config::parse_config(file_handler::read_file(config::sunshine.config_file.c_str()));
 
     for (auto &[name, value] : vars) {
       output_tree[name] = std::move(value);
     }
+
+    // Reserved API metadata must always win over any stale keys left in sunshine.conf.
+    output_tree["status"] = true;
+    output_tree["platform"] = SUNSHINE_PLATFORM;
+    output_tree["version"] = PROJECT_VERSION;
 
     send_response(response, output_tree);
   }
@@ -2247,6 +2249,9 @@ namespace confighttp {
       nlohmann::json output_tree;
       nlohmann::json input_tree = nlohmann::json::parse(ss);
       for (const auto &[k, v] : input_tree.items()) {
+        if (k == "status" || k == "platform" || k == "version") {
+          continue;
+        }
         if (v.is_null() || (v.is_string() && v.get<std::string>().empty())) {
           continue;
         }
