@@ -231,6 +231,7 @@ function createEasyTierController({
   const probeWaiters = new Map();
   const waitDirectWaiters = new Map();
   let queue = Promise.resolve();
+  let bootConfigWriteQueue = Promise.resolve();
 
   function effectivePeersFor(customPeers) {
     return Array.isArray(customPeers) ? [...customPeers] : [];
@@ -552,28 +553,44 @@ function createEasyTierController({
     });
   }
 
-  async function syncBootConfig() {
-    if (typeof bootConfigPath !== 'string' || !bootConfigPath.trim()) return;
-    try {
-      const bootDir = path.dirname(bootConfigPath);
-      await fs.mkdir(bootDir, { recursive: true });
-      const bootPayload = {
-        enabled: Boolean(config.enabled && config.networkName && config.networkSecret && config.customPeers.length > 0),
-        type: 'start',
-        networkName: config.networkName,
-        networkSecret: config.networkSecret,
-        peers: [...config.customPeers],
-        hostname: formattedHostname,
-        basePort: currentPort,
-        hostingEnabled: Boolean(desiredHostingEnabled),
-        stateDir: path.join(bootDir, 'easytier-state')
-      };
+  function syncBootConfig() {
+    if (typeof bootConfigPath !== 'string' || !bootConfigPath.trim()) return Promise.resolve();
+    const bootDir = path.dirname(bootConfigPath);
+    const bootPayload = {
+      enabled: Boolean(config.enabled && config.networkName && config.networkSecret && config.customPeers.length > 0),
+      type: 'start',
+      networkName: config.networkName,
+      networkSecret: config.networkSecret,
+      peers: [...config.customPeers],
+      hostname: formattedHostname,
+      basePort: currentPort,
+      hostingEnabled: Boolean(desiredHostingEnabled),
+      stateDir: path.join(bootDir, 'easytier-state')
+    };
+    const serialized = JSON.stringify(bootPayload);
+    const job = bootConfigWriteQueue.then(async () => {
       const bootTmp = `${bootConfigPath}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      await fs.writeFile(bootTmp, JSON.stringify(bootPayload), { mode: 0o600 });
-      await fs.rename(bootTmp, bootConfigPath);
-    } catch (err) {
-      emitLog(`failed to sync lockscreen boot config: ${err?.message || err}`);
-    }
+      try {
+        await fs.mkdir(bootDir, { recursive: true });
+        await fs.writeFile(bootTmp, serialized, { mode: 0o600 });
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            await fs.rename(bootTmp, bootConfigPath);
+            return;
+          } catch (err) {
+            const retryable = err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES';
+            if (!retryable || attempt === 2) throw err;
+            await new Promise((resolve) => setTimeout(resolve, 40 * (attempt + 1)));
+          }
+        }
+      } catch (err) {
+        emitLog(`failed to sync lockscreen boot config: ${err?.message || err}`);
+      } finally {
+        await fs.rm(bootTmp, { force: true }).catch(() => {});
+      }
+    });
+    bootConfigWriteQueue = job.catch(() => {});
+    return job;
   }
 
   async function saveConfig() {
@@ -877,16 +894,11 @@ function createEasyTierController({
     setHosting: (enabled, overrideBasePort) => schedule(async () => {
       explicitHostingConfigured = true;
       desiredHostingEnabled = Boolean(enabled);
-      let portChanged = false;
       if (Number.isInteger(overrideBasePort) && overrideBasePort >= 1029 && overrideBasePort <= 65514) {
-        portChanged = currentPort !== overrideBasePort;
         currentPort = overrideBasePort;
       }
-      if (portChanged && config.enabled) {
-        await syncBootConfig();
-      }
       update({ hostingEnabled: desiredHostingEnabled });
-      syncBootConfig().catch(() => {});
+      await syncBootConfig();
       if (child) {
         const payload = { type: 'set_hosting', enabled: desiredHostingEnabled };
         if (Number.isInteger(overrideBasePort) && overrideBasePort >= 1029 && overrideBasePort <= 65514) {

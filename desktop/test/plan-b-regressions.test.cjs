@@ -483,3 +483,42 @@ test('v5.2.3: sunshine-api accepts legacy string status="true" and reports actua
   const engine = fs.readFileSync(path.join(__dirname, '..', 'lib', 'engine.cjs'), 'utf8');
   assert.match(engine, /管理端口已连通但读取设置失败/);
 });
+
+test('v5.2.3: EasyTier setHosting serializes boot config writes without EPERM or leftover tmp files', async () => {
+  const os = require('node:os');
+  const { createEasyTierController } = require('../lib/easytier.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qlink-et-boot-'));
+  const bootPath = path.join(dir, 'easytier-boot.json');
+  const logs = [];
+  try {
+    const controller = createEasyTierController({
+      binaryPath: path.join(dir, 'nonexistent.exe'),
+      stateDirectory: path.join(dir, 'state'),
+      bootConfigPath: bootPath,
+      port: 47989,
+      hostname: 'test-host',
+      onLog: (msg) => logs.push(String(msg))
+    });
+    await Promise.all([
+      controller.setHosting(true, 47989),
+      controller.setHosting(false, 47989),
+      controller.setHosting(true, 47990),
+      controller.setHosting(false, 47990),
+      controller.setHosting(true, 47989),
+      controller.setHosting(false, 47989)
+    ]);
+    assert.deepEqual(logs.filter((line) => /failed to sync lockscreen boot config|EPERM/i.test(line)), []);
+    assert.deepEqual(fs.readdirSync(dir), ['easytier-boot.json']);
+    const parsed = JSON.parse(fs.readFileSync(bootPath, 'utf8'));
+    assert.equal(parsed.hostingEnabled, false);
+    assert.equal(parsed.basePort, 47989);
+
+    // Ensure main.cjs start action does not call setHosting(true) before host.start() resolves.
+    const main = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+    const startBlock = main.match(/start:\s*async\s*\(\)\s*=>\s*\{([\s\S]*?)\n\s*\},/);
+    assert.ok(startBlock, 'start action block should exist in main.cjs');
+    assert.doesNotMatch(startBlock[1], /networkRouter\.setHosting\(true/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -1517,7 +1517,6 @@ function registerIpc() {
     start: async () => {
       logDesktop('host start requested');
       await clientStore.setAllowRemoteControl(true);
-      await networkRouter.setHosting(true, hostPort).catch(() => {});
       await host.start();
       await syncRemoteAccessToEngine();
       void syncLocalPublicWan('host-started');
