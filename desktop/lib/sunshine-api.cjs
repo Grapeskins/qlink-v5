@@ -245,7 +245,10 @@ function createSunshineClient({ port, username, password, certificate }) {
 
   async function getConfig() {
     const config = await read('/api/config');
-    requireSuccess(config, '无法读取 Sunshine 串流设置。');
+    if (config.status !== true && config.status !== 'true') {
+      const actual = config.status === undefined ? 'missing' : JSON.stringify(config.status);
+      throw new Error(`无法读取 Sunshine 串流设置（status=${actual}）。`);
+    }
     return config;
   }
 

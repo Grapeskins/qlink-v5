@@ -39,6 +39,35 @@ async function migrateDefaultHostname(config) {
   }
 }
 
+const RESERVED_CONFIG_METADATA_LINE = /^[ \t]*(?:status|platform|version)[ \t]*=/i;
+
+async function sanitizeConfigMetadata(config) {
+  let current;
+  try {
+    current = await fs.readFile(config, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  const lineEnding = current.includes('\r\n') ? '\r\n' : '\n';
+  const hasTrailingNewline = current.endsWith('\n');
+  const rawLines = current.split(/\r?\n/);
+  if (hasTrailingNewline) rawLines.pop();
+
+  const nextLines = rawLines.filter(line => !RESERVED_CONFIG_METADATA_LINE.test(line));
+  if (nextLines.length === rawLines.length) return false;
+
+  const updated = nextLines.join(lineEnding) + (hasTrailingNewline && nextLines.length > 0 ? lineEnding : '');
+  const temporaryFile = `${config}.${randomBytes(8).toString('hex')}.tmp`;
+  await fs.writeFile(temporaryFile, updated, {flag: 'wx', mode: 0o600});
+  try {
+    await fs.rename(temporaryFile, config);
+  } finally {
+    await fs.rm(temporaryFile, {force: true});
+  }
+  return true;
+}
+
 async function syncProfilePort(config, port) {
   if (!Number.isInteger(port) || port < 1029 || port > 65514) {
     throw new RangeError('主机端口必须是 1029 到 65514 之间的整数。');
@@ -212,6 +241,7 @@ async function prepareProfile({source, target, port, storage, installed = false,
   ];
   await createIfMissing(config, initialConfig.join('\n'));
   await migrateDefaultHostname(config);
+  await sanitizeConfigMetadata(config);
   await syncProfilePort(config, port);
   return {
     root, executable, workingDirectory, configDirectory, config, credentials, certificate,
@@ -219,4 +249,4 @@ async function prepareProfile({source, target, port, storage, installed = false,
   };
 }
 
-module.exports = {prepareProfile, migrateDefaultHostname, syncProfilePort};
+module.exports = {prepareProfile, migrateDefaultHostname, sanitizeConfigMetadata, syncProfilePort};

@@ -220,12 +220,14 @@ async function waitForEngine({engine, profile, port, createClient, timeout = 300
   let exited = false;
   engine.exited.then(() => { exited = true; });
   let lastError;
+  let pinged = false;
   while (Date.now() < expiredAt && !exited) {
     try {
       const certificate = await readFile(profile.certificate);
       const client = createClient({port: port + 1, username: profile.username, password: profile.password, certificate});
       if (typeof client.ping === 'function') {
         await client.ping();
+        pinged = true;
       }
       const settings = await client.getSettings();
       if (!exited) return {client, settings};
@@ -244,7 +246,8 @@ async function waitForEngine({engine, profile, port, createClient, timeout = 300
   }
   if (exited) throw new Error(`本机串流服务已退出（${engine.failure()}）。请查看引擎日志。`);
   const detail = lastError?.code || lastError?.statusCode || lastError?.message || '超时无响应';
-  throw new Error(`本机串流服务启动超时或未就绪（原因：${detail}）。请查看引擎日志。`, {cause: lastError});
+  const context = pinged ? `管理端口已连通但读取设置失败：${detail}` : `原因：${detail}`;
+  throw new Error(`本机串流服务启动超时或未就绪（${context}）。请查看引擎日志。`, {cause: lastError});
 }
 
 module.exports = {engineArguments, ensurePortsAvailable, launchEngine, parseWindowsNetstatPorts, waitForEngine};

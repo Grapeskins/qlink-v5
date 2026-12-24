@@ -443,3 +443,43 @@ test('Phase 3 & 4 contracts: drop-helper reqId/respawn, lan-discovery serial NIC
   assert.doesNotMatch(main, /\$\{coreVersion\}/);
   assert.match(main, /starting QLink core=v\$\{coreAppVersion\} active=v\$\{activeAppVersion\}/);
 });
+
+test('v5.2.3: sanitizeConfigMetadata removes stale reserved keys and preserves user settings', async () => {
+  const os = require('node:os');
+  const { sanitizeConfigMetadata } = require('../lib/profile.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qlink-sanitize-'));
+  const conf = path.join(dir, 'sunshine.conf');
+  try {
+    fs.writeFileSync(conf, [
+      'credentials_file = sl-management.json',
+      'encoder = nvenc',
+      'external_ip = 36.24.218.144',
+      'platform = windows',
+      'port = 47989',
+      'status = true',
+      'version = 5.1.1',
+      ''
+    ].join('\r\n'), 'utf8');
+    const changed = await sanitizeConfigMetadata(conf);
+    assert.equal(changed, true);
+    const cleaned = fs.readFileSync(conf, 'utf8');
+    assert.doesNotMatch(cleaned, /^status\s*=/mi);
+    assert.doesNotMatch(cleaned, /^platform\s*=/mi);
+    assert.doesNotMatch(cleaned, /^version\s*=/mi);
+    assert.match(cleaned, /external_ip = 36\.24\.218\.144/);
+    assert.match(cleaned, /encoder = nvenc/);
+    assert.match(cleaned, /port = 47989/);
+    assert.equal(await sanitizeConfigMetadata(conf), false);
+    assert.deepEqual(fs.readdirSync(dir), ['sunshine.conf']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v5.2.3: sunshine-api accepts legacy string status="true" and reports actual status on failure', async () => {
+  const api = fs.readFileSync(path.join(__dirname, '..', 'lib', 'sunshine-api.cjs'), 'utf8');
+  assert.match(api, /config\.status !== true && config\.status !== 'true'/);
+  assert.match(api, /无法读取 Sunshine 串流设置（status=\$\{actual\}）。/);
+  const engine = fs.readFileSync(path.join(__dirname, '..', 'lib', 'engine.cjs'), 'utf8');
+  assert.match(engine, /管理端口已连通但读取设置失败/);
+});
